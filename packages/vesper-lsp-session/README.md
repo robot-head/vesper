@@ -68,6 +68,11 @@ to infer, such as a field declared with a type parameter. It reads no scoped
 `use model`, so a method call goes to the first `impl` of the type that declares
 the name.
 
+In the live `vesper lsp` loop, `textDocument/hover` uses the same resolver when
+the single-file checker cannot answer, and shows the header of the declaration.
+`textDocument/documentSymbol` and `workspace/symbol` read the syntax alone, so
+they answer for documents that import other modules.
+
 ### `sys module` documents
 
 A `.vsys` document is read by the `.vsys` reader (`@vesper/vsys`), not the
@@ -116,7 +121,7 @@ its gates:
 | Request | Module |
 | --- | --- |
 | `textDocument/formatting`, `textDocument/rangeFormatting` | `formatting.ves`, over `@vesper/lsp-format` |
-| `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; for a rejected document, the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
+| `textDocument/documentSymbol`, `textDocument/definition`, `workspace/symbol` | `navigation.ves`; `definition` in a rejected document answers the `ANALYSIS_UNAVAILABLE` error with the diagnostics (`unavailable.ves`) |
 | `textDocument/references` | `references.ves`, `members.ves` |
 | `textDocument/prepareRename`, `textDocument/rename` | `rename.ves`, `members.ves` |
 | `textDocument/hover` | `hover.ves` |
@@ -127,6 +132,9 @@ its gates:
 | `vesper/recoveryStatus` | `recovery_status.ves` |
 | `vesper/signatureSearch` | `search.ves`, `query.ves`, `snapshot.ves` |
 | `workspace/executeCommand` (`vesper.proofAudit`) | `command.ves`, `ledger.ves` |
+
+A code action request with nothing to offer answers `[]`, whether or not the
+document checks: clients ask on every cursor move.
 
 ### Extract function
 

@@ -2,6 +2,7 @@
 // (crates/vesper-doc/src/links.rs): code spans, link brackets and titles
 // over the joined doc-comment lines, charged against links.ves's budget.
 
+use @vesper-std/sugar::guard;
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::{lex_with_limits, token_end};
 use self::json::byte;
@@ -9,7 +10,6 @@ use self::links::{
     L_MAX_METADATA,
     L_MAX_REFERENCES,
     Link,
-    NOT_FOUND,
     SIZE_DIAGNOSTIC,
     SIZE_LINE,
     SIZE_REFERENCE,
@@ -142,16 +142,16 @@ fn at_of(packed: u64) -> u64 {
 }
 
 // `close_ticks`: the end of the run of `count` backticks closing the one
-// at line `line`, byte `at`; NOT_FOUND when unclosed.
+// at line `line`, byte `at`; none when unclosed.
 fn close_ticks(
     inout link: Link,
     in bytes: Slice[u8],
     line: u64,
     at: u64,
     count: u64,
-    inout r#out: u64,
+    inout r#out: Option[u64],
 ) -> bool {
-    r#out = NOT_FOUND;
+    r#out = Option::None;
     let n = link.line_start.len();
     for i in line..n {
         let len = line_len(in link, i);
@@ -172,7 +172,7 @@ fn close_ticks(
                     return false;
                 }
                 if tick_count == count {
-                    r#out = pack2(i, pos +% tick_count);
+                    r#out = Option::Some(pack2(i, pos +% tick_count));
                     return true;
                 }
                 pos = pos +% tick_count;
@@ -185,7 +185,7 @@ fn close_ticks(
 }
 
 // `balanced_end`: the line and byte after the `close` matching the `open`
-// at line `line`, byte `start`; NOT_FOUND when unbalanced.
+// at line `line`, byte `start`; none when unbalanced.
 fn balanced_end(
     inout link: Link,
     in bytes: Slice[u8],
@@ -193,9 +193,9 @@ fn balanced_end(
     start: u64,
     open: u8,
     close: u8,
-    inout r#out: u64,
+    inout r#out: Option[u64],
 ) -> bool {
-    r#out = NOT_FOUND;
+    r#out = Option::None;
     let mut depth: u64 = 1;
     let mut quoting: u8 = 0;
     let mut angle = false;
@@ -236,13 +236,13 @@ fn balanced_end(
             if !lwork(inout link, tick_count) {
                 return false;
             }
-            let mut end: u64 = 0;
+            let mut end: Option[u64] = Option::None;
             if !close_ticks(inout link, in bytes, index, at, tick_count, inout end) {
                 return false;
             }
-            if end != NOT_FOUND {
-                index = line_of(end);
-                at = at_of(end);
+            if let Option::Some(closed) = end {
+                index = line_of(closed);
+                at = at_of(closed);
             } else {
                 at = at +% tick_count;
             }
@@ -288,7 +288,7 @@ fn balanced_end(
         } else if ch == close {
             depth = depth -% 1;
             if depth == 0 {
-                r#out = pack2(index, at +% 1);
+                r#out = Option::Some(pack2(index, at +% 1));
                 return true;
             }
         }
@@ -297,15 +297,15 @@ fn balanced_end(
 }
 
 // `next_markdown`: the first byte that is not ' ', '\t' or '\r' from
-// line `line`, byte `start`, on that line or the next; NOT_FOUND.
+// line `line`, byte `start`, on that line or the next, if there is one.
 fn next_markdown(
     inout link: Link,
     in bytes: Slice[u8],
     line: u64,
     start: u64,
-    inout r#out: u64,
+    inout r#out: Option[u64],
 ) -> bool {
-    r#out = NOT_FOUND;
+    r#out = Option::None;
     let n = link.line_start.len();
     let mut last = line +% 2;
     if last > n {
@@ -328,7 +328,7 @@ fn next_markdown(
             at = at +% 1;
         }
         if at < len {
-            r#out = pack2(i, at);
+            r#out = Option::Some(pack2(i, at));
             return true;
         }
     }
@@ -336,9 +336,14 @@ fn next_markdown(
 }
 
 // `continued_definition_title`: the line after a reference definition's
-// title that starts on line `line`, or NOT_FOUND.
-fn continued_title(inout link: Link, in bytes: Slice[u8], line: u64, inout r#out: u64) -> bool {
-    r#out = NOT_FOUND;
+// title that starts on line `line`, if one does.
+fn continued_title(
+    inout link: Link,
+    in bytes: Slice[u8],
+    line: u64,
+    inout r#out: Option[u64],
+) -> bool {
+    r#out = Option::None;
     let n = link.line_start.len();
     if line >= n {
         return true;
@@ -390,7 +395,7 @@ fn continued_title(inout link: Link, in bytes: Slice[u8], line: u64, inout r#out
                         return false;
                     }
                     if rest_blank(in link, in bytes, i, at +% 1) {
-                        r#out = i +% 1;
+                        r#out = Option::Some(i +% 1);
                     }
                     return true;
                 }
@@ -445,16 +450,18 @@ fn occurrence(
             1
         };
     } else {
-        let mut bracket = NOT_FOUND;
+        let mut bracket: Option[u64] = Option::None;
         for i in path_start..path_end {
             if byte(in bytes, i) == 91 {
-                bracket = i;
+                bracket = Option::Some(i);
                 break;
             }
         }
-        if (path_end > path_start && byte(in bytes, path_start) == 64)
-            || (bracket != NOT_FOUND && local_path(in bytes, path_start, bracket))
-        {
+        let indexes_path = match bracket {
+            Option::Some(open) => local_path(in bytes, path_start, open),
+            Option::None => false
+        };
+        if (path_end > path_start && byte(in bytes, path_start) == 64) || indexes_path {
             if !check_path(inout link, in bytes, path_start, path_end) {
                 return false;
             }
@@ -467,7 +474,8 @@ fn occurrence(
     if (link.ref_start.len() +% link.diagnostics) >= L_MAX_REFERENCES {
         return link_fail(inout link, 1);
     }
-    let mut found = NOT_FOUND;
+    // The last target with the path; only read when exactly one has it.
+    let mut found: u64 = 0;
     let mut matches: u64 = 0;
     if kind == 1 {
         let path_len = path_end -% path_start;
@@ -504,10 +512,14 @@ fn occurrence(
         if !lmeta(inout link, e -% s) {
             return false;
         }
-        let cap = lpush(inout link, link.ref_start.len(), link.ref_cap, SIZE_REFERENCE);
-        if cap == NOT_FOUND {
+        guard let Option::Some(cap) = lpush(
+            inout link,
+            link.ref_start.len(),
+            link.ref_cap,
+            SIZE_REFERENCE,
+        ) else {
             return false;
-        }
+        };
         link.ref_cap = cap;
         link.ref_start.push(span_s);
         link.ref_end.push(span_e);
@@ -524,10 +536,14 @@ fn occurrence(
     if !lmeta(inout link, code) || !lmeta(inout link, message) {
         return false;
     }
-    let cap = lpush(inout link, link.diagnostics, link.diag_cap, SIZE_DIAGNOSTIC);
-    if cap == NOT_FOUND {
+    guard let Option::Some(cap) = lpush(
+        inout link,
+        link.diagnostics,
+        link.diag_cap,
+        SIZE_DIAGNOSTIC,
+    ) else {
         return false;
-    }
+    };
     link.diag_cap = cap;
     link.diagnostics = link.diagnostics +% 1;
     true
@@ -611,13 +627,13 @@ fn group(inout link: Link, in bytes: Slice[u8]) -> bool {
             if !lwork(inout link, run_len) {
                 return false;
             }
-            let mut end: u64 = 0;
+            let mut end: Option[u64] = Option::None;
             if !close_ticks(inout link, in bytes, line, at, run_len, inout end) {
                 return false;
             }
-            if end != NOT_FOUND {
-                line = line_of(end);
-                at = at_of(end);
+            if let Option::Some(closed) = end {
+                line = line_of(closed);
+                at = at_of(closed);
             } else {
                 at = at +% run_len;
             }
@@ -626,97 +642,96 @@ fn group(inout link: Link, in bytes: Slice[u8]) -> bool {
         {
             let image = ch == 33;
             let start = if image { at +% 1 } else { at };
-            let mut close: u64 = 0;
+            let mut close: Option[u64] = Option::None;
             if !balanced_end(inout link, in bytes, line, start, 91, 93, inout close) {
                 return false;
             }
-            if close == NOT_FOUND {
+            guard let Option::Some(label) = close else {
                 line = n;
                 continue;
-            }
-            let end_line = line_of(close);
-            let end = at_of(close);
-            let mut next: u64 = 0;
+            };
+            let end_line = line_of(label);
+            let end = at_of(label);
+            let mut next: Option[u64] = Option::None;
             if !next_markdown(inout link, in bytes, end_line, end, inout next) {
                 return false;
             }
-            let next_c = if next == NOT_FOUND {
-                0
-            } else {
-                lb(in link, in bytes, line_of(next), at_of(next))
+            // Both are 0, which no branch below takes, when nothing follows.
+            let next_c = match next {
+                Option::Some(found) => lb(in link, in bytes, line_of(found), at_of(found)),
+                Option::None => 0
             };
-            if next != NOT_FOUND && next_c == 40 {
-                let mut link_end: u64 = 0;
+            let after = next.unwrap_or(0);
+            if next_c == 40 {
+                let mut link_end: Option[u64] = Option::None;
                 if !balanced_end(
                     inout link,
                     in bytes,
-                    line_of(next),
-                    at_of(next),
+                    line_of(after),
+                    at_of(after),
                     40,
                     41,
                     inout link_end,
                 ) {
                     return false;
                 }
-                if link_end != NOT_FOUND {
-                    line = line_of(link_end);
-                    at = at_of(link_end);
+                if let Option::Some(stop) = link_end {
+                    line = line_of(stop);
+                    at = at_of(stop);
                 } else {
                     line = n;
                 }
-            } else if next != NOT_FOUND && next_c == 91 {
-                let mut link_end: u64 = 0;
+            } else if next_c == 91 {
+                let mut link_end: Option[u64] = Option::None;
                 if !balanced_end(
                     inout link,
                     in bytes,
-                    line_of(next),
-                    at_of(next),
+                    line_of(after),
+                    at_of(after),
                     91,
                     93,
                     inout link_end,
                 ) {
                     return false;
                 }
-                if link_end != NOT_FOUND {
-                    line = line_of(link_end);
-                    at = at_of(link_end);
-                    let mut url: u64 = 0;
+                if let Option::Some(stop) = link_end {
+                    line = line_of(stop);
+                    at = at_of(stop);
+                    let mut url: Option[u64] = Option::None;
                     if !next_markdown(inout link, in bytes, line, at, inout url) {
                         return false;
                     }
-                    if url != NOT_FOUND && lb(in link, in bytes, line_of(url), at_of(url)) == 40 {
-                        let mut url_end: u64 = 0;
-                        if !balanced_end(
-                            inout link,
-                            in bytes,
-                            line_of(url),
-                            at_of(url),
-                            40,
-                            41,
-                            inout url_end,
-                        ) {
-                            return false;
-                        }
-                        if url_end != NOT_FOUND {
-                            line = line_of(url_end);
-                            at = at_of(url_end);
-                        } else {
-                            line = n;
+                    if let Option::Some(found) = url {
+                        if lb(in link, in bytes, line_of(found), at_of(found)) == 40 {
+                            let mut url_end: Option[u64] = Option::None;
+                            if !balanced_end(
+                                inout link,
+                                in bytes,
+                                line_of(found),
+                                at_of(found),
+                                40,
+                                41,
+                                inout url_end,
+                            ) {
+                                return false;
+                            }
+                            if let Option::Some(close_at) = url_end {
+                                line = line_of(close_at);
+                                at = at_of(close_at);
+                            } else {
+                                line = n;
+                            }
                         }
                     }
                 } else {
                     line = n;
                 }
-            } else if next != NOT_FOUND && line_of(next) == end_line && next_c == 58 {
-                let mut title: u64 = 0;
+            } else if next_c == 58 && line_of(after) == end_line {
+                let mut title: Option[u64] = Option::None;
                 if !continued_title(inout link, in bytes, end_line +% 1, inout title) {
                     return false;
                 }
-                line = if title == NOT_FOUND {
-                    end_line +% 1
-                } else {
-                    title
-                };
+                line = title.unwrap_or(end_line +% 1);
                 at = 0;
             } else {
                 if !image && end_line == line {
@@ -799,10 +814,14 @@ pub fn analyze(
             if from < end && byte(in bytes, from) == 32 {
                 from = from +% 1;
             }
-            let cap = lpush(inout link, link.line_start.len(), link.line_cap, SIZE_LINE);
-            if cap == NOT_FOUND {
+            guard let Option::Some(cap) = lpush(
+                inout link,
+                link.line_start.len(),
+                link.line_cap,
+                SIZE_LINE,
+            ) else {
                 return false;
-            }
+            };
             link.line_cap = cap;
             link.line_start.push(from);
             link.line_len.push(end -% from);

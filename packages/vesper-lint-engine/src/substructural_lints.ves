@@ -1,21 +1,10 @@
 // Advisory §19.6 lints. Match checked, unoptimized Place IR; source tokens
 // distinguish an explicit `sink` from Vesper's default by-value pass mode.
+use @vesper-std/sugar::guard;
+use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{
     ArgNode,
     Ast,
-    ExprNode,
-    FnNode,
-    GenericNode,
-    ItemNode,
-    ParamNode,
-    StmtNode,
-    TypeNode,
-    expr_at,
-    list_at,
-    list_len,
-    lit_at,
-    none,
-    pat_at,
     EX_BINARY,
     EX_BLOCK,
     EX_CALL,
@@ -23,10 +12,22 @@ use @vesper/ast::{
     EX_IF,
     EX_LITERAL,
     EX_NAME,
+    ExprNode,
+    FnNode,
+    GenericNode,
+    ItemNode,
     LIT_INT,
+    ParamNode,
+    StmtNode,
     TYPE_FUNCTION,
+    TypeNode,
+    expr_at,
+    list_at,
+    list_len,
+    lit_at,
+    none,
+    pat_at,
 };
-use @vesper-std/arena::idx_from_raw;
 use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{bytes_at, push_decimal, same_bytes};
 use @vesper/check-data::world::{Adt, Bounds, Variant, bounds_new, read_mode, vector_words};
@@ -78,6 +79,7 @@ use self::idioms::{
     nested_mask_replacement,
     pattern_token,
 };
+use self::pedantic_util::lowered_function;
 
 const VIEW_COPY: u64 = 105;
 const VIEW_DIRECT: u8 = 0;
@@ -229,7 +231,9 @@ const LEFT: u64 = 1;
 const RIGHT: u64 = 2;
 const LITERAL_LOW: u64 = 1;
 const LITERAL_HIGH: u64 = 2;
-const NO_ROW: u64 = 18446744073709551615;
+const U64_MAX: u64 = 18446744073709551615;
+// The root word of an argument that reads no named place.
+const UNROOTED: u64 = 0;
 const BITS_8: u32 = 8;
 const BITS_16: u32 = 16;
 const BITS_32: u32 = 32;
@@ -402,7 +406,9 @@ pub fn append_inout_modes(
         if (at +% MODE_HEADER_WORDS) > result.len() {
             break;
         }
-        let fi = result.try_get(at).unwrap_or(NO_ROW);
+        guard let Option::Some(fi) = result.try_get(at) else {
+            break;
+        };
         let start = result.try_get(at +% MODE_START).unwrap_or(0);
         let end = result.try_get(at +% MODE_END).unwrap_or(0);
         if fi < sorted.len() && start < end && end <= source_len {
@@ -428,7 +434,7 @@ fn name_is(in world: LintWorld, sym: u64, in text: Str) -> bool {
 }
 
 fn row_for(in world: LintWorld, in facts: LintFacts, fi: u64) -> Option[FnRow] {
-    let start = facts.name_starts.try_get(fi).unwrap_or(NO_ROW);
+    let start = facts.name_starts.try_get(fi)?;
     let len = facts.name_lens.try_get(fi).unwrap_or(0);
     let end = start +% len;
     if start >= end || end > facts.blob.len() {
@@ -438,12 +444,7 @@ fn row_for(in world: LintWorld, in facts: LintFacts, fi: u64) -> Option[FnRow] {
     if name == none() {
         return Option::None;
     }
-    let i = world.rows.try_get(widen_u64(name))?;
-    if i == NO_ROW {
-        Option::None
-    } else {
-        Option::Some(world.l.program.function(i))
-    }
+    Option::Some(world.l.program.function(lowered_function(in world, name)?))
 }
 
 fn explicit_sink(in tokens: Tokens, start: u64) -> bool {
@@ -476,11 +477,11 @@ pub fn mode_tokens(
     f: FnNode,
     item: IdiomFinding,
 ) -> Option[ChunkSeq[u64]] {
-    let mut parameter = NO_ROW;
+    let mut found: Option[u64] = Option::None;
     for i in 0..list_len(in ast, f.params) {
         let p = ast.params.get(idx_from_raw[ParamNode](list_at(in ast, f.params, i)))?;
         if widen_u64(p.start) == item.start && widen_u64(p.end) == item.end {
-            parameter = i;
+            found = Option::Some(i);
             break;
         }
     }
@@ -490,8 +491,8 @@ pub fn mode_tokens(
         k_inout()
     };
     let declaration = token_lower_bound(in tokens, item.start);
-    if parameter == NO_ROW
-        || simd_token_kind(in tokens, declaration) != keyword
+    let parameter = found?;
+    if simd_token_kind(in tokens, declaration) != keyword
         || simd_token_start(in tokens, declaration) != item.start
     {
         return Option::None;
@@ -596,6 +597,7 @@ fn sink_modes(
     row: FnRow,
     fi: u64,
     inout scratch: ModeScratch,
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 {
@@ -665,7 +667,6 @@ fn sink_modes(
             }
         }
     }
-    let mut work: u64 = 0;
     let views = ChunkSeq::new[u64]();
     let mut at = row.ha +% 1;
     for _i in 0..n {
@@ -901,10 +902,10 @@ fn forwarded_modes(
     in sorted: Slice[u32],
     in facts: LintFacts,
     inout slots: ChunkSeq[u64],
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     let mut formals = ChunkSeq::new[ModeFormal]();
-    let mut work: u64 = 0;
     for fi in 0..sorted.len() {
         let id = sorted.try_get(fi).unwrap_or(none());
         let f = lint_fn_node(in ast, id);
@@ -1411,6 +1412,7 @@ fn redundant_view_copy(
     fi: u64,
     inout roots: ChunkSeq[u64],
     inout reads: ChunkSeq[bool],
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 {
@@ -1420,7 +1422,6 @@ fn redundant_view_copy(
     if block.ic <= COPY_EXTEND {
         return;
     }
-    let mut work: u64 = 0;
     for start in 0..(block.ic -% COPY_EXTEND) {
         if work >= MAX_WORK {
             break;
@@ -1729,7 +1730,7 @@ fn local_sequence_use(
 ) -> bool {
     if inst.op != Op::Seq
         || inst.n < arg_offset(1)
-        || operand(in world, inst, ARG_START +% ARG_ROOT) != (root +% 1)
+        || operand(in world, inst, ARG_START +% ARG_ROOT) != root
         || world.l.program.path(operand(in world, inst, ARG_START +% ARG_PATH)).n != 0
     {
         return false;
@@ -1769,15 +1770,15 @@ fn local_view_use(in world: LintWorld, inst: InstRow, scalar_elements: bool) -> 
                 || seq(in world, inst, in SEQ_LAST, 1)))
 }
 
-fn track_value(inout values: ChunkSeq[u64], dest: u32, place: u64) -> bool {
+fn track_value(inout values: ChunkSeq[Option[u64]], dest: u32, root: u64) -> bool {
     let index = widen_u64(dest);
     if index >= values.len() {
-        values.resize(index +% 1, 0);
+        values.resize(index +% 1, Option::None);
     }
-    if values.try_get(index).unwrap_or(0) != 0 {
+    if allocation_value(in values.as_slice(), index) != Option::None {
         return false;
     }
-    let _ = values.try_set(index, place);
+    let _ = values.try_set(index, Option::Some(root));
     true
 }
 
@@ -1789,12 +1790,10 @@ fn track_root(inout roots: ChunkSeq[u64], root: u64) -> bool {
     true
 }
 
-fn allocation_value(in values: Slice[u64], index: u64) -> u64 {
-    values.try_get(index).unwrap_or(0)
-}
-
-fn allocation_root(place: u64) -> u64 {
-    if place == NO_ROW { NO_ROW } else { place -% 1 }
+// The root word of the arguments that hand on the value `index`, when it
+// holds the allocation.
+fn allocation_value(in values: Slice[Option[u64]], index: u64) -> Option[u64] {
+    values.try_get(index).unwrap_or(Option::None)
 }
 
 fn box_pattern_consumes(in world: LintWorld, inst: InstRow) -> bool {
@@ -1839,8 +1838,8 @@ copy struct AllocationParameter {
 }
 
 struct AllocationFrame {
-    values: ChunkSeq[u64],
-    views: ChunkSeq[u64],
+    values: ChunkSeq[Option[u64]],
+    views: ChunkSeq[Option[u64]],
     roots: ChunkSeq[u64],
     view_roots: ChunkSeq[u64],
 }
@@ -1926,7 +1925,7 @@ fn local_allocation_call(
             in world,
             row,
             fresh,
-            world.l.program.op(at),
+            Option::Some(world.l.program.op(at)),
             view,
             boxed,
             scalar_elements,
@@ -2051,7 +2050,7 @@ fn nonescaping_allocation(
     in world: LintWorld,
     row: FnRow,
     fresh: InstRow,
-    parameter: u64,
+    parameter: Option[u64],
     view_parameter: bool,
     boxed: bool,
     scalar_elements: bool,
@@ -2063,8 +2062,8 @@ fn nonescaping_allocation(
     let mut frame = match proof.spare.pop() {
         Option::Some(frame) => frame,
         Option::None => AllocationFrame {
-            values: ChunkSeq::new[u64](),
-            views: ChunkSeq::new[u64](),
+            values: ChunkSeq::new[Option[u64]](),
+            views: ChunkSeq::new[Option[u64]](),
             roots: ChunkSeq::new[u64](),
             view_roots: ChunkSeq::new[u64](),
         },
@@ -2093,7 +2092,7 @@ fn check_allocation_uses(
     in world: LintWorld,
     row: FnRow,
     fresh: InstRow,
-    parameter: u64,
+    parameter: Option[u64],
     view_parameter: bool,
     boxed: bool,
     scalar_elements: bool,
@@ -2101,12 +2100,14 @@ fn check_allocation_uses(
     inout proof: AllocationProof,
     inout work: u64,
 ) -> bool {
-    if parameter == NO_ROW {
-        let _ = track_value(inout frame.values, fresh.dest, NO_ROW);
-    } else if view_parameter {
-        frame.view_roots.push(parameter);
+    if let Option::Some(root) = parameter {
+        if view_parameter {
+            frame.view_roots.push(root);
+        } else {
+            frame.roots.push(root);
+        }
     } else {
-        frame.roots.push(parameter);
+        let _ = track_value(inout frame.values, fresh.dest, UNROOTED);
     }
     let mut changed = true;
     while changed {
@@ -2125,15 +2126,15 @@ fn check_allocation_uses(
                 {
                     let value = operand(in world, inst, BIND_VALUE);
                     let root = operand(in world, inst, BIND_SLOT);
-                    if allocation_value(in frame.values.as_slice(), value) != 0 {
+                    if allocation_value(in frame.values.as_slice(), value) != Option::None {
                         changed = track_root(inout frame.roots, root) || changed;
-                    } else if allocation_value(in frame.views.as_slice(), value) != 0 {
+                    } else if allocation_value(in frame.views.as_slice(), value) != Option::None {
                         changed = track_root(inout frame.view_roots, root) || changed;
                     }
                 } else if inst.op == Op::Write {
                     let value = operand(in world, inst, WRITE_VALUE);
-                    let owner = allocation_value(in frame.values.as_slice(), value) != 0;
-                    let view = allocation_value(in frame.views.as_slice(), value) != 0;
+                    let owner = allocation_value(in frame.values.as_slice(), value) != Option::None;
+                    let view = allocation_value(in frame.views.as_slice(), value) != Option::None;
                     if owner || view {
                         if !local_assignment(in world, row, inst, inout work) {
                             return false;
@@ -2165,16 +2166,14 @@ fn check_allocation_uses(
                     }
                 } else if !boxed && seq(in world, inst, in SEQ_AS_SLICE, 1) {
                     let arg = operand(in world, inst, ARG_START +% ARG_VALUE);
-                    let owner = allocation_value(in frame.values.as_slice(), arg);
-                    if owner != 0
-                        && local_sequence_use(
-                            in world,
-                            inst,
-                            allocation_root(owner),
-                            scalar_elements,
-                        )
-                    {
-                        changed = track_value(inout frame.views, inst.dest, NO_ROW) || changed;
+                    if let Option::Some(expected) = allocation_value(
+                        in frame.values.as_slice(),
+                        arg,
+                    ) {
+                        if local_sequence_use(in world, inst, expected, scalar_elements) {
+                            changed = track_value(inout frame.views, inst.dest, UNROOTED)
+                                || changed;
+                        }
                     }
                 }
                 if (frame.roots.len() +% frame.view_roots.len()) > MAX_ESCAPE_ROOTS {
@@ -2183,17 +2182,17 @@ fn check_allocation_uses(
             }
             if block.term == Term::Jump && block.tn > JUMP_VALUE {
                 let id = world.l.program.op(block.ta +% JUMP_VALUE);
-                let owner = allocation_value(in frame.values.as_slice(), id) != 0;
-                let view = allocation_value(in frame.views.as_slice(), id) != 0;
+                let owner = allocation_value(in frame.values.as_slice(), id) != Option::None;
+                let view = allocation_value(in frame.views.as_slice(), id) != Option::None;
                 if owner || view {
                     let joined = allocation_join(in world, row, block);
                     if joined == none() {
                         return false;
                     }
                     if owner {
-                        changed = track_value(inout frame.values, joined, NO_ROW) || changed;
+                        changed = track_value(inout frame.values, joined, UNROOTED) || changed;
                     } else {
-                        changed = track_value(inout frame.views, joined, NO_ROW) || changed;
+                        changed = track_value(inout frame.views, joined, UNROOTED) || changed;
                     }
                 }
             }
@@ -2244,8 +2243,8 @@ fn check_allocation_uses(
                 }
                 let value = operand(in world, inst, i);
                 let owner = allocation_value(in frame.values.as_slice(), value);
-                let view = allocation_value(in frame.views.as_slice(), value) != 0;
-                if owner == 0 && !view {
+                let view = allocation_value(in frame.views.as_slice(), value) != Option::None;
+                if owner == Option::None && !view {
                     continue;
                 }
                 // The fixed point already checked the destination and
@@ -2299,7 +2298,7 @@ fn check_allocation_uses(
                         || !local_sequence_use(
                             in world,
                             inst,
-                            allocation_root(owner),
+                            owner.unwrap_or(UNROOTED),
                             scalar_elements,
                         )
                     {
@@ -2326,8 +2325,8 @@ fn check_allocation_uses(
                 if block.term == Term::Jump && i == JUMP_VALUE {
                     continue;
                 }
-                if allocation_value(in frame.views.as_slice(), value) != 0
-                    || (allocation_value(in frame.values.as_slice(), value) != 0
+                if allocation_value(in frame.views.as_slice(), value) != Option::None
+                    || (allocation_value(in frame.values.as_slice(), value) != Option::None
                         && !(boxed && i == 0 && block.term == Term::Match))
                 {
                     return false;
@@ -2353,7 +2352,7 @@ fn write_touches_allocation(in world: LintWorld, dest: u32, in roots: Slice[u64]
         return true;
     }
     for j in 0..roots.len() {
-        let name = wrapping_u32(roots.try_get(j).unwrap_or(NO_ROW));
+        let name = wrapping_u32(roots.try_get(j).unwrap_or(0));
         let len = world.l.ctx.names.size(name);
         if dest == name {
             return true;
@@ -2456,7 +2455,7 @@ fn allocation_to_region(
                 in world,
                 row,
                 inst,
-                NO_ROW,
+                Option::None,
                 false,
                 boxed,
                 scalar_elements,
@@ -2662,7 +2661,7 @@ fn capacity_value(
         let right = capacity_value(in ast, block, before, expr_at(in ast, e.c), next, inout work)?;
         let op = lint_name_bytes(in ast, e.a);
         if op.as_slice().eq(in "+%".as_bytes()) || op.as_slice().eq(in "+".as_bytes()) {
-            if left > (NO_ROW -% right) {
+            if left > (U64_MAX -% right) {
                 return Option::None;
             }
             return Option::Some(left +% right);
@@ -2763,7 +2762,7 @@ pub fn allocation_region_replacement(
     }
     let body = region_block(in ast, f, item)?;
     let total = list_len(in ast, body.a);
-    let mut at = NO_ROW;
+    let mut chosen: Option[u64] = Option::None;
     for i in 0..total {
         let stmt = allocation_stmt(in ast, body, i)?;
         let expr = expr_at(in ast, stmt.value);
@@ -2771,13 +2770,11 @@ pub fn allocation_region_replacement(
             && widen_u64(expr.start) == item.start
             && widen_u64(expr.end) == item.end
         {
-            at = i;
+            chosen = Option::Some(i);
             break;
         }
     }
-    if at == NO_ROW {
-        return Option::None;
-    }
+    let at = chosen?;
     let first = at +% 1;
     let mut count = total -% first;
     if count == 0 || count > MAX_REGION_WORDS {
@@ -2805,7 +2802,7 @@ pub fn allocation_region_replacement(
     let start = widen_u64(body.start);
     let end = widen_u64(body.end);
     if amount < count
-        || amount > NO_ROW / BYTES_PER_WORD
+        || amount > U64_MAX / BYTES_PER_WORD
         || start >= end
         || end > bytes.len()
         || index.start >= index.end
@@ -2859,7 +2856,7 @@ pub fn allocation_region_replacement(
             }
             low = capacity_value(in ast, body, i, from, 0, inout work)?;
             let high = capacity_value(in ast, body, i, to, 0, inout work)?;
-            if high < low || (iter.c != 0 && high == NO_ROW) {
+            if high < low || (iter.c != 0 && high == U64_MAX) {
                 return Option::None;
             }
             count = (high -% low) +% (if iter.c == 0 { 0 } else { 1 });
@@ -3235,15 +3232,15 @@ fn fip_origins(
     in world: LintWorld,
     block: BlockRow,
     end: u64,
-    in slots: Slice[u64],
-) -> Option[ChunkSeq[u64]] {
-    let mut origins = ChunkSeq::new[u64]();
+    in slots: Slice[Option[u64]],
+) -> Option[ChunkSeq[Option[u64]]] {
+    let mut origins = ChunkSeq::new[Option[u64]]();
     // Each instruction can add at most one bind alias.
-    let mut names = ChunkSeq::new[u64]();
+    let mut names = ChunkSeq::new[Option[u64]]();
     let mut indices = ChunkSeq::new[u64]();
     let mut count = slots.len();
-    names.resize(count +% end, NO_ROW);
-    indices.resize(count +% end, NO_ROW);
+    names.resize(count +% end, Option::None);
+    indices.resize(count +% end, 0);
     for i in 0..slots.len() {
         let _ = names.try_set(i, slots.try_get(i)?);
         let _ = indices.try_set(i, i);
@@ -3258,16 +3255,15 @@ fn fip_origins(
             && operand(in world, inst, BIND_KIND) == Pat::Bind
         {
             let value = operand(in world, inst, BIND_VALUE);
-            let index = origins.try_get(value).unwrap_or(NO_ROW);
-            if index != NO_ROW {
-                let _ = names.try_set(count, operand(in world, inst, BIND_SLOT));
+            if let Option::Some(index) = origins.try_get(value).unwrap_or(Option::None) {
+                let _ = names.try_set(count, Option::Some(operand(in world, inst, BIND_SLOT)));
                 let _ = indices.try_set(count, index);
                 count = count +% 1;
             }
         } else if inst.op == Op::Read {
             let name = operand(in world, inst, 0);
             for j in 0..count {
-                if names.try_get(j) != Option::Some(name) {
+                if names.try_get(j).unwrap_or(Option::None) != Option::Some(name) {
                     continue;
                 }
                 if operand(in world, inst, READ_PASS) == widen_u64(TyPass::Inout) {
@@ -3276,9 +3272,9 @@ fn fip_origins(
                 if rooted_read(in world, inst, name, TyPass::Sink) {
                     let id = widen_u64(inst.dest);
                     if id >= origins.len() {
-                        origins.resize(id +% 1, NO_ROW);
+                        origins.resize(id +% 1, Option::None);
                     }
-                    let _ = origins.try_set(id, indices.try_get(j).unwrap_or(NO_ROW));
+                    let _ = origins.try_set(id, indices.try_get(j));
                 }
                 break;
             }
@@ -3335,8 +3331,8 @@ fn fip_arm(
     {
         return Option::None;
     }
-    let mut slots = ChunkSeq::new[u64]();
-    slots.resize(n, NO_ROW);
+    let mut slots = ChunkSeq::new[Option[u64]]();
+    slots.resize(n, Option::None);
     let mut at = fields;
     for _ in 0..n {
         if at >= bind.n {
@@ -3345,10 +3341,11 @@ fn fip_arm(
         let index = retained_field_index(in world, src, operand(in world, bind, at))?;
         let kind = operand(in world, bind, at +% 1);
         if kind == Pat::Bind {
-            if slots.try_get(index).unwrap_or(0) != NO_ROW {
+            if slots.try_get(index) != Option::Some(Option::None) {
                 return Option::None;
             }
-            let _ = slots.try_set(index, operand(in world, bind, at +% PAT_FIELD_SLOT));
+            let slot = operand(in world, bind, at +% PAT_FIELD_SLOT);
+            let _ = slots.try_set(index, Option::Some(slot));
             at = at +% PAT_FIELD_BIND_WORDS;
         } else if kind == Pat::Wild {
             at = at +% FIP_FIELD_WILD_WORDS;
@@ -3411,10 +3408,9 @@ fn fip_arm(
         let at = DATA_FIELDS +% (i *% DATA_FIELD_WORDS);
         let to_index = retained_field_index(in world, dst, operand(in world, data, at))?;
         let value = operand(in world, data, at +% DATA_FIELD_VALUE);
-        let from_index = origins.try_get(value).unwrap_or(NO_ROW);
-        if from_index == NO_ROW {
+        guard let Option::Some(from_index) = origins.try_get(value).unwrap_or(Option::None) else {
             continue;
-        }
+        };
         if used.try_get(from_index).unwrap_or(true)
             || before.try_get(from_index) != after.try_get(to_index)
         {
@@ -3584,8 +3580,13 @@ fn returned_record(
 
 // A stop is the first rebuilding constructor, or the end of a block
 // that can reach one. Other blocks are outside the prospective loan.
-fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> ChunkSeq[u64] {
-    let mut stops = ChunkSeq::new[u64]();
+fn hazard_stops(
+    in world: LintWorld,
+    row: FnRow,
+    ty: u32,
+    inout work: u64,
+) -> ChunkSeq[Option[u64]] {
+    let mut stops = ChunkSeq::new[Option[u64]]();
     let node = world.l.ctx.types.node(ty);
     let index = world.l.ctx.world.lookup(node.name);
     if node.kind != TyKind::Named || index == none() {
@@ -3597,9 +3598,9 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
         let block = world.l.program.block(row.b0 +% b);
         work = work +% (block.ic +% 1);
         if work > MAX_WORK {
-            return ChunkSeq::new[u64]();
+            return ChunkSeq::new[Option[u64]]();
         }
-        let mut stop = NO_ROW;
+        let mut stop: Option[u64] = Option::None;
         for i in 0..block.ic {
             let inst = instruction_at(in world, block, i);
             if inst.op != Op::Data || inst.ty != ty {
@@ -3621,7 +3622,7 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
                 && operand(in world, inst, DATA_COUNT) == total
                 && returned_record(in world, row, block, inst, i, inout work)
             {
-                stop = i;
+                stop = Option::Some(i);
                 break;
             }
         }
@@ -3632,20 +3633,20 @@ fn hazard_stops(in world: LintWorld, row: FnRow, ty: u32, inout work: u64) -> Ch
         changed = false;
         for i in 0..row.bc {
             let b = (row.bc -% 1) -% i;
-            if stops.try_get(b).unwrap_or(NO_ROW) != NO_ROW {
+            if stops.try_get(b).unwrap_or(Option::None) != Option::None {
                 continue;
             }
             let block = world.l.program.block(row.b0 +% b);
             work = work +% (block.tn +% 1);
             if work > MAX_WORK {
-                return ChunkSeq::new[u64]();
+                return ChunkSeq::new[Option[u64]]();
             }
             for j in 0..block.tn {
                 let at = block.ta +% j;
                 if world.l.program.tag(at) == Tag::Block
-                    && stops.try_get(world.l.program.op(at)).unwrap_or(NO_ROW) != NO_ROW
+                    && stops.try_get(world.l.program.op(at)).unwrap_or(Option::None) != Option::None
                 {
-                    let _ = stops.try_set(b, block.ic);
+                    let _ = stops.try_set(b, Option::Some(block.ic));
                     changed = true;
                     break;
                 }
@@ -3708,12 +3709,7 @@ fn hazard_lift(in world: LintWorld, body: u64, in prefix: Str) -> Option[FnRow] 
     name.push(HANDLER_SEPARATOR);
     push_decimal(inout name, expr.s1);
     let symbol = world.l.ctx.names.lookup(in name.as_slice());
-    let i = world.rows.try_get(widen_u64(symbol))?;
-    if i == NO_ROW {
-        Option::None
-    } else {
-        Option::Some(world.l.program.function(i))
-    }
+    Option::Some(world.l.program.function(lowered_function(in world, symbol)?))
 }
 
 // Enter the checked handler body with its local failure capability.
@@ -3882,7 +3878,9 @@ fn hazard_direct(
     pending.push(operand(in world, inst, 0));
     let mut next: u64 = 0;
     while next < pending.len() {
-        let name = pending.try_get(next).unwrap_or(NO_ROW);
+        guard let Option::Some(name) = pending.try_get(next) else {
+            break;
+        };
         next = next +% 1;
         for i in 0..world.l.program.fn_count() {
             work = work +% 1;
@@ -4007,25 +4005,25 @@ fn hazard_flow(
     if row.bc == 0 || row.bc > HAZARD_MAX_BLOCKS || work >= MAX_WORK {
         return;
     }
-    let mut stops = ChunkSeq::new[u64]();
+    let mut stops = ChunkSeq::new[Option[u64]]();
     if depth == 0 {
         stops = hazard_stops(in world, row, record_ty, inout work);
     } else {
-        stops.resize(row.bc, NO_ROW);
+        stops.resize(row.bc, Option::None);
         for i in 0..row.bc {
-            let _ = stops.try_set(i, world.l.program.block(row.b0 +% i).ic);
+            let _ = stops.try_set(i, Option::Some(world.l.program.block(row.b0 +% i).ic));
         }
     }
-    if stops.try_get(start).unwrap_or(NO_ROW) == NO_ROW {
+    if stops.try_get(start).unwrap_or(Option::None) == Option::None {
         return;
     }
     // Once a consuming update is established, a sibling arm can abort
     // before rebuilding. Include its pre-abort checkpoints as well.
     if depth == 0 {
         for b in 0..row.bc {
-            if stops.try_get(b).unwrap_or(NO_ROW) == NO_ROW {
+            if stops.try_get(b).unwrap_or(Option::None) == Option::None {
                 let block = world.l.program.block(row.b0 +% b);
-                let _ = stops.try_set(b, block.ic);
+                let _ = stops.try_set(b, Option::Some(block.ic));
             }
         }
     }
@@ -4041,7 +4039,10 @@ fn hazard_flow(
             return;
         }
         let begin = if b == start { first } else { 0 };
-        let stop = stops.try_get(b).unwrap_or(NO_ROW);
+        // Only blocks with a stop are pushed.
+        guard let Option::Some(stop) = stops.try_get(b).unwrap_or(Option::None) else {
+            continue;
+        };
         let mut state = inputs.try_get(b).unwrap_or(0);
         for j in begin..stop {
             let inst = instruction_at(in world, block, j);
@@ -4056,7 +4057,9 @@ fn hazard_flow(
                 continue;
             }
             let to = world.l.program.op(at);
-            if stops.try_get(to).unwrap_or(NO_ROW) == NO_ROW || (to == start && first != 0) {
+            if stops.try_get(to).unwrap_or(Option::None) == Option::None
+                || (to == start && first != 0)
+            {
                 continue;
             }
             let prior = inputs.try_get(to).unwrap_or(0);
@@ -4074,7 +4077,9 @@ fn hazard_flow(
         }
         let block = world.l.program.block(row.b0 +% b);
         let begin = if b == start { first } else { 0 };
-        let stop = stops.try_get(b).unwrap_or(NO_ROW);
+        guard let Option::Some(stop) = stops.try_get(b).unwrap_or(Option::None) else {
+            continue;
+        };
         for j in begin..stop {
             let inst = instruction_at(in world, block, j);
             if inst.op == Op::Handle {
@@ -4125,26 +4130,26 @@ fn hazard_binders(
     pos: u64,
     depth: u64,
     inout fields: ChunkSeq[u64],
-) -> u64 {
+) -> Option[u64] {
     if depth >= HAZARD_MAX_PATTERN_DEPTH || (pos +% PAT_HEADER) > bind.n {
-        return NO_ROW;
+        return Option::None;
     }
     let kind = operand(in world, bind, pos);
     let mut at = pos +% PAT_HEADER;
     if kind == Pat::Wild {
-        return at;
+        return Option::Some(at);
     }
     if kind == Pat::Bind && at < bind.n {
         fields.push(operand(in world, bind, at));
-        return at +% 1;
+        return Option::Some(at +% 1);
     }
     if kind == Pat::Constructor {
         at = pos +% PAT_CTOR_COUNT;
     } else if kind != Pat::Tuple {
-        return NO_ROW;
+        return Option::None;
     }
     if at >= bind.n {
-        return NO_ROW;
+        return Option::None;
     }
     let count = operand(in world, bind, at);
     at = at +% 1;
@@ -4152,12 +4157,9 @@ fn hazard_binders(
         if kind == Pat::Constructor {
             at = at +% 1;
         }
-        at = hazard_binders(in world, bind, at, depth +% 1, inout fields);
-        if at == NO_ROW {
-            return NO_ROW;
-        }
+        at = hazard_binders(in world, bind, at, depth +% 1, inout fields)?;
     }
-    at
+    Option::Some(at)
 }
 
 // In a match arm the scrutinee read lives in its predecessor, while
@@ -4193,8 +4195,9 @@ fn hazard_scrutinee(
 // assignments. A write kills the previous owner, even for a mutable alias.
 copy struct HazardAlias {
     block: u64,
-    slot: u64,
-    value: u64,
+    // The place being traced back, or else the SSA value.
+    slot: Option[u64],
+    value: Option[u64],
 }
 
 fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u64) -> bool {
@@ -4210,7 +4213,8 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
         }
         for i in 0..block.ic {
             if instruction_at(in world, block, i).dest == record.dest {
-                pending.push(HazardAlias { block: b, slot: NO_ROW, value: widen_u64(record.dest) });
+                let value = Option::Some(widen_u64(record.dest));
+                pending.push(HazardAlias { block: b, slot: Option::None, value });
                 break;
             }
         }
@@ -4233,8 +4237,8 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
         for j in 0..block.ic {
             let at = (block.ic -% 1) -% j;
             let inst = instruction_at(in world, block, at);
-            if assigned != NO_ROW {
-                if widen_u64(inst.dest) != assigned {
+            if assigned != Option::None {
+                if Option::Some(widen_u64(inst.dest)) != assigned {
                     continue;
                 }
                 if inst.ty != record.ty
@@ -4246,24 +4250,24 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
                 if parameter_has_type(in world, row, inst, TyPass::Sink) {
                     return true;
                 }
-                slot = operand(in world, inst, 0);
-                assigned = NO_ROW;
+                slot = Option::Some(operand(in world, inst, 0));
+                assigned = Option::None;
             } else if inst.op == Op::Bind
                 && inst.n == SIMPLE_BIND_WORDS
                 && operand(in world, inst, BIND_KIND) == Pat::Bind
-                && operand(in world, inst, BIND_SLOT) == slot
+                && Option::Some(operand(in world, inst, BIND_SLOT)) == slot
             {
-                assigned = operand(in world, inst, BIND_VALUE);
-                slot = NO_ROW;
-            } else if inst.op == Op::Write && operand(in world, inst, 0) == slot {
+                assigned = Option::Some(operand(in world, inst, BIND_VALUE));
+                slot = Option::None;
+            } else if inst.op == Op::Write && Option::Some(operand(in world, inst, 0)) == slot {
                 if !name_is(in world, operand(in world, inst, 1), in "=") {
                     killed = true;
                     break;
                 }
-                assigned = operand(in world, inst, WRITE_VALUE);
-                slot = NO_ROW;
+                assigned = Option::Some(operand(in world, inst, WRITE_VALUE));
+                slot = Option::None;
             } else if inst.op == Op::Read
-                && operand(in world, inst, 0) == slot
+                && Option::Some(operand(in world, inst, 0)) == slot
                 && operand(in world, inst, READ_PASS) != TyPass::In
             {
                 killed = true;
@@ -4281,16 +4285,16 @@ fn hazard_owner(in world: LintWorld, row: FnRow, record: InstRow, inout work: u6
             if work > MAX_WORK {
                 return false;
             }
-            let mut incoming = NO_ROW;
-            if assigned != NO_ROW {
+            let mut incoming: Option[u64] = Option::None;
+            if assigned != Option::None {
                 if pred.term != Term::Jump
                     || pred.tn <= JUMP_VALUE
                     || world.l.program.op(pred.ta) != task.block
-                    || widen_u64(allocation_join(in world, row, pred)) != assigned
+                    || Option::Some(widen_u64(allocation_join(in world, row, pred))) != assigned
                 {
                     continue;
                 }
-                incoming = world.l.program.op(pred.ta +% JUMP_VALUE);
+                incoming = Option::Some(world.l.program.op(pred.ta +% JUMP_VALUE));
             } else {
                 let mut reaches = false;
                 for j in 0..pred.tn {
@@ -4337,6 +4341,7 @@ fn checked_arithmetic_hazard(
     row: FnRow,
     fi: u64,
     inout scratch: HazardScratch,
+    inout work: u64,
     inout found: ChunkSeq[IdiomFinding],
 ) {
     if row.bc == 0 || row.bc > HAZARD_MAX_BLOCKS {
@@ -4344,7 +4349,6 @@ fn checked_arithmetic_hazard(
     }
     let bounds = mode_bounds(in ast, in world, f);
     let fields_at = BIND_KIND +% PAT_FIELDS;
-    let mut work: u64 = 0;
     for b in 0..row.bc {
         let block = world.l.program.block(row.b0 +% b);
         for i in 0..block.ic {
@@ -4380,7 +4384,9 @@ fn checked_arithmetic_hazard(
                 }
             }
             scratch.fields.clear();
-            if hazard_binders(in world, bind, BIND_KIND, 0, inout scratch.fields) != bind.n {
+            if hazard_binders(in world, bind, BIND_KIND, 0, inout scratch.fields)
+                != Option::Some(bind.n)
+            {
                 continue;
             }
             for field in scratch.fields.as_slice() {
@@ -4431,17 +4437,13 @@ fn fixed_width(in world: LintWorld, ty: u32) -> u32 {
     }
 }
 
-fn definition(in world: LintWorld, in defs: Slice[u64], value: u64) -> Option[InstRow] {
-    let at = defs.try_get(value).unwrap_or(NO_ROW);
-    if at == NO_ROW {
-        Option::None
-    } else {
-        Option::Some(world.l.program.inst(at))
-    }
+fn definition(in world: LintWorld, in defs: Slice[Option[u64]], value: u64) -> Option[InstRow] {
+    let at = defs.try_get(value)??;
+    Option::Some(world.l.program.inst(at))
 }
 
 fn word_mask(width: u32) -> u64 {
-    wrapping_shr_u64(NO_ROW, BITS_64 -% width)
+    wrapping_shr_u64(U64_MAX, BITS_64 -% width)
 }
 
 fn literal_mask(in world: LintWorld, inst: InstRow, width: u32) -> Option[u64] {
@@ -4451,7 +4453,7 @@ fn literal_mask(in world: LintWorld, inst: InstRow, width: u32) -> Option[u64] {
     // Keep only literals that are either nonnegative or already sign-extended
     // into the high word. The checked binary fixes the low bits' width.
     let high = operand(in world, inst, LITERAL_HIGH);
-    if high != 0 && high != NO_ROW {
+    if high != 0 && high != U64_MAX {
         return Option::None;
     }
     Option::Some(operand(in world, inst, LITERAL_LOW) & word_mask(width))
@@ -4474,7 +4476,7 @@ fn literal_shift_count(in world: LintWorld, inst: InstRow) -> Option[u64] {
 // *individual* counts must not be reduced modulo the lane width here.
 fn canonical_chain(
     in world: LintWorld,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     outer: InstRow,
     shift: bool,
     width: u32,
@@ -4543,13 +4545,14 @@ fn canonical_chain_replacement(
     let mut count: u64 = 0;
     let mut total: u64 = 0;
     let mut closes: u64 = 0;
-    let mut op_start = NO_ROW;
-    let mut op_end = NO_ROW;
-    let mut current = NO_ROW;
-    let mut last = NO_ROW;
-    let mut first_number = NO_ROW;
-    let mut suffix = NO_ROW;
-    let mut suffix_end = NO_ROW;
+    let mut op_start: u64 = 0;
+    let mut op_end: u64 = 0;
+    // Where the operator before the next literal starts.
+    let mut current: Option[u64] = Option::None;
+    let mut last: u64 = 0;
+    let mut first_number: u64 = 0;
+    let mut suffix: Option[u64] = Option::None;
+    let mut suffix_end: u64 = 0;
     let shift = item.variant >= CANONICAL_SHIFT_CHAIN_BASE;
     for i in (first +% 1)..tokens.start.len() {
         let start = simd_token_start(in tokens, i);
@@ -4564,27 +4567,28 @@ fn canonical_chain_replacement(
             continue;
         }
         let end = token_end(in tokens, i);
-        if kind == k_r_paren() && current == NO_ROW && count != 0 {
+        if kind == k_r_paren() && current == Option::None && count != 0 {
             closes = closes +% 1;
             continue;
         }
         if kind != k_int() && kind != k_suffixed_int() {
-            if current == NO_ROW {
-                current = start;
+            if current == Option::None {
+                current = Option::Some(start);
             }
             last = end;
             continue;
         }
-        if current == NO_ROW || count == CANONICAL_CHAIN_LIMIT {
+        let op_at = current?;
+        if count == CANONICAL_CHAIN_LIMIT {
             return Option::None;
         }
         if count == 0 {
-            op_start = current;
+            op_start = op_at;
             op_end = last;
             first_number = start;
         }
         let op = bytes[op_start..op_end];
-        if !bytes[current..last].eq(in op) {
+        if !bytes[op_at..last].eq(in op) {
             return Option::None;
         }
         let digits = if kind == k_suffixed_int() {
@@ -4596,8 +4600,8 @@ fn canonical_chain_replacement(
         if !valid {
             return Option::None;
         }
-        if digits != end && suffix == NO_ROW {
-            suffix = digits;
+        if digits != end && suffix == Option::None {
+            suffix = Option::Some(digits);
             suffix_end = end;
         }
         if shift {
@@ -4615,11 +4619,11 @@ fn canonical_chain_replacement(
             return Option::None;
         }
         count = count +% 1;
-        current = NO_ROW;
+        current = Option::None;
         last = end;
     }
     if last != item.end
-        || current != NO_ROW
+        || current != Option::None
         || count < 2
         || (shift && total != widen_u64(item.variant -% CANONICAL_SHIFT_CHAIN_BASE))
     {
@@ -4633,8 +4637,8 @@ fn canonical_chain_replacement(
     } else {
         rep.extend(in bytes[item.start..first_number]);
         push_decimal(inout rep, total);
-        if suffix != NO_ROW {
-            rep.extend(in bytes[suffix..suffix_end]);
+        if let Option::Some(from) = suffix {
+            rep.extend(in bytes[from..suffix_end]);
         }
     }
     for _ in 0..closes {
@@ -4698,7 +4702,7 @@ fn same_lane(in world: LintWorld, first: InstRow, other: InstRow) -> bool {
 
 fn simd_broadcast(
     in world: LintWorld,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     inst: InstRow,
     inout scratch: SymbolicScratch,
     inout work: u64,
@@ -4946,9 +4950,9 @@ fn mixed_replacement(
     let mut displacement = widen_u64(width);
     let mut count: u64 = 0;
     let mut closes: u64 = 0;
-    let mut op_at = NO_ROW;
-    let mut op_end = NO_ROW;
-    let mut last = NO_ROW;
+    let mut op_at: Option[u64] = Option::None;
+    let mut op_end: u64 = 0;
+    let mut last: u64 = 0;
     for i in (first +% 1)..tokens.start.len() {
         let at = simd_token_start(in tokens, i);
         if at >= item.end {
@@ -4961,19 +4965,20 @@ fn mixed_replacement(
         if kind == k_whitespace() {
             continue;
         }
-        if kind == k_r_paren() && op_at == NO_ROW && count != 0 {
+        if kind == k_r_paren() && op_at == Option::None && count != 0 {
             closes = closes +% 1;
             continue;
         }
         let end = token_end(in tokens, i);
         if kind != k_int() && kind != k_suffixed_int() {
-            if op_at == NO_ROW {
-                op_at = at;
+            if op_at == Option::None {
+                op_at = Option::Some(at);
             }
             op_end = end;
             continue;
         }
-        if op_at == NO_ROW || end > item.end || count == CANONICAL_CHAIN_LIMIT {
+        let op_start = op_at?;
+        if end > item.end || count == CANONICAL_CHAIN_LIMIT {
             return Option::None;
         }
         let digits = if kind == k_int() {
@@ -4985,7 +4990,7 @@ fn mixed_replacement(
         if !valid || literal > full {
             return Option::None;
         }
-        let op = bytes[op_at..op_end];
+        let op = bytes[op_start..op_end];
         if op.eq(in BIT_AND.as_bytes()) {
             live = live & literal;
             flip = flip & literal;
@@ -5016,10 +5021,10 @@ fn mixed_replacement(
             return Option::None;
         }
         count = count +% 1;
-        op_at = NO_ROW;
+        op_at = Option::None;
         last = end;
     }
-    if last != item.end || op_at != NO_ROW || count < 2 {
+    if last != item.end || op_at != Option::None || count < 2 {
         return Option::None;
     }
     // Extract the cheapest representative, keeping even a fully masked
@@ -5090,7 +5095,7 @@ fn mixed_replacement(
 // projection reads, fallible arithmetic and nonconstant shift amounts.
 fn mixed_chain(
     in world: LintWorld,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     outer: InstRow,
     inout work: u64,
 ) -> Option[u8] {
@@ -5195,7 +5200,7 @@ struct SymbolicScratch {
 
 fn symbolic_proof(
     in world: LintWorld,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     root: InstRow,
     zero: bool,
     inout scratch: SymbolicScratch,
@@ -5303,7 +5308,7 @@ fn symbolic_proof(
             }
         } else {
             if result == 0 {
-                equal = equal & (NO_ROW ^ valuation);
+                equal = equal & (U64_MAX ^ valuation);
             } else if result == full {
                 equal = equal & valuation;
             } else {
@@ -5402,7 +5407,7 @@ fn symbolic_splice(
 
 fn symbolic_choice(
     in world: LintWorld,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     in tokens: Tokens,
     in bytes: Slice[u8],
     root: InstRow,
@@ -5450,7 +5455,12 @@ fn symbolic_choice(
 // With a common count each output bit copies one input bit or a
 // constant zero. Sign extension also copies a bit, so it distributes
 // over AND, OR and XOR. Require plain scalar reads for reordered operands.
-fn factor_shift(in world: LintWorld, in defs: ChunkSeq[u64], a: InstRow, b: InstRow) -> bool {
+fn factor_shift(
+    in world: LintWorld,
+    in defs: ChunkSeq[Option[u64]],
+    a: InstRow,
+    b: InstRow,
+) -> bool {
     if a.op != Op::Binary
         || b.op != Op::Binary
         || a.ty != b.ty
@@ -5553,7 +5563,7 @@ fn canonicalize(
     in world: LintWorld,
     in tokens: Tokens,
     in bytes: Slice[u8],
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     inst: InstRow,
     fi: u64,
     inout scratch: SymbolicScratch,
@@ -5795,6 +5805,28 @@ pub fn substructural_findings(
     found
 }
 
+// A clean result is enforceable only when the checked walk actually ran.
+// Keep independent proof budgets independent in the policy report too.
+pub copy struct CheckedCoverage {
+    bodies: bool,
+    modes: bool,
+    views: bool,
+    allocations: bool,
+    hazards: bool,
+    algebra: bool,
+}
+
+impl CheckedCoverage {
+    pub fn covers(in self, code: u64) -> bool {
+        self.bodies
+            && (code != MODE || self.modes)
+            && (code != VIEW_COPY || self.views)
+            && (code != ALLOC_TO_REGION || self.allocations)
+            && (code != CHECKED_ARITH_HAZARD || self.hazards)
+            && (code != CANONICAL || self.algebra)
+    }
+}
+
 pub fn append_structural(
     in ast: Ast,
     in world: LintWorld,
@@ -5804,6 +5836,40 @@ pub fn append_structural(
     in facts: LintFacts,
     inout found: ChunkSeq[IdiomFinding],
 ) {
+    let _ = append_structural_window(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        in sorted,
+        in facts,
+        0,
+        bytes.len(),
+        inout found,
+    );
+}
+
+// Keep the whole graph for caller and forwarding proofs. A specialized
+// dependency without a standalone body is not a gap in this file's walk.
+pub fn append_structural_window(
+    in ast: Ast,
+    in world: LintWorld,
+    in tokens: Tokens,
+    in bytes: Slice[u8],
+    in sorted: ChunkSeq[u32],
+    in facts: LintFacts,
+    start: u64,
+    end: u64,
+    inout found: ChunkSeq[IdiomFinding],
+) -> CheckedCoverage {
+    let mut complete = CheckedCoverage {
+        bodies: true,
+        modes: true,
+        views: true,
+        allocations: true,
+        hazards: true,
+        algebra: true,
+    };
     let mut symbolic_work: u64 = 0;
     let mut symbolic = SymbolicScratch {
         operands: ChunkSeq::new[u64](),
@@ -5822,23 +5888,67 @@ pub fn append_structural(
     let mut reads = ChunkSeq::new[bool]();
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
-        if f.body == none() {
+        if f.body == none() || widen_u64(f.end) <= start || widen_u64(f.start) >= end {
             continue;
         }
         let row = match row_for(in world, in facts, fi) {
             Option::Some(row) => row,
-            Option::None => continue,
+            Option::None => {
+                complete.bodies = false;
+                continue;
+            },
         };
-        sink_modes(in ast, in world, in tokens, f, row, fi, inout modes, inout found);
+        if row.bc == 0 {
+            complete.bodies = false;
+            continue;
+        }
+        let mut mode_work = 0u64;
+        sink_modes(
+            in ast,
+            in world,
+            in tokens,
+            f,
+            row,
+            fi,
+            inout modes,
+            inout mode_work,
+            inout found,
+        );
+        complete.modes = complete.modes && mode_work < MAX_WORK;
         // Bound the proof for this body. Work in an earlier function
         // must not remove allocation candidates from later declarations.
         let mut allocation_work = 0;
         allocation_to_region(in world, f, row, fi, inout found, inout allocation_work);
-        redundant_view_copy(in world, f, row, fi, inout modes.roots, inout reads, inout found);
-        checked_arithmetic_hazard(in ast, in world, f, row, fi, inout hazards, inout found);
+        complete.allocations = complete.allocations && allocation_work < MAX_WORK;
+        let mut view_work = 0u64;
+        redundant_view_copy(
+            in world,
+            f,
+            row,
+            fi,
+            inout modes.roots,
+            inout reads,
+            inout view_work,
+            inout found,
+        );
+        complete.views = complete.views && view_work < MAX_WORK;
+        let mut hazard_work = 0u64;
+        checked_arithmetic_hazard(
+            in ast,
+            in world,
+            f,
+            row,
+            fi,
+            inout hazards,
+            inout hazard_work,
+            inout found,
+        );
+        complete.hazards = complete.hazards
+            && row.bc <= HAZARD_MAX_BLOCKS
+            && hazard_work < MAX_WORK;
         // Only earlier same-block SSA definitions: no control-flow proof is
         // needed to locate the operands of a reported operation.
-        let mut defs = ChunkSeq::new[u64]();
+        let mut defs = ChunkSeq::new[Option[u64]]();
         for b in 0..row.bc {
             let block = world.l.program.block(row.b0 +% b);
             fip_layout(in world, f, row, block, fi, inout found);
@@ -5863,16 +5973,17 @@ pub fn append_structural(
                 }
                 let value = widen_u64(inst.dest);
                 if value >= defs.len() {
-                    defs.resize(value +% 1, NO_ROW);
+                    defs.resize(value +% 1, Option::None);
                 }
-                let _ = defs.try_set(value, idx);
+                let _ = defs.try_set(value, Option::Some(idx));
             }
             for j in 0..block.ic {
                 let value = world.l.program.inst(block.i0 +% j).dest;
-                let _ = defs.try_set(widen_u64(value), NO_ROW);
+                let _ = defs.try_set(widen_u64(value), Option::None);
             }
         }
     }
+    let mut forwarding_work = 0u64;
     forwarded_modes(
         in ast,
         in world,
@@ -5881,8 +5992,12 @@ pub fn append_structural(
         in sorted.as_slice(),
         in facts,
         inout modes.roots,
+        inout forwarding_work,
         inout found,
     );
+    complete.modes = complete.modes && forwarding_work < MAX_WORK;
+    complete.algebra = symbolic_work < MAX_WORK;
+    complete
 }
 
 test {

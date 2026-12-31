@@ -3,6 +3,7 @@
 
 use @vesper/ast::dump::dump_ast;
 use @vesper/ast::lower::lower_source;
+use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/front::kinds::{
     k_and,
     k_bang,
@@ -64,6 +65,7 @@ use self::driver::{
     n_end,
     n_start,
     node_at,
+    parent_of,
     parse_bootstrap,
     range_of,
     reverse_authored_capture,
@@ -110,6 +112,8 @@ use self::template::{add, b8, inc, sub, w64};
 
 pub const DEFAULT_REVERSE_WORK: u64 = 536870912;
 const MAX_MATCHES: u64 = 512;
+// The tokens of a plain template hole: `$` and its name.
+const HOLE_TOKENS: u64 = 2;
 const TAG_HOLE_TOKENS: u64 = 5;
 const TAG_LITERAL_TOKENS: u64 = 2;
 const BRACKET_TOKENS: u64 = 2;
@@ -118,6 +122,8 @@ const BRACED_TAG_LITERAL_TOKENS: u64 = TAG_LITERAL_TOKENS + BRACKET_TOKENS;
 const ARGUMENT_MODE_PREFIX: u64 = 2;
 const MAX_SCOPE_JUMPS: u64 = 3;
 const MIN_REPEATED_USES: u64 = 2;
+// The tokens of a comma and a name in an arm pattern, or of a head and its parenthesis.
+const ARM_PAIR_TOKENS: u64 = 2;
 const FORWARDING_BLOCK_TOKENS: u64 = 8;
 const SCOPE_METADATA_HOLES: u64 = 2;
 const LET_BINDING_PREFIX: u64 = 3;
@@ -149,7 +155,9 @@ const GUARD_TAIL: u8 = 2;
 const GUARD_OPTION_TAIL: u8 = 3;
 const ENSURE_DIRECT_TAIL: u8 = 4;
 
+const BYTE_TAB: u8 = 9;
 const BYTE_NEWLINE: u8 = 10;
+const BYTE_RETURN: u8 = 13;
 const BYTE_SPACE: u8 = 32;
 const BYTE_QUOTE: u8 = 34;
 const BYTE_OPEN_PAREN: u8 = 40;
@@ -157,6 +165,7 @@ const BYTE_CLOSE_PAREN: u8 = 41;
 const BYTE_DOT: u8 = 46;
 const BYTE_ZERO: u8 = 48;
 const BYTE_NINE: u8 = 57;
+const BYTE_SEMICOLON: u8 = 59;
 const BYTE_AT: u8 = 64;
 const BYTE_PIPE: u8 = 124;
 
@@ -232,6 +241,8 @@ struct Rule {
 struct Matched {
     values: ChunkSeq[u64],
     occurrences: ChunkSeq[u64],
+    // Source offsets of block arguments recovered from a statement tail.
+    implicit_blocks: ChunkSeq[u64],
     scope_init_start: u64,
     scope_init_end: u64,
     scope_relay_type: u64,
@@ -254,6 +265,7 @@ struct HelperTokens {
 copy struct BinderSpelling {
     template_token: u64,
     caller_token: u64,
+    scope_end: u64,
 }
 
 fn spend(inout work: u64, amount: u64) -> bool {
@@ -418,15 +430,16 @@ fn compile_rule(
         Result::Ok(header) => header,
         Result::Err(_) => return Option::None,
     };
-    if header.op != NO_NODE && !checked_candidate {
+    if header.op.is_some() && !checked_candidate {
         return Option::None;
     }
-    let operator = if header.op == NO_NODE {
-        0
-    } else if b8(in source, sig_start(in cst, header.op)) == BYTE_PIPE {
-        NodeKind::PipeExpr
-    } else {
-        NodeKind::DottedExpr
+    let operator = match header.op {
+        Option::None => 0,
+        Option::Some(op) => if b8(in source, sig_start(in cst, op)) == BYTE_PIPE {
+            NodeKind::PipeExpr
+        } else {
+            NodeKind::DottedExpr
+        },
     };
     let item = checked_candidate && leaf_is(in cst, in source, header.sort_leaf, in "item");
     let call = checked_candidate && leaf_is(in cst, in source, header.sort_leaf, in "call");
@@ -496,25 +509,21 @@ fn compile_rule(
                 && kind(in pt, 1) == k_l_brace()
                 && kind(in pt, 2) == k_string()
                 && kind(in pt, 3) == k_r_brace()));
-    let tail = if !expression
-        && header.effect_start != NO_NODE
-        && ensure_template(in pattern, in template)
-        && ensure_effect(in range_of(in source, header.effect_start, header.effect_end))
-    {
+    let mut ensures = false;
+    if let Option::Some(start) = header.effect_start {
+        ensures = ensure_effect(in range_of(in source, start, header.effect_end));
+    }
+    let tail = if !expression && ensures && ensure_template(in pattern, in template) {
         ENSURE_TAIL
-    } else if !expression
-        && header.effect_start != NO_NODE
-        && ensure_direct_template(in pattern, in template)
-        && ensure_effect(in range_of(in source, header.effect_start, header.effect_end))
-    {
+    } else if !expression && ensures && ensure_direct_template(in pattern, in template) {
         ENSURE_DIRECT_TAIL
     } else if !expression
-        && header.effect_start == NO_NODE
+        && header.effect_start.is_none()
         && guard_template(in pattern, in template)
     {
         GUARD_TAIL
     } else if !expression
-        && header.effect_start == NO_NODE
+        && header.effect_start.is_none()
         && guard_option_template(in pattern, in template)
     {
         GUARD_OPTION_TAIL
@@ -528,7 +537,7 @@ fn compile_rule(
             break;
         }
     }
-    if !checked_candidate && !handler && tail == 0 && header.effect_start != NO_NODE {
+    if !checked_candidate && !handler && tail == 0 && header.effect_start.is_some() {
         return Option::None;
     }
     let mut scope_slot = NO_NODE;
@@ -706,14 +715,14 @@ fn compile_rule(
             if rule.unwind_scope
                 && text_is(in rule.template, in rule.tt, inc(at), in SCOPE_RESUME.as_bytes())
             {
-                at = add(at, 2);
+                at = add(at, HOLE_TOKENS);
                 continue;
             }
             let index = find_hole(in rule, inc(at), false);
             if index == NO_NODE {
                 return Option::None;
             }
-            at = add(at, 2);
+            at = add(at, HOLE_TOKENS);
         } else {
             if !checked_candidate
                 && !core_literal(kind(in rule.tt, at))
@@ -898,6 +907,60 @@ fn declares_binder(in source: ChunkSeq[u8], in tokens: Toks, at: u64) -> bool {
             && text_is(in source, in tokens, sub(at, 1), in "mut".as_bytes()))
 }
 
+// A return clause, a handler operation and a constructor pattern can each
+// bind names. Only consider a plain list ending immediately before =>.
+// In particular, the arguments of an ordinary call are never binders.
+fn arm_scope(in tokens: Toks, at: u64, inout work: u64) -> Option[u64] {
+    if at == 0 {
+        return Option::None;
+    }
+    let mut arrow = inc(at);
+    if kind(in tokens, sub(at, 1)) != k_return() {
+        let mut first = at;
+        while first >= ARM_PAIR_TOKENS && kind(in tokens, sub(first, 1)) == k_comma() {
+            if !spend(inout work, 1) || kind(in tokens, sub(first, ARM_PAIR_TOKENS)) != k_lower() {
+                return Option::None;
+            }
+            first = sub(first, ARM_PAIR_TOKENS);
+        }
+        if first < ARM_PAIR_TOKENS || kind(in tokens, sub(first, 1)) != k_l_paren() {
+            return Option::None;
+        }
+        let head = kind(in tokens, sub(first, ARM_PAIR_TOKENS));
+        if head != k_lower() && head != k_upper() && head != k_return() {
+            return Option::None;
+        }
+        arrow = tree_end(in tokens, sub(first, 1));
+        if kind(in tokens, arrow) != k_fat_arrow() {
+            return Option::None;
+        }
+        let mut next = inc(at);
+        while kind(in tokens, next) == k_comma() {
+            if !spend(inout work, 1) || kind(in tokens, inc(next)) != k_lower() {
+                return Option::None;
+            }
+            next = add(next, ARM_PAIR_TOKENS);
+        }
+        if inc(next) != arrow {
+            return Option::None;
+        }
+    }
+    if kind(in tokens, arrow) != k_fat_arrow() {
+        return Option::None;
+    }
+    let mut end = inc(arrow);
+    while end < len(in tokens)
+        && kind(in tokens, end) != k_comma()
+        && kind(in tokens, end) != k_r_brace()
+    {
+        if !spend(inout work, 1) {
+            return Option::None;
+        }
+        end = tree_end(in tokens, end);
+    }
+    Option::Some(end)
+}
+
 fn binder_reference(
     in rule: Rule,
     at: u64,
@@ -905,6 +968,7 @@ fn binder_reference(
     in tokens: Toks,
     token: u64,
     in binders: Slice[BinderSpelling],
+    inout work: u64,
 ) -> bool {
     if !starts_direct_path(in rule.tt, at)
         || kind(in rule.tt, inc(at)) == k_colon_colon()
@@ -914,7 +978,13 @@ fn binder_reference(
         return false;
     }
     for j in 0..binders.len() {
+        if !spend(inout work, 1) {
+            return false;
+        }
         if let Option::Some(binder) = binders.try_get(sub(sub(binders.len(), 1), j)) {
+            if at >= binder.scope_end {
+                continue;
+            }
             if same_text(
                 in rule.template,
                 in rule.tt,
@@ -1228,6 +1298,58 @@ fn recover_scope_body(
 
 // Match the literal skeleton. A block hole takes one braced tree; an expression
 // hole takes balanced tokens up to the next template boundary.
+// A braced expression template can also describe the statements at the
+// end of an enclosing block. Only the checked path can prove that the
+// additional lexical scope preserves moves, drops and control flow.
+fn tail_block_template(in rule: Rule) -> bool {
+    rule.checked_candidate
+        && rule.expression
+        && rule.operator == 0
+        && !rule.variadic
+        && rule.scope_slot == NO_NODE
+        && kind(in rule.tt, 0) == k_l_brace()
+        && kind(in rule.tt, 1) == k_let()
+        && tree_end(in rule.tt, 0) == len(in rule.tt)
+}
+
+// Recover a block argument only when it consumes the entire remainder
+// of its own block. Delimiters inside an expression stay in the argument.
+fn implicit_block_end(
+    in rule: Rule,
+    at: u64,
+    in tokens: Toks,
+    first: u64,
+    stop: u64,
+    inout work: u64,
+) -> Option[u64] {
+    if !tail_block_template(in rule)
+        || at == 0
+        || kind(in rule.tt, add(at, HOLE_TOKENS)) != k_r_brace()
+    {
+        return Option::None;
+    }
+    let prior = kind(in rule.tt, sub(at, 1));
+    if prior != k_l_brace() && prior != k_semi() {
+        return Option::None;
+    }
+    let mut next = first;
+    while next < stop && kind(in tokens, next) != k_r_brace() {
+        if !spend(inout work, 1) {
+            return Option::None;
+        }
+        let end = tree_end(in tokens, next);
+        if end <= next || end > stop {
+            return Option::None;
+        }
+        next = end;
+    }
+    if next > first && kind(in tokens, next) == k_r_brace() {
+        Option::Some(next)
+    } else {
+        Option::None
+    }
+}
+
 fn captures_template(
     in rule: Rule,
     in source: ChunkSeq[u8],
@@ -1285,6 +1407,7 @@ fn capture_split(
     }
     let mut hole_stripped = ChunkSeq::new[bool]();
     let mut occurrences = ChunkSeq::new[u64]();
+    let mut implicit_blocks = ChunkSeq::new[u64]();
     let mut binders = ChunkSeq::new[BinderSpelling]();
     let mut scope_init_start: u64 = 0;
     let mut scope_init_end: u64 = 0;
@@ -1308,8 +1431,10 @@ fn capture_split(
         stop = sub(stop, 1);
         outer_stripped = true;
     }
-    let mut at: u64 = 0;
-    while at < len(in rule.tt) {
+    let suffix = kind(in tokens, first) == k_let() && tail_block_template(in rule);
+    let mut at: u64 = if suffix { 1 } else { 0 };
+    let template_end = sub(len(in rule.tt), at);
+    while at < template_end {
         if token >= stop {
             return Option::None;
         }
@@ -1324,7 +1449,7 @@ fn capture_split(
                 scope_resume_start = tok_s(in tokens, token);
                 scope_resume_end = tok_e(in tokens, sub(next, 1));
                 token = next;
-                at = add(at, 2);
+                at = add(at, HOLE_TOKENS);
                 continue;
             }
             let slot = find_hole(in rule, inc(at), false);
@@ -1343,7 +1468,7 @@ fn capture_split(
                     occurrences.push(tok_e(in tokens, token));
                 }
                 token = inc(token);
-                at = add(at, 2);
+                at = add(at, HOLE_TOKENS);
                 continue;
             }
             let (limit, start_byte, end_byte, stripped) = if named_hole(hole.sort) {
@@ -1372,6 +1497,22 @@ fn capture_split(
                     scope_relay_payload_end = end;
                 }
                 (scope.next, scope.body_start, scope.body_end, true)
+            } else if hole.sort == BLOCK_HOLE && kind(in tokens, token) != k_l_brace() {
+                let next = implicit_block_end(in rule, at, in tokens, token, stop, inout work)?;
+                // A sole block hole can reuse the authored delimiters
+                // including line breaks and indentation around the body.
+                let open = sub(token, 1);
+                if token > first
+                    && next < stop
+                    && kind(in tokens, open) == k_l_brace()
+                    && tree_end(in tokens, open) == inc(next)
+                {
+                    (next, tok_s(in tokens, open), tok_e(in tokens, next), true)
+                } else {
+                    let start = tok_s(in tokens, token);
+                    implicit_blocks.push(start);
+                    (next, start, tok_e(in tokens, sub(next, 1)), true)
+                }
             } else if hole.sort == BLOCK_HOLE || hole.sort == SCOPE_HOLE {
                 if kind(in tokens, token) != k_l_brace() {
                     return Option::None;
@@ -1393,8 +1534,8 @@ fn capture_split(
                 }
                 (scan, tok_s(in tokens, token), tok_e(in tokens, sub(scan, 1)), true)
             } else {
-                let next_at = add(at, 2);
-                let limit = if next_at == len(in rule.tt) {
+                let next_at = add(at, HOLE_TOKENS);
+                let limit = if next_at == template_end {
                     stop
                 } else if kind(in rule.tt, next_at) == k_dollar() {
                     let next_slot = find_hole(in rule, inc(next_at), false);
@@ -1483,20 +1624,39 @@ fn capture_split(
                 occurrences.push(end_byte);
             }
             token = limit;
-            at = add(at, 2);
+            at = add(at, HOLE_TOKENS);
         } else {
             if rule.checked_candidate {
-                // Nominate alpha-equivalent let heads and references. The
+                // Nominate alpha-equivalent local bindings and references. The
                 // checked graph must still distinguish lexical shadowing,
                 // including references in captured value or block holes.
                 if kind(in rule.tt, at) == k_lower() && kind(in tokens, token) == k_lower() {
                     if declares_binder(in rule.template, in rule.tt, at)
                         && declares_binder(in source, in tokens, token)
                     {
-                        binders.push(BinderSpelling { template_token: at, caller_token: token });
+                        binders.push(BinderSpelling {
+                            template_token: at,
+                            caller_token: token,
+                            scope_end: len(in rule.tt),
+                        });
                         token = inc(token);
                         at = inc(at);
                         continue;
+                    }
+                    if let Option::Some(end) = arm_scope(in rule.tt, at, inout work) {
+                        if !text_is(in rule.template, in rule.tt, at, in "_".as_bytes())
+                            && !text_is(in source, in tokens, token, in "_".as_bytes())
+                            && arm_scope(in tokens, token, inout work).is_some()
+                        {
+                            binders.push(BinderSpelling {
+                                template_token: at,
+                                caller_token: token,
+                                scope_end: end,
+                            });
+                            token = inc(token);
+                            at = inc(at);
+                            continue;
+                        }
                     }
                     if binder_reference(
                         in rule,
@@ -1505,6 +1665,7 @@ fn capture_split(
                         in tokens,
                         token,
                         in binders.as_slice(),
+                        inout work,
                     ) {
                         token = inc(token);
                         at = inc(at);
@@ -1584,6 +1745,7 @@ fn capture_split(
     Option::Some(Matched {
         values,
         occurrences,
+        implicit_blocks,
         scope_init_start,
         scope_init_end,
         scope_relay_type: if scope_relay_type == NO_NODE {
@@ -1753,6 +1915,18 @@ fn captures(
     Option::Some(tail)
 }
 
+const BLOCK_PREFIX: Str = "{ ";
+const BLOCK_SUFFIX: Str = " }";
+
+fn implicit_block(in matched: Matched, start: u64) -> bool {
+    for offset in matched.implicit_blocks.as_slice() {
+        if offset == start {
+            return true;
+        }
+    }
+    false
+}
+
 fn invocation(
     in rule: Rule,
     in source: Slice[u8],
@@ -1797,6 +1971,10 @@ fn invocation(
             }
         } else if slot == rule.scope_slot && !matched.scope_body.is_empty() {
             replacement.extend(in matched.scope_body.as_slice());
+        } else if implicit_block(in matched, lo) {
+            replacement.extend(in BLOCK_PREFIX.as_bytes());
+            replacement.extend(in source[lo..hi]);
+            replacement.extend(in BLOCK_SUFFIX.as_bytes());
         } else {
             replacement.extend(in source[lo..hi]);
         }
@@ -1983,20 +2161,23 @@ fn tail_match(
     };
     let original_cost = sub(lower_bound(in tokens, fold.end), first);
     let replacement_cost = len(in replacement);
-    if replacement_cost >= original_cost
-        || fold.replacement.len() > MAX_FOLD_BYTES
-        || !tail_roundtrip(
-            in source,
-            in tokens,
-            in imports,
-            in rule,
-            in fold,
-            tok_s(in tokens, first),
-            in matches,
-            inout unused,
-            inout work,
-        )
-    {
+    if replacement_cost >= original_cost || fold.replacement.len() > MAX_FOLD_BYTES {
+        return Option::None;
+    }
+    let scratch = stage2_heap_mark();
+    let valid = tail_roundtrip(
+        in source,
+        in tokens,
+        in imports,
+        in rule,
+        in fold,
+        tok_s(in tokens, first),
+        in matches,
+        inout unused,
+        inout work,
+    );
+    stage2_heap_reset(scratch);
+    if !valid {
         return Option::None;
     }
     Option::Some(ReverseSugarMatch {
@@ -2150,6 +2331,15 @@ fn seq_eq(in left: ChunkSeq[u8], in right: ChunkSeq[u8]) -> bool {
         }
     }
     true
+}
+
+fn same_block_capture(in value: Slice[u8], in expanded: Slice[u8]) -> bool {
+    let start = BLOCK_PREFIX.as_bytes().len();
+    let end = add(start, value.len());
+    expanded.len() == add(end, BLOCK_SUFFIX.as_bytes().len())
+        && expanded[0..start].eq(in BLOCK_PREFIX.as_bytes())
+        && expanded[start..end].eq(in value)
+        && expanded[end..expanded.len()].eq(in BLOCK_SUFFIX.as_bytes())
 }
 
 fn same_trace_capture(in value: Slice[u8], in expanded: Slice[u8]) -> bool {
@@ -2368,6 +2558,84 @@ fn scope_tail_tokens_match(
     false
 }
 
+// Adjacent statement sugars can parse as one phrase. After ordinary
+// replay fails, try a terminator only at an existing invocation boundary.
+// Keep intervening whitespace, and never move a comment into the edit.
+fn separated_statement(
+    in source: Slice[u8],
+    in tokens: Toks,
+    in before: St,
+    first: u64,
+    stop: u64,
+    lower: u64,
+    in replacement: Slice[u8],
+    inout work: u64,
+) -> Option[(u64, u64, ChunkSeq[u8])] {
+    if first == 0 || stop <= first || kind(in tokens, sub(stop, 1)) != k_r_brace() {
+        return Option::None;
+    }
+    let start = tok_s(in tokens, first);
+    let left = tok_e(in tokens, sub(first, 1));
+    let right = if stop < len(in tokens) {
+        tok_s(in tokens, stop)
+    } else {
+        NO_NODE
+    };
+    for i in 0..reverse_region_count(in before) {
+        if !spend(inout work, 1) {
+            return Option::None;
+        }
+        let (lo, hi, _, _, _) = reverse_region(in before, i);
+        if hi == left && left >= lower && kind(in tokens, sub(first, 1)) == k_r_brace() {
+            let gap = sub(start, left);
+            if add(inc(gap), replacement.len()) > MAX_FOLD_BYTES || !spend(inout work, gap) {
+                return Option::None;
+            }
+            for b in source[left..start] {
+                if b != BYTE_SPACE && b != BYTE_NEWLINE && b != BYTE_TAB && b != BYTE_RETURN {
+                    return Option::None;
+                }
+            }
+            let mut text = ChunkSeq::new[u8]();
+            text.push(BYTE_SEMICOLON);
+            text.extend(in source[left..start]);
+            text.extend(in replacement);
+            return Option::Some((left, inc(gap), text));
+        }
+        if lo == right && replacement.len() < MAX_FOLD_BYTES {
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in replacement);
+            text.push(BYTE_SEMICOLON);
+            return Option::Some((start, 0, text));
+        }
+    }
+    Option::None
+}
+
+// An expression sugar used as a standalone statement has a SugarStmt
+// node whose extent includes the caller's semicolon. Match that exact
+// boundary on replay, leaving the terminator outside the proposed edit.
+fn statement_extent(in rule: Rule, in updated: ChunkSeq[u8], end: u64, inout work: u64) -> u64 {
+    if !rule.checked_candidate || !rule.expression || rule.call || rule.tag || rule.operator != 0 {
+        return end;
+    }
+    let mut next = end;
+    while next < updated.len() && spend(inout work, 1) {
+        let b = b8(in updated, next);
+        if b == BYTE_SEMICOLON {
+            return inc(next);
+        }
+        if b != BYTE_SPACE && b != BYTE_NEWLINE && b != BYTE_TAB && b != BYTE_RETURN {
+            break;
+        }
+        next = inc(next);
+    }
+    end
+}
+
+// Each proposal builds a fresh module. Keep the first normalized AST of
+// the original module and release all other scratch storage between sites.
+// The work counter still charges every expansion.
 fn full_roundtrip(
     in source: ChunkSeq[u8],
     in imports: Imports,
@@ -2379,7 +2647,47 @@ fn full_roundtrip(
     start: u64,
     end: u64,
     scope_call_len: u64,
-    operator_group: u64,
+    call_prefix: u64,
+    in rule: Rule,
+    in matched: Matched,
+    inout work: u64,
+) -> bool {
+    let cached = before_ast_ready;
+    let scratch = stage2_heap_mark();
+    let valid = replay_roundtrip(
+        in source,
+        in imports,
+        in before,
+        in before_tokens,
+        inout before_ast,
+        inout before_ast_ready,
+        in replacement,
+        start,
+        end,
+        scope_call_len,
+        call_prefix,
+        in rule,
+        in matched,
+        inout work,
+    );
+    if cached || !before_ast_ready {
+        stage2_heap_reset(scratch);
+    }
+    valid
+}
+
+fn replay_roundtrip(
+    in source: ChunkSeq[u8],
+    in imports: Imports,
+    in before: St,
+    in before_tokens: Toks,
+    inout before_ast: ChunkSeq[u8],
+    inout before_ast_ready: bool,
+    in replacement: ChunkSeq[u8],
+    start: u64,
+    end: u64,
+    scope_call_len: u64,
+    call_prefix: u64,
     in rule: Rule,
     in matched: Matched,
     inout work: u64,
@@ -2410,7 +2718,12 @@ fn full_roundtrip(
     let expected_call_end = if scope_call_len != NO_NODE {
         add(start, scope_call_len)
     } else {
-        sub(add(start, replacement.len()), operator_group)
+        add(start, replacement.len())
+    };
+    let statement_end = if scope_call_len == NO_NODE && call_prefix == 0 {
+        statement_extent(in rule, in updated, expected_call_end, inout work)
+    } else {
+        expected_call_end
     };
     let mut reg_idx = NO_NODE;
     for i in 0..reverse_region_count(in after.state) {
@@ -2418,8 +2731,8 @@ fn full_roundtrip(
             in after.state,
             i,
         );
-        if call_start == add(start, operator_group)
-            && call_end == expected_call_end
+        if call_start == add(start, call_prefix)
+            && (call_end == expected_call_end || call_end == statement_end)
             && rule_start == expected_rule_start
             && rule_end == expected_rule_end
             && origin == expected_origin
@@ -2671,7 +2984,12 @@ fn full_roundtrip(
                 let source_start = w64(in matched.occurrences, expected);
                 let source_end = w64(in matched.occurrences, inc(expected));
                 let value = source[source_start..source_end];
-                if same_trace_capture(in value, in after.state.src[lo..hi]) {
+                let same = if implicit_block(in matched, source_start) {
+                    same_block_capture(in value, in after.state.src[lo..hi])
+                } else {
+                    same_trace_capture(in value, in after.state.src[lo..hi])
+                };
+                if same {
                     expected = add(expected, 2);
                     continue;
                 }
@@ -2799,11 +3117,14 @@ fn tentative_surface_roundtrip(
         NodeKind::SugarStmt
     };
     let expected_end = add(start, replacement.len());
+    let statement_end = statement_extent(in rule, in updated, expected_end, inout work);
     for node_index in 0..cst.nodes.len() {
         let node = node_at(in cst, node_index);
-        if node.kind == expected_kind
+        if ((node.kind == expected_kind && n_end(in cst, node_index) == expected_end)
+            || (statement_end > expected_end
+                && node.kind == NodeKind::SugarStmt
+                && n_end(in cst, node_index) == statement_end))
             && sig_start(in cst, node_index) == start
-            && n_end(in cst, node_index) == expected_end
         {
             return true;
         }
@@ -2811,12 +3132,16 @@ fn tentative_surface_roundtrip(
     false
 }
 
-// Significant-token equality alone does not observe comment deletion. Leave
-// annotated sites and templates alone rather than trying to relocate comments.
-fn has_comment(in cst: Cst, start: u64, end: u64) -> bool {
-    for i in start..end {
+// CST nodes own leading trivia. The edit starts at the first significant
+// token and can also end before the node does (an operator operand).
+// Only comments intersecting that byte range would be removed.
+fn has_comment(in cst: Cst, lo: u64, hi: u64, start: u64, end: u64) -> bool {
+    for i in lo..hi {
+        if leaf_s(in cst, i) >= end {
+            break;
+        }
         let k = leaf_k(in cst, i);
-        if k == k_comment() || k == k_block_comment() {
+        if (k == k_comment() || k == k_block_comment()) && leaf_e(in cst, i) > start {
             return true;
         }
     }
@@ -2842,7 +3167,13 @@ fn compile_decl_rules(
         return;
     }
     if sub(n_end(in cst, decl), n_start(in cst, decl)) > MAX_RULE_BYTES
-        || has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi))
+        || has_comment(
+            in cst,
+            widen_u64(node.lo),
+            widen_u64(node.hi),
+            sig_start(in cst, decl),
+            n_end(in cst, decl),
+        )
     {
         return;
     }
@@ -3086,6 +3417,140 @@ fn collect_expr_nodes(in cst: Cst, inout nodes: ChunkSeq[u64], inout work: u64) 
     nodes.truncate(count);
 }
 
+// The surface CST gives each let a pattern but does not make its
+// statement sequence an expression. Visit bindings in source order and
+// track the containing braces and next comment once for all suffixes.
+fn collect_block_tails(
+    in cst: Cst,
+    in tokens: Toks,
+    in source: ChunkSeq[u8],
+    in before: St,
+    expanded: bool,
+    inout nodes: ChunkSeq[u64],
+    inout sites: ChunkSeq[ReverseSite],
+    inout work: u64,
+) {
+    let bytes = if expanded {
+        before.src.as_slice()
+    } else {
+        source.as_slice()
+    };
+    // The expression index reserves one slot per CST node. Use its spare
+    // tail as a brace stack, preserving the prefix and visit order.
+    let bottom = nodes.len();
+    nodes.resize(add(bottom, tokens.max_depth), 0);
+    let mut depth = bottom;
+    let mut cursor: u64 = 0;
+    let mut leaf: u64 = 0;
+    let mut index: u64 = 0;
+    while index < cst.nodes.len() && spend(inout work, 1) {
+        let id = index;
+        let node = node_at(in cst, id);
+        if node.kind == NodeKind::SugarDecl
+            || call_node(node.kind)
+            || node.kind == NodeKind::SurfaceMacroCall
+            || node.kind == NodeKind::SurfaceMacroDecl
+        {
+            index = widen_u64(node.after);
+            continue;
+        }
+        index = inc(index);
+        if node.kind != NodeKind::Pattern {
+            continue;
+        }
+        let pattern = lower_bound(in tokens, sig_start(in cst, id));
+        if pattern == 0 {
+            continue;
+        }
+        let mut first = sub(pattern, 1);
+        if first > 0
+            && bytes[tok_s(in tokens, first)..tok_e(in tokens, first)].eq(in "mut".as_bytes())
+        {
+            first = sub(first, 1);
+        }
+        if kind(in tokens, first) != k_let() || !starts_statement(in tokens, first) {
+            continue;
+        }
+        // Prefer a whole expression including its authored braces.
+        let parent = parent_of(in cst, node);
+        let prior = sub(first, 1);
+        if kind(in tokens, prior) == k_l_brace()
+            && node_at(in cst, parent).kind == NodeKind::Expr
+            && sig_start(in cst, parent) == tok_s(in tokens, prior)
+        {
+            continue;
+        }
+        while cursor < first {
+            if !spend(inout work, 1) {
+                nodes.truncate(bottom);
+                return;
+            }
+            if kind(in tokens, cursor) == k_l_brace() {
+                let _ = nodes.try_set(depth, sub(tree_end(in tokens, cursor), 1));
+                depth = inc(depth);
+            } else if kind(in tokens, cursor) == k_r_brace() && depth > bottom {
+                depth = sub(depth, 1);
+            }
+            cursor = inc(cursor);
+        }
+        if depth == bottom {
+            continue;
+        }
+        let close = w64(in nodes, sub(depth, 1));
+        if close <= first || close >= len(in tokens) || kind(in tokens, close) != k_r_brace() {
+            continue;
+        }
+        let start = tok_s(in tokens, first);
+        let end = tok_e(in tokens, sub(close, 1));
+        if start >= end || sub(end, start) > MAX_FOLD_BYTES {
+            continue;
+        }
+        while leaf < cst.leaves.len() {
+            if !spend(inout work, 1) {
+                nodes.truncate(bottom);
+                return;
+            }
+            let k = leaf_k(in cst, leaf);
+            if (k == k_comment() || k == k_block_comment()) && leaf_s(in cst, leaf) >= start {
+                break;
+            }
+            leaf = inc(leaf);
+        }
+        if leaf < cst.leaves.len() && leaf_s(in cst, leaf) < end {
+            continue;
+        }
+        let (lo, hi, author_start, author_end) = if expanded {
+            let Option::Some((lo, hi, base, limit)) = reverse_authored_capture(
+                in before,
+                start,
+                end,
+                inout work,
+            ) else {
+                continue;
+            };
+            if limit > source.len()
+                || !spend(inout work, sub(end, start))
+                || !before.src[start..end].eq(in source[lo..hi])
+            {
+                continue;
+            }
+            (lo, hi, base, limit)
+        } else {
+            (start, end, 0, source.len())
+        };
+        sites.push(ReverseSite {
+            start: lo,
+            end: hi,
+            author_start,
+            author_end,
+            raw_node: NO_NODE,
+            operator_only: false,
+            item: false,
+        });
+    }
+    nodes.truncate(bottom);
+}
+
 // Start and end at complete, ordinary private function declarations. All
 // intervening CST items are examined, including imports and skipped tests.
 fn collect_item_sites(
@@ -3121,13 +3586,13 @@ fn collect_item_sites(
             let i = lower_bound(in tokens, sig_start(in cst, next));
             let stop = lower_bound(in tokens, end);
             if node.kind != NodeKind::Item
-                || node.parent != 0
+                || node.parent != Option::Some(0)
                 || kind(in tokens, i) != k_fn()
                 || stop <= i
                 || kind(in tokens, sub(stop, 1)) != k_r_brace()
                 || sub(end, start) > MAX_FOLD_BYTES
                 || !spend(inout work, sub(widen_u64(node.hi), first_leaf))
-                || has_comment(in cst, first_leaf, widen_u64(node.hi))
+                || has_comment(in cst, first_leaf, widen_u64(node.hi), start, end)
             {
                 break;
             }
@@ -3220,6 +3685,9 @@ fn collect_operator_operand_sites(
 // Checked expressions may unwrap a parenthesized site or consume a
 // dominating let header before matching the actual template.
 fn possible_head(in rule: Rule, head: u8) -> bool {
+    if head == k_let() && tail_block_template(in rule) {
+        return true;
+    }
     if rule.tail == GUARD_TAIL || rule.tail == GUARD_OPTION_TAIL {
         return head == k_match();
     }
@@ -3270,9 +3738,11 @@ fn literal_head_possible(
     {
         return true;
     }
-    let mut at: u64 = 0;
+    let suffix = kind(in tokens, first) == k_let() && tail_block_template(in rule);
+    let mut at: u64 = if suffix { 1 } else { 0 };
+    let template_end = sub(len(in rule.tt), at);
     let mut token = first;
-    while at < len(in rule.tt) {
+    while at < template_end {
         if !spend(inout work, 1) {
             return false;
         }
@@ -3292,7 +3762,7 @@ fn literal_head_possible(
             if token >= stop || !named_capture(sort, kind(in tokens, token)) {
                 return false;
             }
-            at = add(at, 2);
+            at = add(at, HOLE_TOKENS);
         } else {
             if token >= stop || kind(in tokens, token) != expected {
                 return false;
@@ -3359,7 +3829,11 @@ fn scan_with_imports(
                 exhausted = true;
                 return result;
             }
-            if id == NO_NODE || !spend(inout left, decl.len()) {
+            let id = match id {
+                Option::Some(id) => id,
+                Option::None => continue,
+            };
+            if !spend(inout left, decl.len()) {
                 continue;
             }
             let decl_cst = match parse_bootstrap(in decl, true) {
@@ -3411,6 +3885,36 @@ fn scan_with_imports(
     let mut before_ast_ready = false;
     let helpers = helper_tokens(in aliases.as_slice(), inout left);
     let mut sites = ChunkSeq::with_capacity[ReverseSite](nodes.len());
+    // Index the leading tokens and the need for unbraced suffixes in
+    // one pass. Borrow each rule without moving its token buffers.
+    let mut any_head = selected.is_empty();
+    let mut match_head = false;
+    let mut if_head = false;
+    let mut tails = false;
+    for i in 0..rules.len() {
+        if let Option::Some(rule) = rules.try_get(i) {
+            tails = tails || tail_block_template(in rule);
+            if rule.tail == GUARD_TAIL || rule.tail == GUARD_OPTION_TAIL {
+                match_head = true;
+            } else if rule.tail == ENSURE_TAIL || rule.tail == ENSURE_DIRECT_TAIL {
+                if_head = true;
+            } else {
+                any_head = true;
+            }
+        }
+    }
+    if tails {
+        collect_block_tails(
+            in cst,
+            in tokens,
+            in source,
+            in before.state,
+            false,
+            inout nodes,
+            inout sites,
+            inout left,
+        );
+    }
     for index in 0..nodes.len() {
         let node_index = w64(in nodes, index);
         sites.push(ReverseSite {
@@ -3435,6 +3939,18 @@ fn scan_with_imports(
     if reverse_region_count(in before.state) != 0 && spend(inout left, before.state.src.len()) {
         if let Option::Some(expanded_cst) = parse_bootstrap(in before.state.src, false) {
             nodes.clear();
+            if tails {
+                collect_block_tails(
+                    in expanded_cst,
+                    in before_tokens,
+                    in source,
+                    in before.state,
+                    true,
+                    inout nodes,
+                    inout sites,
+                    inout left,
+                );
+            }
             collect_expr_nodes(in expanded_cst, inout nodes, inout left);
             for index in 0..nodes.len() {
                 let node_index = w64(in nodes, index);
@@ -3450,7 +3966,13 @@ fn scan_with_imports(
                 ) = reverse_authored_capture(in before.state, lo, hi, inout left) {
                     if author_end <= source.len()
                         && before.state.src[lo..hi].eq(in source[start..end])
-                        && !has_comment(in expanded_cst, widen_u64(node.lo), widen_u64(node.hi))
+                        && !has_comment(
+                            in expanded_cst,
+                            widen_u64(node.lo),
+                            widen_u64(node.hi),
+                            lo,
+                            hi,
+                        )
                     {
                         sites.push(ReverseSite {
                             start,
@@ -3466,24 +3988,9 @@ fn scan_with_imports(
             }
         }
     }
-    // Before scanning trivia or matching an entire subtree, use the fixed
-    // first token of each tail form to discard impossible prospective sites.
-    let mut any_head = selected.is_empty();
-    let mut match_head = false;
-    let mut if_head = false;
-    for i in 0..rules.len() {
-        if let Option::Some(rule) = rules.try_get(i) {
-            if rule.tail == GUARD_TAIL || rule.tail == GUARD_OPTION_TAIL {
-                match_head = true;
-            } else if rule.tail == ENSURE_TAIL || rule.tail == ENSURE_DIRECT_TAIL {
-                if_head = true;
-            } else {
-                any_head = true;
-            }
-        }
-    }
-    // Raw nodes overlap by construction. Index comments once by leaf so
-    // deeply nested expressions never rescan their descendants for trivia.
+    // Raw nodes overlap by construction. Index the byte end of the last
+    // comment before each leaf, so nested expressions can check their
+    // significant ranges without scanning descendants again.
     let mut comments = ChunkSeq::new[u32]();
     if any_head {
         let leaves = cst.leaves.len();
@@ -3496,7 +4003,7 @@ fn scan_with_imports(
         for leaf in 0..leaves {
             let k = leaf_k(in cst, leaf);
             if k == k_comment() || k == k_block_comment() {
-                last = wrapping_u32(inc(leaf));
+                last = wrapping_u32(leaf_e(in cst, leaf));
             }
             let _ = comments.try_set(inc(leaf), last);
         }
@@ -3538,8 +4045,12 @@ fn scan_with_imports(
             let node = node_at(in cst, site.raw_node);
             let lo = widen_u64(node.lo);
             let hi = widen_u64(node.hi);
-            if (any_head && comments.try_get(lo) != comments.try_get(hi))
-                || (!any_head && has_comment(in cst, lo, hi))
+            if any_head && !site.operator_only {
+                if widen_u64(comments.try_get(hi).unwrap_or(0)) > start {
+                    continue;
+                }
+            } else if (site.operator_only && !spend(inout left, sub(hi, lo)))
+                || has_comment(in cst, lo, hi, start, expr_end)
             {
                 continue;
             }
@@ -3562,6 +4073,9 @@ fn scan_with_imports(
             }
             match rules.try_get(r) {
                 Option::Some(in_rule) => {
+                    if kind(in tokens, first) == k_let() && !tail_block_template(in in_rule) {
+                        continue;
+                    }
                     if site.item != in_rule.item || (site.operator_only && in_rule.operator == 0) {
                         continue;
                     }
@@ -3644,7 +4158,7 @@ fn scan_with_imports(
                         );
                         let folded = match direct {
                             Option::Some(value) => Option::Some(value),
-                            Option::None if in_rule.tail == ENSURE_TAIL => {
+                            Option::None if in_rule.tail == ENSURE_DIRECT_TAIL => {
                                 let close = enclosing_close(in tokens, first, inout left);
                                 if close == NO_NODE {
                                     Option::None
@@ -3730,6 +4244,7 @@ fn scan_with_imports(
                     if end > site.author_end {
                         continue;
                     }
+                    let mut edit_start = start;
                     if !full_roundtrip(
                         in source,
                         in imports,
@@ -3746,18 +4261,45 @@ fn scan_with_imports(
                         in matched,
                         inout left,
                     ) {
-                        // An adjacent operator can absorb one side of the invocation.
-                        // Retry once with a grouping pair and verify the inner region.
-                        if in_rule.operator == 0
-                            || add(replacement_cost, 2) >= original_cost
-                            || add(replacement.len(), 2) > MAX_FOLD_BYTES
+                        let (prefix, call_end, retry) = if in_rule.operator != 0 {
+                            // Group an operator that would absorb its neighbour.
+                            if add(replacement_cost, BRACKET_TOKENS) >= original_cost
+                                || add(replacement.len(), BRACKET_TOKENS) > MAX_FOLD_BYTES
+                            {
+                                continue;
+                            }
+                            let mut grouped = ChunkSeq::new[u8]();
+                            grouped.push(BYTE_OPEN_PAREN);
+                            grouped.extend(in replacement.as_slice());
+                            grouped.push(BYTE_CLOSE_PAREN);
+                            replacement_cost = add(replacement_cost, BRACKET_TOKENS);
+                            (1, inc(replacement.len()), grouped)
+                        } else if !in_rule.expression
+                            && !in_rule.item
+                            && !in_rule.call
+                            && !in_rule.tag
+                            && !in_rule.scope_tail
+                            && !in_rule.semi
+                            && inc(replacement_cost) < original_cost
                         {
+                            let Option::Some((lo, prefix, text)) = separated_statement(
+                                in source.as_slice(),
+                                in tokens,
+                                in before.state,
+                                first,
+                                end_token,
+                                site.author_start,
+                                in replacement.as_slice(),
+                                inout left,
+                            ) else {
+                                continue;
+                            };
+                            edit_start = lo;
+                            replacement_cost = inc(replacement_cost);
+                            (prefix, NO_NODE, text)
+                        } else {
                             continue;
-                        }
-                        let mut grouped = ChunkSeq::new[u8]();
-                        grouped.push(BYTE_OPEN_PAREN);
-                        grouped.extend(in replacement.as_slice());
-                        grouped.push(BYTE_CLOSE_PAREN);
+                        };
                         if !full_roundtrip(
                             in source,
                             in imports,
@@ -3765,26 +4307,25 @@ fn scan_with_imports(
                             in before_tokens,
                             inout before_ast,
                             inout before_ast_ready,
-                            in grouped,
-                            start,
+                            in retry,
+                            edit_start,
                             end,
-                            NO_NODE,
-                            1,
+                            call_end,
+                            prefix,
                             in in_rule,
                             in matched,
                             inout left,
                         ) {
                             continue;
                         }
-                        replacement = grouped;
-                        replacement_cost = add(replacement_cost, 2);
+                        replacement = retry;
                     }
                     let mut name = ChunkSeq::new[u8]();
                     name.extend(in in_rule.name.as_slice());
                     record_match(
                         inout result,
                         sink ReverseSugarMatch {
-                            start,
+                            start: edit_start,
                             end,
                             name,
                             replacement,
@@ -4105,7 +4646,7 @@ fn reverse_for_decl(
         if width == 0
             || width > MAX_FOLD_BYTES
             || !spend(inout left, width)
-            || has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi))
+            || has_comment(in cst, widen_u64(node.lo), widen_u64(node.hi), start, expr_end)
         {
             continue;
         }
@@ -4235,6 +4776,22 @@ test {
         }
     }
 
+    fn test_ensure_direct_statement_keeps_the_rest_of_the_block() -> bool {
+        let input = source(
+            in "sugar ensure: stmt emits eff [Fail] { rule (ensure $condition:expr else $error:expr; $..rest:stmts) => { if !($condition) { Fail::raise({ $error }) } else { $..rest } } } fn f(ok: bool) -> u64 eff [Fail[u64]] { if !ok { Fail::raise(error()); } let x = read(); x }"
+        );
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                matches.len() == 1
+                    && text_eq(
+                        in found.replacement,
+                        in "ensure ok else error(); let x = read(); x ",
+                    ),
+            Option::None => false,
+        }
+    }
+
     fn test_if_fold_uses_generic_single_rule() -> bool {
         let input = source(
             in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } } fn f(ok: bool) { if (ok) { action(); } }"
@@ -4251,6 +4808,39 @@ test {
                     && text_eq(
                         in range_of(in input, found.start, found.end),
                         in "if (ok) { action(); }",
+                    ),
+            Option::None => false,
+        }
+    }
+
+    fn test_leading_comments_stay_outside_a_fold() -> bool {
+        let input = source(
+            in "sugar run: stmt { rule (run $c:expr $b:block) => { if $c $b } } fn f(ok: bool) { let mut x = false; // why\n /* keep */ if (ok) { x = true; } } fn g(ok: bool) { if (ok) { /* inside */ ping(); } }"
+        );
+        let matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                matches.len() == 1
+                    && text_eq(in found.replacement, in "run ok { x = true; }")
+                    && text_eq(
+                        in range_of(in input, found.start, found.end),
+                        in "if (ok) { x = true; }",
+                    ),
+            Option::None => false,
+        }
+    }
+
+    fn test_reverse_finds_a_sibling_of_an_expanded_statement() -> bool {
+        let input = source(
+            in "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } } fn f(a: bool, b: bool) { unless a { first(); } if (b) { second(); } }"
+        );
+        let mut matches = reverse_matches(in input, DEFAULT_REVERSE_WORK);
+        matches.len() == 1 && match matches.pop() {
+            Option::Some(found) =>
+                text_eq(in found.replacement, in "; unless b { second(); }")
+                    && text_eq(
+                        in range_of(in input, found.start, found.end),
+                        in " if (b) { second(); }",
                     ),
             Option::None => false,
         }
@@ -4378,6 +4968,84 @@ test {
             && no_match(
                 in "struct S { flag: bool } sugar when: stmt { rule (when $c:expr $b:block) => { if $c $b } } fn f() { if (S { flag: true }.flag) { action(); } }"
             )
+    }
+
+    fn test_expression_sugar_at_statement_boundary_keeps_the_terminator() -> bool {
+        let input = source(
+            in "sugar audit: expr { rule (audit $body:block) => { { let saved = $body; finish(saved) } } } fn run() { { let x = { tick() }; finish(x) }  ; next(); }"
+        );
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in input,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK,
+        );
+        match matches.try_get(0) {
+            Option::Some(found) =>
+                matches.len() == 1
+                    && text_eq(in found.replacement, in "audit { tick() }")
+                    && text_eq(in range_of(in input, found.end, input.len()), in "  ; next(); }"),
+            Option::None => false,
+        }
+    }
+
+    fn test_checked_transaction_fold_tracks_each_arm_binding() -> bool {
+        let input = source(
+            in "sugar with_txn: expr { rule (with_txn inout $target:ident on[$error:ty] returning[$ok:ty] $body:block) => { { let snapshot = $target; let outcome: Result[$ok, $error] = handle Fail[$error] in { $body } with { return value => Result::Ok(value), raise(failure, _) => Result::Err(failure), }; match outcome { Result::Ok(value) => Result::Ok(value), Result::Err(failure) => { $target = snapshot; Result::Err(failure) }, } } } } fn update(inout db: u64, cancel: bool) -> Result[u64, u64] { { let old = db; let pending: Result[u64, u64] = handle Fail[u64] in { { if cancel { Fail::raise(8u64); } 15u64 } } with { return val => Result::Ok(val), raise(err, _) => Result::Err(err), }; match pending { Result::Ok(val) => Result::Ok(val), Result::Err(err) => { db = old; Result::Err(err) }, } } }"
+        );
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let matches = reverse_matches_with_imports_checked_candidates(
+            in input,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK,
+        );
+        if let Option::Some(found) = matches.try_get(0) {
+            return matches.len() == 1
+                && text_eq(
+                    in found.replacement,
+                    in "with_txn inout db on[u64] returning[u64] { if cancel { Fail::raise(8u64); } 15u64 }",
+                );
+        }
+        false
+    }
+
+    fn test_checked_transaction_recovers_unbraced_body_and_error_tails() -> bool {
+        checked_scope_tail_fold(
+            in "sugar with_txn: expr { rule (with_txn inout $db:ident $body:block on_error($e:ident) $otherwise:block) => { { let old = $db; let outcome = handle Fail[u64] in { $body } with { return v => Result::Ok(v), raise(err, _) => Result::Err(err), }; match outcome { Result::Ok(v) => Result::Ok(v), Result::Err($e) => { $db = old; $otherwise }, } } } } fn run(inout db: u64) -> Result[u64, u64] { let n = read(); /* keep */ let saved = db; let pending = handle Fail[u64] in { append(n); receipt(n) } with { return x => Result::Ok(x), raise(f, _) => Result::Err(f), }; match pending { Result::Ok(x) => Result::Ok(x), Result::Err(f) => { db = saved; Result::Err(f) }, } }",
+            in "with_txn inout db { append(n); receipt(n) } on_error(f) { Result::Err(f) }",
+        )
+    }
+
+    fn test_unbraced_folds_require_the_whole_comment_free_tail() -> bool {
+        let aliases = ChunkSeq::new[HelperAlias]();
+        let comment = source(
+            in "sugar record: call { rule (record!($x:expr)) => { { let saved = $x; log(saved); done() } } } fn run(n: u64) { let saved = n; /* keep */ log(saved); done() }"
+        );
+        let later = source(
+            in "sugar record: call { rule (record!($x:expr)) => { { let saved = $x; log(saved); done() } } } fn run(n: u64) { let saved = n; log(saved); done(); send(saved) }"
+        );
+        no_checked_candidates(in comment, in aliases)
+            && no_checked_candidates(in later, in aliases)
+            && checked_scope_tail_fold(
+                in "sugar record: call { rule (record!($x:expr)) => { { let saved = $x; log(saved); done() } } } fn run(n: u64) { let saved = n; log(saved); done() }",
+                in "record!(n)",
+            )
+    }
+
+    fn test_arm_binding_cannot_rename_a_reference_in_a_sibling_arm() -> bool {
+        let input = source(
+            in "sugar read: expr { rule (read $x:expr) => { match $x { Option::Some(value) => value, Option::None => value, } } } fn f(x: Option[u64], saved: u64) -> u64 { match x { Option::Some(saved) => saved, Option::None => saved, } }"
+        );
+        let aliases = ChunkSeq::new[HelperAlias]();
+        reverse_matches_with_imports_checked_candidates(
+            in input,
+            in imports_none(),
+            in aliases,
+            DEFAULT_REVERSE_WORK,
+        )
+            .is_empty()
     }
 
     fn test_checked_candidates_match_direct_helper_alias() -> bool {

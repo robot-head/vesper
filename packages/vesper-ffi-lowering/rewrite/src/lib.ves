@@ -43,6 +43,7 @@ use @vesper/ast::{
     VariantNode,
     ast_clone_in_heap,
     expr_at,
+    is_bracket_row_arg_type,
     list_at,
     list_len,
     pat_at,
@@ -68,6 +69,7 @@ use @vesper/ffi-lowering::{
     callback_takes_context,
     check_collisions,
     generate,
+    keep_source_structs,
     read_library,
     s_new,
     unported_check,
@@ -528,6 +530,7 @@ fn module(inout r: R) {
             }
         }
     }
+    trait_arguments(inout r);
     settle_forwards(inout r);
 }
 
@@ -1030,13 +1033,66 @@ fn effects(inout r: R, row_id: u32, start: u32, end: u32) {
             raise(inout r, K_REALTIME, msg, start, end);
             continue;
         }
-        r.buf.push_str(in "Ffi$");
-        let ok = r.ast.names.resolve_into(symbol_from_id(library), inout r.buf);
-        let name = intern_buf(inout r);
+        let name = library_effect(inout r, library);
         let ok2 = r.ast.effect_nodes.set(
             idx_from_raw[EffectNode](effect_id),
             EffectNode { label: effect.label, name, args: 0 },
         );
+    }
+}
+
+// The effect of the library `library`, `Ffi$Lib`.
+fn library_effect(inout r: R, library: u32) -> u32 {
+    r.buf.push_str(in "Ffi$");
+    let ok = r.ast.names.resolve_into(symbol_from_id(library), inout r.buf);
+    intern_buf(inout r)
+}
+
+// The row arguments of the module's trait references, in conformances, bounds
+// and `where` clauses: `Handler[[Ffi[Lib]]]` names the effect a declared row's
+// `Ffi[Lib]` does.
+fn trait_arguments(inout r: R) {
+    for i in 0..r.ast.trait_refs.len() {
+        match r.ast.trait_refs.at(i) {
+            Option::Some(trait_ref) => {
+                for j in 0..list_len(in r.ast, trait_ref.args) {
+                    let arg = list_at(in r.ast, trait_ref.args, j);
+                    trait_argument(inout r, arg, trait_ref.start, trait_ref.end);
+                }
+            },
+            Option::None => {},
+        }
+    }
+}
+
+// A row argument is a row type or a bracket list of effects, each written as a
+// type.
+fn trait_argument(inout r: R, type_id: u32, start: u32, end: u32) {
+    if !is_bracket_row_arg_type(in r.ast, type_id) {
+        ty(inout r, type_id, start, end);
+        return;
+    }
+    let row = type_at(in r.ast, type_id);
+    for i in 0..list_len(in r.ast, row.b) {
+        let element_id = list_at(in r.ast, row.b, i);
+        let element = type_at(in r.ast, element_id);
+        if element.kind != T_NAMED || !sym_is(in r, element.a, in "Ffi") {
+            continue;
+        }
+        if list_len(in r.ast, element.b) != 1 {
+            continue;
+        }
+        let library = type_at(in r.ast, list_at(in r.ast, element.b, 0));
+        if library.kind != T_NAMED || list_len(in r.ast, library.b) != 0 {
+            continue;
+        }
+        if !is_library(inout r, library.a) {
+            continue;
+        }
+        let mut renamed = element;
+        renamed.a = library_effect(inout r, library.a);
+        renamed.b = 0;
+        r.ast.types.set(idx_from_raw[TypeNode](element_id), renamed);
     }
 }
 
@@ -2288,6 +2344,7 @@ pub fn bridge_lower(
         return BridgeLowered::BridgeRefused(why);
     }
     let items = collision_items(in ast, inout state);
+    keep_source_structs(inout state, in items);
     if check_collisions(inout state, in items).msg != NONE {
         return BridgeLowered::BridgeDeclined(DECLINE_COLLISION);
     }

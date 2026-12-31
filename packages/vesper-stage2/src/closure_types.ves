@@ -3,13 +3,13 @@ use @vesper/place-ir-lower::ast::X_INDEX;
 use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{EffNode, RESULT_NAME, TyKind, TyMode, TyPass, Types};
 use @vesper/check-data::util::{add, inc, n32, u64_at, w};
-use @vesper/check-data::world::mode_of;
+use @vesper/check-data::world::{World, constructor, mode_of};
 use @vesper/place-ir-lower::ast::{Ast, Ex, STRUCT_FIELD_WORDS, X_CALL, X_FIELD};
 use @vesper/place-ir-lower::lower::expression_nodes;
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::float_math::{FloatMath, NEAREST_PREFIX, SATURATING_PREFIX, detfloat_context, math_op};
 use self::tables::int_kind;
-use self::traits::fn_of;
+use self::traits::{fn_of, split_last_colon};
 use self::typecheck::{
     CLOSURE_EFFECTS,
     CLOSURE_INFER_MODE,
@@ -432,8 +432,32 @@ pub fn total_body_candidate(inout tc: Tc, in a: Ast, e: Ex) -> bool {
     total_body(inout tc, in a, e, e.c, false, let_bound(in a, e), COPY_BODY_DEPTH)
 }
 
-// Whether the typed closure `e` of result `result` has an empty row and hands
-// back a copy value, so that nothing it captured leaves with the result.
+// Whether every variable the closure `e` reads from outside holds a copy value.
+fn copy_captures(in tc: Tc, in a: Ast, e: Ex) -> bool {
+    let bounds = stream_mode_bounds(in tc, in a);
+    match expression_nodes(in a, e.c) {
+        Option::Some(nodes) => {
+            for i in 0..nodes.len() {
+                let node = a.ex(u64_at(in nodes, i));
+                if node.kind != X_NAME || declares(in a, e, n32(node.a)) {
+                    continue;
+                }
+                let ty = closure_local(in tc, in a, e, n32(node.a));
+                if ty != NONE32
+                    && mode_of(in tc.types, in tc.names, in tc.world, ty, in bounds) != TyMode::Copy
+                {
+                    return false;
+                }
+            }
+            true
+        },
+        Option::None => false,
+    }
+}
+
+// Whether the typed closure `e` of result `result` has an empty row and nothing
+// it captured can leave with the result: the result is a copy value, or every
+// captured value is.
 pub fn inferred_total_body(inout tc: Tc, in a: Ast, e: Ex, result: u32) -> bool {
     typed_body(inout tc, in a, e, result, false)
 }
@@ -449,7 +473,8 @@ fn typed_body(inout tc: Tc, in a: Ast, e: Ex, result: u32, failing: bool) -> boo
         return false;
     }
     let bounds = stream_mode_bounds(in tc, in a);
-    mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
+    (mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
+        || copy_captures(in tc, in a, e))
         && total_body(inout tc, in a, e, e.c, true, failing, COPY_BODY_DEPTH)
 }
 
@@ -661,6 +686,7 @@ fn total_body(
         }
         return pure_callee(in tc, in a, symbol, e.n, true)
             || (a.fn_index(symbol) == NONE64 && total_float_builtin(in tc.names, symbol))
+            || builds_variant(inout tc.names, in tc.world, a.fn_index(symbol), symbol)
             || (failing && effectful_callee(inout tc, in a, symbol, e.n));
     }
     callee.kind == X_FIELD
@@ -702,6 +728,16 @@ fn total_float_builtin(in names: Names, op: u32) -> bool {
         || names.has_prefix(op, in SATURATING_PREFIX.as_bytes())
         || names.has_prefix(op, in TO_BITS_PREFIX.as_bytes())
         || names.has_prefix(op, in FROM_BITS_PREFIX.as_bytes())
+}
+
+// Whether `symbol`, which names no function (`index`), is an enum variant: a
+// call of it only builds the value.
+fn builds_variant(inout names: Names, in world: World, index: u64, symbol: u32) -> bool {
+    if index != NONE64 {
+        return false;
+    }
+    let (qual, short) = split_last_colon(inout names, symbol);
+    constructor(in world, qual, short) != NONE64
 }
 
 // Whether the typed `value` is a function whose row is empty.

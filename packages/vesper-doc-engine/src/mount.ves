@@ -1,0 +1,234 @@
+// Publish a checked tree once. Only the implicit package target can be
+// refreshed, and only if every byte and path in it is still ours.
+use @vesper-std/fs::{
+    IoError,
+    create_dir,
+    create_new,
+    error_text,
+    kind_dir,
+    kind_file,
+    remove_dir_all,
+};
+use @vesper-std/fs::walk::{entry_count, entry_end, entry_kind, entry_start, walk_path};
+use @vesper-std/hash::blake3::{blake3, digest_bytes};
+use @vesper-std/sugar::guard;
+use @vesper/cas-fs::{PUBLISHED, cfs_publish, cfs_reflink};
+use @vesper/cli-commands::join;
+use @vesper/cli-commands::doc_store::{absent, bounded, directory, identical, safe};
+use @vesper/cli-platform::native_effect;
+use @vesper/proof-audit::strs::{count, get, same_str};
+use self::{DocRun, Request, failed_run, failed_text};
+use self::cache::{MAX_TREE_BYTES, MAX_TREE_FILES, Tree};
+use self::emit::push_bytes;
+
+native_effect NativeCasSys {
+    Ffi[CasSys]
+}
+
+const MARKER: Str = ".vesper-codex";
+const STAGE: Str = ".codex-stage";
+const PREVIOUS: Str = ".codex-previous";
+const TARGET: Str = "target";
+const HASH_BYTES: u64 = 32;
+// The byte after each path in a bundle's ownership inventory.
+const INVENTORY_DIRECTORY: u8 = 0;
+const INVENTORY_FILE: u8 = 1;
+const MAX_ENTRIES: u64 = MAX_TREE_FILES * 3;
+const MODIFIED: Str = "target/doc is not an unchanged Codex bundle";
+const BAD_TARGET: Str = "cannot create a safe documentation target";
+const BAD_PAGE: Str = "cannot materialize and verify documentation page";
+
+fn digest(in root: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Fail[IoError]] {
+    let entries = walk_path(in root);
+    if entry_count(in entries) > MAX_ENTRIES {
+        return Option::None;
+    }
+    let mut remaining = MAX_TREE_BYTES;
+    let mut inventory = ChunkSeq::new[u8]();
+    for i in 0..entry_count(in entries) {
+        let path = entries.bytes[entry_start(in entries, i)..entry_end(in entries, i)];
+        if same_str(in path, in MARKER) {
+            continue;
+        }
+        push_bytes(inout inventory, in path);
+        let kind = entry_kind(in entries, i);
+        if kind == kind_dir() {
+            inventory.push(INVENTORY_DIRECTORY);
+        } else if kind == kind_file() {
+            inventory.push(INVENTORY_FILE);
+            let file = join(in root, in path, false);
+            let data = bounded(in file.as_slice(), remaining)?;
+            remaining = remaining -% data.len();
+            digest_bytes(blake3(in data.as_slice()), inout inventory);
+        } else {
+            return Option::None;
+        }
+    }
+    let mut hash = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in inventory.as_slice()), inout hash);
+    Option::Some(hash)
+}
+
+fn owned(in dir: Slice[u8]) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+    if !directory(in dir, false) {
+        return false;
+    }
+    let marker = join(in dir, in MARKER.as_bytes(), false);
+    guard let Option::Some(saved) = bounded(in marker.as_slice(), HASH_BYTES) else {
+        return false;
+    };
+    guard let Option::Some(actual) = digest(in dir) else {
+        return false;
+    };
+    actual.as_slice().eq(in saved.as_slice())
+}
+
+fn populate(in dir: Slice[u8], in tree: Tree) -> bool
+    eff [Ffi[StdFs], NativeCasSys, Fail[IoError]] {
+    for i in 0..count(in tree.paths) {
+        let path = get(in tree.paths, i);
+        if !safe(in dir, in path.as_slice(), true) {
+            return false;
+        }
+        let file = join(in dir, in path.as_slice(), false);
+        let object = get(in tree.objects, i);
+        let data = get(in tree.contents, i);
+        let mut err = 0u64;
+        if object.is_empty()
+            || cfs_reflink(in object.as_slice(), in file.as_slice(), inout err) != 0
+        {
+            guard let Option::Some(name) = String::from_utf8(in file.as_slice()) else {
+                return false;
+            };
+            create_new(in name.as_str(), in data.as_slice());
+        }
+        // A clone can race a cache writer. Verify the private destination
+        // against the captured, already checked bytes in both cases.
+        if !identical(in file.as_slice(), in data.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+fn renamed(in src: Slice[u8], in dest: Slice[u8]) -> bool eff [Ffi[StdFs], NativeCasSys] {
+    let mut err = 0u64;
+    cfs_publish(in src, in dest, true, inout err) == PUBLISHED
+}
+
+fn stage_pages(in stage: Slice[u8], in tree: Tree) -> bool
+    eff [Ffi[StdFs], NativeCasSys, Fail[IoError]] {
+    if !populate(in stage, in tree) {
+        return false;
+    }
+    guard let Option::Some(hash) = digest(in stage) else {
+        return false;
+    };
+    let marker = join(in stage, in MARKER.as_bytes(), false);
+    guard let Option::Some(name) = String::from_utf8(in marker.as_slice()) else {
+        return false;
+    };
+    create_new(in name.as_str(), in hash.as_slice());
+    true
+}
+
+// An unreadable or changed backup must be restored before returning.
+fn intact(in prev: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        owned(in prev)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn refreshed(in target: Slice[u8], in dir: Slice[u8], in tree: Tree) -> Str
+    eff [Ffi[StdFs], NativeCasSys, Fail[IoError]] {
+    if !directory(in target, true) {
+        return BAD_TARGET;
+    }
+    let fresh = absent(in dir);
+    if !fresh && !owned(in dir) {
+        return MODIFIED;
+    }
+    let prev = join(in target, in PREVIOUS.as_bytes(), false);
+    let stage = join(in target, in STAGE.as_bytes(), false);
+    guard let Option::Some(temp) = String::from_utf8(in stage.as_slice()) else {
+        return BAD_TARGET;
+    };
+    if !absent(in prev.as_slice()) {
+        return BAD_TARGET;
+    }
+    create_dir(in temp.as_str());
+    let complete = handle Fail[IoError] in {
+        stage_pages(in stage.as_slice(), in tree)
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !complete {
+        remove_dir_all(in temp.as_str());
+        return BAD_PAGE;
+    }
+    if !fresh {
+        if !renamed(in dir, in prev.as_slice()) {
+            remove_dir_all(in temp.as_str());
+            return BAD_TARGET;
+        }
+        if !intact(in prev.as_slice()) {
+            let _ = renamed(in prev.as_slice(), in dir);
+            remove_dir_all(in temp.as_str());
+            return MODIFIED;
+        }
+    }
+    if !renamed(in stage.as_slice(), in dir) {
+        if !fresh {
+            let _ = renamed(in prev.as_slice(), in dir);
+        }
+        remove_dir_all(in temp.as_str());
+        return BAD_TARGET;
+    }
+    if !fresh {
+        guard let Option::Some(old) = String::from_utf8(in prev.as_slice()) else {
+            return BAD_TARGET;
+        };
+        remove_dir_all(in old.as_str());
+    }
+    ""
+}
+
+pub fn publish(in root: Slice[u8], in req: Request, in tree: Tree) -> DocRun
+    eff [Ffi[StdFs], NativeCasSys] {
+    guard let Option::Some(dir) = String::from_utf8(in req.bundle.as_slice()) else {
+        return failed_text(in BAD_TARGET, false);
+    };
+    handle Fail[IoError] in {
+        let error = if req.default_bundle {
+            let target = join(in root, in TARGET.as_bytes(), false);
+            refreshed(in target.as_slice(), in req.bundle.as_slice(), in tree)
+        } else {
+            create_dir(in dir.as_str());
+            if populate(in req.bundle.as_slice(), in tree) {
+                ""
+            } else {
+                BAD_PAGE
+            }
+        };
+        if error.is_empty() {
+            DocRun {
+                declined: false,
+                error: ChunkSeq::new[u8](),
+                json: false,
+                stdout: ChunkSeq::new[u8](),
+            }
+        } else {
+            failed_text(in error, false)
+        }
+    } with {
+        return v => v,
+        raise(e, _) => {
+            let message = error_text(e);
+            failed_run(in message.as_slice(), false)
+        },
+    }
+}

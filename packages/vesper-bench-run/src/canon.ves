@@ -62,7 +62,6 @@ const LEAD_FOUR: u64 = 240;
 const SIX_BITS: u64 = 64;
 const DEPTH_LIMIT: u64 = 128;
 // A position past every input: the failure of a step.
-const FAILED: u64 = 18446744073709551615;
 
 fn byte_at(in t: Slice[u8], pos: u64) -> u8 {
     match t.try_get(pos) {
@@ -84,29 +83,28 @@ fn skip_space(in t: Slice[u8], pos: u64) -> u64 {
     p
 }
 
-fn hex_value(b: u8) -> u64 {
+fn hex_value(b: u8) -> Option[u64] {
     if b >= DIGIT_ZERO && b <= DIGIT_NINE {
-        widen_u64(b -% DIGIT_ZERO)
+        Option::Some(widen_u64(b -% DIGIT_ZERO))
     } else if b >= LOWER_A && b <= LETTER_F {
-        (widen_u64(b -% LOWER_A)) +% HEX_LETTER_OFFSET
+        Option::Some((widen_u64(b -% LOWER_A)) +% HEX_LETTER_OFFSET)
     } else if b >= UPPER_A && b <= UPPER_F {
-        (widen_u64(b -% UPPER_A)) +% HEX_LETTER_OFFSET
+        Option::Some((widen_u64(b -% UPPER_A)) +% HEX_LETTER_OFFSET)
     } else {
-        FAILED
+        Option::None
     }
 }
 
-// Four hex digits at `pos`, or FAILED.
-fn hex4(in t: Slice[u8], pos: u64) -> u64 {
+// The number that the four hex digits at `pos` spell.
+fn hex4(in t: Slice[u8], pos: u64) -> Option[u64] {
     let mut n: u64 = 0;
     for i in 0..HEX_DIGITS {
-        let d = hex_value(byte_at(in t, pos +% i));
-        if d == FAILED {
-            return FAILED;
+        match hex_value(byte_at(in t, pos +% i)) {
+            Option::Some(d) => n = (n *% HEX_BASE) +% d,
+            Option::None => return Option::None,
         }
-        n = (n *% HEX_BASE) +% d;
     }
-    n
+    Option::Some(n)
 }
 
 fn push_scalar(inout o: ChunkSeq[u8], c: u64) {
@@ -128,16 +126,16 @@ fn push_scalar(inout o: ChunkSeq[u8], c: u64) {
 }
 
 // The string whose opening quote is at `pos`, decoded into `text`; the
-// position after its closing quote, or FAILED.
-fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
+// position after its closing quote, or none when it is not a JSON string.
+fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> Option[u64] {
     let mut p = pos +% 1;
     loop {
         if p >= t.len() {
-            return FAILED;
+            return Option::None;
         }
         let b = byte_at(in t, p);
         if b == QUOTE {
-            return (p +% 1);
+            return Option::Some(p +% 1);
         }
         if b != BACKSLASH {
             text.push(b);
@@ -159,18 +157,21 @@ fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
         } else if e == LETTER_T {
             text.push(TAB);
         } else if e == LETTER_U {
-            let mut c = hex4(in t, p);
-            if c == FAILED {
-                return FAILED;
-            }
+            let mut c = match hex4(in t, p) {
+                Option::Some(n) => n,
+                Option::None => return Option::None,
+            };
             p = p +% HEX_DIGITS;
             if c >= HIGH_SURROGATE_FIRST && c < LOW_SURROGATE_FIRST {
                 if byte_at(in t, p) != BACKSLASH || byte_at(in t, p +% 1) != LETTER_U {
-                    return FAILED;
+                    return Option::None;
                 }
-                let low = hex4(in t, p +% ESCAPE_LENGTH);
-                if low == FAILED || low < LOW_SURROGATE_FIRST || low >= SURROGATE_END {
-                    return FAILED;
+                let low = match hex4(in t, p +% ESCAPE_LENGTH) {
+                    Option::Some(n) => n,
+                    Option::None => return Option::None,
+                };
+                if low < LOW_SURROGATE_FIRST || low >= SURROGATE_END {
+                    return Option::None;
                 }
                 p = p +% UNICODE_ESCAPE_LENGTH;
                 c = ASTRAL_BASE
@@ -179,7 +180,7 @@ fn decode_string(in t: Slice[u8], pos: u64, inout text: ChunkSeq[u8]) -> u64 {
             }
             push_scalar(inout text, c);
         } else {
-            return FAILED;
+            return Option::None;
         }
     }
 }
@@ -196,15 +197,7 @@ fn is_delimiter(b: u8) -> bool {
 
 // `a` sorts before `b` as byte strings.
 fn key_less(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    let n = if a.len() < b.len() { a.len() } else { b.len() };
-    for i in 0..n {
-        let x = byte_at(in a, i);
-        let y = byte_at(in b, i);
-        if x != y {
-            return x < y;
-        }
-    }
-    a.len() < b.len()
+    a.cmp(in b) < 0
 }
 
 // Where the decoded key of member `m` starts and ends in the decoded keys:
@@ -215,7 +208,7 @@ fn member_key(in spans: Slice[u64], m: u64) -> (u64, u64) {
 }
 
 // The value at `pos` written canonically onto `o`; the position after it, or
-// FAILED.
+// none when it is not a JSON value.
 fn canon_value(
     in t: Slice[u8],
     pos: u64,
@@ -223,33 +216,33 @@ fn canon_value(
     inout o: ChunkSeq[u8],
     inout text: ChunkSeq[u8],
     inout spans: ChunkSeq[u64],
-) -> u64 {
+) -> Option[u64] {
     if depth > DEPTH_LIMIT {
-        return FAILED;
+        return Option::None;
     }
     let p = skip_space(in t, pos);
     let b = byte_at(in t, p);
     if p >= t.len() {
-        return FAILED;
+        return Option::None;
     }
     if b == QUOTE {
         let start = text.len();
-        let next = decode_string(in t, p, inout text);
-        if next == FAILED {
-            return FAILED;
-        }
+        let next = match decode_string(in t, p, inout text) {
+            Option::Some(after) => after,
+            Option::None => return Option::None,
+        };
         let mut w = json_out(false);
         string_bytes(inout w, in text.as_slice()[start..text.len()]);
         text.truncate(start);
         o.extend(in w.bytes.as_slice());
-        return next;
+        return Option::Some(next);
     }
     if b == OPEN_BRACKET {
         o.push(OPEN_BRACKET);
         let mut q = skip_space(in t, p +% 1);
         if byte_at(in t, q) == CLOSE_BRACKET {
             o.push(CLOSE_BRACKET);
-            return (q +% 1);
+            return Option::Some(q +% 1);
         }
         let mut first = true;
         loop {
@@ -257,19 +250,19 @@ fn canon_value(
                 o.push(COMMA);
             }
             first = false;
-            q = canon_value(in t, q, depth +% 1, inout o, inout text, inout spans);
-            if q == FAILED {
-                return FAILED;
-            }
+            q = match canon_value(in t, q, depth +% 1, inout o, inout text, inout spans) {
+                Option::Some(after) => after,
+                Option::None => return Option::None,
+            };
             q = skip_space(in t, q);
             let d = byte_at(in t, q);
             q = q +% 1;
             if d == CLOSE_BRACKET {
                 o.push(CLOSE_BRACKET);
-                return q;
+                return Option::Some(q);
             }
             if d != COMMA {
-                return FAILED;
+                return Option::None;
             }
         }
     }
@@ -282,28 +275,35 @@ fn canon_value(
         if byte_at(in t, q) == CLOSE_BRACE {
             o.push(OPEN_BRACE);
             o.push(CLOSE_BRACE);
-            return (q +% 1);
+            return Option::Some(q +% 1);
         }
         loop {
             q = skip_space(in t, q);
             if byte_at(in t, q) != QUOTE {
-                return FAILED;
+                return Option::None;
             }
             let key_start = text.len();
-            q = decode_string(in t, q, inout text);
-            if q == FAILED {
-                return FAILED;
-            }
+            q = match decode_string(in t, q, inout text) {
+                Option::Some(after) => after,
+                Option::None => return Option::None,
+            };
             q = skip_space(in t, q);
             if byte_at(in t, q) != COLON {
-                return FAILED;
+                return Option::None;
             }
             let key_end = text.len();
             let value_start = values.len();
-            q = canon_value(in t, q +% 1, depth +% 1, inout values, inout text, inout spans);
-            if q == FAILED {
-                return FAILED;
-            }
+            q = match canon_value(
+                in t,
+                q +% 1,
+                depth +% 1,
+                inout values,
+                inout text,
+                inout spans,
+            ) {
+                Option::Some(after) => after,
+                Option::None => return Option::None,
+            };
             spans.push(key_start);
             spans.push(key_end);
             spans.push(value_start);
@@ -315,7 +315,7 @@ fn canon_value(
                 break;
             }
             if d != COMMA {
-                return FAILED;
+                return Option::None;
             }
         }
         let count = (spans.len() -% frame) / SPAN_STRIDE;
@@ -368,7 +368,7 @@ fn canon_value(
         o.push(CLOSE_BRACE);
         text.truncate(key_frame);
         spans.truncate(frame);
-        return q;
+        return Option::Some(q);
     }
     // A number, `true`, `false` or `null`: copied as written.
     let mut q = p;
@@ -380,9 +380,9 @@ fn canon_value(
         q = q +% 1;
     }
     if q == p {
-        return FAILED;
+        return Option::None;
     }
-    q
+    Option::Some(q)
 }
 
 // The canonical text of the document `t`, or false when it is not JSON.
@@ -390,9 +390,8 @@ pub fn canonical_json(in t: Slice[u8], inout o: ChunkSeq[u8]) -> bool {
     // All recursive calls share the decoder and a stack of member offsets.
     let mut text = ChunkSeq::new[u8]();
     let mut spans = ChunkSeq::new[u64]();
-    let end = canon_value(in t, 0, 0, inout o, inout text, inout spans);
-    if end == FAILED {
-        return false;
+    match canon_value(in t, 0, 0, inout o, inout text, inout spans) {
+        Option::Some(end) => skip_space(in t, end) == t.len(),
+        Option::None => false,
     }
-    skip_space(in t, end) == t.len()
 }

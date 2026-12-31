@@ -581,15 +581,7 @@ fn words_copy(in words: Slice[u64]) -> ChunkSeq[u64] {
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if byte_of(in a, i) != byte_of(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
@@ -689,10 +681,6 @@ fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ClusterError]] {
         Fail::raise(ClusterError::ClusterOverflow);
     }
     a +% b
-}
-
-fn saturating(a: u64, b: u64) -> u64 {
-    if a > MAX_U64 -% b { MAX_U64 } else { a +% b }
 }
 
 fn smaller(a: u64, b: u64) -> u64 {
@@ -866,10 +854,11 @@ fn schedule_new(workers: u64) -> Schedule {
     }
 }
 
+// The barrier of step `g`, which callers keep below `s.steps.len()`.
 fn step_at(in s: Schedule, g: u64) -> u64 {
     match s.steps.try_get(g) {
         Option::Some(step) => step.at,
-        Option::None => MAX_U64,
+        Option::None => 0,
     }
 }
 
@@ -1074,14 +1063,14 @@ fn message_copy(in m: Msg) -> Msg {
     }
 }
 
-// The epoch an upstream-buffered message belongs to.
-fn message_epoch(in m: Msg) -> u64 {
+// The epoch an upstream-buffered message belongs to, if it has one.
+fn message_epoch(in m: Msg) -> Option[u64] {
     if m.kind == MSG_DATA || m.kind == MSG_SHUFFLE || m.kind == MSG_BARRIER {
-        m.epoch
+        Option::Some(m.epoch)
     } else if m.kind == MSG_MIGRATE {
-        saturating(m.epoch, 1)
+        Option::Some(m.epoch +| 1)
     } else {
-        MAX_U64
+        Option::None
     }
 }
 
@@ -1643,7 +1632,7 @@ fn lease(in env: Env, known: Option[u64]) -> u64 {
         interval *% LEASE_INTERVALS
     };
     match known {
-        Option::Some(c) => saturating(c, span),
+        Option::Some(c) => c +| span,
         Option::None => span -% 1,
     }
 }
@@ -1720,7 +1709,7 @@ fn is_barrier(in env: Env, in s: State, epoch: u64) -> bool eff [Fail[ClusterErr
 
 // The first epoch from `epoch` on that closes a checkpoint interval.
 fn barrier_from(epoch: u64, interval: u64) -> u64 {
-    saturating(epoch, interval -% 1 -% remainder(epoch, interval))
+    epoch +| (interval -% 1 -% remainder(epoch, interval))
 }
 
 // The first barrier epoch after `last_snapshot`. A barrier a peer resends to a
@@ -3449,7 +3438,11 @@ fn keep_sent_past(inout sent: ChunkSeq[Envelope], epoch: u64) {
     for i in 0..sent.len() {
         match sent.try_get(i) {
             Option::Some(e) => {
-                if message_epoch(in e.msg) > epoch {
+                let settled = match message_epoch(in e.msg) {
+                    Option::Some(of) => of <= epoch,
+                    Option::None => false,
+                };
+                if !settled {
                     kept.push(envelope_copy(in e));
                 }
             },
@@ -3949,7 +3942,7 @@ fn message_of(in parts: ChunkSeq[Msg], index: u64) -> Msg {
 fn try_read(in env: Env, inout s: State, inout worker: Worker, w: u64, now: u64) -> bool
     eff [Ffi[QuarryOs], Ffi[Blake3], Fail[ClusterError]] {
     let epoch = worker.next_source;
-    let ahead = saturating(worker.next_epoch, 1);
+    let ahead = worker.next_epoch +| 1;
     if epoch >= s.epochs
         || epoch > ahead
         || epoch > lease(in env, worker.known)
@@ -4837,7 +4830,7 @@ fn decide(in env: Env, inout s: State, after: u64) -> Option[u64] {
         let mut b = larger(lease(in env, committed_epoch(in s.coord)), after);
         if s.sched.steps.len() > 0 {
             let last = step_at(in s.sched, s.sched.steps.len() -% 1);
-            b = larger(b, saturating(last, interval));
+            b = larger(b, last +| interval);
         }
         // A step runs at a barrier. A commit of an earlier run's last epoch
         // can leave the lease between two.

@@ -13,7 +13,9 @@ use self::semver_text::{SCmp, parse_version, parse_req};
 use @vesper-std/toml::debug::utf8_at;
 use self::lock_json::req_display;
 
-const NO_NODE: u64 = 18446744073709551615;
+// The first node of every tree, a `null` that no list holds: an absent
+// member reads as it.
+const NULL_NODE: u64 = 0;
 const FNV_OFFSET: u64 = 14695981039346656037;
 const FNV_PRIME: u64 = 1099511628211;
 const INTERN_MIN_SLOTS: u64 = 256;
@@ -96,8 +98,8 @@ copy struct Node {
     b: u64,
     s0: u64,
     s1: u64,
-    first: u64,
-    next: u64,
+    first: Option[u64],
+    next: Option[u64],
 }
 
 struct Dom {
@@ -134,8 +136,15 @@ fn at(in c: Slice[u8], i: u64) -> u64 {
 fn node(in d: Dom, i: u64) -> Node {
     match d.nodes.try_get(i) {
         Option::Some(n) => n,
-        Option::None =>
-            Node { kind: Kind::Null, a: 0, b: 0, s0: 0, s1: 0, first: NO_NODE, next: NO_NODE },
+        Option::None => Node {
+            kind: Kind::Null,
+            a: 0,
+            b: 0,
+            s0: 0,
+            s1: 0,
+            first: Option::None,
+            next: Option::None,
+        },
     }
 }
 
@@ -223,19 +232,22 @@ fn read_text(inout d.{i, text}: Dom, in c: Slice[u8]) -> (u64, u64) {
 
 fn push_node(inout d.{nodes, i}: Dom, kind: u64, a: u64, b: u64, s0: u64) -> u64 {
     let i = d.nodes.len();
-    d.nodes.push(Node { kind, a, b, s0, s1: d.i, first: NO_NODE, next: NO_NODE });
+    d.nodes.push(Node { kind, a, b, s0, s1: d.i, first: Option::None, next: Option::None });
     i
 }
 
-fn link(inout d: Dom, prev: u64, parent: u64, child: u64) {
-    if prev == NO_NODE {
-        let mut p = node(in d, parent);
-        p.first = child;
-        let _ = d.nodes.try_set(parent, p);
-    } else {
-        let mut p = node(in d, prev);
-        p.next = child;
-        let _ = d.nodes.try_set(prev, p);
+fn link(inout d: Dom, prev: Option[u64], parent: u64, child: u64) {
+    match prev {
+        Option::Some(before) => {
+            let mut p = node(in d, before);
+            p.next = Option::Some(child);
+            let _ = d.nodes.try_set(before, p);
+        },
+        Option::None => {
+            let mut p = node(in d, parent);
+            p.first = Option::Some(child);
+            let _ = d.nodes.try_set(parent, p);
+        },
     }
 }
 
@@ -258,7 +270,7 @@ fn value(inout d: Dom, in c: Slice[u8]) -> u64 {
         let n = push_node(inout d, if object { Kind::Object } else { Kind::Array }, 0, 0, s0);
         let end = if object { Ch::RBrace } else { Ch::RBracket };
         d.i = d.i +% 1;
-        let mut prev = NO_NODE;
+        let mut prev: Option[u64] = Option::None;
         loop {
             let x = at(in c, d.i);
             if d.i >= c.len() || x == end {
@@ -272,12 +284,12 @@ fn value(inout d: Dom, in c: Slice[u8]) -> u64 {
                 let (a, b) = read_text(inout d, in c);
                 let k = push_node(inout d, Kind::Text, a, b, ks);
                 link(inout d, prev, n, k);
-                prev = k;
+                prev = Option::Some(k);
                 d.i = d.i +% 1;
             }
             let v = value(inout d, in c);
             link(inout d, prev, n, v);
-            prev = v;
+            prev = Option::Some(v);
         }
         d.i = d.i +% 1;
         close(inout d, n);
@@ -333,28 +345,25 @@ fn same(in d: Dom, in n: Node, in name: Str) -> bool {
 // The value of an object's member `name`.
 fn field(in d: Dom, obj: u64, in name: Str) -> u64 {
     let mut k = node(in d, obj).first;
-    loop {
-        if k == NO_NODE {
-            return NO_NODE;
-        }
-        let kn = node(in d, k);
+    while let Option::Some(key) = k {
+        let kn = node(in d, key);
+        let member = kn.next.unwrap_or(NULL_NODE);
         if same(in d, in kn, name) {
-            return kn.next;
+            return member;
         }
-        k = node(in d, kn.next).next;
+        k = node(in d, member).next;
     }
+    NULL_NODE
 }
 
 fn count(in d: Dom, n: u64) -> u64 {
     let mut k = node(in d, n).first;
     let mut c: u64 = 0;
-    loop {
-        if k == NO_NODE {
-            return c;
-        }
+    while let Option::Some(item) = k {
         c = c +% 1;
-        k = node(in d, k).next;
+        k = node(in d, item).next;
     }
+    c
 }
 
 // FNV-1a over t[a..b].
@@ -487,12 +496,9 @@ fn truth(in d: Dom, n: u64) -> bool {
 fn set(inout w.{body, occ, slots, used}: W, in d: Dom, n: u64) {
     w.body.push(count(in d, n));
     let mut k = node(in d, n).first;
-    loop {
-        if k == NO_NODE {
-            break;
-        }
-        s(inout w, in d, k);
-        k = node(in d, k).next;
+    while let Option::Some(item) = k {
+        s(inout w, in d, item);
+        k = node(in d, item).next;
     }
 }
 
@@ -584,7 +590,7 @@ fn sys_dep(inout w.{body, msg, nreq, occ, reqs, slots, used}: W, inout d: Dom, n
     s(inout w, in d, n);
     let x = node(in d, n);
     let mut i = x.a;
-    let mut split = NO_NODE;
+    let mut split: Option[u64] = Option::None;
     let mut after = x.b;
     loop {
         if i >= x.b {
@@ -592,13 +598,13 @@ fn sys_dep(inout w.{body, msg, nreq, occ, reqs, slots, used}: W, inout d: Dom, n
         }
         let (cp, len) = utf8_at(in d.text.as_slice(), i);
         if is_space(cp) {
-            split = i;
+            split = Option::Some(i);
             after = i +% len;
             break;
         }
         i = i +% len;
     }
-    if split != NO_NODE {
+    if let Option::Some(space) = split {
         // `str::trim`: from the first to past the last non-whitespace.
         let mut ra = after;
         let mut rb = after;
@@ -625,7 +631,7 @@ fn sys_dep(inout w.{body, msg, nreq, occ, reqs, slots, used}: W, inout d: Dom, n
         let (ok, r) = req(inout w, inout d, ra, rb);
         if ok {
             b(inout w, true);
-            let name = occ(inout w, in d.text.as_slice(), x.a, split);
+            let name = occ(inout w, in d.text.as_slice(), x.a, space);
             w.body.push(name);
             w.body.push(r);
             return;
@@ -647,36 +653,27 @@ fn manifest(inout w: W, inout d: Dom, m: u64) {
     let features = field(in d, m, "features");
     w.body.push(wrapping_shr_u64(count(in d, features), 1));
     let mut k = node(in d, features).first;
-    loop {
-        if k == NO_NODE {
-            break;
-        }
-        let f = node(in d, k).next;
-        s(inout w, in d, k);
+    while let Option::Some(name) = k {
+        let f = node(in d, name).next.unwrap_or(NULL_NODE);
+        s(inout w, in d, name);
         set(inout w, in d, field(in d, f, "enables_effects"));
         set(inout w, in d, field(in d, f, "deps"));
         set(inout w, in d, field(in d, f, "features"));
         let sys = field(in d, f, "sys_deps");
         w.body.push(count(in d, sys));
         let mut e = node(in d, sys).first;
-        loop {
-            if e == NO_NODE {
-                break;
-            }
-            sys_dep(inout w, inout d, e);
-            e = node(in d, e).next;
+        while let Option::Some(dep) = e {
+            sys_dep(inout w, inout d, dep);
+            e = node(in d, dep).next;
         }
         k = node(in d, f).next;
     }
     let deps = field(in d, m, "dependencies");
     w.body.push(wrapping_shr_u64(count(in d, deps), 1));
     let mut k2 = node(in d, deps).first;
-    loop {
-        if k2 == NO_NODE {
-            break;
-        }
-        let x = node(in d, k2).next;
-        s(inout w, in d, k2);
+    while let Option::Some(name) = k2 {
+        let x = node(in d, name).next.unwrap_or(NULL_NODE);
+        s(inout w, in d, name);
         let r = req_of(inout w, inout d, field(in d, x, "version"));
         w.body.push(r);
         set(inout w, in d, field(in d, x, "effects"));
@@ -699,12 +696,9 @@ fn manifest(inout w: W, inout d: Dom, m: u64) {
         s(inout w, in d, script);
     }
     let mut e = node(in d, paths).first;
-    loop {
-        if e == NO_NODE {
-            break;
-        }
-        s(inout w, in d, e);
-        e = node(in d, e).next;
+    while let Option::Some(path) = e {
+        s(inout w, in d, path);
+        e = node(in d, path).next;
     }
 }
 
@@ -726,6 +720,7 @@ fn new_w(texts: bool) -> W {
 fn new_dom(in c: Slice[u8]) -> Dom {
     let mut d = Dom { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8](), i: 0 };
     d.text.extend(in c);
+    let _ = push_node(inout d, Kind::Null, 0, 0, 0);
     d
 }
 
@@ -737,42 +732,33 @@ fn solution_body(inout w: W, inout d: Dom, top: u64) -> u64 {
     let nroots = count(in d, roots);
     w.body.push(nroots);
     let mut r = node(in d, roots).first;
-    loop {
-        if r == NO_NODE {
-            break;
-        }
-        s(inout w, in d, field(in d, r, "name"));
-        let q = req_of(inout w, inout d, field(in d, r, "version"));
+    while let Option::Some(root) = r {
+        s(inout w, in d, field(in d, root, "name"));
+        let q = req_of(inout w, inout d, field(in d, root, "version"));
         w.body.push(q);
-        set(inout w, in d, field(in d, r, "features"));
-        r = node(in d, r).next;
+        set(inout w, in d, field(in d, root, "features"));
+        r = node(in d, root).next;
     }
     let packages = field(in d, top, "packages");
     w.body.push(count(in d, packages));
     let mut p = node(in d, packages).first;
-    loop {
-        if p == NO_NODE {
-            break;
-        }
+    while let Option::Some(selection) = p {
         // The occurrence of the selection's own canonical JSON.
-        let x = node(in d, p);
+        let x = node(in d, selection);
         let json = occ(inout w, in d.text.as_slice(), x.s0, x.s1);
         w.body.push(json);
-        set(inout w, in d, field(in d, p, "features"));
-        manifest(inout w, inout d, field(in d, p, "manifest"));
+        set(inout w, in d, field(in d, selection, "features"));
+        manifest(inout w, inout d, field(in d, selection, "manifest"));
         p = x.next;
     }
     let systems = field(in d, top, "system_packages");
     w.body.push(count(in d, systems));
     let mut y = node(in d, systems).first;
-    loop {
-        if y == NO_NODE {
-            break;
-        }
-        s(inout w, in d, field(in d, y, "name"));
-        let v = version(inout w, in d, field(in d, y, "version"));
+    while let Option::Some(system) = y {
+        s(inout w, in d, field(in d, system, "name"));
+        let v = version(inout w, in d, field(in d, system, "version"));
         w.body.push(v);
-        y = node(in d, y).next;
+        y = node(in d, system).next;
     }
     nroots
 }
@@ -908,12 +894,9 @@ pub fn request_encoded(in c: Slice[u8]) -> Encoded {
     w.body.push(count(in d, packages));
     let root_package = field(in d, root, "package");
     let mut m = node(in d, packages).first;
-    loop {
-        if m == NO_NODE {
-            break;
-        }
-        manifest(inout w, inout d, m);
-        let package = field(in d, m, "package");
+    while let Option::Some(entry) = m {
+        manifest(inout w, inout d, entry);
+        let package = field(in d, entry, "package");
         let same_name = same_text(
             in d,
             field(in d, package, "name"),
@@ -924,20 +907,17 @@ pub fn request_encoded(in c: Slice[u8]) -> Encoded {
             field(in d, package, "version"),
             field(in d, root_package, "version"),
         );
-        solver_extra(inout w, in d, m, is_locked || (same_name && same_version));
-        m = node(in d, m).next;
+        solver_extra(inout w, in d, entry, is_locked || (same_name && same_version));
+        m = node(in d, entry).next;
     }
     let systems = field(in d, catalog, "system_packages");
     w.body.push(count(in d, systems));
     let mut y = node(in d, systems).first;
-    loop {
-        if y == NO_NODE {
-            break;
-        }
-        s(inout w, in d, field(in d, y, "name"));
-        let v = version(inout w, in d, field(in d, y, "version"));
+    while let Option::Some(system) = y {
+        s(inout w, in d, field(in d, system, "name"));
+        let v = version(inout w, in d, field(in d, system, "version"));
         w.body.push(v);
-        y = node(in d, y).next;
+        y = node(in d, system).next;
     }
     w.body.push(node(in d, field(in d, top, "max_decisions")).a);
     if is_locked {
@@ -945,15 +925,12 @@ pub fn request_encoded(in c: Slice[u8]) -> Encoded {
         let selections = field(in d, locked, "packages");
         w.body.push(count(in d, selections));
         let mut p = node(in d, selections).first;
-        loop {
-            if p == NO_NODE {
-                break;
-            }
-            let manifest_node = field(in d, p, "manifest");
+        while let Option::Some(selection) = p {
+            let manifest_node = field(in d, selection, "manifest");
             let x = node(in d, manifest_node);
             let json = occ(inout w, in d.text.as_slice(), x.s0, x.s1);
             w.body.push(json);
-            p = node(in d, p).next;
+            p = node(in d, selection).next;
         }
     }
     finish(in w, in d, 0)
@@ -995,8 +972,7 @@ pub struct Licenses {
 // `manifest.package.license` of every selection of canonical solution JSON
 // `c`, in selection order (`Option<String>` is `null` when absent).
 pub fn selection_licenses(in c: Slice[u8]) -> Licenses {
-    let mut d = Dom { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8](), i: 0 };
-    d.text.extend(in c);
+    let mut d = new_dom(in c);
     let top = value(inout d, in c);
     let mut found = Licenses {
         present: ChunkSeq::new[bool](),
@@ -1005,18 +981,15 @@ pub fn selection_licenses(in c: Slice[u8]) -> Licenses {
         text: ChunkSeq::new[u8](),
     };
     let mut p = node(in d, field(in d, top, "packages")).first;
-    loop {
-        if p == NO_NODE {
-            break;
-        }
+    while let Option::Some(selection) = p {
         let license = node(
             in d,
-            field(in d, field(in d, field(in d, p, "manifest"), "package"), "license"),
+            field(in d, field(in d, field(in d, selection, "manifest"), "package"), "license"),
         );
         found.present.push(license.kind == Kind::Text);
         found.start.push(license.a);
         found.end.push(license.b);
-        p = node(in d, p).next;
+        p = node(in d, selection).next;
     }
     found.text.extend(in d.text.as_slice());
     found
@@ -1032,15 +1005,11 @@ pub copy struct SelectionManifest {
 }
 
 pub fn selection_manifest(in c: Slice[u8], in name: Slice[u8]) -> SelectionManifest {
-    let mut d = Dom { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8](), i: 0 };
-    d.text.extend(in c);
+    let mut d = new_dom(in c);
     let top = value(inout d, in c);
     let mut p = node(in d, field(in d, top, "packages")).first;
-    loop {
-        if p == NO_NODE {
-            return SelectionManifest { found: false, start: 0, end: 0 };
-        }
-        let manifest = field(in d, p, "manifest");
+    while let Option::Some(selection) = p {
+        let manifest = field(in d, selection, "manifest");
         let package_name = node(in d, field(in d, field(in d, manifest, "package"), "name"));
         if package_name.kind == Kind::Text
             && (package_name.b -% package_name.a) == name.len()
@@ -1049,6 +1018,7 @@ pub fn selection_manifest(in c: Slice[u8], in name: Slice[u8]) -> SelectionManif
             let m = node(in d, manifest);
             return SelectionManifest { found: true, start: m.s0, end: m.s1 };
         }
-        p = node(in d, p).next;
+        p = node(in d, selection).next;
     }
+    SelectionManifest { found: false, start: 0, end: 0 }
 }

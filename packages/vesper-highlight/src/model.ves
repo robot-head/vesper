@@ -1,0 +1,220 @@
+// What the tool highlights: the classified spans of a source, the hover
+// rows they point into, the tier that produced them and, for Tier 0, why
+// Tier 1 was not used.
+use self::{Refused, highlight_span_semantic_flags, parsed_tokens, wire_encode_at};
+use self::verification::{partition_complete, partition_step};
+use self::wire::{FLAG_LINEAR_UNDERLINE as LINEAR_BIT, RECORD_BYTES};
+
+// A span word: `end | class << 32 | flags << 48` (@vesper/highlight).
+pub const END_MASK: u64 = 4294967295;
+pub const CLASS_SHIFT: u64 = 32;
+pub const CLASS_MASK: u64 = 65535;
+pub const FLAGS_SHIFT: u64 = 48;
+
+// `VesperTokenClass` discriminants (@vesper/highlight).
+pub use self::{
+    C_KEYWORD_CONTROL as CLASS_KEYWORD_CONTROL,
+    C_MODAL_SPECIFIER as CLASS_MODAL_SPECIFIER,
+    C_PASS_MODE_IN as CLASS_PASS_MODE_IN,
+    C_PASS_MODE_INOUT as CLASS_PASS_MODE_INOUT,
+    C_PASS_MODE_SINK as CLASS_PASS_MODE_SINK,
+    C_LINEAR_BINDING as CLASS_LINEAR_BINDING,
+    C_FIELD_LEAF_MUT as CLASS_FIELD_LEAF_MUT,
+    C_FIELD_LEAF_READ as CLASS_FIELD_LEAF_READ,
+    C_EFFECT_LINEAR as CLASS_EFFECT_LINEAR,
+    C_EFFECT_ABORTABLE as CLASS_EFFECT_ABORTABLE,
+    C_TYPE_NOMINAL as CLASS_TYPE_NOMINAL,
+    C_WIRE_ENDIAN_SCALAR as CLASS_WIRE_ENDIAN_SCALAR,
+    C_FUNCTION_IDENT as CLASS_FUNCTION_IDENT,
+    C_LITERAL_SCALAR as CLASS_LITERAL_SCALAR,
+    C_DOC_PROOF_ANCHOR as CLASS_DOC_PROOF_ANCHOR,
+    C_PUNCT_LIGATURE as CLASS_PUNCT_LIGATURE,
+    C_COMMENT_TRIVIA as CLASS_COMMENT_TRIVIA,
+    C_WHITESPACE as CLASS_WHITESPACE,
+};
+
+// The span `flags` bits of the wire record (@vesper/highlight).
+pub const FLAG_LINEAR_UNDERLINE: u64 = 1;
+pub const FLAG_MUTATED_LEAF: u64 = 2;
+
+// The wire's `hover_sym_id` of a span with no row.
+@allow(adhoc_sentinel_protocol, reason = "the wire hover_sym_id of a span with no hover row")
+pub const WIRE_NO_HOVER: u64 = 4294967295;
+
+// `Tier` as the output spells it.
+pub const TIER_LOSSLESS: u64 = 0;
+pub const TIER_SEMANTIC: u64 = 1;
+
+// Why Tier 1 was not used (`FallbackReason`).
+pub const FALLBACK_SYNTAX: u64 = 1;
+pub const FALLBACK_CHECK: u64 = 2;
+pub const FALLBACK_BUDGET: u64 = 3;
+pub const FALLBACK_NOT_REQUESTED: u64 = 4;
+
+pub struct Fallback {
+    pub kind: Option[u64],
+    pub code: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
+    pub start: u64,
+    pub end: u64,
+}
+
+pub fn no_fallback() -> Fallback {
+    Fallback {
+        kind: Option::None,
+        code: ChunkSeq::new[u8](),
+        message: ChunkSeq::new[u8](),
+        start: 0,
+        end: 0,
+    }
+}
+
+// Whether `f` gives the reason `kind`.
+pub fn fallback_is(in f: Fallback, kind: u64) -> bool {
+    match f.kind {
+        Option::Some(reason) => reason == kind,
+        Option::None => false,
+    }
+}
+
+// `FallbackReason::kind`.
+pub fn fallback_kind_name(kind: u64) -> Str {
+    if kind == FALLBACK_SYNTAX {
+        "syntax"
+    } else if kind == FALLBACK_CHECK {
+        "check"
+    } else if kind == FALLBACK_BUDGET {
+        "budget"
+    } else {
+        "not-requested"
+    }
+}
+
+// The spans in source order (`starts` is where each begins, `ends` where it
+// ends), per span its token class, its other wire flag bits, whether a
+// live linear obligation underlines it and its hover row, if any; then the hover
+// table (`hover_*` is the span, `title_*` the text in `texts`).
+pub struct Highlight {
+    pub starts: ChunkSeq[u64],
+    pub ends: ChunkSeq[u64],
+    pub classes: ChunkSeq[u64],
+    pub flags: ChunkSeq[u64],
+    pub live: ChunkSeq[bool],
+    pub hovers: ChunkSeq[Option[u64]],
+    pub hover_start: ChunkSeq[u64],
+    pub hover_end: ChunkSeq[u64],
+    pub title_start: ChunkSeq[u64],
+    pub title_end: ChunkSeq[u64],
+    pub texts: ChunkSeq[u8],
+    pub tier: u64,
+    pub fallback: Fallback,
+}
+
+// Tier 0 of `source` with no hover rows, or None when the classifier's
+// lexer ceiling refuses it.
+pub fn tier0_highlight(in source: Str, tier: u64, sink fallback: Fallback) -> Option[Highlight] {
+    parsed_highlight(in source, tier, sink fallback, true)
+}
+
+pub fn core_highlight(in source: Str) -> Option[Highlight] {
+    parsed_highlight(in source, TIER_LOSSLESS, no_fallback(), false)
+}
+
+fn parsed_highlight(
+    in source: Str,
+    tier: u64,
+    sink fallback: Fallback,
+    surface: bool,
+) -> Option[Highlight] {
+    let words = handle Fail[Refused] in {
+        Option::Some(parsed_tokens(in source, surface))
+    } with {
+        return v => v,
+        raise(_e, _k) => Option::None,
+    };
+    let words = match words {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let n = words.len();
+    let mut h = Highlight {
+        starts: ChunkSeq::with_capacity[u64](n),
+        ends: ChunkSeq::with_capacity[u64](n),
+        classes: ChunkSeq::with_capacity[u64](n),
+        flags: ChunkSeq::with_capacity[u64](n),
+        live: ChunkSeq::with_capacity[bool](n),
+        hovers: ChunkSeq::with_capacity[Option[u64]](n),
+        hover_start: ChunkSeq::new[u64](),
+        hover_end: ChunkSeq::new[u64](),
+        title_start: ChunkSeq::new[u64](),
+        title_end: ChunkSeq::new[u64](),
+        texts: ChunkSeq::new[u8](),
+        tier,
+        fallback,
+    };
+    let text = source.as_bytes();
+    let mut at: u64 = 0;
+    for i in 0..n {
+        let w = words.try_get(i).unwrap_or(0);
+        let end = w & END_MASK;
+        // Derive each start from the previous end. A truncated partition,
+        // a backwards step or a split code point cannot reach any renderer.
+        if !partition_step(at, end, text.len()) || !on_boundary(in text, end) {
+            return Option::None;
+        }
+        h.starts.push(at);
+        h.ends.push(end);
+        h.classes.push((w >> CLASS_SHIFT) & CLASS_MASK);
+        h.flags.push(w >> FLAGS_SHIFT);
+        h.live.push(false);
+        h.hovers.push(Option::None);
+        at = end;
+    }
+    if !partition_complete(at, text.len()) {
+        return Option::None;
+    }
+    Option::Some(h)
+}
+
+// In a UTF-8 source a continuation byte starts with 10.
+const CONTINUATION_MASK: u8 = 192;
+const CONTINUATION_TAG: u8 = 128;
+
+pub fn on_boundary(in text: Slice[u8], at: u64) -> bool {
+    at == text.len()
+        || (at < text.len()
+            && (text.try_get(at).unwrap_or(0) & CONTINUATION_MASK) != CONTINUATION_TAG)
+}
+
+// Every output uses this view of the flags. Liveness comes exclusively
+// from the checked binding, never from a stale underline in the raw bits.
+pub fn semantic_flags(in h.{flags, live}: Highlight, index: u64) -> u16 {
+    highlight_span_semantic_flags(
+        wrapping_u16(h.flags.try_get(index).unwrap_or(0)),
+        h.live.try_get(index).unwrap_or(false),
+        LINEAR_BIT,
+    )
+}
+
+// The bytes shared by JSON, native clients and the playground. Construction
+// of a Highlight checks the source bounds and the indices into the hover table.
+pub fn wire_records(in h: Highlight) -> ChunkSeq[u8] {
+    let size = h.starts.len() *% RECORD_BYTES;
+    let mut records = ChunkSeq::with_capacity[u8](size);
+    records.resize(size, 0);
+    for i in 0..h.starts.len() {
+        let start = h.starts.try_get(i).unwrap_or(0);
+        let end = h.ends.try_get(i).unwrap_or(0);
+        let hover = h.hovers.try_get(i).unwrap_or(Option::None);
+        let _ = wire_encode_at(
+            inout records.as_slice_mut(),
+            i *% RECORD_BYTES,
+            wrapping_u32(start),
+            wrapping_u32(end -% start),
+            wrapping_u16(h.classes.try_get(i).unwrap_or(CLASS_WHITESPACE)),
+            semantic_flags(in h, i),
+            wrapping_u32(hover.unwrap_or(WIRE_NO_HOVER)),
+        );
+    }
+    records
+}

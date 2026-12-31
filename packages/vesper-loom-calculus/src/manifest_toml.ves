@@ -31,7 +31,6 @@ use @vesper-std/toml::{
     K_INTEGER,
     K_STRING,
     K_TABLE,
-    NONE,
     Node,
     ent,
     node,
@@ -39,6 +38,7 @@ use @vesper-std/toml::{
     render_error,
 };
 use @vesper-std/toml::debug::put_debug_str;
+use @vesper/serde::{NUMBER_UNDECIDED, number_exact};
 use @vesper/serde::dragon::{put_shortest, shortest, shortest_len};
 use @vesper/serde::lemire::decode_bits;
 use @vesper/serde::pow5::pow5_table;
@@ -119,8 +119,6 @@ pub const T_OPT_STRUCT: u64 = 200;
 
 const DATETIME_KEY: Str = "$__toml_private_datetime";
 const U32_MAX: u64 = 4294967295;
-// Reserved JSON output offset for an absent struct field.
-const MISSING_FIELD_OFFSET: u64 = 4294967295;
 
 pub struct D {
     doc: Doc,
@@ -613,8 +611,8 @@ fn put_float(inout m: ChunkSeq[u8], in src: Slice[u8], n: Node) {
     }
     let pow5 = pow5_table();
     let dec = decode_bits(in num.as_slice(), in pow5.as_slice());
-    let bits = if dec.path == 3 {
-        exact_bits(in num.as_slice())
+    let bits = if dec.path == NUMBER_UNDECIDED {
+        number_exact(in num.as_slice())
     } else {
         dec.bits
     };
@@ -635,250 +633,6 @@ fn put_float(inout m: ChunkSeq[u8], in src: Slice[u8], n: Node) {
     if !point {
         put(inout m, ".0");
     }
-}
-
-// ------------------------------------------- exact decimal to binary64
-// decode_bits's undecided case (more than 19 digits on a rounding boundary,
-// or a product too close to call), which Rust's `str::parse` settles with its
-// big-decimal path. The double is found by exact comparison: big integers of
-// 32-bit limbs (held in u64 words, least significant first).
-
-const LIMB_MASK: u64 = 4294967295;
-const POW5_13: u64 = 1220703125;
-const POW5_CHUNK_EXPONENT: i64 = 13;
-
-// IEEE 754 binary64 fields and exponents for the integer significand.
-const FRACTION_BITS: u64 = 52;
-const HIDDEN_BIT: u64 = 4503599627370496;
-const SIGN_BIT: u64 = 9223372036854775808;
-const INF_BITS: u64 = 9218868437227405312;
-const SUBNORMAL_EXPONENT: i64 = -1074;
-const EXPONENT_BIAS_WITH_FRACTION: i64 = 1075;
-
-// The exact fallback only needs exponents near binary64's decimal range.
-const EXPONENT_ACCUMULATION_LIMIT: i64 = 100000;
-const DEFINITELY_OVERFLOW_MAGNITUDE: i64 = 310;
-const DEFINITELY_UNDERFLOW_MAGNITUDE: i64 = -330;
-
-fn limb(in a: Slice[u64], i: u64) -> u64 {
-    match a.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => 0,
-    }
-}
-
-// a = a * k + add, for k and add below 2^32.
-fn big_mul_add(inout a: ChunkSeq[u64], k: u64, add: u64) {
-    let mut carry = add;
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::with_capacity(a.len() +% 1);
-    for i in 0..a.len() {
-        let v = (limb(in a.as_slice(), i) *% k) +% carry;
-        r#out.push(v & LIMB_MASK);
-        carry = v >> 32;
-    }
-    if carry != 0 {
-        r#out.push(carry);
-    }
-    a = r#out;
-}
-
-fn big_mul_pow5(inout a: ChunkSeq[u64], k: i64) {
-    let mut left = k;
-    loop {
-        if !(left >= POW5_CHUNK_EXPONENT) {
-            break;
-        }
-        big_mul_add(inout a, POW5_13, 0);
-        left = left -% POW5_CHUNK_EXPONENT;
-    }
-    let mut p: u64 = 1;
-    loop {
-        if !(left > 0) {
-            break;
-        }
-        p = p *% 5;
-        left = left -% 1;
-    }
-    big_mul_add(inout a, p, 0);
-}
-
-fn big_shl(in a: Slice[u64], bits: u64) -> ChunkSeq[u64] {
-    let words = bits >> 5;
-    let r = bits & 31;
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    for i in 0..words {
-        r#out.push(0);
-    }
-    let mut carry: u64 = 0;
-    for i in 0..a.len() {
-        let v = (limb(in a, i) << r) | carry;
-        r#out.push(v & LIMB_MASK);
-        carry = v >> 32;
-    }
-    if carry != 0 {
-        r#out.push(carry);
-    }
-    r#out
-}
-
-fn big_top(in a: Slice[u64]) -> u64 {
-    let mut n = a.len();
-    loop {
-        if !(n > 0 && limb(in a, n -% 1) == 0) {
-            break;
-        }
-        n = n -% 1;
-    }
-    n
-}
-
-fn big_cmp(in a: Slice[u64], in b: Slice[u64]) -> i64 {
-    let na = big_top(in a);
-    let nb = big_top(in b);
-    if na != nb {
-        return if na < nb { -1 } else { 1 };
-    }
-    let mut i = na;
-    loop {
-        if !(i > 0) {
-            break;
-        }
-        i = i -% 1;
-        let x = limb(in a, i);
-        let y = limb(in b, i);
-        if x != y {
-            return if x < y { -1 } else { 1 };
-        }
-    }
-    0
-}
-
-// The sign of `digits * 10^k - m * 2^e`.
-fn exact_cmp(in digits: Slice[u64], k: i64, m: u64, e: i64) -> i64 {
-    let mut a: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    a.extend(in digits);
-    let mut b: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    b.push(m & LIMB_MASK);
-    b.push(m >> 32);
-    let mut pa: i64 = 0;
-    let mut pb: i64 = e;
-    if k >= 0 {
-        big_mul_pow5(inout a, k);
-        pa = k;
-    } else {
-        big_mul_pow5(inout b, 0 -% k);
-        pb = e -% k;
-    }
-    if pa > pb {
-        let a2 = big_shl(in a.as_slice(), wrapping_u64(pa -% pb));
-        return big_cmp(in a2.as_slice(), in b.as_slice());
-    }
-    let b2 = big_shl(in b.as_slice(), wrapping_u64(pb -% pa));
-    big_cmp(in a.as_slice(), in b2.as_slice())
-}
-
-// A positive double's bits as `m * 2^e`.
-fn bits_parts(x: u64) -> (u64, i64) {
-    let biased = x >> FRACTION_BITS;
-    let frac = x & (HIDDEN_BIT -% 1);
-    if biased == 0 {
-        return (frac, SUBNORMAL_EXPONENT);
-    }
-    (frac | HIDDEN_BIT, wrapping_i64(biased) -% EXPONENT_BIAS_WITH_FRACTION)
-}
-
-// A JSON number's correctly rounded double (round half to even).
-pub fn exact_bits(in text: Slice[u8]) -> u64 {
-    let mut i: u64 = 0;
-    let n = text.len();
-    let mut sign: u64 = 0;
-    if sbyte(in text, 0) == 45 {
-        sign = SIGN_BIT;
-        i = 1;
-    }
-    let mut digits: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut count: i64 = 0;
-    let mut frac: i64 = 0;
-    let mut in_frac = false;
-    loop {
-        if !(i < n) {
-            break;
-        }
-        let c = sbyte(in text, i);
-        if c == 46 {
-            in_frac = true;
-        } else if c >= 48 && c <= 57 {
-            if count > 0 || c != 48 {
-                big_mul_add(inout digits, 10, c -% 48);
-                count = count +% 1;
-            }
-            if in_frac {
-                frac = frac +% 1;
-            }
-        } else {
-            break;
-        }
-        i = i +% 1;
-    }
-    let mut exp: i64 = 0;
-    if i < n {
-        i = i +% 1;
-        let mut neg = false;
-        let c = sbyte(in text, i);
-        if c == 45 || c == 43 {
-            neg = c == 45;
-            i = i +% 1;
-        }
-        loop {
-            if !(i < n) {
-                break;
-            }
-            let d = sbyte(in text, i);
-            if exp < EXPONENT_ACCUMULATION_LIMIT {
-                exp = (exp *% 10) +% wrapping_i64(d -% 48);
-            }
-            i = i +% 1;
-        }
-        if neg {
-            exp = 0 -% exp;
-        }
-    }
-    if count == 0 {
-        return sign;
-    }
-    let k = exp -% frac;
-    let magnitude = k +% count;
-    if magnitude > DEFINITELY_OVERFLOW_MAGNITUDE {
-        return INF_BITS | sign;
-    }
-    if magnitude < DEFINITELY_UNDERFLOW_MAGNITUDE {
-        return sign;
-    }
-    // The largest double at or below the value: value(lo) <= input, and
-    // hi is +inf or above the input.
-    let mut lo: u64 = 0;
-    let mut hi: u64 = INF_BITS;
-    loop {
-        if !((hi -% lo) > 1) {
-            break;
-        }
-        let mid = lo +% ((hi -% lo) >> 1);
-        let (m, e) = bits_parts(mid);
-        if exact_cmp(in digits.as_slice(), k, m, e) >= 0 {
-            lo = mid;
-        } else {
-            hi = mid;
-        }
-    }
-    let (m, e) = bits_parts(lo);
-    if exact_cmp(in digits.as_slice(), k, m, e) == 0 {
-        return lo | sign;
-    }
-    let half = exact_cmp(in digits.as_slice(), k, (m *% 2) +% 1, e -% 1);
-    if half > 0 || (half == 0 && (lo & 1) == 1) {
-        return (lo +% 1) | sign;
-    }
-    lo | sign
 }
 
 // `Datetime`'s Display: the date, `T`, the time with at most nine
@@ -1298,7 +1052,7 @@ pub fn put_comparator(inout m: ChunkSeq[u8], in t: Slice[u8], c: SCmp) {
 // strings; a set is sorted and deduplicated.
 struct SequenceItems {
     quads: ChunkSeq[u64],
-    next: u32,
+    next: Option[u32],
 }
 
 fn seq_value(inout d: D, in src: Slice[u8], id: u32, t: u64) -> bool {
@@ -1308,10 +1062,10 @@ fn seq_value(inout d: D, in src: Slice[u8], id: u32, t: u64) -> bool {
     }
     let mut items = SequenceItems { quads: ChunkSeq::new[u64](), next: n.first };
     loop {
-        if items.next == NONE {
+        let Option::Some(item) = items.next else {
             break;
-        }
-        let x = ent(in d.doc.ents, items.next);
+        };
+        let x = ent(in d.doc.ents, item);
         let v = node(in d.doc.nodes, x.child);
         if v.kind != K_STRING {
             return invalid_type(inout d, in src, x.child, "a string");
@@ -1377,10 +1131,10 @@ fn map_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
     let mut entries = MapEntries { q: ChunkSeq::new[u64](), scratch: ChunkSeq::new[u8]() };
     let mut e = n.first;
     loop {
-        if e == NONE {
+        let Option::Some(entry) = e else {
             break;
-        }
-        let x = ent(in d.doc.ents, e);
+        };
+        let x = ent(in d.doc.ents, entry);
         if deps && !name_ok(in d, x.koff, x.koff +% x.klen) {
             name_error(inout d, x.koff, x.koff +% x.klen);
             span_if_none(inout d, true, x.ks, x.ke);
@@ -1498,9 +1252,15 @@ fn tool_table(in doc: Doc, entry: Ent, schema: u64) -> bool {
     }
 }
 
+// Where a field that was read starts and ends in the output.
+copy struct TomlSpan {
+    start: u64,
+    end: u64,
+}
+
 // A derived struct with `deny_unknown_fields`.
 struct StructFields {
-    spans: ChunkSeq[u64],
+    spans: ChunkSeq[Option[TomlSpan]],
     json: ChunkSeq[u8],
 }
 
@@ -1518,19 +1278,21 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         return invalid_type_struct(inout d, in src, id, k);
     }
     let count = field_count(k);
-    // Per field: JSON start and end in `d.out`, or MISSING_FIELD_OFFSET.
-    let mut fields = StructFields { spans: ChunkSeq::new[u64](), json: ChunkSeq::new[u8]() };
-    for i in 0..count {
-        fields.spans.push(MISSING_FIELD_OFFSET);
-        fields.spans.push(0);
+    // Per field that was read: its JSON in `d.out`.
+    let mut fields = StructFields {
+        spans: ChunkSeq::new[Option[TomlSpan]](),
+        json: ChunkSeq::new[u8](),
+    };
+    for _ in 0..count {
+        fields.spans.push(Option::None);
     }
     let mark = d.r#out.len();
     let mut e = n.first;
     loop {
-        if e == NONE {
+        let Option::Some(entry) = e else {
             break;
-        }
-        let x = ent(in d.doc.ents, e);
+        };
+        let x = ent(in d.doc.ents, entry);
         let mut f = field_of(k, x.hash);
         if f < count
             && !same_name(in d.doc.text.as_slice(), x.koff, x.klen, in field_name(k, f).as_bytes())
@@ -1550,28 +1312,32 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         if !entry_value(inout d, in src, x, field_type(k, f)) {
             return false;
         }
-        fields.spans.try_set(f *% 2, start);
-        fields.spans.try_set((f *% 2) +% 1, d.r#out.len());
+        fields.spans.try_set(f, Option::Some(TomlSpan { start, end: d.r#out.len() }));
         e = x.next;
     }
     // Required fields, in declaration order.
     fields.json.push(123);
     let mut first = true;
     for i in 0..count {
-        let s = qw(in fields.spans, i *% 2);
+        let span = match fields.spans.try_get(i) {
+            Option::Some(span) => span,
+            Option::None => Option::None,
+        };
         let t = field_type(k, i);
-        let absent = s == MISSING_FIELD_OFFSET;
-        if absent && !has_default_json(t) {
+        if span.is_none() && !has_default_json(t) {
             put(inout d.msg, "missing field `");
             put(inout d.msg, field_name(k, i));
             put(inout d.msg, "`");
             fail(inout d);
             return at_item(inout d, id);
         }
-        let e = qw(in fields.spans, (i *% 2) +% 1);
         // `skip_serializing_if`: a missing `vsys`, `objects`, `vasm` or `path`
         // is skipped too.
-        if (absent && skippable(k, i)) || (!absent && skipped(k, i, in d.r#out[s..e])) {
+        let skip = match span {
+            Option::Some(at) => skipped(k, i, in d.r#out[at.start..at.end]),
+            Option::None => skippable(k, i),
+        };
+        if skip {
             continue;
         }
         if !first {
@@ -1582,10 +1348,11 @@ fn struct_value(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
         put(inout fields.json, field_name(k, i));
         fields.json.push(34);
         fields.json.push(58);
-        if absent {
-            put_default(inout fields.json, t);
-        } else {
-            fields.json.extend(in d.r#out[s..e]);
+        match span {
+            Option::Some(at) => fields.json.extend(in d.r#out[at.start..at.end]),
+            Option::None => {
+                put_default(inout fields.json, t);
+            },
         }
     }
     fields.json.push(125);
@@ -1641,8 +1408,8 @@ fn struct_from_seq(inout d: D, in src: Slice[u8], id: u32, k: u64) -> bool {
     for i in 0..count {
         let t = field_type(k, i);
         let mark = d.r#out.len();
-        if e != NONE {
-            let x = ent(in d.doc.ents, e);
+        if let Option::Some(entry) = e {
+            let x = ent(in d.doc.ents, entry);
             if !value(inout d, in src, x.child, t) {
                 return false;
             }

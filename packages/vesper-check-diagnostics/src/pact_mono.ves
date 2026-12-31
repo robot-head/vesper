@@ -65,7 +65,7 @@ use @vesper/check-core-typing::exprs::{
     capability_source,
 };
 use @vesper/check-data::id_slots::{IdSlots, empty_ids, id_at, set_id};
-use @vesper/check-data::names::Names;
+use @vesper/check-data::names::{Names, hash_bytes};
 use @vesper/check-data::row_slots::{RowSlots, empty_slots, set_slot, slot_count, slot_row};
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{
@@ -93,12 +93,13 @@ use @vesper/check-pact::{
 use @vesper/check-world::pact_session_input_words_of;
 use self::pact_ast::{
     InstancePlan,
-    bounded_conformance_of,
+    MethodOwners,
     fn_at,
     impl_at,
     impl_method_name,
     instance_plan_new,
     is_dyn_parameter,
+    method_owners,
 };
 use self::trait_scope::model_scopes_at;
 
@@ -144,8 +145,21 @@ const CK_EX_CALL: u8 = 9;
 // The name kind of core typing's `Ex`.
 const CK_EX_NAME: u8 = 5;
 const NONE64: u64 = 18446744073709551615;
-// `callee_of`: a method call whose receiver the plan cannot name.
-const UNRESOLVED_CALL: u64 = 18446744073709551614;
+// What a call resolves to in the plan of a module.
+copy enum PlanCallee {
+    // No function of the module.
+    OutsideModule,
+    // A method whose receiver type is not known.
+    ReceiverUntyped,
+    Planned(u64),
+}
+
+fn planned(found: Option[u64]) -> PlanCallee {
+    match found {
+        Option::Some(index) => PlanCallee::Planned(index),
+        Option::None => PlanCallee::OutsideModule,
+    }
+}
 
 // Between a type and its method in a method's plan name.
 const MEMBER_SEPARATOR: Str = "::";
@@ -507,15 +521,7 @@ fn append_words(inout bytes: ChunkSeq[u8], in words: ChunkSeq[u64]) {
 // ---------------------------------------------------------------- the module
 
 fn same_text(x: Slice[u8], y: Slice[u8]) -> bool {
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(1) {
-            return false;
-        }
-    }
-    true
+    x.eq(in y)
 }
 
 // The name the plan gives function `f`: `Type::method` for a method of an
@@ -626,7 +632,7 @@ fn sorted_functions(in a: Ast) -> Option[PlanFunctions] {
 }
 
 // Lower bound, preserving the first match when several entries share a name.
-fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
+fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> Option[u64] {
     let mut lo: u64 = 0;
     let mut hi = fns.order.len();
     while lo < hi {
@@ -645,14 +651,14 @@ fn function_named(in fns: PlanFunctions, in text: Slice[u8]) -> u64 {
         let start = u64_at(in fns.offsets, at);
         let end = u64_at(in fns.offsets, at +% 1);
         if fns.names[start..end].eq(in text) {
-            return lo;
+            return Option::Some(lo);
         }
     }
-    NONE64
+    Option::None
 }
 
-// Arena rows grouped by source start. Insert backwards so equal spans retain
-// the first match in arena order. Always check both endpoints on lookup.
+// Arena rows grouped by source start or name hash. Insert backwards to
+// retain arena order. Always check the span or spelling on lookup.
 struct SpanRows {
     heads: RowSlots,
     next: RowSlots,
@@ -721,7 +727,7 @@ struct ReceiverScratch {
 }
 
 // The function a call row names: the Pact answer for a trait call, else the
-// name of a plain callee. NONE64 when it is no function of the module.
+// name of a plain callee.
 fn callee_of(
     inout scratch: ReceiverScratch,
     in ck: Ck,
@@ -733,7 +739,7 @@ fn callee_of(
     fn_start: u64,
     start: u64,
     end: u64,
-) -> u64 {
+) -> PlanCallee {
     let mut answer = first_row(in spans.answers, start);
     while let Option::Some(r) = answer {
         answer = slot_row(in spans.answers.next, r);
@@ -744,7 +750,7 @@ fn callee_of(
         {
             let mut text = ChunkSeq::new[u8]();
             ck.ctx.names.write(n32(u64_at(in ck.answers, add(row, ANSWER_A))), inout text);
-            return function_named(in fns, in text.as_slice());
+            return planned(function_named(in fns, in text.as_slice()));
         }
     }
     let mut call = first_row(in spans.calls, start);
@@ -772,9 +778,9 @@ fn callee_of(
             continue;
         }
         let name = name_text(in a, callee.a);
-        return function_named(in fns, in name.as_bytes());
+        return planned(function_named(in fns, in name.as_bytes()));
     }
-    NONE64
+    PlanCallee::OutsideModule
 }
 
 // The head type name of the expression spanning `start..end` in core typing's
@@ -977,8 +983,7 @@ fn local_head(
             break;
         }
     }
-    let position = function_named(in fns, in bytes);
-    if position != NONE64 {
+    if let Option::Some(position) = function_named(in fns, in bytes) {
         let result = name_text(
             in a,
             type_name(in a, fn_at(in a, plan_function(in fns, position)).result),
@@ -1047,9 +1052,7 @@ fn field_step(in a: Ast, in adt: Slice[u8], field: u32) -> FieldStep {
 }
 
 // The method of an inherent impl a call `receiver.method(..)` applies:
-// `Mono::callee`'s `Type::method` of the receiver's type. NONE64 when that is
-// no function of the module; `UNRESOLVED_CALL` when the receiver's type is not
-// known here and a method of that name exists.
+// `Mono::callee`'s `Type::method` of the receiver's type.
 fn method_callee(
     inout scratch: ReceiverScratch,
     in ck: Ck,
@@ -1060,7 +1063,7 @@ fn method_callee(
     owner: u32,
     params: u32,
     fn_start: u64,
-) -> u64 {
+) -> PlanCallee {
     let mut receiver = expr_at(in a, callee.a);
     if receiver.kind == EX_UNARY {
         receiver = expr_at(in a, receiver.b);
@@ -1086,14 +1089,14 @@ fn method_callee(
             if u32_at(in fns.owners, w(f)) != NONE32
                 && name_text(in a, fn_at(in a, f).name) == method
             {
-                return UNRESOLVED_CALL;
+                return PlanCallee::ReceiverUntyped;
             }
         }
-        return NONE64;
+        return PlanCallee::OutsideModule;
     }
     key.extend(MEMBER_SEPARATOR.as_bytes());
     key.extend(method.as_bytes());
-    function_named(in fns, in key.as_slice())
+    planned(function_named(in fns, in key.as_slice()))
 }
 
 // Module function values, filtered by enclosing span at emission (`fn_val_uses`
@@ -1120,22 +1123,21 @@ fn function_values(
             continue;
         }
         let ex_ty = typed_function_type(in ck, in spans.typed, w(n.start), w(n.end));
-        if ex_ty == NONE32 {
+        let Option::Some(ex_ty) = ex_ty else {
             continue;
-        }
+        };
         let name = name_text(in a, n.a);
-        let target = function_named(in fns, in name.as_bytes());
-        if target == NONE64 {
+        let Option::Some(target) = function_named(in fns, in name.as_bytes()) else {
             continue;
-        }
+        };
         let row = FunctionValue { start: w(n.start), end: w(n.end), target, ex_ty };
         found.push(row);
     }
     found
 }
 
-// The `TyKind::Fn` type core typing gave the name expression at `start..end`, or NONE32.
-fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u32 {
+// The `TyKind::Fn` type core typing gave the name expression at `start..end`.
+fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> Option[u32] {
     let mut at = first_row(in typed, start);
     while let Option::Some(e) = at {
         at = slot_row(in typed.next, e);
@@ -1143,12 +1145,12 @@ fn typed_function_type(in ck: Ck, in typed: SpanRows, start: u64, end: u64) -> u
         if ex.kind == CK_EX_NAME && ex.start == start && ex.end == end && e < ck.ex_types.len() {
             let ty = u32_at(in ck.ex_types, e);
             if ck.ctx.types.node(ty).kind == TyKind::Fn {
-                return ty;
+                return Option::Some(ty);
             }
-            return NONE32;
+            return Option::None;
         }
     }
-    NONE32
+    Option::None
 }
 
 fn has_infer_type(in ck: Ck, ty: u32) -> bool {
@@ -1297,19 +1299,44 @@ copy struct OwnedBound {
     trait_ref: u32,
 }
 
+// The plan and the original module need not share an interner. Use the
+// owner's spelling for the bucket and compare the full name on lookup.
+fn bounds_by_owner(in original: Ast) -> SpanRows {
+    let count = original.m_bounds.len();
+    let mut rows = span_rows(count);
+    for offset in 0..count {
+        let i = count -% 1 -% offset;
+        let b = bound_at(in original, u32_at(in original.m_bounds, i));
+        let name = name_text(in original, b.owner);
+        prepend(inout rows, hash_bytes(in name.as_bytes()), i);
+    }
+    rows
+}
+
 // The bounds of the function named `owner`: its `trait_bounds` in `original`,
 // or, for a function generated from a conformance with parameters, the where
 // clauses that bound a parameter (`fe.bounds` of the generated name).
-fn owner_bounds(in original: Ast, in owner: String) -> ChunkSeq[OwnedBound] {
+fn owner_bounds(
+    in original: Ast,
+    in owners: SpanRows,
+    in methods: MethodOwners,
+    in owner: String,
+) -> ChunkSeq[OwnedBound] {
     let mut found = ChunkSeq::new[OwnedBound]();
-    for i in 0..original.m_bounds.len() {
+    let mut at = if original.m_bounds.is_empty() {
+        Option::None
+    } else {
+        first_row(in owners, hash_bytes(in owner.as_bytes()))
+    };
+    while let Option::Some(i) = at {
+        at = slot_row(in owners.next, i);
         let id = u32_at(in original.m_bounds, i);
         let b = bound_at(in original, id);
         if name_text(in original, b.owner) == owner {
             found.push(OwnedBound { param: b.param, trait_ref: b.trait_ref });
         }
     }
-    let conformance = bounded_conformance_of(in original, owner);
+    let conformance = methods.lookup(in owner.as_str());
     if conformance != none() {
         let c = original.confs.get_or(
             idx_from_raw[ConfNode](conformance),
@@ -1351,17 +1378,17 @@ copy struct TypeBoundRow {
     trait_ref: u32,
 }
 
-// The world index of the ADT named `text`, or `NO_ADT`.
-fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u32 {
+// The world index of the ADT named `text`.
+fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> Option[u32] {
     for i in 0..ck.ctx.world.adts.len() {
         let adt = ck.ctx.world.adt(n32(i));
         let mut name = ChunkSeq::new[u8]();
         ck.ctx.names.write(adt.name, inout name);
         if same_text(name.as_slice(), text) {
-            return n32(i);
+            return Option::Some(n32(i));
         }
     }
-    NO_ADT
+    Option::None
 }
 
 // The bounds of `original` that are on an ADT's parameter rather than on a
@@ -1376,13 +1403,10 @@ fn type_bound_rows(
     for i in 0..original.m_bounds.len() {
         let b = bound_at(in original, u32_at(in original.m_bounds, i));
         let owner = name_text(in original, b.owner);
-        if function_named(in fns, in owner.as_bytes()) != NONE64 {
+        if function_named(in fns, in owner.as_bytes()).is_some() {
             continue;
         }
-        let adt_index = world_adt_named(in ck, owner.as_bytes());
-        if adt_index == NO_ADT {
-            return Option::None;
-        }
+        let adt_index = world_adt_named(in ck, owner.as_bytes())?;
         let tr = trait_ref_at(in original, b.trait_ref);
         if tr.package != none() {
             return Option::None;
@@ -1692,6 +1716,8 @@ fn plan_input(
     walked_seen.resize(ck.ctx.types.nodes.len(), 0);
     let spans = plan_spans(in ck, in a);
     let values = function_values(in ck, in a, in fns, in spans);
+    let owners = bounds_by_owner(in original);
+    let methods = method_owners(in original);
     body.push(fns.order.len());
     for fi in 0..fns.order.len() {
         let id = plan_function(in fns, fi);
@@ -1705,7 +1731,7 @@ fn plan_input(
         body.push(w(f.end));
         // The context header: generics with their bounds, then the bounds
         // on other types (none in the subset) and the model scopes (none).
-        let owned = owner_bounds(in original, name);
+        let owned = owner_bounds(in original, in owners, in methods, name);
         let count = generic_ids.len();
         body.push(count);
         for g in 0..count {
@@ -1805,12 +1831,11 @@ fn plan_input(
                 call.start,
                 call.end,
             );
-            if callee == UNRESOLVED_CALL {
-                return Option::None;
-            }
-            if callee == NONE64 {
-                continue;
-            }
+            let callee = match callee {
+                PlanCallee::Planned(index) => index,
+                PlanCallee::ReceiverUntyped => return Option::None,
+                PlanCallee::OutsideModule => continue,
+            };
             call_count = call_count +% 1;
             body.push(call.start);
             body.push(call.end);
@@ -2316,6 +2341,33 @@ fn words_bytes_from(in words: ChunkSeq[u64], first: u64) -> ChunkSeq[u8] {
 test {
     use @vesper/ast::lower::{lower_source};
 
+    fn test_plan_bounds_stay_in_declaration_order_for_each_owner() -> bool {
+        let mut a = lower_source(in "").ast;
+        let first = a.names.intern(in "first").id();
+        let other = a.names.intern(in "other").id();
+        let t = a.names.intern(in "T").id();
+        for i in 0..3 {
+            let owner = if i == 1 { other } else { first };
+            let id = a.bounds.alloc(BoundNode {
+                owner,
+                param: t,
+                trait_ref: n32(i),
+                start: 0,
+                end: 0,
+            })
+                .raw();
+            a.m_bounds.push(id);
+        }
+        let owners = bounds_by_owner(in a);
+        let methods = method_owners(in a);
+        let bounds = owner_bounds(in a, in owners, in methods, in name_text(in a, first));
+        let missing = OwnedBound { param: none(), trait_ref: none() };
+        bounds.len() == 2
+            && bounds.try_get(0).unwrap_or(missing).trait_ref == 0
+            && bounds.try_get(1).unwrap_or(missing).trait_ref == 2
+            && owner_bounds(in a, in owners, in methods, in name_text(in a, t)).is_empty()
+    }
+
     fn test_plan_lookup_qualifies_methods_and_preserves_first_duplicate() -> bool {
         let src = "fn z() {} struct Boxed { x: u64 } impl Boxed { fn get(in self) -> u64 { self.x } } fn aa() {} fn a() {} fn a() {}";
         let a = lower_source(in src).ast;
@@ -2324,11 +2376,11 @@ test {
             Option::None => return false,
         };
         table.order.len() == 5
-            && function_named(in table, in "Boxed::get".as_bytes()) == 0
-            && function_named(in table, in "get".as_bytes()) == NONE64
-            && function_named(in table, in "a".as_bytes()) == 1
-            && function_named(in table, in "aa".as_bytes()) == 3
-            && function_named(in table, in "zz".as_bytes()) == NONE64
+            && function_named(in table, in "Boxed::get".as_bytes()).unwrap_or(1) == 0
+            && function_named(in table, in "get".as_bytes()).is_none()
+            && function_named(in table, in "a".as_bytes()).unwrap_or(0) == 1
+            && function_named(in table, in "aa".as_bytes()).unwrap_or(0) == 3
+            && function_named(in table, in "zz".as_bytes()).is_none()
             && plan_function(in table, 1) == u32_at(in table.ids, 3)
             && plan_function(in table, 2) == u32_at(in table.ids, 4)
     }

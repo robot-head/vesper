@@ -1,7 +1,7 @@
 // Interactive Workbenches: Hygienic Macro Stepper, Multi-Target SIMD Compiler Explorer & Arena/Layout Lab.
 import { traceProgram } from './vesper-trace.js';
 import { lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from './compiler-explorer.js';
-import { computeStructLayout, renderArenaByteSlab, renderStructByteBar } from './layout-explorer.js';
+import { computeStructLayout, describeLayout, renderArenaByteSlab, renderStructByteBar } from './layout-explorer.js';
 import { MACRO_PRESETS, SIMD_PRESET, mountProjectionExplorer, mountEffectRouterExplorer } from './explorers-extra.js';
 
 const TRANSPORT_PATHS = {
@@ -238,10 +238,10 @@ function mountMacroExplorer(host, request) {
 }
 
 function mountSimdCompilerExplorer(host, request) {
-  let profile = 'Baseline128';
+  let profile = 'Avx2';
   let opMode = 'eq_count';
   let needle = 36;
-  let maskHi = 10;
+  let maskHi = 22;
   let arch = 'avx2';
   let hoverLine = null;
   let code = SIMD_PRESET;
@@ -258,7 +258,16 @@ function mountSimdCompilerExplorer(host, request) {
 
     for (const [p, lbl] of [['Baseline128', 'Baseline128 (128-bit \u00b7 16 \u00d7 u8)'], ['Avx2', 'Avx2 (256-bit \u00b7 32 \u00d7 u8)']]) {
       const b = el('button', `dbg-ctrl ${profile === p ? 'is-selected' : ''}`, lbl);
-      b.onclick = () => { profile = p; if (p === 'Avx2' && maskHi === 10) maskHi = 22; render(); };
+      b.onclick = () => {
+        profile = p;
+        if (p === 'Avx2') {
+          if (maskHi === 10) maskHi = 22;
+          if (arch === 'neon' || arch === 'wasm') arch = 'avx2';
+        } else if (arch === 'avx2') {
+          arch = 'neon';
+        }
+        render();
+      };
       controls.append(b);
     }
 
@@ -347,6 +356,12 @@ function mountSimdCompilerExplorer(host, request) {
       const b = el('button', `dbg-tab ${arch === id ? 'active' : ''}`, lbl);
       b.onclick = async () => {
         arch = id;
+        if (id === 'avx2') {
+          profile = 'Avx2';
+          if (maskHi === 10) maskHi = 22;
+        } else if (id === 'neon' || id === 'wasm') {
+          profile = 'Baseline128';
+        }
         if (id === 'lean' && !wasmOut.lean && request) {
           wasmOut.lean = 'Extracting Lean 4 proof model from Stage-2 WASM\u2026';
           render();
@@ -406,29 +421,30 @@ function mountSimdCompilerExplorer(host, request) {
 }
 
 function mountMemoryArenaExplorer(host) {
-  let state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r: 256 {'] };
+  let state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r(256) {'] };
   let layoutIdx = 0;
 
   const LAYOUT_PRESETS = [
     {
-      label: '1. Standard aligned struct (24 B, 10 B pad)',
+      label: '1. Struct of scalars (32 B)',
       source: 'struct PacketMeta { flag: u8, seq: u64, tag: u8, crc: u32 }',
       st: { name: 'PacketMeta', mode: 'copy', tiled: null, fields: [
         { name: 'flag', ty: 'u8' }, { name: 'seq', ty: 'u64' }, { name: 'tag', ty: 'u8' }, { name: 'crc', ty: 'u32' },
       ] },
-      note: 'Natural alignment inserts 7 B before `seq: u64` and 3 B before `crc: u32` -> 24 B total (2 structs per 64 B L1 line).',
+      note: 'Every scalar field takes 8 B, so there is no padding and field order does not change the size (2 structs per 64 B L1 line).',
     },
     {
-      label: '2. Reordered dense fields (16 B, 2 B pad)',
-      source: 'struct PacketDense { seq: u64, crc: u32, flag: u8, tag: u8 }',
-      st: { name: 'PacketDense', mode: 'copy', tiled: null, fields: [
-        { name: 'seq', ty: 'u64' }, { name: 'crc', ty: 'u32' }, { name: 'flag', ty: 'u8' }, { name: 'tag', ty: 'u8' },
+      label: '2. Nested struct (40 B)',
+      source: 'struct Inner { x: u64, y: u64 } struct Outer { a: u8, b: u32, c: Inner, d: bool }',
+      st: { name: 'Outer', mode: 'copy', tiled: null, fields: [
+        { name: 'a', ty: 'u8' }, { name: 'b', ty: 'u32' }, { name: 'c', ty: 'Inner' }, { name: 'd', ty: 'bool' },
       ] },
-      note: 'Ordering 8 B -> 4 B -> 1 B -> 1 B shrinks the same fields from 24 B to 16 B (4 structs per 64 B L1 line, 2x cache density).',
+      decls: { structs: [{ name: 'Inner', fields: [{ name: 'x', ty: 'u64' }, { name: 'y', ty: 'u64' }] }] },
+      note: 'A nested struct is stored inline at its own size: `c: Inner` takes 16 B.',
     },
     {
-      label: '3. wire copy struct header (14 B, 0 pad)',
-      source: 'wire copy struct WireFrame { flag: u8, seq: u64be, tag: u8, crc: u32be }',
+      label: '3. wire struct header (14 B, packed)',
+      source: 'wire struct WireFrame { flag: u8, seq: u64be, tag: u8, crc: u32be }',
       st: { name: 'WireFrame', mode: 'copy', tiled: null, fields: [
         { name: 'flag', ty: 'u8' }, { name: 'seq', ty: 'u64be' }, { name: 'tag', ty: 'u8' }, { name: 'crc', ty: 'u32be' },
       ] },
@@ -436,9 +452,9 @@ function mountMemoryArenaExplorer(host) {
     },
     {
       label: '4. @sentinel_packed niche Option (8 B vs 16 B)',
-      source: 'struct NicheOption { raw_nonzero_or_zero_none: u64, proof: ghost Unit }',
-      st: { name: 'NicheOption', mode: 'copy', tiled: null, fields: [
-        { name: 'nonzero_or_sentinel_0', ty: 'u64' }, { name: 'erased_invariant', ty: 'ghost Unit', isGhost: true },
+      source: '@sentinel_packed type NonZeroU64 = { v: u64 | v != 0 }; // Option[NonZeroU64]',
+      st: { name: 'Option[NonZeroU64]', mode: 'copy', tiled: null, fields: [
+        { name: 'nonzero_or_0_none', ty: 'u64' }, { name: 'erased_proof', ty: 'ghost Unit', isGhost: true },
       ] },
       note: '`@sentinel_packed` stores `None` inside the uninhabited `0` bit-pattern of `NonZeroU64` (8 B total instead of 16 B tagged `Option`; `ghost` fields occupy 0 B).',
     },
@@ -518,7 +534,7 @@ function mountMemoryArenaExplorer(host) {
   }
 
   function resetArena() {
-    state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r: 256 {'] };
+    state = { capacity: 256, used: 0, peak: 0, nextSlot: 1, nextCp: 1, slots: [], checkpoints: [], diag: null, log: ['region r(256) {'] };
     render();
   }
 
@@ -550,7 +566,7 @@ function mountMemoryArenaExplorer(host) {
     const arenaCard = el('div', 'dbg-card');
     const head = el('div', 'dbg-card-head');
     head.append(
-      rich('span', 'dbg-card-title', 'Scoped bump arena `region r: 256` (64 B L1 cache-line ticks)'),
+      rich('span', 'dbg-card-title', 'Scoped bump arena `region r(256)` (64 B L1 cache-line ticks)'),
       meta(`live slots: ${state.slots.filter(s => s.status === 'live').length}`),
       meta(`watermarks: ${state.checkpoints.filter(c => c.status === 'active').length}`),
     );
@@ -567,10 +583,10 @@ function mountMemoryArenaExplorer(host) {
       lTabs.append(b);
     });
     const curL = LAYOUT_PRESETS[layoutIdx];
-    const computed = computeStructLayout(curL.st, curL.source);
+    const computed = computeStructLayout(curL.st, curL.source, curL.decls);
     layCard.append(
       lTabs,
-      el('code', 'dbg-fn-name', `${curL.source}  // ${computed.totalSize} B, align ${computed.align} B, pad ${computed.totalPadding} B, ${computed.perCacheLine} / 64 B L1`),
+      el('code', 'dbg-fn-name', `${curL.source}  // ${describeLayout(computed)}`),
       renderStructByteBar(computed),
       rich('div', 'dbg-subtle', curL.note),
     );

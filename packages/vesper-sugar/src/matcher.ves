@@ -88,16 +88,14 @@ use @vesper/front::lex::{
 use @vesper/front::parse::core_operator_kind;
 use self::template::{b8, w32, w64};
 
-const NONE: u64 = 18446744073709551615;
-
 // Result tags shared by both encodings and their consumers.
-pub const MATCH_NONE: u64 = 0;
+pub const MATCH_UNMATCHED: u64 = 0;
 pub const MATCH_FOUND: u64 = 1;
 pub const MATCH_REFUSED: u64 = 2;
 
-// Words per event record and per backtracking state.
-const REC: u64 = 8;
-const TD: u64 = 8;
+// Event kinds: a capture's value, or the extent of a repetition.
+const EVENT_VALUE: u8 = 0;
+const EVENT_EXTENT: u8 = 1;
 
 // `parser::HARD_PARSE_DEPTH`.
 const HARD_PARSE_DEPTH: u64 = 128;
@@ -110,6 +108,45 @@ const OP_REPEAT: u8 = 3;
 const OP_NEXT: u8 = 4;
 // An optional group `$( .. )?`: `a` is the op after the group.
 const OP_OPTIONAL: u8 = 5;
+
+copy struct Op {
+    kind: u8,
+    a: u64,
+    b: u64,
+    // The separator's pattern token, of an `OP_NEXT` that has one.
+    separator: Option[u64],
+}
+
+// One entry of the match log: a capture's value (`a` the capture, `b` and
+// `c` its span) or a repetition's extent (`a` its op, `b` the count).
+copy struct Event {
+    previous: Option[u64],
+    index_first: u64,
+    index_count: u64,
+    kind: u8,
+    a: u64,
+    b: u64,
+    c: u64,
+    from_tail: u8,
+}
+
+// A hole whose fragment is checked when its state resumes.
+copy struct Pending {
+    pc: u64,
+    start: u64,
+    end: u64,
+}
+
+// A backtracking state: where it resumes, the last log entry, and the
+// first word and count of its frames in `frame_pool`.
+copy struct State {
+    pc: u64,
+    pos: u64,
+    log: Option[u64],
+    pending: Option[Pending],
+    frame_first: u64,
+    frame_count: u64,
+}
 
 // Hole sorts.
 const S_OTHER: u8 = 0;
@@ -138,6 +175,9 @@ const OPEN_BRACKET_BYTE: u8 = 91;
 pub struct Toks {
     // Rows of four words: kind, start, end, tree end.
     tokens: ChunkSeq[u32],
+    // Measured while pairing delimiters. A scan of just the braces never
+    // needs a deeper stack than this.
+    pub max_depth: u64,
 }
 
 // Matcher state: the budget, the refusal, the compiled rule, the
@@ -147,22 +187,16 @@ pub struct Mx {
     work: u64,
     failed: bool,
     msg: ChunkSeq[u8],
-    // Ops: rows of three words, kind, a, b.
-    ops: ChunkSeq[u64],
+    ops: ChunkSeq[Op],
     // Each repetition's capture names: rows of (repetition op, capture).
     rep_names: ChunkSeq[u64],
     // Captures: rows of four words, the pattern tokens of the name and
     // the sort, the sort's code and the passing mode.
     caps: ChunkSeq[u64],
-    // Event log rows of `REC` words: previous record, first and count of
-    // its indices in `index_pool`, kind (0 value, 1 extent), and a, b, c,
-    // from_tail (value: capture, start, end; extent: repetition op, count).
-    records: ChunkSeq[u64],
+    // The event log, and the index vectors of its entries.
+    records: ChunkSeq[Event],
     index_pool: ChunkSeq[u64],
-    // Backtracking stack rows of `TD` words: pc, pos, log, pending op (or
-    // NONE), pending range, first word and count of its frames in
-    // `frame_pool`.
-    stack: ChunkSeq[u64],
+    stack: ChunkSeq[State],
     frame_pool: ChunkSeq[u64],
 }
 
@@ -172,19 +206,30 @@ fn mx_new(work: u64) -> Mx {
         work,
         failed: false,
         msg: ChunkSeq::new[u8](),
-        ops: ChunkSeq::new[u64](),
+        ops: ChunkSeq::new[Op](),
         rep_names: ChunkSeq::new[u64](),
         caps: ChunkSeq::new[u64](),
-        records: ChunkSeq::new[u64](),
+        records: ChunkSeq::new[Event](),
         index_pool: ChunkSeq::new[u64](),
-        stack: ChunkSeq::new[u64](),
+        stack: ChunkSeq::new[State](),
         frame_pool: ChunkSeq::new[u64](),
     }
 }
 
-// Word `field` of event record `record`.
-fn rec_at(in matcher: Mx, record: u64, field: u64) -> u64 {
-    w64(in matcher.records, add(record *% REC, field))
+fn event_at(in matcher: Mx, record: u64) -> Event {
+    match matcher.records.try_get(record) {
+        Option::Some(event) => event,
+        Option::None => Event {
+            previous: Option::None,
+            index_first: 0,
+            index_count: 0,
+            kind: EVENT_VALUE,
+            a: 0,
+            b: 0,
+            c: 0,
+            from_tail: 0,
+        },
+    }
 }
 
 fn inc(x: u64) -> u64 {
@@ -358,6 +403,9 @@ fn toks_new(
         let tok_kind = kind(in toks, i);
         if close(tok_kind) != k_eof() {
             stack.push(i);
+            if stack.len() > toks.max_depth {
+                toks.max_depth = stack.len();
+            }
         } else if closer(tok_kind) {
             if stack.is_empty() {
                 fail(inout matcher, in "unmatched sugar delimiter".as_bytes());
@@ -381,7 +429,7 @@ fn toks_new(
 }
 
 fn toks_empty() -> Toks {
-    Toks { tokens: ChunkSeq::new[u32]() }
+    Toks { tokens: ChunkSeq::new[u32](), max_depth: 0 }
 }
 
 // Reuse the forward matcher's exact lexer and balance rules for inversion.
@@ -565,12 +613,22 @@ fn pass_code(in text: ChunkSeq[u8], in toks: Toks, i: u64) -> u8 {
     }
 }
 
+fn op_at(in matcher: Mx, pc: u64) -> Option[Op] {
+    matcher.ops.try_get(pc)
+}
+
 fn op_a(in matcher: Mx, pc: u64) -> u64 {
-    w64(in matcher.ops, inc(pc *% 3))
+    match op_at(in matcher, pc) {
+        Option::Some(op) => op.a,
+        Option::None => 0,
+    }
 }
 
 fn op_b(in matcher: Mx, pc: u64) -> u64 {
-    w64(in matcher.ops, add(pc *% 3, 2))
+    match op_at(in matcher, pc) {
+        Option::Some(op) => op.b,
+        Option::None => 0,
+    }
 }
 
 fn cap_count(in matcher: Mx) -> u64 {
@@ -583,19 +641,17 @@ fn cap_at(in matcher: Mx, cap: u64, field: u64) -> u64 {
 }
 
 fn push_op(inout matcher.{ops}: Mx, op: u8, a: u64, b: u64) {
-    matcher.ops.push(widen_u64(op));
-    matcher.ops.push(a);
-    matcher.ops.push(b);
+    matcher.ops.push(Op { kind: op, a, b, separator: Option::None });
 }
 
 fn op_count(in matcher: Mx) -> u64 {
-    matcher.ops.len() / 3
+    matcher.ops.len()
 }
 
-fn op_kind(in matcher: Mx, pc: u64) -> u8 {
-    match matcher.ops.try_get(pc *% 3) {
-        Option::Some(word) => wrapping_u8(word),
-        Option::None => 255,
+fn op_kind(in matcher: Mx, pc: u64) -> Option[u8] {
+    match op_at(in matcher, pc) {
+        Option::Some(op) => Option::Some(op.kind),
+        Option::None => Option::None,
     }
 }
 
@@ -627,7 +683,7 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
             tok = inc(tok);
             if optional_quantifier(in pattern_toks, tok) {
                 for pc in inc(begin)..op_count(in matcher) {
-                    if op_kind(in matcher, pc) != OP_LITERAL {
+                    if op_kind(in matcher, pc) != Option::Some(OP_LITERAL) {
                         fail(
                             inout matcher,
                             in "an optional sugar group cannot hold a hole".as_bytes(),
@@ -635,19 +691,22 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
                         return false;
                     }
                 }
-                matcher.ops.try_set(begin *% 3, widen_u64(OP_OPTIONAL));
-                matcher.ops.try_set(inc(begin *% 3), op_count(in matcher));
+                let after = op_count(in matcher);
+                matcher.ops.try_set(
+                    begin,
+                    Op { kind: OP_OPTIONAL, a: after, b: 0, separator: Option::None },
+                );
                 tok = inc(tok);
                 continue;
             }
             let sep = if kind(in pattern_toks, tok) == k_star()
                 || kind(in pattern_toks, tok) == k_plus()
             {
-                NONE
+                Option::None
             } else {
                 let sep_tok = tok;
                 tok = inc(tok);
-                sep_tok
+                Option::Some(sep_tok)
             };
             let minimum: u64 = if kind(in pattern_toks, tok) == k_plus() {
                 1
@@ -657,9 +716,12 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
                 fail(inout matcher, in "invalid sugar repetition".as_bytes());
                 return false;
             };
-            matcher.ops.try_set(inc(begin *% 3), op_count(in matcher));
-            matcher.ops.try_set(add(begin *% 3, 2), minimum);
-            push_op(inout matcher, OP_NEXT, begin, sep);
+            let next = op_count(in matcher);
+            matcher.ops.try_set(
+                begin,
+                Op { kind: OP_REPEAT, a: next, b: minimum, separator: Option::None },
+            );
+            matcher.ops.push(Op { kind: OP_NEXT, a: begin, b: 0, separator: sep });
             tok = inc(tok);
             continue;
         }
@@ -672,7 +734,8 @@ fn compile(in pattern: ChunkSeq[u8], in pattern_toks: Toks, inout matcher: Mx) -
                     symbol_end = end;
                 }
                 let last_literal = op_count(in matcher) != 0
-                    && op_kind(in matcher, sub(op_count(in matcher), 1)) == OP_LITERAL;
+                    && op_kind(in matcher, sub(op_count(in matcher), 1))
+                        == Option::Some(OP_LITERAL);
                 if tok > 0
                     && last_literal
                     && head_kind(kind(in pattern_toks, sub(tok, 1)))
@@ -966,29 +1029,32 @@ fn record(
     inout matcher.{failed, index_pool, msg, records, work}: Mx,
     in frames: ChunkSeq[u64],
     frame_count: u64,
-    log: u64,
+    log: Option[u64],
     event_kind: u8,
     a: u64,
     b: u64,
     c: u64,
     from_tail: u8,
-) -> u64 {
+) -> Option[u64] {
     if !spend(inout matcher, inc(frame_count)) {
-        return NONE;
+        return Option::None;
     }
-    let id = matcher.records.len() / REC;
-    matcher.records.push(log);
-    matcher.records.push(matcher.index_pool.len());
-    matcher.records.push(frame_count);
+    let id = matcher.records.len();
+    let index_first = matcher.index_pool.len();
     for frame in 0..frame_count {
         matcher.index_pool.push(w64(in frames, inc(frame *% 3)));
     }
-    matcher.records.push(widen_u64(event_kind));
-    matcher.records.push(a);
-    matcher.records.push(b);
-    matcher.records.push(c);
-    matcher.records.push(widen_u64(from_tail));
-    id
+    matcher.records.push(Event {
+        previous: log,
+        index_first,
+        index_count: frame_count,
+        kind: event_kind,
+        a,
+        b,
+        c,
+        from_tail,
+    });
+    Option::Some(id)
 }
 
 // Pushes a state with the first `frame_count` frames of `frames`.
@@ -996,21 +1062,19 @@ fn push_state(
     inout matcher.{frame_pool, stack}: Mx,
     pc: u64,
     pos: u64,
-    log: u64,
-    pending_pc: u64,
-    pending_start: u64,
-    pending_end: u64,
+    log: Option[u64],
+    pending: Option[Pending],
     in frames: ChunkSeq[u64],
     frame_count: u64,
 ) {
-    matcher.stack.push(pc);
-    matcher.stack.push(pos);
-    matcher.stack.push(log);
-    matcher.stack.push(pending_pc);
-    matcher.stack.push(pending_start);
-    matcher.stack.push(pending_end);
-    matcher.stack.push(matcher.frame_pool.len());
-    matcher.stack.push(frame_count);
+    matcher.stack.push(State {
+        pc,
+        pos,
+        log,
+        pending,
+        frame_first: matcher.frame_pool.len(),
+        frame_count,
+    });
     for j in 0..(frame_count *% 3) {
         matcher.frame_pool.push(w64(in frames, j));
     }
@@ -1074,30 +1138,32 @@ fn collect(
     in pattern: ChunkSeq[u8],
     in pattern_toks: Toks,
     inout matcher: Mx,
-    log: u64,
+    log: Option[u64],
     inout r#out: ChunkSeq[u64],
 ) -> bool {
     // The log, newest first, as Rust walks it.
     let mut chain = take_vector[u64](inout matcher.scratch.words);
     let mut at = log;
     loop {
-        if at == NONE {
-            break;
+        match at {
+            Option::Some(record) => {
+                chain.push(record);
+                at = event_at(in matcher, record).previous;
+            },
+            Option::None => break,
         }
-        chain.push(at);
-        at = rec_at(in matcher, at, 0);
     }
     // Per record, in the walk's order: the values it adds, or the extents.
     for link in 0..chain.len() {
-        let event = w64(in chain, link);
-        let index_len = rec_at(in matcher, event, 2);
-        if rec_at(in matcher, event, 3) == 0 {
-            let span = sub(rec_at(in matcher, event, 6), rec_at(in matcher, event, 5));
+        let event = event_at(in matcher, w64(in chain, link));
+        let index_len = event.index_count;
+        if event.kind == EVENT_VALUE {
+            let span = sub(event.c, event.b);
             if !spend(inout matcher, add(span, index_len)) {
                 return false;
             }
         } else {
-            let begin = rec_at(in matcher, event, 4);
+            let begin = event.a;
             for j in 0..(matcher.rep_names.len() >> 1) {
                 if w64(in matcher.rep_names, j << 1) == begin
                     && !spend(inout matcher, inc(index_len))
@@ -1159,19 +1225,20 @@ fn collect(
                 break;
             }
             val_link = sub(val_link, 1);
-            let event = w64(in chain, val_link);
-            if rec_at(in matcher, event, 3) == 0 && rec_at(in matcher, event, 4) == cap {
-                vals.push(event);
+            let record = w64(in chain, val_link);
+            let event = event_at(in matcher, record);
+            if event.kind == EVENT_VALUE && event.a == cap {
+                vals.push(record);
             }
         }
         r#out.push(vals.len());
         for v in 0..vals.len() {
-            let event = w64(in vals, v);
-            r#out.push(rec_at(in matcher, event, 5));
-            r#out.push(rec_at(in matcher, event, 6));
-            r#out.push(rec_at(in matcher, event, 7));
-            let idx_first = rec_at(in matcher, event, 1);
-            let idx_len = rec_at(in matcher, event, 2);
+            let event = event_at(in matcher, w64(in vals, v));
+            r#out.push(event.b);
+            r#out.push(event.c);
+            r#out.push(widen_u64(event.from_tail));
+            let idx_first = event.index_first;
+            let idx_len = event.index_count;
             r#out.push(idx_len);
             for j in 0..idx_len {
                 r#out.push(w64(in matcher.index_pool, add(idx_first, j)));
@@ -1187,11 +1254,12 @@ fn collect(
                 break;
             }
             ext_link = sub(ext_link, 1);
-            let event = w64(in chain, ext_link);
-            if rec_at(in matcher, event, 3) != 1 {
+            let record = w64(in chain, ext_link);
+            let event = event_at(in matcher, record);
+            if event.kind != EVENT_EXTENT {
                 continue;
             }
-            let begin = rec_at(in matcher, event, 4);
+            let begin = event.a;
             let mut named = false;
             for j in 0..(matcher.rep_names.len() >> 1) {
                 if w64(in matcher.rep_names, j << 1) == begin
@@ -1203,13 +1271,13 @@ fn collect(
             if !named {
                 continue;
             }
-            let idx_first = rec_at(in matcher, event, 1);
-            let idx_len = rec_at(in matcher, event, 2);
+            let idx_first = event.index_first;
+            let idx_len = event.index_count;
             let mut seen = false;
             for ext_pos in 0..ext.len() {
-                let other = w64(in ext, ext_pos);
-                let other_first = rec_at(in matcher, other, 1);
-                let other_len = rec_at(in matcher, other, 2);
+                let other = event_at(in matcher, w64(in ext, ext_pos));
+                let other_first = other.index_first;
+                let other_len = other.index_count;
                 if !ext_less(in matcher, idx_first, idx_len, other_first, other_len)
                     && !ext_less(in matcher, other_first, other_len, idx_first, idx_len)
                 {
@@ -1220,36 +1288,31 @@ fn collect(
                 continue;
             }
             let mut slot = ext.len();
-            ext.push(event);
+            ext.push(record);
             loop {
                 if slot == 0 {
                     break;
                 }
                 let other = w64(in ext, sub(slot, 1));
-                if !ext_less(
-                    in matcher,
-                    idx_first,
-                    idx_len,
-                    rec_at(in matcher, other, 1),
-                    rec_at(in matcher, other, 2),
-                ) {
+                let entry = event_at(in matcher, other);
+                if !ext_less(in matcher, idx_first, idx_len, entry.index_first, entry.index_count) {
                     break;
                 }
                 ext.try_set(slot, other);
                 slot = sub(slot, 1);
             }
-            ext.try_set(slot, event);
+            ext.try_set(slot, record);
         }
         r#out.push(ext.len());
         for ext_pos in 0..ext.len() {
-            let event = w64(in ext, ext_pos);
-            let idx_first = rec_at(in matcher, event, 1);
-            let idx_len = rec_at(in matcher, event, 2);
+            let event = event_at(in matcher, w64(in ext, ext_pos));
+            let idx_first = event.index_first;
+            let idx_len = event.index_count;
             r#out.push(idx_len);
             for j in 0..idx_len {
                 r#out.push(w64(in matcher.index_pool, add(idx_first, j)));
             }
-            r#out.push(rec_at(in matcher, event, 5));
+            r#out.push(event.b);
         }
         return_vector[u64](inout matcher.scratch.words, sink ext);
     }
@@ -1314,8 +1377,8 @@ pub fn match_rule_encoded(
         }
         j = sub(j, 1);
         let last_kind = op_kind(in matcher, j);
-        if last_kind != OP_TAIL {
-            last_semi = last_kind == OP_LITERAL
+        if last_kind != Option::Some(OP_TAIL) {
+            last_semi = last_kind == Option::Some(OP_LITERAL)
                 && text_is(in pattern, in pattern_toks, op_a(in matcher, j), in ";".as_bytes());
             break;
         }
@@ -1328,28 +1391,26 @@ pub fn match_rule_encoded(
         limit = sub(limit, 1);
     }
     let mut frames = take_vector[u64](inout matcher.scratch.words);
-    push_state(inout matcher, 0, 0, NONE, NONE, 0, 0, in frames, 0);
+    push_state(inout matcher, 0, 0, Option::None, Option::None, in frames, 0);
     loop {
-        let top = matcher.stack.len() / TD;
-        if top == 0 {
-            break;
-        }
-        let at = sub(top, 1);
-        let mut pc = w64(in matcher.stack, add(at *% TD, 0));
-        let mut pos = w64(in matcher.stack, add(at *% TD, 1));
-        let mut log = w64(in matcher.stack, add(at *% TD, 2));
-        let pending_pc = w64(in matcher.stack, add(at *% TD, 3));
-        let pending_start = w64(in matcher.stack, add(at *% TD, 4));
-        let pending_end = w64(in matcher.stack, add(at *% TD, 5));
-        let frame_first = w64(in matcher.stack, add(at *% TD, 6));
-        let frame_len = w64(in matcher.stack, add(at *% TD, 7));
+        let state = match matcher.stack.pop() {
+            Option::Some(state) => state,
+            Option::None => break,
+        };
+        let mut pc = state.pc;
+        let mut pos = state.pos;
+        let mut log = state.log;
+        let frame_first = state.frame_first;
+        let frame_len = state.frame_count;
         frames.clear();
         for j in 0..(frame_len *% 3) {
             frames.push(w64(in matcher.frame_pool, add(frame_first, j)));
         }
         matcher.frame_pool.truncate(frame_first);
-        matcher.stack.truncate(at *% TD);
-        if pending_pc != NONE {
+        if let Option::Some(pending) = state.pending {
+            let pending_pc = pending.pc;
+            let pending_start = pending.start;
+            let pending_end = pending.end;
             let cap = op_a(in matcher, pending_pc);
             let sequence = op_b(in matcher, pending_pc) == 1;
             let validity = valid_fragment(
@@ -1397,13 +1458,13 @@ pub fn match_rule_encoded(
                 in frames,
                 frames.len() / 3,
                 log,
-                0,
+                EVENT_VALUE,
                 cap,
                 value_start,
                 value_end,
                 0,
             );
-            if log == NONE {
+            if log == Option::None {
                 return refused(in matcher);
             }
         }
@@ -1421,7 +1482,7 @@ pub fn match_rule_encoded(
                 }
                 return r#out;
             }
-            let op = op_kind(in matcher, pc);
+            let op = op_kind(in matcher, pc).unwrap_or(OP_NEXT);
             let a = op_a(in matcher, pc);
             let b = op_b(in matcher, pc);
             let frame_count = frames.len() / 3;
@@ -1450,8 +1511,18 @@ pub fn match_rule_encoded(
                 if pos != limit {
                     break;
                 }
-                log = record(inout matcher, in frames, frame_count, log, 0, a, 0, tail_len, 1);
-                if log == NONE {
+                log = record(
+                    inout matcher,
+                    in frames,
+                    frame_count,
+                    log,
+                    EVENT_VALUE,
+                    a,
+                    0,
+                    tail_len,
+                    1,
+                );
+                if log == Option::None {
                     return refused(in matcher);
                 }
                 pc = inc(pc);
@@ -1460,7 +1531,7 @@ pub fn match_rule_encoded(
                 if !spend(inout matcher, inc(frame_count)) {
                     return refused(in matcher);
                 }
-                push_state(inout matcher, a, pos, log, NONE, 0, 0, in frames, frame_count);
+                push_state(inout matcher, a, pos, log, Option::None, in frames, frame_count);
                 pc = inc(pc);
             } else if op == OP_HOLE {
                 let sequence = b == 1;
@@ -1484,9 +1555,11 @@ pub fn match_rule_encoded(
                             }
                         );
                     let next_kind = op_kind(in matcher, inc(pc));
-                    let next_ok = if next_kind == 255 || next_kind == OP_TAIL {
+                    let next_ok = if next_kind == Option::None
+                        || next_kind == Option::Some(OP_TAIL)
+                    {
                         end == limit
-                    } else if next_kind == OP_LITERAL {
+                    } else if next_kind == Option::Some(OP_LITERAL) {
                         end < limit
                             && same_text(
                                 in pattern,
@@ -1508,9 +1581,7 @@ pub fn match_rule_encoded(
                             inc(pc),
                             end,
                             log,
-                            pc,
-                            start,
-                            end,
+                            Option::Some(Pending { pc, start, end }),
                             in frames,
                             frame_count,
                         );
@@ -1543,13 +1614,13 @@ pub fn match_rule_encoded(
                         in frames,
                         frame_count,
                         log,
-                        1,
+                        EVENT_EXTENT,
                         pc,
                         0,
                         0,
                         0,
                     );
-                    if skip_log == NONE {
+                    if skip_log == Option::None {
                         return refused(in matcher);
                     }
                     push_state(
@@ -1557,9 +1628,7 @@ pub fn match_rule_encoded(
                         inc(a),
                         pos,
                         skip_log,
-                        NONE,
-                        0,
-                        0,
+                        Option::None,
                         in frames,
                         frame_count,
                     );
@@ -1580,17 +1649,39 @@ pub fn match_rule_encoded(
                 if !spend(inout matcher, inc(frame_count)) {
                     return refused(in matcher);
                 }
-                let done_log = record(inout matcher, in frames, top_frame, log, 1, a, count, 0, 0);
-                if done_log == NONE {
+                let done_log = record(
+                    inout matcher,
+                    in frames,
+                    top_frame,
+                    log,
+                    EVENT_EXTENT,
+                    a,
+                    count,
+                    0,
+                    0,
+                );
+                if done_log == Option::None {
                     return refused(in matcher);
                 }
-                push_state(inout matcher, inc(pc), pos, done_log, NONE, 0, 0, in frames, top_frame);
-                if b != NONE {
+                push_state(
+                    inout matcher,
+                    inc(pc),
+                    pos,
+                    done_log,
+                    Option::None,
+                    in frames,
+                    top_frame,
+                );
+                let separator = match op_at(in matcher, pc) {
+                    Option::Some(next) => next.separator,
+                    Option::None => Option::None,
+                };
+                if let Option::Some(separator) = separator {
                     if pos == limit
                         || !same_text(
                             in pattern,
                             in pattern_toks,
-                            b,
+                            separator,
                             in invocation,
                             in invocation_toks,
                             pos,
@@ -1768,7 +1859,7 @@ pub fn match_bootstrap_scalar_encoded(
 
 fn no_match(in matcher: Mx) -> ChunkSeq[u64] {
     let mut words = ChunkSeq::new[u64]();
-    words.push(MATCH_NONE);
+    words.push(MATCH_UNMATCHED);
     words.push(matcher.work);
     words
 }

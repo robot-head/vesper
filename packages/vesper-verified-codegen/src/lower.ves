@@ -175,8 +175,6 @@ pub const E_LIMIT: u8 = 3;
 pub const E_INVALID: u8 = 4;
 // Not a Rust error: a construct part 4a does not lower yet.
 pub const E_NOT_PORTED: u8 = 5;
-// No error: what a `Fail[VErr]` handle returns when its body succeeded.
-pub const E_NONE: u8 = 255;
 
 // `Unsupported`, in declaration order.
 const U_FLOAT: u8 = 0;
@@ -198,6 +196,13 @@ pub struct VErr {
     // the function symbol (Unsupported only)
     func: u32,
     detail: ChunkSeq[u8],
+}
+
+// How a `Fail[VErr]` handle ended. The native backend has no layout for
+// `Option[VErr]`, so this is its own type.
+pub enum Caught {
+    CaughtNothing,
+    CaughtError(VErr),
 }
 
 pub fn construct_name(c: u8) -> Str {
@@ -525,20 +530,20 @@ impl Lw {
         }
     }
 
-    // The type of value `v` of `f` as `fail::local` sees it, or NONE32.
-    fn value_type(in self, f: Fn, v: u64) -> u32 {
+    // The type of value `v` of `f` as `fail::local` sees it, if it has one.
+    fn value_type(in self, f: Fn, v: u64) -> Option[u32] {
         if v >= f.vn {
-            return NONE32;
+            return Option::None;
         }
-        u32_at(in self.vtys, add(f.v0, v))
+        known_type(u32_at(in self.vtys, add(f.v0, v)))
     }
 
-    // `f.values.get(v)`, or NONE32.
-    fn header_type(in self, f: Fn, v: u64) -> u32 {
+    // `f.values.get(v)`.
+    fn header_type(in self, f: Fn, v: u64) -> Option[u32] {
         if v >= f.vn {
-            return NONE32;
+            return Option::None;
         }
-        u32_at(in self.htys, add(f.v0, v))
+        known_type(u32_at(in self.htys, add(f.v0, v)))
     }
 
     fn sym(inout self.{c.names}, in s: Str) -> u32 {
@@ -638,6 +643,9 @@ pub fn decode(
     in b: Slice[u8],
 ) -> Lw {
     let mut c2 = c;
+    // This backend keeps every field in words, so its region payload sizes
+    // come from unpacked layouts.
+    c2.world.word_layout = true;
     let sy = sy_new(inout c2.names);
     let mut lw = Lw {
         c: c2,
@@ -793,11 +801,6 @@ fn word_read(in lw: Lw, s: Sh, i: u64) -> u8 {
     WORD_RAW
 }
 
-// A payload word no variant of a raised enum has yet (`raised_reads`).
-const READ_UNSET: u8 = 254;
-// A payload word two variants of a raised enum read differently.
-const READ_MIXED: u8 = 253;
-
 // `raised_reads`: how a handler reads each word of a raised value of type
 // `ty0` from the result area. A payload word of an enum is a union of the
 // variants' words, so it is read at the mode every variant that has the
@@ -822,8 +825,12 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
         return reads;
     }
     let vars = adt_vars(in lw, adt, ty);
-    for k in 1..whole.n {
-        let _ = reads.try_set(k, READ_UNSET);
+    // How the variants read each payload word, and whether two disagree.
+    let mut seen = ChunkSeq::new[Option[u8]]();
+    let mut mixed = ChunkSeq::new[bool]();
+    for k in 0..whole.n {
+        seen.push(Option::None);
+        mixed.push(false);
     }
     let separate = starts_with(in lw.c.names, node.name, in STREAM_STORAGE_PREFIX);
     let mut slot: u64 = 0;
@@ -839,22 +846,26 @@ fn raised_reads(inout lw: Lw, ty0: u32, func: u32) -> ChunkSeq[u8] eff [Fail[VEr
             for j in 0..fs.n {
                 if inc(slot) < whole.n {
                     let mode = word_read(in lw, fs, j);
-                    let old = u8_at(in reads, inc(slot));
-                    let next = if old == READ_UNSET || old == mode {
-                        mode
-                    } else {
-                        READ_MIXED
-                    };
-                    let ok = reads.try_set(inc(slot), next);
+                    match seen.try_get(inc(slot)) {
+                        Option::Some(Option::Some(old)) => {
+                            if old != mode {
+                                let ok = mixed.try_set(inc(slot), true);
+                            }
+                        }
+                        _ => {
+                            let ok = seen.try_set(inc(slot), Option::Some(mode));
+                        }
+                    }
                 }
                 slot = inc(slot);
             }
         }
     }
     for k in 1..whole.n {
-        let mode = u8_at(in reads, k);
-        if mode == READ_UNSET || mode == READ_MIXED {
-            let ok = reads.try_set(k, word_read(in lw, whole, k));
+        if mixed.try_get(k) != Option::Some(true) {
+            if let Option::Some(Option::Some(mode)) = seen.try_get(k) {
+                let ok = reads.try_set(k, mode);
+            }
         }
     }
     reads
@@ -901,22 +912,22 @@ fn sub(s: Sh, start: u64, len: u64) -> Sh {
     Sh { a: add(s.a, start), n: len }
 }
 
-// The scalar kind of a type name, or NONE (`flatten`'s first match).
-fn scalar_kind(sy: Sy, n: u32) -> u8 {
+// The scalar kind of a type name, if it is one (`flatten`'s first match).
+fn scalar_kind(sy: Sy, n: u32) -> Option[u8] {
     if n == sy.u8_ {
-        K_U8
+        Option::Some(K_U8)
     } else if n == sy.u32_ {
-        K_U32
+        Option::Some(K_U32)
     } else if n == sy.u64_ {
-        K_U64
+        Option::Some(K_U64)
     } else if n == sy.i64_ {
-        K_I64
+        Option::Some(K_I64)
     } else if n == sy.bool_ {
-        K_BOOL
+        Option::Some(K_BOOL)
     } else if n == sy.f64_ {
-        K_F64
+        Option::Some(K_F64)
     } else {
-        255
+        Option::None
     }
 }
 
@@ -952,8 +963,7 @@ fn flatten(
     let ty = lw.dflt(ty0);
     let node = lw.c.types.node(ty);
     if node.kind == TyKind::Named {
-        let k = scalar_kind(lw.sy, node.name);
-        if k != 255 {
+        if let Option::Some(k) = scalar_kind(lw.sy, node.name) {
             push_word(inout lw, in path, emit, k);
             return 1;
         }
@@ -977,7 +987,8 @@ fn flatten(
         }
         if n == lw.c.world.k.chunk_seq && node.n == 1 {
             let elem = lw.c.types.arg(ty, 0);
-            let kind = scalar_kind(lw.sy, lw.c.types.node(elem).name);
+            // An element that is no scalar takes neither integer path.
+            let kind = scalar_kind(lw.sy, lw.c.types.node(elem).name).unwrap_or(K_U8);
             if kind == K_I64 || kind == K_U64 {
                 for _ in 0..SEQ_WORDS {
                     push_word(inout lw, in path, emit, K_U64);
@@ -1206,8 +1217,8 @@ fn short_name(inout lw.{c.names}: Lw, s: u32) -> u32 {
 }
 
 // `World::constructor(name)`: (adt, variant index) packed as
-// adt << 32 | variant, or NONE.
-fn find_constructor(inout lw.{c.names, c.world}: Lw, s: u32) -> u64 {
+// adt << 32 | variant.
+fn find_constructor(inout lw.{c.names, c.world}: Lw, s: u32) -> Option[u64] {
     let n = lw.c.names.size(s);
     let mut seps: u64 = 0;
     let mut cut: u64 = 0;
@@ -1225,7 +1236,7 @@ fn find_constructor(inout lw.{c.names, c.world}: Lw, s: u32) -> u64 {
         i = inc(i);
     }
     if seps > 1 {
-        return NONE;
+        return Option::None;
     }
     let short = short_name(inout lw, s);
     let qual = if seps == 0 {
@@ -1237,7 +1248,12 @@ fn find_constructor(inout lw.{c.names, c.world}: Lw, s: u32) -> u64 {
         }
         lw.c.names.intern(in t.as_slice())
     };
-    constructor(in lw.c.world, qual, short)
+    let found = constructor(in lw.c.world, qual, short);
+    if found == NONE {
+        Option::None
+    } else {
+        Option::Some(found)
+    }
 }
 
 // `mono::mentions_generic`.
@@ -1350,17 +1366,17 @@ fn implicit(in lw: Lw, in fails: ChunkSeq[FailRow], overflow: bool) -> u64 {
     }
 }
 
-// `Fails::trap_kind`: the abort a code stands for at the entry, or 255.
-fn trap_kind(in lw: Lw, in fails: ChunkSeq[FailRow], code: u64) -> u8 {
+// `Fails::trap_kind`: the abort a code stands for at the entry, if any.
+fn trap_kind(in lw: Lw, in fails: ChunkSeq[FailRow], code: u64) -> Option[u8] {
     let o = implicit(in lw, in fails, true);
     if o != 0 && o == code {
-        return T_OVERFLOW;
+        return Option::Some(T_OVERFLOW);
     }
     let r = implicit(in lw, in fails, false);
     if r != 0 && r == code {
-        return T_DIV0;
+        return Option::Some(T_DIV0);
     }
-    255
+    Option::None
 }
 
 // `Fails::payload_words`: the widest payload among the codes of `mask`.
@@ -1415,10 +1431,9 @@ fn local_of(inout lw: Lw, f: Fn, inout pool: ChunkSeq[u64]) -> Local eff [Fail[V
             let op = ins.op;
             if op == Op::Try {
                 let v = lw.op(ins.a);
-                let t0 = lw.value_type(f, v);
-                if t0 == NONE32 {
+                let Option::Some(t0) = lw.value_type(f, v) else {
                     Fail::raise(untyped(v));
-                }
+                };
                 let t = lw.dflt(t0);
                 let node = lw.c.types.node(t);
                 if node.kind == TyKind::Named && node.name == sy.result && node.n == 2 {
@@ -1440,10 +1455,9 @@ fn local_of(inout lw: Lw, f: Fn, inout pool: ChunkSeq[u64]) -> Local eff [Fail[V
                         Fail::raise(err(E_INVALID, tx("Fail::raise arity")));
                     }
                     let v = lw.op(add(ins.a, 3));
-                    let t0 = lw.value_type(f, v);
-                    if t0 == NONE32 {
+                    let Option::Some(t0) = lw.value_type(f, v) else {
                         Fail::raise(untyped(v));
-                    }
+                    };
                     let et = lw.dflt(t0);
                     let key = fail_key(inout lw, et);
                     pool.push(w(key));
@@ -1547,29 +1561,28 @@ pub fn hd_at(in hs: ChunkSeq[Hd], i: u64) -> Hd {
 // `region_block(..).is_some()`: a labeled `Region` handler whose `return`
 // pattern is the reserved `$region[:capacity]` name, with regions active.
 fn is_region_block(in lw: Lw, x: Hx) -> bool {
-    region_capacity(in lw, x) != NONE
+    region_capacity(in lw, x).is_some()
 }
 
-// `region_block(..)`'s capacity in bytes, or NONE when `x` is not a
-// region block.
-fn region_capacity(in lw: Lw, x: Hx) -> u64 {
+// `region_block(..)`'s capacity in bytes, when `x` is a region block.
+fn region_capacity(in lw: Lw, x: Hx) -> Option[u64] {
     if !lw.regions_active || x.kind != X_HANDLE || x.effect != lw.sy.region || x.label == 0 {
-        return NONE;
+        return Option::None;
     }
     let r = lw.ex.clause(x.ret);
     if r.pn != 1 || lw.ex.pat_kind(r, 0) != P_BIND {
-        return NONE;
+        return Option::None;
     }
     let s = lw.ex.pat_name(r, 0);
     if !starts_with(in lw.c.names, s, "$region") {
-        return NONE;
+        return Option::None;
     }
     let n = lw.c.names.size(s);
     if n == 7 {
-        return REGION_DEFAULT_CAPACITY;
+        return Option::Some(REGION_DEFAULT_CAPACITY);
     }
     if lw.c.names.byte(s, 7) != 58 {
-        return NONE;
+        return Option::None;
     }
     // `usize::from_str`: an optional `+`, then at least one digit, in range
     let mut i: u64 = 8;
@@ -1577,7 +1590,7 @@ fn region_capacity(in lw: Lw, x: Hx) -> u64 {
         i = inc(i);
     }
     if i >= n {
-        return NONE;
+        return Option::None;
     }
     let mut v: u64 = 0;
     loop {
@@ -1586,16 +1599,16 @@ fn region_capacity(in lw: Lw, x: Hx) -> u64 {
         }
         let c = lw.c.names.byte(s, i);
         if c < 48 || c > 57 {
-            return NONE;
+            return Option::None;
         }
         let d = widen_u64(c -% 48);
         if v > (NONE -% d) / 10 {
-            return NONE;
+            return Option::None;
         }
         v = (v *% 10) +% d;
         i = inc(i);
     }
-    v
+    Option::Some(v)
 }
 
 // The name pattern `i` of clause `c` binds: symbol + 1, 0 for `_`; raises
@@ -1612,16 +1625,20 @@ fn bound_name(in lw: Lw, c: Cl, i: u64, site: u32) -> u32 eff [Fail[VErr]] {
 }
 
 // The enclosing local the alias map at `ops[at]` (n, then (name, local)
-// pairs) gives `s`, or NONE32.
-fn alias_of(in lw: Lw, at: u64, s: u32) -> u32 {
+// pairs) gives `s`.
+fn alias_of(in lw: Lw, at: u64, s: u32) -> Option[u32] {
     let n = lw.op(at);
     for i in 0..n {
         let k = add(inc(at), i *% 2);
         if n32(lw.op(k)) == s {
-            return n32(lw.op(inc(k)));
+            return Option::Some(n32(lw.op(inc(k))));
         }
     }
-    NONE32
+    Option::None
+}
+
+fn same_name(found: Option[u32], name: u32) -> bool {
+    found.is_some() && found.unwrap_or(0) == name
 }
 
 // The alias map of a closure or `handle` instruction: the index of its
@@ -1655,7 +1672,7 @@ fn reads(in lw: Lw, fi: u64, name: u32) -> bool {
                 let x = lw.ex.row(pool);
                 let at = aliases_at(ins);
                 for j in 0..x.fnn {
-                    if alias_of(in lw, at, lw.ex.free(x, j)) == name {
+                    if same_name(alias_of(in lw, at, lw.ex.free(x, j)), name) {
                         return true;
                     }
                 }
@@ -2104,12 +2121,12 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
             if tolerant {
                 let se = handle Fail[VErr] in {
                     effects_supported(in lw, f);
-                    err(E_NONE, ChunkSeq::new[u8]())
+                    Caught::CaughtNothing
                 } with {
                     return v => v,
-                    raise(e, k) => e,
+                    raise(e, k) => Caught::CaughtError(e),
                 };
-                if se.kind != E_NONE {
+                if let Caught::CaughtError(se) = se {
                     rf_push(inout soft, name, in se);
                 }
             } else {
@@ -2291,19 +2308,27 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
                 cpa,
                 cpn,
             });
-            err(E_NONE, ChunkSeq::new[u8]())
+            Caught::CaughtNothing
         } with {
             return v => v,
-            raise(e, k) => e,
+            raise(e, k) => Caught::CaughtError(e),
         };
-        if pe.kind != E_NONE && !tolerant {
-            Fail::raise(sink pe);
-        }
-        for i in 0..rf_len(in soft) {
-            rf_copy(inout lw.rf, name, in soft, i);
-        }
-        if pe.kind != E_NONE {
-            rf_push(inout lw.rf, name, in pe);
+        match pe {
+            Caught::CaughtError(failed) => {
+                if tolerant {
+                    for i in 0..rf_len(in soft) {
+                        rf_copy(inout lw.rf, name, in soft, i);
+                    }
+                    rf_push(inout lw.rf, name, in failed);
+                } else {
+                    Fail::raise(sink failed);
+                }
+            }
+            Caught::CaughtNothing => {
+                for i in 0..rf_len(in soft) {
+                    rf_copy(inout lw.rf, name, in soft, i);
+                }
+            }
         }
     }
     if found.is_empty() {
@@ -2516,7 +2541,7 @@ pub fn plan(inout lw: Lw) -> Plan eff [Fail[VErr]] {
         }
     }
     for c in 1..64 {
-        if !tolerant && has(r0, c) && trap_kind(in lw, in fails, c) == 255 {
+        if !tolerant && has(r0, c) && trap_kind(in lw, in fails, c).is_none() {
             let mut d = tx("Fail[");
             put_fail_name(in lw, in fails, c, inout d);
             ap(
@@ -2711,19 +2736,27 @@ fn value(in lw: Lw, in fl: Fl, v: u64) -> (u64, Sh) eff [Fail[VErr]] {
     (s, Sh { a: u64_at(in fl.vsa, v), n: u64_at(in fl.vsn, v) })
 }
 
-// `types.get(v)`: the defaulted type value_of recorded, or NONE32.
-fn vtype(in fl: Fl, v: u64) -> u32 {
+// `types.get(v)`: the defaulted type value_of recorded.
+fn vtype(in fl: Fl, v: u64) -> Option[u32] {
     if v >= fl.vty.len() {
-        return NONE32;
+        return Option::None;
     }
-    u32_at(in fl.vty, v)
+    known_type(u32_at(in fl.vty, v))
+}
+
+// The type a table holds, unless it holds "no type".
+fn known_type(ty: u32) -> Option[u32] {
+    if ty == NONE32 {
+        Option::None
+    } else {
+        Option::Some(ty)
+    }
 }
 
 fn typed(in fl: Fl, v: u64) -> u32 eff [Fail[VErr]] {
-    let t = vtype(in fl, v);
-    if t == NONE32 {
+    let Option::Some(t) = vtype(in fl, v) else {
         Fail::raise(untyped(v));
-    }
+    };
     t
 }
 
@@ -2872,70 +2905,65 @@ fn int_kind_other(in lw: Lw, s: u32, lo: u64, hi: u64) -> u8 {
     }
 }
 
-// What `arith`, `bit_op` and `compound_bit_op` give for any other token.
-const NO_OPERATOR: u8 = 255;
-
 // The operator code of `op`: 0..=4 for `+ - * / %` (and their compound
-// assignments with `compound`), else `NO_OPERATOR`.
-fn arith(sy: Sy, op: u32, compound: bool) -> u8 {
+// assignments with `compound`).
+fn arith(sy: Sy, op: u32, compound: bool) -> Option[u8] {
     if op == sy.plus || (compound && op == sy.plus_eq) {
-        OP_ADD
+        Option::Some(OP_ADD)
     } else if op == sy.minus || (compound && op == sy.minus_eq) {
-        OP_SUB
+        Option::Some(OP_SUB)
     } else if op == sy.star || (compound && op == sy.star_eq) {
-        OP_MUL
+        Option::Some(OP_MUL)
     } else if op == sy.slash || (compound && op == sy.slash_eq) {
-        OP_DIV
+        Option::Some(OP_DIV)
     } else if op == sy.percent || (compound && op == sy.percent_eq) {
-        OP_REM
+        Option::Some(OP_REM)
     } else {
-        NO_OPERATOR
+        Option::None
     }
 }
 
-const NO_CONDITION: u8 = 255;
-
-fn cond(sy: Sy, op: u32) -> u8 {
+fn cond(sy: Sy, op: u32) -> Option[u8] {
     if op == sy.eq_eq {
-        C_EQ
+        Option::Some(C_EQ)
     } else if op == sy.not_eq {
-        C_NE
+        Option::Some(C_NE)
     } else if op == sy.lt {
-        C_LT
+        Option::Some(C_LT)
     } else if op == sy.le {
-        C_LE
+        Option::Some(C_LE)
     } else if op == sy.gt {
-        C_GT
+        Option::Some(C_GT)
     } else if op == sy.ge {
-        C_GE
+        Option::Some(C_GE)
     } else {
-        NO_CONDITION
+        Option::None
     }
 }
 
-// The `BitOp` of `&`, `|` or `^`; `NO_OPERATOR` for any other operator.
-fn bit_op(sy: Sy, op: u32) -> u8 {
+// The `BitOp` of `&`, `|` or `^`.
+fn bit_op(sy: Sy, op: u32) -> Option[u8] {
     if op == sy.amp {
-        BIT_AND
+        Option::Some(BIT_AND)
     } else if op == sy.pipe {
-        BIT_OR
+        Option::Some(BIT_OR)
     } else if op == sy.caret {
-        BIT_XOR
+        Option::Some(BIT_XOR)
     } else {
-        NO_OPERATOR
+        Option::None
     }
 }
 
-// `bit_op` of a compound assignment `&=`, `|=` or `^=`; 255 for any other.
-fn compound_bit_op(sy: Sy, op: u32) -> u8 {
+// `bit_op` of a compound assignment `&=`, `|=` or `^=`.
+fn compound_bit_op(sy: Sy, op: u32) -> Option[u8] {
     if op == sy.amp_eq {
-        BIT_AND
+        Option::Some(BIT_AND)
     } else if op == sy.pipe_eq {
-        BIT_OR
+        Option::Some(BIT_OR)
     } else if op == sy.caret_eq {
-        BIT_XOR
+        Option::Some(BIT_XOR)
     } else {
-        NO_OPERATOR
+        Option::None
     }
 }
 
@@ -2974,8 +3002,8 @@ pub copy struct Part {
 }
 
 // `parts`: the sub-values a non-leaf pattern destructures, and the enum
-// tag the value must carry (NONE for none).
-fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]) -> u64
+// tag the value must carry, if the pattern names one.
+fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]) -> Option[u64]
     eff [Fail[VErr]] {
     let ty = lw.dflt(ty0);
     let kind = lw.op(at);
@@ -2999,7 +3027,7 @@ fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]
             offset = add(offset, words_of(inout lw, t, func));
             p = pattern_end(in lw.p.ops, p, 1);
         }
-        return NONE;
+        return Option::None;
     }
     if kind == Pat::Constructor {
         let name = n32(lw.op(add(at, 3)));
@@ -3033,7 +3061,7 @@ fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]
                 }
                 p = pattern_end(in lw.p.ops, inc(p), 1);
             }
-            return tag;
+            return Option::Some(tag);
         }
         let node = lw.c.types.node(ty);
         if node.kind != TyKind::Named {
@@ -3088,9 +3116,9 @@ fn parts(inout lw: Lw, in fl: Fl, at: u64, ty0: u32, inout r#out: ChunkSeq[Part]
             }
             p = pattern_end(in lw.p.ops, inc(p), 1);
         }
-        return NONE;
+        return Option::None;
     }
-    NONE
+    Option::None
 }
 
 // `bind`: the names of the pattern at `ops[at]` take the words at `src`.
@@ -3123,8 +3151,7 @@ fn bind(inout lw: Lw, inout fl: Fl, at: u64, src: u64, ty: u32, tested: bool) ef
     }
     if kind == Pat::Constructor && !tested {
         let name = n32(lw.op(add(at, 3)));
-        let c = find_constructor(inout lw, name);
-        if c != NONE {
+        if let Option::Some(c) = find_constructor(inout lw, name) {
             let adt = lw.c.world.adt(n32(c >> 32));
             if adt.is_enum && adt.vn > 1 {
                 let mut d = tx("refutable constructor pattern ");
@@ -3196,8 +3223,7 @@ fn test(inout lw: Lw, inout fl: Fl, at: u64, src: u64, ty: u32, fail: u64) eff [
         Fail::raise(ufail(in fl, U_MATCH, tx("literal pattern")));
     }
     let mut ps = ChunkSeq::new[Part]();
-    let tag = parts(inout lw, in fl, at, ty, inout ps);
-    if tag != NONE {
+    if let Option::Some(tag) = parts(inout lw, in fl, at, ty, inout ps) {
         check_word(in lw, inout fl, K_U64, tag, src, fail);
     }
     for i in 0..ps.len() {
@@ -3284,13 +3310,12 @@ fn raise(
         push(inout fl, lir(LIR_RETURN, 0, 0, 0, 0, 0));
         return;
     }
-    let k = trap_kind(in lw, in plan.fails, code);
-    if k == 255 {
+    let Option::Some(k) = trap_kind(in lw, in plan.fails, code) else {
         let mut d = tx("Fail[");
         put_fail_name(in lw, in plan.fails, code, inout d);
         ap(inout d, "] raised where nothing handles it");
         Fail::raise(err(E_INVALID, sink d));
-    }
+    };
     push(inout fl, lir(LIR_TRAP, k, 0, 0, 0, 0));
 }
 
@@ -3413,13 +3438,12 @@ fn propagate(
     let tmp = alloc(in lw, inout fl, 2);
     for c in 1..64 {
         if has(codes, c) {
-            let k = trap_kind(in lw, in plan.fails, c);
-            if k == 255 {
+            let Option::Some(k) = trap_kind(in lw, in plan.fails, c) else {
                 let mut d = tx("Fail[");
                 put_fail_name(in lw, in plan.fails, c, inout d);
                 ap(inout d, "] reaches the entry");
                 Fail::raise(err(E_INVALID, sink d));
-            }
+            };
             let next = fresh(inout fl);
             status_is(inout fl, status, c, tmp, next);
             push(inout fl, lir(LIR_TRAP, k, 0, 0, 0, 0));
@@ -3659,8 +3683,7 @@ fn nested_args(
             r#out.push(Arg { src: slot, words: q.sh.n, place: NONE });
             continue;
         }
-        let a = alias_of(in lw, aliases, p.name);
-        let name = if a == NONE32 { p.name } else { a };
+        let name = alias_of(in lw, aliases, p.name).unwrap_or(p.name);
         let (ls, lsh) = local(inout lw, inout fl, name);
         if lsh.n != q.sh.n {
             let mut d = tx("capture '");
@@ -3689,21 +3712,20 @@ fn planned_index(in lw: Lw, in plan: Plan, name: u32) -> u64 eff [Fail[VErr]] {
 // `handle`: `handle Fail[E] in body with { return v => r, raise(e, _) => h }`.
 fn handle_fail(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow) eff [Fail[VErr]] {
     let x = lw.ex.row(lw.op(add(ins.a, 2)));
-    let capacity = region_capacity(in lw, x);
-    if capacity != NONE {
+    if let Option::Some(capacity) = region_capacity(in lw, x) {
         region_block(inout lw, inout fl, in plan, ins, x, capacity);
         return;
     }
-    let mut found = NONE;
+    let mut planned_at: Option[u64] = Option::None;
     for i in 0..plan.hd.len() {
         let h = hd_at(in plan.hd, i);
-        if found == NONE && h.site == fl.f.name && h.s0 == x.s0 && h.s1 == x.s1 {
-            found = i;
+        if planned_at.is_none() && h.site == fl.f.name && h.s0 == x.s0 && h.s1 == x.s1 {
+            planned_at = Option::Some(i);
         }
     }
-    if found == NONE {
+    let Option::Some(found) = planned_at else {
         Fail::raise(err(E_INVALID, tx("unplanned handler")));
-    }
+    };
     let h = hd_at(in plan.hd, found);
     let body = planned_index(in lw, in plan, h.body);
     let ret = planned_index(in lw, in plan, h.ret);
@@ -3954,10 +3976,9 @@ fn region_operation(
     if callee == sy.rbox {
         let v0 = region_arg(in lw, callee, a, n, 0);
         let (src, sh) = value(in lw, in fl, v0);
-        let ty = vtype(in fl, v0);
-        if ty == NONE32 {
+        let Option::Some(ty) = vtype(in fl, v0) else {
             Fail::raise(err(E_INVALID, tx("untyped region payload")));
-        }
+        };
         let l = layout_of(inout lw.ls, inout lw.c.types, inout lw.c.names, in lw.c.world, ty);
         if l == NONE32 {
             let mut d = tx("region payload ");
@@ -4242,12 +4263,7 @@ fn literal_condition(in lw: Lw, lhs: InstRow, next: u64, end: u64) -> Option[u8]
     {
         return Option::None;
     }
-    let c = cond(lw.sy, n32(lw.op(test.a)));
-    if c == NO_CONDITION {
-        Option::None
-    } else {
-        Option::Some(c)
-    }
+    cond(lw.sy, n32(lw.op(test.a)))
 }
 
 fn literal_result(in lw: Lw, lhs: InstRow, rhs: InstRow, c: u8) -> bool {
@@ -4613,7 +4629,7 @@ fn heap_seq(inout lw: Lw, inout fl: Fl, ins: InstRow, label: u32) -> bool eff [F
         // The sequence header is unsigned. The payload has the element's
         // signedness, which the range validator needs at pattern bindings.
         let elem = lw.c.types.arg(ty, 0);
-        let mode = if scalar_kind(lw.sy, lw.c.types.node(elem).name) == K_I64 {
+        let mode = if scalar_kind(lw.sy, lw.c.types.node(elem).name).unwrap_or(K_U64) == K_I64 {
             WORD_SIGNED
         } else {
             WORD_UNSIGNED
@@ -4765,28 +4781,26 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
             copy_words(inout fl, dst, src, s.n);
             return;
         }
-        let aop = arith(sy, o, true);
-        let bop = compound_bit_op(sy, o);
-        if aop == NO_OPERATOR && bop != NO_OPERATOR {
+        if let Option::Some(aop) = arith(sy, o, true) {
+            let k = kind_of(in lw, in fl, s, sym_text(in lw, o));
+            if k == K_F64 {
+                let fop = float_op(in fl, aop);
+                push(inout fl, lir(LIR_FARITH, fop, 0, dst, dst, src));
+                return;
+            }
+            let k2 = integer(in lw, in fl, k, o);
+            push(inout fl, lir(LIR_ARITH, aop, k2, dst, dst, src));
+            return;
+        }
+        if let Option::Some(bop) = compound_bit_op(sy, o) {
             let k = kind_of(in lw, in fl, s, sym_text(in lw, o));
             let k2 = integer(in lw, in fl, k, o);
             push(inout fl, lir(LIR_BITWISE, bop, k2, dst, dst, src));
             return;
         }
-        if aop == NO_OPERATOR {
-            let mut d = tx("assignment ");
-            lw.put_sym(o, inout d);
-            Fail::raise(ufail(in fl, U_OPERATION, sink d));
-        }
-        let k = kind_of(in lw, in fl, s, sym_text(in lw, o));
-        if k == K_F64 {
-            let fop = float_op(in fl, aop);
-            push(inout fl, lir(LIR_FARITH, fop, 0, dst, dst, src));
-            return;
-        }
-        let k2 = integer(in lw, in fl, k, o);
-        push(inout fl, lir(LIR_ARITH, aop, k2, dst, dst, src));
-        return;
+        let mut d = tx("assignment ");
+        lw.put_sym(o, inout d);
+        Fail::raise(ufail(in fl, U_OPERATION, sink d));
     }
     if op == Op::Unary {
         let o = n32(lw.op(a));
@@ -4841,22 +4855,21 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
         let aop = arith(sy, o, false);
         if k == K_F64 {
-            if aop != NO_OPERATOR {
+            if let Option::Some(aop) = aop {
                 let fop = float_op(in fl, aop);
                 push(inout fl, lir(LIR_FARITH, fop, 0, dst, x, y));
                 return;
             }
-            let c = cond(sy, o);
-            if c == NO_CONDITION {
-                let mut d = tx("operator ");
-                lw.put_sym(o, inout d);
-                ap(inout d, " on f64");
-                Fail::raise(ufail(in fl, U_FLOAT, sink d));
+            if let Option::Some(c) = cond(sy, o) {
+                push(inout fl, lir(LIR_FCOMPARE, c, 0, dst, x, y));
+                return;
             }
-            push(inout fl, lir(LIR_FCOMPARE, c, 0, dst, x, y));
-            return;
+            let mut d = tx("operator ");
+            lw.put_sym(o, inout d);
+            ap(inout d, " on f64");
+            Fail::raise(ufail(in fl, U_FLOAT, sink d));
         }
-        if aop != NO_OPERATOR {
+        if let Option::Some(aop) = aop {
             let k2 = integer(in lw, in fl, k, o);
             push(inout fl, lir(LIR_ARITH, aop, k2, dst, x, y));
             return;
@@ -4873,26 +4886,24 @@ fn instruction(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow, returned
             push(inout fl, lir(LIR_WRAPPING, wop, k2, dst, x, y));
             return;
         }
-        let bop = bit_op(sy, o);
-        if bop != NO_OPERATOR {
+        if let Option::Some(bop) = bit_op(sy, o) {
             let k2 = integer(in lw, in fl, k, o);
             push(inout fl, lir(LIR_BITWISE, bop, k2, dst, x, y));
             return;
         }
-        let c = cond(sy, o);
-        if c == NO_CONDITION {
-            let mut d = tx("operator ");
-            lw.put_sym(o, inout d);
-            Fail::raise(ufail(in fl, U_OPERATION, sink d));
+        if let Option::Some(c) = cond(sy, o) {
+            if k == K_BOOL && c != C_EQ && c != C_NE {
+                let mut d = tx("operator ");
+                lw.put_sym(o, inout d);
+                ap(inout d, " on bool");
+                Fail::raise(err(E_INVALID, sink d));
+            }
+            push(inout fl, lir(LIR_COMPARE, c, k, dst, x, y));
+            return;
         }
-        if k == K_BOOL && c != C_EQ && c != C_NE {
-            let mut d = tx("operator ");
-            lw.put_sym(o, inout d);
-            ap(inout d, " on bool");
-            Fail::raise(err(E_INVALID, sink d));
-        }
-        push(inout fl, lir(LIR_COMPARE, c, k, dst, x, y));
-        return;
+        let mut d = tx("operator ");
+        lw.put_sym(o, inout d);
+        Fail::raise(ufail(in fl, U_OPERATION, sink d));
     }
     if op == Op::Tuple {
         let (dst, ds) = value_of(inout lw, inout fl, dest, ins.ty);
@@ -5025,16 +5036,15 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     let dest = w(ins.dest);
     let name = n32(lw.op(a));
     let n = lw.op(inc(a));
-    let c = find_constructor(inout lw, name);
-    if c == NONE {
+    let Option::Some(c) = find_constructor(inout lw, name) else {
         let mut d = tx("unknown constructor ");
         lw.put_sym(name, inout d);
         Fail::raise(err(E_INVALID, sink d));
-    }
+    };
     let adt = lw.c.world.adt(n32(c >> 32));
     if adt.is_enum {
         let (dst, s) = value_of(inout lw, inout fl, dest, ins.ty);
-        let ty = vtype(in fl, dest);
+        let ty = vtype(in fl, dest).unwrap_or(NONE32);
         let mut tag: u64 = 0;
         let mut layout = ChunkSeq::new[LField]();
         if !variant_layout(inout lw, ty, name, fl.f.name, inout tag, inout layout) {
@@ -5051,14 +5061,13 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
                 Option::Some(x) => x,
                 Option::None => LField { name: 0, offset: 0, ty: 0 },
             };
-            let v = data_field(in lw, a, n, lf.name);
-            if v == NONE {
+            let Option::Some(v) = data_field(in lw, a, n, lf.name) else {
                 let mut d = tx("constructor ");
                 lw.put_sym(name, inout d);
                 ap(inout d, " misses field ");
                 lw.put_sym(lf.name, inout d);
                 Fail::raise(err(E_INVALID, sink d));
-            }
+            };
             let (src, vs) = value(in lw, in fl, v);
             // Zero inactive variants before the selected payload as well
             // as the trailing words below.
@@ -5079,14 +5088,13 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     let vr = lw.c.world.variant(c & 4294967295);
     for fi in 0..w(vr.fc) {
         let f = lw.c.world.field(add(w(vr.fa), fi));
-        let v = data_field(in lw, a, n, f.name);
-        if v == NONE {
+        let Option::Some(v) = data_field(in lw, a, n, f.name) else {
             let mut d = tx("constructor ");
             lw.put_sym(name, inout d);
             ap(inout d, " misses field ");
             lw.put_sym(f.name, inout d);
             Fail::raise(err(E_INVALID, sink d));
-        }
+        };
         let (start, len) = range(in lw, s, in one(f.name));
         let (src, vs) = value(in lw, in fl, v);
         if vs.n != len {
@@ -5096,15 +5104,15 @@ fn data(inout lw: Lw, inout fl: Fl, ins: InstRow) eff [Fail[VErr]] {
     }
 }
 
-// The value of field `name` among a `Data` instruction's pairs, or NONE.
-fn data_field(in lw: Lw, a: u64, n: u64, name: u32) -> u64 {
+// The value of field `name` among a `Data` instruction's pairs.
+fn data_field(in lw: Lw, a: u64, n: u64, name: u32) -> Option[u64] {
     for i in 0..n {
         let at = add(add(a, 2), i *% 2);
         if n32(lw.op(at)) == name {
-            return lw.op(inc(at));
+            return Option::Some(lw.op(inc(at)));
         }
     }
-    NONE
+    Option::None
 }
 
 // Block `k` of function `f`: (params first op, count).
@@ -5147,8 +5155,10 @@ fn tail_self_call(in lw: Lw, in fl: Fl, in plan: Plan, k: u64) -> bool {
 }
 
 fn is_never(in lw: Lw, in fl: Fl, v: u64) -> bool {
-    let t = vtype(in fl, v);
-    t != NONE32 && lw.c.types.name(t) == lw.sy.never
+    let Option::Some(t) = vtype(in fl, v) else {
+        return false;
+    };
+    lw.c.types.name(t) == lw.sy.never
 }
 
 fn untyped_param(v: u64) -> VErr {
@@ -5269,12 +5279,12 @@ fn define(inout lw: Lw, inout fl: Fl, v: u64, ty: u32) eff [Fail[VErr]] {
     }
     let e = handle Fail[VErr] in {
         let x = value_of(inout lw, inout fl, v, ty);
-        err(E_NONE, ChunkSeq::new[u8]())
+        Caught::CaughtNothing
     } with {
         return v => v,
-        raise(e, k) => e,
+        raise(e, k) => Caught::CaughtError(e),
     };
-    if e.kind != E_NONE {
+    if let Caught::CaughtError(e) = e {
         tolerate(inout fl, in e);
     }
 }
@@ -5288,12 +5298,12 @@ fn instruction_or_record(inout lw: Lw, inout fl: Fl, in plan: Plan, ins: InstRow
     }
     let e = handle Fail[VErr] in {
         instruction(inout lw, inout fl, in plan, ins, returned);
-        err(E_NONE, ChunkSeq::new[u8]())
+        Caught::CaughtNothing
     } with {
         return v => v,
-        raise(e, k) => e,
+        raise(e, k) => Caught::CaughtError(e),
     };
-    if e.kind != E_NONE {
+    if let Caught::CaughtError(e) = e {
         tolerate(inout fl, in e);
     }
 }
@@ -5307,10 +5317,9 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
         let (pa, pn) = block_params(in lw, f, k);
         for i in 0..pn {
             let v = lw.op(add(pa, i));
-            let ty = lw.header_type(f, v);
-            if ty == NONE32 {
+            let Option::Some(ty) = lw.header_type(f, v) else {
                 Fail::raise(untyped_param(v));
-            }
+            };
             define(inout lw, inout fl, v, ty);
         }
         let b = lw.p.block(add(f.b0, k));
@@ -5378,12 +5387,12 @@ fn lower_body(inout lw: Lw, inout fl: Fl, in plan: Plan) eff [Fail[VErr]] {
                 let (a, s) = local(inout lw, inout fl, name);
                 slot = a;
                 sn = s.n;
-                err(E_NONE, ChunkSeq::new[u8]())
+                Caught::CaughtNothing
             } with {
                 return v => v,
-                raise(e, k) => e,
+                raise(e, k) => Caught::CaughtError(e),
             };
-            if e.kind != E_NONE {
+            if let Caught::CaughtError(e) = e {
                 tolerate(inout fl, in e);
             }
         } else {
@@ -5784,22 +5793,22 @@ fn return_value(inout lw: Lw, inout fl: Fl, in plan: Plan, v: u64) eff [Fail[VEr
     push(inout fl, lir(LIR_RETURN, 0, 0, 0, 0, 0));
 }
 
-// The root of a whole-local `Read` that defines value `v` in `f`, or
-// `NONE` when another instruction (or none) defines it.
-fn read_root(in lw: Lw, f: Fn, v: u64) -> u64 {
+// The root of a whole-local `Read` that defines value `v` in `f`, when
+// no other kind of instruction does.
+fn read_root(in lw: Lw, f: Fn, v: u64) -> Option[u64] {
     for k in 0..f.bc {
         let b = lw.p.block(add(f.b0, k));
         for j in 0..b.ic {
             let ins = lw.p.inst(add(b.i0, j));
             if w(ins.dest) == v {
                 if ins.op == Op::Read && lw.p.path(lw.op(inc(ins.a))).n == 0 {
-                    return lw.op(ins.a);
+                    return Option::Some(lw.op(ins.a));
                 }
-                return NONE;
+                return Option::None;
             }
         }
     }
-    NONE
+    Option::None
 }
 
 // Whether `a` and `b` are one value, or two reads of the same whole local:
@@ -5809,8 +5818,13 @@ fn same_value(in lw: Lw, f: Fn, a: u64, b: u64) -> bool {
     if a == b {
         return true;
     }
-    let x = read_root(in lw, f, a);
-    x != NONE && x == read_root(in lw, f, b)
+    let Option::Some(x) = read_root(in lw, f, a) else {
+        return false;
+    };
+    let Option::Some(y) = read_root(in lw, f, b) else {
+        return false;
+    };
+    x == y
 }
 
 // Queue each valid successor once, including targets of backward jumps.
@@ -5888,10 +5902,9 @@ fn terminator(inout lw: Lw, inout fl: Fl, in plan: Plan, k: u64) eff [Fail[VErr]
         for i in 0..n {
             let param = lw.op(add(pa, i));
             let arg = lw.op(add(add(b.ta, 2), i));
-            let ty = lw.header_type(f, param);
-            if ty == NONE32 {
+            let Option::Some(ty) = lw.header_type(f, param) else {
                 Fail::raise(untyped_param(param));
-            }
+            };
             let (dst, s) = value_of(inout lw, inout fl, param, ty);
             let (src, a2) = value(in lw, in fl, arg);
             if a2.n != s.n {
@@ -6358,12 +6371,12 @@ pub fn lower_rows(
     let mut lw = decode(sink c, sink p, sink ex, sink sites, inout r, in b);
     let e = handle Fail[VErr] in {
         lower_all(inout lw, inout lo);
-        err(E_NONE, ChunkSeq::new[u8]())
+        Caught::CaughtNothing
     } with {
         return v => v,
-        raise(e, k) => e,
+        raise(e, k) => Caught::CaughtError(e),
     };
-    if e.kind != E_NONE {
+    if let Caught::CaughtError(e) = e {
         let mut o = tx("error: ");
         put_error(in lw.c.names, in e, inout o);
         ap(inout o, "\n");
@@ -6429,8 +6442,7 @@ pub fn plan_empty() -> Plan {
 }
 
 // `function_refusals`: planned function `idx` lowered in coverage mode,
-// its refusals in `found` (owner 0). The row count, or NONE when it did
-// not lower.
+// its refusals in `found` (owner 0). The row count, when it lowered.
 pub fn cover_function(
     inout lw: Lw,
     in plan: Plan,
@@ -6438,23 +6450,23 @@ pub fn cover_function(
     inout next_label: u64,
     inout lidx: ChunkSeq[u32],
     inout found: Rf,
-) -> u64 {
+) -> Option[u64] {
     let mut fl = fl_for(in lw, in plan, idx, next_label, NONE, inout lidx);
     fl.tolerant = true;
     let e = handle Fail[VErr] in {
         lower_body(inout lw, inout fl, in plan);
-        err(E_NONE, ChunkSeq::new[u8]())
+        Caught::CaughtNothing
     } with {
         return v => v,
-        raise(e, k) => e,
+        raise(e, k) => Caught::CaughtError(e),
     };
     fl_done(in lw, inout fl, inout next_label, inout lidx);
     found = replace(inout fl.fr, rf_new());
-    if e.kind != E_NONE {
+    if let Caught::CaughtError(e) = e {
         if !(e.kind == E_INVALID && rf_len(in found) != 0) && !rf_has(in found, 0, in e) {
             rf_push(inout found, 0, in e);
         }
-        return NONE;
+        return Option::None;
     }
-    fl.rows.len()
+    Option::Some(fl.rows.len())
 }

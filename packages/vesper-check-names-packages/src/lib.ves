@@ -30,9 +30,13 @@ use @vesper/ast::{
     ItemNode,
     MODE_SPEC_TYPE_NAME,
     ModelUseNode,
+    PRIVATE_METHOD_MARK,
     UseNode,
     VariantNode,
+    drop_private_foreign_methods,
+    drop_private_methods,
     expr_at,
+    is_private_method,
     list_at,
     list_len,
     none as ast_none,
@@ -114,6 +118,7 @@ use self::resolve::{
     name_of,
     no_key,
     overrides,
+    package_name_prefix,
     prelude_declares,
     reexports,
     shown,
@@ -847,7 +852,7 @@ fn generic_scopes(inout loader: St, in ast: Ast) {
             generic_names(inout loader, in ast, func.generics);
             let name = tr(inout loader, in ast, func.name);
             scope_put(inout loader, name, first);
-        } else if item_row.kind == 4 {
+        } else if item_row.kind == IMPL_ITEM {
             let impl_node = ast.impls.get_or(
                 idx_from_raw[ImplNode](item_row.node),
                 ImplNode { ty: ast_none(), generics: 0, methods: 0 },
@@ -979,7 +984,42 @@ fn enter_regions(
     }
 }
 
-// The `ItemNode` kinds of a trait and a conformance.
+// Lists the module's private methods, marked, with the program's public
+// names, so a package interface leaves them out.
+fn mark_private_methods(inout loader: St, in ast: Ast) {
+    for i in 0..ast.m_items.len() {
+        let row = item_at(in ast, at32(in ast.m_items, i));
+        if row.kind != IMPL_ITEM {
+            continue;
+        }
+        let block = ast.impls.get_or(
+            idx_from_raw[ImplNode](row.node),
+            ImplNode { ty: ast_none(), generics: 0, methods: 0 },
+        );
+        let owner_name = ast_type_name(in ast, block.ty);
+        if owner_name == ast_none() {
+            continue;
+        }
+        for k in 0..list_len(in ast, block.methods) {
+            let id = list_at(in ast, block.methods, k);
+            if !is_private_method(in ast, id) {
+                continue;
+            }
+            let mut key = String::new();
+            key.push_str(in PRIVATE_METHOD_MARK);
+            let type_sym = tr(inout loader, in ast, owner_name);
+            push_sym(in loader, type_sym, inout key);
+            key.push_str(in "::");
+            let method_name = tr(inout loader, in ast, fn_at(in ast, id).name);
+            push_sym(in loader, method_name, inout key);
+            let marked = intern_str(inout loader, in key);
+            loader.root_public.push(marked);
+        }
+    }
+}
+
+// The `ItemNode` kinds of an inherent `impl`, a trait and a conformance.
+const IMPL_ITEM: u8 = 4;
 const TRAIT_ITEM: u8 = 5;
 const CONFORMANCE_ITEM: u8 = 6;
 
@@ -991,6 +1031,11 @@ fn exports_to_clients(in loader: St) -> bool {
         && loader.cur_pkg == at32(in loader.mod_pkg, w(loader.root_mod))
         && loader.mod_private.try_get(w(loader.cur_module)).unwrap_or(0) == 0
         && !is_generated(in loader, loader.cur_module)
+}
+
+// Whether the module being assembled belongs to the root package.
+fn in_root_package(in loader: St) -> bool {
+    loader.root_mod != none() && loader.cur_pkg == at32(in loader.mod_pkg, w(loader.root_mod))
 }
 
 fn assemble_module_bytes(inout loader: St, in input: Slice[u8], module: u32) -> AssembledModule {
@@ -1151,8 +1196,16 @@ fn assemble_module_bytes_with_buffers(
             Option::None => {},
         }
     }
+    // Before the root package forgets which of its methods are private.
+    mark_private_methods(inout loader, in ast);
     // `m_public` does not list traits or named models; a package's interface
     // names its public ones. They are renamed by now.
+    if in_root_package(in loader) || is_generated(in loader, loader.cur_module) {
+        drop_private_methods(inout ast);
+    } else {
+        let package = package_name_prefix(inout loader, module);
+        drop_private_foreign_methods(inout ast, in package.as_bytes());
+    }
     if external {
         for i in 0..ast.m_items.len() {
             let row = item_at(in ast, at32(in ast.m_items, i));
@@ -1697,6 +1750,22 @@ fn replaced_parse_diagnostics(
 /// Number of modules in the decoded graph, including generated preludes.
 pub fn assembly_module_count(in assembly: Assembly) -> u64 {
     assembly.loader.mod_pkg.len()
+}
+
+/// The source range of a module whose package ceiling excludes Alloc.
+/// Generated prelude suffixes are outside the user's source.
+pub fn assembly_capped_range(in assembly: Assembly, module: u64) -> Option[(u64, u64)] {
+    // A prelude uses the root package's index for name resolution. Its
+    // operations are charged to callers that reach them, never as roots.
+    if !assembly.loader.mod_capped.try_get(module).unwrap_or(false)
+        || is_generated(in assembly.loader, n32(module))
+    {
+        return Option::None;
+    }
+    let file = assembly.loader.mod_file.try_get(module)?;
+    let base = assembly.loader.file_base.try_get(w(file))?;
+    let (start, end) = text_range(in assembly.loader, module);
+    Option::Some((base, base +% (end -% start)))
 }
 
 /// The modules whose parse has diagnostics, in module order.

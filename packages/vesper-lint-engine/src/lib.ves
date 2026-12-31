@@ -2,7 +2,7 @@
 // source is preflighted, optionally sugar-expanded, checked and lowered in
 // Vesper, analyzed by @vesper/lint, @vesper/sugar::reverse, and self::idioms,
 // governed by hierarchical Loom.toml + scoped attribute policy, and
-// transactionally fixed via @vesper/lint::apply_edits + full recheck.
+// transactionally fixed via @vesper/lint::apply_source_edits + full recheck.
 use @vesper-std/hash::blake3::{blake3, digest_hex};
 use @vesper/ast::{
     Ast,
@@ -86,8 +86,14 @@ use @vesper/front::kinds::{
     k_upper,
     k_whitespace,
 };
-use @vesper/front::lex::{lex_raw, max_source_bytes, max_tokens};
-use @vesper/lint::{AnalysisLimits, LintFail, apply_edits};
+use @vesper/front::lex::{
+    lex_raw,
+    lex_sugar_raw_with_limits,
+    max_diagnostics,
+    max_source_bytes,
+    max_tokens,
+};
+use @vesper/lint::{AnalysisLimits, LintFail, MAX_EDITS, apply_source_edits};
 use @vesper/lint::checks::{CheckedRule, check_id, check_message, check_name, is_check};
 use @vesper/lint::policy::{
     denied_checks,
@@ -100,6 +106,7 @@ use @vesper/lint::policy::{
     lint_include_limit,
     lint_lists,
     lint_name,
+    lint_rule,
     lint_sentinel_rule,
     lint_severity,
     policy_error_kind,
@@ -117,6 +124,8 @@ use @vesper/sugar::driver::{
     PackageSugarCandidate,
     expand_module,
     imports_none,
+    inspect_module_sugars,
+    may_declare_sugar,
 };
 use @vesper/sugar::reverse::{
     DEFAULT_REVERSE_WORK,
@@ -136,6 +145,7 @@ use self::idioms::{
     syntax_idiom_findings,
 };
 pub use self::authority::{collect_authority};
+use self::check_advice::newtype_models;
 use self::check_scan::check_findings;
 use self::comment_checks::comment_checks;
 use self::comprehension::{COMPREHENSION, comprehension_findings, comprehension_message};
@@ -157,7 +167,7 @@ use self::pedantic_items::{declaration_checks, inherent_methods};
 use self::pedantic_util::NO_FUNCTION;
 use self::restriction_items::restriction_items;
 use self::restriction_text::restriction_text;
-use self::sentinel_rules::{ADHOC_SENTINEL, MAGIC_LITERAL, sentinel_message};
+use self::sentinel_rules::{ADHOC_SENTINEL, MAGIC_LITERAL, sentinel_message, sentinel_syntax};
 use self::vesper_checks::{check_replacement, module_checks};
 pub use self::perf_lints::{OperatorIndex, operator_index, operator_storage, retain_operators};
 use self::perf_lints::{
@@ -171,13 +181,14 @@ use self::perf_lints::{
     perf_repairs_new,
     perf_replacement,
     perf_rule,
+    perf_scan_exhausted,
     view_argument,
     view_argument_count,
 };
 use self::substructural_lints::{
     allocation_region_replacement,
     append_inout_modes,
-    append_structural,
+    append_structural_window,
     mode_repairable,
     mode_tokens,
     substructural_findings,
@@ -199,10 +210,13 @@ use self::preflight::{
     VERDICT_ADMITTED,
     package_verdict,
     preflight_admits,
+    preserves_comments,
 };
 use self::scoped::{Scopes, effective_level, read_scopes};
-use self::sugar_import::{SugarAction, lexical_standard, plan_sugar_import};
+use self::sugar_import::{ALTERNATIVE_DELIMITER, ALTERNATIVE_SEPARATOR_BYTES, SugarAction};
 pub use self::errors::{Refusal, invalid_report, lint_preflight_refusal, lint_refusal};
+use self::positions::{lines_of, put_position};
+pub use self::positions::extend_located;
 pub use self::generated::{
     GeneratedRange,
     GeneratedSnapshot,
@@ -576,9 +590,7 @@ fn put_reason(inout o: ChunkSeq[u8], reason: u64, in facts: LintFacts) {
 
 // The default policy's rules (`Policy::default().rules()`), as JSON.
 
-// Whether this particular invocation completed the requested rule. Even
-// when a narrow detector exists, report incomplete coverage for its broader
-// manuscript rule until the full analysis is implemented.
+// Surface sugar and authority have independent package-level replay gates.
 fn surface_sugar_rule(rule: u64) -> bool {
     if is_check(rule) {
         return false;
@@ -599,7 +611,7 @@ fn invocation_available(in pass: PassResult, rule: u64) -> bool {
         && pass.skips.is_empty()
         && pass.excluded_bodies.is_empty()
         && !has_rule(in pass.unavailable_denied.as_slice(), rule)
-        && !incomplete_rule(rule)
+        && !has_rule(in pass.incomplete.as_slice(), lint_rule(rule))
 }
 
 // Path-free callers render a policy kind. The file driver supplies its
@@ -872,10 +884,17 @@ pub struct PolicyOrigin {
     pub path: ChunkSeq[u8],
     pub explicit: bool,
     pub digest: String,
+    // File-level policy and source checks share one diagnostic stream.
+    // The driver fills this only when linting a whole package.
+    file_findings: ChunkSeq[IdiomFinding],
+}
+
+pub fn policy_origin(sink path: ChunkSeq[u8], explicit: bool, sink digest: String) -> PolicyOrigin {
+    PolicyOrigin { path, explicit, digest, file_findings: ChunkSeq::new[IdiomFinding]() }
 }
 
 pub fn anonymous_policy() -> PolicyOrigin {
-    PolicyOrigin { path: ChunkSeq::new[u8](), explicit: false, digest: String::new() }
+    policy_origin(sink ChunkSeq::new[u8](), false, sink String::new())
 }
 
 fn put_policy(
@@ -1077,13 +1096,13 @@ struct PassResult {
     fn_names: ChunkSeq[u64],
     fn_name_bytes: ChunkSeq[u8],
     fn_effect_counts: ChunkSeq[u64],
-    exp_tokens: Tokens,
     work: u64,
     denied: u64,
     suppressed: u64,
     scoped_policy: ChunkSeq[u8],
     excluded_bodies: ChunkSeq[GeneratedRange],
     unavailable_denied: ChunkSeq[u64],
+    incomplete: ChunkSeq[u64],
     expanded: bool,
     partial: bool,
     compiler_report: bool,
@@ -1282,6 +1301,7 @@ fn projection_field_type(
 
 // A single omitted field witnesses a strict subset. Descend only through
 // checked named records and stop once a whole-place access covers a subtree.
+// An exhausted proof or an unresolved field is not evidence of full use.
 fn projection_has_gap(
     in world: LintWorld,
     inout fields: ProjectionTypes,
@@ -1290,34 +1310,34 @@ fn projection_has_gap(
     in paths: ChunkSeq[ProjectionPath],
     depth: u64,
     inout budget: u64,
-) -> bool {
+) -> Option[bool] {
     if paths.is_empty() {
-        return true;
+        return Option::Some(true);
     }
     for path in paths.as_slice() {
         if path.start == path.end {
-            return false;
+            return Option::Some(false);
         }
     }
     if ty == none() || depth >= MAX_PROJECTION_PROOF_DEPTH {
-        return false;
+        return Option::None;
     }
     let node = fields.types.node(ty);
     if node.kind != TyKind::Named {
-        return false;
+        return Option::None;
     }
     let at = world.l.ctx.world.lookup(node.name);
     if at == none() {
-        return false;
+        return Option::None;
     }
     let adt = world.l.ctx.world.adt(at);
     if adt.is_enum || adt.vn != 1 {
-        return false;
+        return Option::None;
     }
     let variant = world.l.ctx.world.variant(widen_u64(adt.va));
     for i in 0..widen_u64(variant.fc) {
         if budget < paths.len() {
-            return false;
+            return Option::None;
         }
         budget = budget -% paths.len();
         let field = world.l.ctx.world.field(widen_u64(variant.fa) +% i).name;
@@ -1328,7 +1348,7 @@ fn projection_has_gap(
             projection_children(in bytes, in paths, in names[lo..hi])
         };
         if children.is_empty() {
-            return true;
+            return Option::Some(true);
         }
         let child_ty = projection_field_type(in world, inout fields, ty, field);
         if projection_has_gap(
@@ -1339,11 +1359,11 @@ fn projection_has_gap(
             in children,
             depth +% 1,
             inout budget,
-        ) {
-            return true;
+        )? {
+            return Option::Some(true);
         }
     }
-    false
+    Option::Some(false)
 }
 
 // The existence of an omitted leaf only witnesses strictness. Separately
@@ -1440,9 +1460,9 @@ fn strictly_narrows_projection(
     declared: u32,
     in bytes: Slice[u8],
     in paths: ChunkSeq[ProjectionPath],
-) -> bool {
+) -> Option[bool] {
     if ty == none() {
-        return false;
+        return Option::None;
     }
     let mut budget = MAX_PROJECTION_PROOF_STEPS;
     if !projection_subset(
@@ -1455,7 +1475,7 @@ fn strictly_narrows_projection(
         in paths,
         inout budget,
     ) {
-        return false;
+        return Option::None;
     }
     if list_len(in ast, declared) == 0 {
         return projection_has_gap(in world, inout fields, ty, in bytes, in paths, 0, inout budget);
@@ -1467,40 +1487,38 @@ fn strictly_narrows_projection(
         children.extend(in paths.as_slice());
         for j in 0..list_len(in ast, place) {
             if budget < children.len() {
-                return false;
+                return Option::None;
             }
             budget = budget -% children.len();
             let name = lint_name_bytes(in ast, list_at(in ast, place, j));
             let field = fields.names.lookup(in name.as_slice());
             field_ty = projection_field_type(in world, inout fields, field_ty, field);
             if field_ty == none() {
-                break;
+                return Option::None;
             }
             children = projection_children(in bytes, in children, in name.as_slice());
         }
-        if field_ty != none()
-            && projection_has_gap(
-                in world,
-                inout fields,
-                field_ty,
-                in bytes,
-                in children,
-                0,
-                inout budget,
-            )
-        {
-            return true;
+        if projection_has_gap(
+            in world,
+            inout fields,
+            field_ty,
+            in bytes,
+            in children,
+            0,
+            inout budget,
+        )? {
+            return Option::Some(true);
         }
     }
-    false
+    Option::Some(false)
 }
 
-// Source spellings the projection repair matches as tokens.
+// Source spellings used by signature and direct caller repairs.
 const RAW_IDENTIFIER_PREFIX: Str = "r#";
 const PUB_KEYWORD: Str = "pub";
 const USE_KEYWORD: Str = "use";
 
-fn identifier_matches(in bytes: Slice[u8], lo: u64, hi: u64, in name: Slice[u8]) -> bool {
+pub fn identifier_matches(in bytes: Slice[u8], lo: u64, hi: u64, in name: Slice[u8]) -> bool {
     if same_text(in bytes, lo, hi, in name) {
         return true;
     }
@@ -1514,7 +1532,7 @@ fn identifier_matches(in bytes: Slice[u8], lo: u64, hi: u64, in name: Slice[u8])
 // Package assembly qualifies symbol names. Identify the declaration by
 // its checked header span, then use its authored spelling for token checks.
 // Value references are also checked separately by resolved symbol identity.
-fn projection_function_name(
+pub fn authored_function_name(
     in t: Tokens,
     in bytes: Slice[u8],
     header_start: u64,
@@ -1851,7 +1869,6 @@ fn effect_site(
 }
 
 fn empty_pass(declined: bool, sink error: String) -> PassResult {
-    let mut empty_diags = diags_new();
     PassResult {
         declined,
         error,
@@ -1866,13 +1883,13 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         fn_names: ChunkSeq::new[u64](),
         fn_name_bytes: ChunkSeq::new[u8](),
         fn_effect_counts: ChunkSeq::new[u64](),
-        exp_tokens: lex_raw(in "".as_bytes(), inout empty_diags),
         work: 0,
         denied: 0,
         suppressed: 0,
         scoped_policy: ChunkSeq::new[u8](),
         excluded_bodies: ChunkSeq::new[GeneratedRange](),
         unavailable_denied: ChunkSeq::new[u64](),
+        incomplete: ChunkSeq::new[u64](),
         expanded: false,
         authority_complete: false,
         sugar_complete: false,
@@ -1882,24 +1899,6 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
     }
 }
 
-// The new catalog rules currently recognize conservative subsets. A runner
-// existing is not proof that every case in the rule has been examined.
-// Enforcement of an explicitly configured deny must therefore fail closed.
-// A check is one detection, so it is complete by definition, and L0607 and
-// L0634 read syntax alone, in every checked body.
-fn incomplete_rule(rule: u64) -> bool {
-    if is_check(rule) {
-        return false;
-    }
-    let code = lint_code_number(rule);
-    code != CODE_NUMBER_OVERBROAD
-        && code != PREFER_OPERATORS
-        && code != CODE_NUMBER_UNUSED_EFFECT
-        && code != CODE_NUMBER_SHORTHAND
-        && !surface_sugar_rule(rule)
-        && !lint_sentinel_rule(rule)
-}
-
 fn has_rule(in rules: Slice[u64], rule: u64) -> bool {
     for i in 0..rules.len() {
         if rules.try_get(i) == Option::Some(rule) {
@@ -1907,6 +1906,16 @@ fn has_rule(in rules: Slice[u64], rule: u64) -> bool {
         }
     }
     false
+}
+
+// Denials are evaluated after the visitors have run. A policy cannot
+// turn a missing body or a depleted proof budget into a clean result.
+fn needs_coverage(in incomplete: Slice[u64], missing_bodies: bool, rule: u64) -> bool {
+    missing_bodies
+        || !lint_available(rule)
+        || has_rule(in incomplete, lint_rule(rule))
+        || lint_code_number(rule) == UNUSED_AUTHORITY
+        || surface_sugar_rule(rule)
 }
 
 const SYNTAX_ONLY_REASON: Str = "lint: syntax-only analysis; typed rules were skipped";
@@ -2260,6 +2269,27 @@ pub fn lint_indexed_module(
     )
 }
 
+// An indexed module is useful evidence for diagnostics. Until the driver
+// checks the complete rewritten package, its edits are only proposals.
+fn package_advisories(inout pass.{items}: PassResult) {
+    for i in 0..pass.items.len() {
+        if let Option::Some(item) = pass.items.try_get_mut(i) {
+            item.fixable = false;
+            item.has_edit = false;
+            item.edit_kind = EDIT_NONE;
+        }
+    }
+}
+
+fn has_typed_edit(in pass: PassResult) -> bool {
+    for item in pass.items.as_slice() {
+        if item.has_edit {
+            return true;
+        }
+    }
+    false
+}
+
 pub fn lint_indexed_module_with_sugars(
     in bytes: Slice[u8],
     in sites: Slice[u64],
@@ -2303,6 +2333,7 @@ pub fn lint_indexed_module_with_sugars(
         return Option::None;
     }
     report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
+    package_advisories(inout pass);
     if has_sugar_catalog {
         apply_generated_ranges(inout pass, in bytes, in generated);
         let mut unused_expansion = ChunkSeq::new[u8]();
@@ -2323,9 +2354,6 @@ pub fn lint_indexed_module_with_sugars(
             return Option::Some(early);
         }
     }
-    if authority_complete {
-        apply_authority(inout pass, in levels.as_slice(), true, in unused_authority);
-    }
     Option::Some(prepare_lint_pass(
         in bytes,
         json,
@@ -2339,8 +2367,8 @@ pub fn lint_indexed_module_with_sugars(
         false,
         false,
         false,
-        false,
-        in "".as_bytes(),
+        authority_complete,
+        in unused_authority,
     ))
 }
 
@@ -2413,7 +2441,7 @@ pub fn lint_indexed_module_rewrites(
 
 // Drops the edits `lint_indexed_module_rewrites` does not make, keeping their
 // findings. Answers whether a named check's edit is left.
-fn keep_body_repairs(inout pass: PassResult) -> bool {
+fn keep_body_repairs(inout pass.{items}: PassResult) -> bool {
     let operators = CODE_CATALOG_BASE +% rule_for_number(PREFER_OPERATORS);
     let mut named = false;
     for i in 0..pass.items.len() {
@@ -2506,6 +2534,38 @@ fn module_mapping(
 
 const MODULE_PADDING: u8 = 32;
 
+// The compiler expands includes, then sugar. Validate each step against
+// the bytes it consumed. A span must first belong to a copied range,
+// then have two endpoints in the authored file. Keep the two tables
+// together so a copied span can cover a whole include without exposing
+// an offset inside its generated string.
+fn expanded_mapping(
+    in bytes: Slice[u8],
+    in checked: Slice[u8],
+    base: u64,
+    in sites: Slice[u64],
+    in included: Slice[u8],
+    in rows: Slice[u64],
+) -> Option[ChunkSeq[u64]] {
+    if rows.is_empty() {
+        return module_mapping(in bytes, in checked, base, in sites, in bytes);
+    }
+    if sites.is_empty() {
+        return compiler_sugar_map(in bytes, in checked, base, in rows);
+    }
+    let mut copied = compiler_sugar_map(in included, in checked, base, in rows)?;
+    let split = copied.len();
+    if !include_map(in bytes, in included, 0, in sites, inout copied)
+        || copied.try_get(split +% MAP_EXP_END) != Option::Some(included.len())
+    {
+        return Option::None;
+    }
+    let _ = copied.try_set(MAP_COPIED, MAP_SUGAR_INCLUDES);
+    let _ = copied.try_set(MAP_INCLUDE_TABLE, split);
+    let _ = copied.try_set(MAP_ORIG_END, bytes.len());
+    Option::Some(copied)
+}
+
 fn compiler_module_pass(
     in bytes: Slice[u8],
     in sites: Slice[u64],
@@ -2530,18 +2590,23 @@ fn compiler_module_pass(
             // declaration masking. In that case retain the checked base
             // and reconstruct this file's view from the verified row.
             let joined = index.text.as_bytes();
-            if base > joined.len() || (!identity.is_empty() && identity.len() != bytes.len()) {
+            if base > joined.len()
+                || (sites.is_empty() && !identity.is_empty() && identity.len() != bytes.len())
+            {
                 return Option::None;
             }
+            // With include sites, identity is the loader's intermediate
+            // source. It must never replace the expanded compiler input.
+            let combined = !sites.is_empty() && !identity.is_empty() && !identity.eq(in compiled);
             // Sugar expansion can extend beyond the next module's base too.
             // Use the complete compiler row for checking every copied range.
-            let row = if identity.is_empty() {
+            let row = if identity.is_empty() || !sites.is_empty() {
                 compiled[0..compiled.len()]
             } else {
                 identity[0..identity.len()]
             };
             let separate = !row.is_empty()
-                && sites.is_empty()
+                && (sites.is_empty() || combined)
                 && (row.len() > joined.len() -% base
                     || !joined[base..(base +% row.len())].eq(in row));
             let mut local = String::new();
@@ -2557,9 +2622,21 @@ fn compiler_module_pass(
                 index.text.as_str()
             };
             let text = checked.as_bytes();
-            let mappings = if identity.is_empty() && !bytes.is_empty() && sites.is_empty() {
+            let mappings = if combined
+                || (identity.is_empty() && !bytes.is_empty() && sites.is_empty())
+            {
                 if let Option::Some(rows) = index.maps.try_get(slot) {
-                    compiler_sugar_map(in bytes, in text, base, in rows.as_slice())?
+                    if rows.is_empty() {
+                        return Option::None;
+                    }
+                    expanded_mapping(
+                        in bytes,
+                        in text,
+                        base,
+                        in sites,
+                        in identity,
+                        in rows.as_slice(),
+                    )?
                 } else {
                     return Option::None;
                 }
@@ -2723,6 +2800,7 @@ pub fn lint_compiler_plan_with_sugars(
                     || edits != applied.len()
                     || edits > eligible.len()
                     || candidate.len() > lint_report_limit()
+                    || !preserves_comments(in bytes, in candidate.as_slice())
                 {
                     return failed_run(in "invalid compiler operator edit plan");
                 }
@@ -2733,6 +2811,9 @@ pub fn lint_compiler_plan_with_sugars(
                     let _ = ends.try_set(span.start, span.end);
                 }
                 let mut marked: u64 = 0;
+                apply_module_policy(inout pass, in bytes, in levels.as_slice(), in origin);
+                let mut outcome = pending_outcome(in pass);
+                outcome.denied = pass.denied;
                 for i in 0..pass.items.len() {
                     if let Option::Some(finding) = pass.items.try_get_mut(i) {
                         if finding.code == code
@@ -2740,6 +2821,8 @@ pub fn lint_compiler_plan_with_sugars(
                         {
                             finding.fixable = true;
                             marked = marked +% 1;
+                        } else {
+                            outcome.items.push(finding);
                         }
                     }
                 }
@@ -2750,8 +2833,9 @@ pub fn lint_compiler_plan_with_sugars(
                 let mut layout = empty_layout();
                 let stdout = render_report(
                     inout layout,
+                    in bytes,
                     in pass,
-                    in pass,
+                    in outcome,
                     in levels.as_slice(),
                     in provenance.as_slice(),
                     policy_input_len(bytes.len(), in config),
@@ -2765,13 +2849,14 @@ pub fn lint_compiler_plan_with_sugars(
                     declined: false,
                     stdout,
                     layout,
-                    denied: false,
+                    denied: outcome.denied != 0,
                     candidate,
                     error: String::new(),
                 };
             }
         }
     }
+    package_advisories(inout pass);
     if !fix && exact && has_sugar_catalog {
         apply_generated_ranges(inout pass, in bytes, in generated);
         let mut unused_expansion = ChunkSeq::new[u8]();
@@ -2792,9 +2877,6 @@ pub fn lint_compiler_plan_with_sugars(
             return early;
         }
     }
-    if authority_complete {
-        apply_authority(inout pass, in levels.as_slice(), true, in unused_authority);
-    }
     prepare_lint_pass(
         in bytes,
         json,
@@ -2808,8 +2890,8 @@ pub fn lint_compiler_plan_with_sugars(
         false,
         false,
         false,
-        false,
-        in "".as_bytes(),
+        authority_complete,
+        in unused_authority,
     )
 }
 
@@ -2836,6 +2918,7 @@ fn surface_report(
         return empty_pass(true, String::new());
     }
     let mut items = syntax_idiom_findings(in lowered.ast, in lowered.p.t, in bytes);
+    newtype_models(in lowered.ast, inout items);
     if let Option::Some(index) = operators.try_get(0) {
         compiler_operators(in lowered.ast, in bytes, in index, module, inout items);
         compiler_flow_findings(in lowered.ast, in lowered.p.t, in bytes, inout items);
@@ -2857,6 +2940,7 @@ fn surface_report(
     declaration_checks(in lowered.ast, in lowered.p.t, in bytes, inout items);
     documentation_checks(in lowered.p.t, in bytes, inout items);
     item_checks(in lowered.ast, in bytes, inout items);
+    sentinel_syntax(in lowered.ast, in bytes, inout items);
     comment_checks(in lowered.p.t, in bytes, inout items);
     let unsorted = ChunkSeq::new[u32]();
     restriction_text(in lowered.ast, in unsorted.as_slice(), in lowered.p.t, in bytes, inout items);
@@ -3009,22 +3093,7 @@ fn add_catalog_finding(
     finding.function_at = pass.strings.len();
     pass.strings.extend(in function);
     finding.function_len = pass.strings.len() -% finding.function_at;
-    finding.message_at = pass.strings.len();
-    let message = catalog_message(item);
-    put(inout pass.strings, in message);
-    // A check's message ends with the name that sets its level.
-    if is_check(item.code) {
-        put(inout pass.strings, in CHECK_NAME_OPEN);
-        put(inout pass.strings, in check_name(item.code));
-        put(inout pass.strings, in CHECK_NAME_CLOSE);
-    }
-    finding.message_len = pass.strings.len() -% finding.message_at;
-    finding.detail_at = pass.strings.len();
-    put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
-    put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
-    put(inout pass.strings, in "\n      }");
-    finding.detail_len = pass.strings.len() -% finding.detail_at;
-    pass.items.push(finding);
+    push_catalog_finding(inout pass, finding, item, rule);
 }
 
 // Reports the sugar uses `disallowed-macros` lists. They are read from the
@@ -3063,6 +3132,31 @@ fn report_sugar_uses(
             add_catalog_finding(inout pass, in scopes, in levels, item, in "".as_bytes());
         }
     }
+}
+
+fn push_catalog_finding(
+    inout pass.{items, strings}: PassResult,
+    initial: Found,
+    item: IdiomFinding,
+    rule: u64,
+) {
+    let mut finding = initial;
+    finding.message_at = pass.strings.len();
+    let message = catalog_message(item);
+    put(inout pass.strings, in message);
+    // A check's message ends with the name that sets its level.
+    if is_check(item.code) {
+        put(inout pass.strings, in CHECK_NAME_OPEN);
+        put(inout pass.strings, in check_name(item.code));
+        put(inout pass.strings, in CHECK_NAME_CLOSE);
+    }
+    finding.message_len = pass.strings.len() -% finding.message_at;
+    finding.detail_at = pass.strings.len();
+    put(inout pass.strings, in "{\n        \"kind\": \"catalog\",\n        \"lint\": ");
+    put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
+    put(inout pass.strings, in "\n      }");
+    finding.detail_len = pass.strings.len() -% finding.detail_at;
+    pass.items.push(finding);
 }
 
 /// The report on a package's `Loom.toml`, empty when it has nothing to say.
@@ -3109,12 +3203,89 @@ fn policy_words(in config: Str) -> ChunkSeq[u64] {
     }
 }
 
+pub copy struct ModuleRules {
+    pub inception: bool,
+    pub includes: bool,
+    pub limit: u64,
+}
+
+pub fn module_rules(in config: Str, whole_package: bool) -> ModuleRules {
+    let mut rules = ModuleRules { inception: false, includes: false, limit: 0 };
+    if whole_package {
+        let levels = policy_words(in config);
+        if levels.len() >= lint_count() {
+            let layout = check_id(CheckedRule::Restriction, GroupRestriction::ModuleInception);
+            let size_check = check_id(CheckedRule::Restriction, GroupRestriction::LargeIncludeFile);
+            rules.inception = lint_severity(in levels.as_slice(), layout) > LEVEL_ALLOW;
+            rules.includes = lint_severity(in levels.as_slice(), size_check) > LEVEL_ALLOW;
+            rules.limit = lint_include_limit(in levels.as_slice());
+        }
+    }
+    rules
+}
+
 /// Whether the policy turns on `large_include_file`, whose report reads each
 /// include.
 pub fn lint_wants_includes(in config: Str) -> bool {
-    let levels = policy_words(in config);
-    let code = check_id(CheckedRule::Restriction, GroupRestriction::LargeIncludeFile);
-    levels.len() >= lint_count() && lint_severity(in levels.as_slice(), code) > LEVEL_ALLOW
+    module_rules(in config, true).includes
+}
+
+// Keep the exact policy provenance. Compute the file checks from the
+// same read as the source report, so an include cannot change in between.
+pub fn module_policy(
+    in origin: PolicyOrigin,
+    rules: ModuleRules,
+    in path: Slice[u8],
+    in source: Slice[u8],
+    in expanded: Slice[u8],
+    in sites: Slice[u64],
+) -> PolicyOrigin {
+    let mut name = ChunkSeq::new[u8]();
+    name.extend(in origin.path.as_slice());
+    let mut policy = policy_origin(
+        sink name,
+        origin.explicit,
+        sink str_to_string(in origin.digest.as_str()),
+    );
+    if rules.inception {
+        policy.file_findings = module_findings(in path, in source);
+    }
+    if rules.includes {
+        for item in include_findings(in expanded, in sites, rules.limit) {
+            policy.file_findings.push(item);
+        }
+    }
+    policy
+}
+
+fn apply_module_policy(
+    inout pass.{denied, items, strings, suppressed}: PassResult,
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in origin: PolicyOrigin,
+) {
+    if origin.file_findings.is_empty() {
+        return;
+    }
+    let scopes = read_scopes(in bytes, in levels);
+    for item in origin.file_findings.as_slice() {
+        let rule = rule_for_number(item.code);
+        let level = effective_level(in scopes, in levels, rule, item.start, item.end);
+        if level <= LEVEL_ALLOW {
+            pass.suppressed = pass.suppressed +% 1;
+            continue;
+        }
+        let mut finding = no_found();
+        finding.code = CODE_CATALOG_BASE +% rule;
+        finding.start = item.start;
+        finding.end = item.end;
+        finding.fn_index = NO_FUNCTION;
+        finding.denied = level == LEVEL_DENY;
+        if finding.denied {
+            pass.denied = pass.denied +% 1;
+        }
+        push_catalog_finding(inout pass, finding, item, rule);
+    }
 }
 
 // The report on findings made without a parse of `bytes`. `scoped` holds the
@@ -3216,16 +3387,26 @@ fn package_catalog(
     in ast: Ast,
     in joined: Str,
     base: u64,
+    in sites: Slice[u64],
+    in included: Slice[u8],
+    in sugar_map: Slice[u64],
     inout decline_reason: ChunkSeq[u8],
 ) -> Option[PassResult] {
-    let end = base +% bytes.len();
-    if end < base
-        || end > joined.as_bytes().len()
-        || !same_text(in joined.as_bytes(), base, end, in bytes)
-    {
+    let mapped = expanded_mapping(
+        in bytes,
+        in joined.as_bytes(),
+        base,
+        in sites,
+        in included,
+        in sugar_map,
+    );
+    let Option::Some(mappings) = mapped else {
         append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_TEXT_MISMATCH, 0);
         return Option::None;
-    }
+    };
+    // The first row bounds the whole checked file. Only copied ranges
+    // can project a diagnostic or a generated-body exclusion back to it.
+    let end = mappings.try_get(MAP_EXP_END)?;
     let mut sorted = ChunkSeq::new[u32]();
     let index = lint_file_index(in ast, base, end, inout sorted);
     if sorted.is_empty() {
@@ -3241,7 +3422,7 @@ fn package_catalog(
         },
     };
     let mut diags = diags_new();
-    let mut tokens = lex_raw(in bytes, inout diags);
+    let mut tokens = lex_raw(in joined.as_bytes()[base..end], inout diags);
     if tokens.limited || tokens.rejected || !diags.code.is_empty() {
         append_decline_detail(inout decline_reason, in PACKAGE_CATALOG_LEX_FAILED, 0);
         return Option::None;
@@ -3271,7 +3452,6 @@ fn package_catalog(
         in index,
     );
     let order = sorted.as_slice();
-    listed_text(in ast, in order, in tokens, in joined.as_bytes(), in levels, inout items);
     listed_members(in ast, in world, in order, in levels, inout items);
     let mut local = ChunkSeq::new[IdiomFinding]();
     for item in items {
@@ -3279,31 +3459,41 @@ fn package_catalog(
             continue;
         }
         let mut finding = item;
-        // A finding about a declaration belongs to no function.
+        // A declaration-level finding does not belong to a function.
         if item.function_index != NO_FUNCTION {
-            let func_idx = match sorted.try_get(item.function_index) {
-                Option::Some(idx) => idx,
-                Option::None => {
-                    append_decline_detail(
-                        inout decline_reason,
-                        in PACKAGE_CATALOG_FUNCTION_OUT_OF_RANGE,
-                        0,
-                    );
-                    return Option::None;
-                },
+            let Option::Some(idx) = sorted.try_get(item.function_index) else {
+                append_decline_detail(
+                    inout decline_reason,
+                    in PACKAGE_CATALOG_FUNCTION_OUT_OF_RANGE,
+                    0,
+                );
+                return Option::None;
             };
-            finding.function_index = widen_u64(func_idx);
+            finding.function_index = widen_u64(idx);
         }
-        finding.start = item.start -% base;
-        finding.end = item.end -% base;
+        let (lo, hi) = match map_span(in mappings.as_slice(), item.start, item.end) {
+            Option::Some(span) => span,
+            Option::None => continue,
+        };
+        finding.start = lo;
+        finding.end = hi;
         local.push(finding);
+    }
+    let typed = local.len();
+    listed_source(in ast, in order, in bytes, in levels, in mappings.as_slice(), inout local);
+    for i in typed..local.len() {
+        if let Option::Some(item) = local.try_get_mut(i) {
+            if let Option::Some(id) = sorted.try_get(item.function_index) {
+                item.function_index = widen_u64(id);
+            }
+        }
     }
     // Conformance bodies the merged module holds, in the authored file's
     // coordinates.
     let mut excluded = ChunkSeq::new[GeneratedRange]();
     for body in conformance_bodies(in ast) {
-        if body.start >= base && body.end <= end {
-            excluded.push(GeneratedRange { start: body.start -% base, end: body.end -% base });
+        if let Option::Some((start, end)) = map_span(in mappings.as_slice(), body.start, body.end) {
+            excluded.push(GeneratedRange { start, end });
         }
     }
     let proof_names = ChunkSeq::new[ProofName]();
@@ -3445,85 +3635,9 @@ pub struct PackageLintModule {
     pub base: u64,
     pub native_regions: bool,
     pub include_sites: ChunkSeq[u64],
-}
-
-fn report_visible_matches(
-    in matches: Slice[ReverseSugarMatch],
-    test_only: bool,
-    in candidates: ChunkSeq[PackageSugarCandidate],
-    in generated: Slice[GeneratedRange],
-    in scopes: Scopes,
-    in levels: Slice[u64],
-    inout pass.{denied, excluded_bodies, items, strings}: PassResult,
-) {
-    for i in 0..matches.len() {
-        match matches.try_get(i) {
-            Option::Some(m) => {
-                if overlaps_generated(in pass.excluded_bodies.as_slice(), m.start, m.end)
-                    || overlaps_generated(in generated, m.start, m.end)
-                {
-                    continue;
-                }
-                let standard = lexical_standard(in m.name.as_slice(), in candidates);
-                let rule = rule_for_number(
-                    if m.comprehension_or_tag {
-                        COMPREHENSION
-                    } else if standard {
-                        CODE_NUMBER_STD_SUGAR
-                    } else {
-                        CODE_NUMBER_SUGAR
-                    }
-                );
-                let level = effective_level(in scopes, in levels, rule, m.start, m.end);
-                if level <= LEVEL_ALLOW {
-                    continue;
-                }
-                let code = CODE_CATALOG_BASE +% rule;
-                let mut already_reported = false;
-                for k in 0..pass.items.len() {
-                    match pass.items.try_get(k) {
-                        Option::Some(item) => {
-                            if item.code == code && item.start == m.start && item.end == m.end {
-                                already_reported = true;
-                                break;
-                            }
-                        },
-                        Option::None => {},
-                    }
-                }
-                if already_reported {
-                    continue;
-                }
-                let mut f = no_found();
-                f.code = code;
-                f.start = m.start;
-                f.end = m.end;
-                f.denied = level == LEVEL_DENY;
-                if f.denied {
-                    pass.denied = pass.denied +% 1;
-                }
-                f.message_at = pass.strings.len();
-                put(inout pass.strings, in "fold verbose syntax into sugar '");
-                pass.strings.extend(in m.name.as_slice());
-                put(inout pass.strings, in "'");
-                if test_only {
-                    put(inout pass.strings, in " (test-only import)");
-                }
-                f.message_len = pass.strings.len() -% f.message_at;
-                f.detail_at = pass.strings.len();
-                put(inout pass.strings, in "{\"kind\":\"catalog\",\"lint\":");
-                put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
-                if test_only {
-                    put(inout pass.strings, in ",\"test_only\":true,\"import\":");
-                    put_json_string(inout pass.strings, in m.name.as_slice());
-                }
-                put(inout pass.strings, in "}");
-                f.detail_len = pass.strings.len() -% f.detail_at;
-                pass.items.push(f);
-            },
-            Option::None => {},
-        }
-    }
+    // The intermediate input only when both expansions are present.
+    pub included_text: ChunkSeq[u8],
+    pub sugar_map: ChunkSeq[u64],
 }
 
 pub fn lint_prepare_package_with_authority(
@@ -3748,9 +3862,9 @@ pub fn lint_prepare_package_report_with_decline(
     if levels.len() < lint_count() {
         return refused_policy(in config, error);
     }
-    let included = match checked {
-        Option::Some(module) => !module.include_sites.is_empty(),
-        Option::None => false,
+    let (included, graph, native_regions) = match checked {
+        Option::Some(module) => (!module.include_sites.is_empty(), true, module.native_regions),
+        Option::None => (false, false, false),
     };
     if fix && included {
         return failed_run(in "cannot publish edits through an include expansion");
@@ -3783,6 +3897,8 @@ pub fn lint_prepare_package_report_with_decline(
                         module.base,
                         module.native_regions,
                         in module.include_sites.as_slice(),
+                        in module.included_text.as_slice(),
+                        in module.sugar_map.as_slice(),
                     );
                     if !merged.declined
                         && !merged.partial
@@ -3813,7 +3929,24 @@ pub fn lint_prepare_package_report_with_decline(
             module.base,
             module.native_regions,
             in module.include_sites.as_slice(),
+            in module.included_text.as_slice(),
+            in module.sugar_map.as_slice(),
         ),
+        // A source-only request supplies bindings but has no projected
+        // module. Check the authored module before offering a fold. Never
+        // use this path to retry a declined or mismatched compiler graph.
+        Option::None if decline_reason.is_empty()
+            && operators.is_empty()
+            && !module_id.is_some()
+            && compiler.is_empty() =>
+            analyze_source_pass(
+                in bytes,
+                in levels.as_slice(),
+                semver_safe,
+                false,
+                false,
+                in imports,
+            ),
         Option::None => {
             if !decline_reason.is_empty() {
                 let mut declined = empty_pass(true, String::new());
@@ -3828,6 +3961,9 @@ pub fn lint_prepare_package_report_with_decline(
         requested = true;
         return declined_run();
     }
+    // A pre-existing sugar call does not disqualify a copied source span.
+    // The mapper has already rejected generated tokens and split edits.
+    let graph_edits = fix && graph && !pass.declined && !pass.partial && generated.is_empty();
     // The checked package catalog still covers an authored file the full
     // analysis declines.
     if pass.declined {
@@ -3838,6 +3974,9 @@ pub fn lint_prepare_package_report_with_decline(
                 in module.ast,
                 in module.text.as_str(),
                 module.base,
+                in module.include_sites.as_slice(),
+                in module.included_text.as_slice(),
+                in module.sugar_map.as_slice(),
                 inout pass.skip_strings,
             ) {
                 pass = typed;
@@ -3868,18 +4007,8 @@ pub fn lint_prepare_package_report_with_decline(
         );
     }
     apply_generated_ranges(inout pass, in bytes, in generated);
-    // This path cannot replay changes against the assembled package. Keep
-    // standalone findings, but do not offer their edits as package fixes.
-    for i in 0..pass.items.len() {
-        match pass.items.try_get(i) {
-            Option::Some(item) => {
-                let mut advisory = item;
-                advisory.fixable = false;
-                advisory.has_edit = false;
-                let _ = pass.items.try_set(i, advisory);
-            },
-            Option::None => {},
-        }
+    if !graph_edits {
+        package_advisories(inout pass);
     }
     apply_authority(inout pass, in levels.as_slice(), authority_complete, in unused_authority);
     report_sugar_uses(in bytes, in levels.as_slice(), inout pass);
@@ -3901,10 +4030,30 @@ pub fn lint_prepare_package_report_with_decline(
             return early;
         }
     }
+    if graph_edits && pass.sugar_complete && has_typed_edit(in pass) {
+        return prepare_lint_pass(
+            in bytes,
+            json,
+            in config,
+            in origin,
+            fix,
+            semver_safe,
+            in generated,
+            in levels,
+            sink pass,
+            true,
+            native_regions,
+            false,
+            authority_complete,
+            in unused_authority,
+        );
+    }
+    apply_module_policy(inout pass, in bytes, in levels.as_slice(), in origin);
     let provenance = policy_provenance(in config, in origin);
     let mut layout = empty_layout();
     let stdout = render_report(
         inout layout,
+        in bytes,
         in pass,
         in pass,
         in levels.as_slice(),
@@ -3943,6 +4092,115 @@ fn apply_sugar_availability(
     }
 }
 
+fn package_fold_finding(
+    in plan: SugarImportFix,
+    in scopes: Scopes,
+    in levels: Slice[u64],
+    fixable: bool,
+    inout pass.{denied, items, strings}: PassResult,
+) -> Found {
+    let rule = plan.rule;
+    let mut finding = no_found();
+    finding.code = CODE_CATALOG_BASE +% rule;
+    finding.start = plan.start;
+    finding.end = plan.end;
+    let needs_import = !plan.path.is_empty();
+    // A typed accumulator finding may already cover this exact loop.
+    // Replace it with the ranked choice without copying the full list for
+    // every matched site. Independently named checks keep their own entry.
+    let mut kept: u64 = 0;
+    for i in 0..pass.items.len() {
+        let item = pass.items.try_get(i).unwrap_or(no_found());
+        if item.start == finding.start
+            && item.end == finding.end
+            && (item.code == finding.code
+                || item.code == CODE_CATALOG_BASE +% rule_for_number(COMPREHENSION))
+        {
+            if item.denied {
+                pass.denied = pass.denied -% 1;
+            }
+            continue;
+        }
+        if kept != i {
+            let _ = pass.items.try_set(kept, item);
+        }
+        kept = kept +% 1;
+    }
+    pass.items.truncate(kept);
+    finding.fixable = fixable;
+    finding.denied = effective_level(in scopes, in levels, rule, plan.start, plan.end)
+        == LEVEL_DENY;
+    finding.message_at = pass.strings.len();
+    put(inout pass.strings, in "fold verbose syntax into sugar '");
+    pass.strings.extend(in plan.name.as_slice());
+    put(inout pass.strings, in "'");
+    if needs_import {
+        put(inout pass.strings, in " and import it from ");
+        pass.strings.extend(in plan.path.as_slice());
+    }
+    if plan.ambiguous {
+        put(inout pass.strings, in " (also matches ");
+        pass.strings.extend(in plan.alternatives.as_slice());
+        put(inout pass.strings, in ")");
+    }
+    finding.message_len = pass.strings.len() -% finding.message_at;
+    finding.detail_at = pass.strings.len();
+    put(inout pass.strings, in "{\"kind\":\"catalog\",\"lint\":");
+    put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
+    if plan.test_only {
+        put(inout pass.strings, in ",\"test_only\":true");
+    }
+    if needs_import {
+        put(inout pass.strings, in ",\"import\":");
+        put_json_string(inout pass.strings, in plan.path.as_slice());
+    }
+    if plan.ambiguous {
+        put(inout pass.strings, in ",\"alternatives\":[");
+        let alternatives = plan.alternatives.as_slice();
+        let mut first: u64 = 0;
+        for i in 0..(alternatives.len() +% 1) {
+            if i == alternatives.len()
+                || alternatives.try_get(i) == Option::Some(ALTERNATIVE_DELIMITER)
+            {
+                if first != 0 {
+                    put(inout pass.strings, in ",");
+                }
+                put_json_string(inout pass.strings, in alternatives[first..i]);
+                first = i +% ALTERNATIVE_SEPARATOR_BYTES;
+            }
+        }
+        put(inout pass.strings, in "],\"sugar_choices\":[");
+        let mut comma = false;
+        let available = plan.actions.as_slice();
+        for action in available {
+            if comma {
+                put(inout pass.strings, in ",");
+            }
+            comma = true;
+            put(inout pass.strings, in "{\"requires_recheck\":true,\"sugar\":");
+            put_json_string(inout pass.strings, in action.name.as_slice());
+            put(inout pass.strings, in ",\"replacement\":");
+            put_json_string(inout pass.strings, in action.replacement.as_slice());
+            if !action.path.is_empty() {
+                put(inout pass.strings, in ",\"import\":");
+                put_json_string(inout pass.strings, in action.path.as_slice());
+                put(inout pass.strings, in ",\"header\":{\"start\":");
+                put_number(inout pass.strings, action.import_start);
+                put(inout pass.strings, in ",\"end\":");
+                put_number(inout pass.strings, action.import_end);
+                put(inout pass.strings, in ",\"replacement\":");
+                put_json_string(inout pass.strings, in action.import_text.as_slice());
+                put(inout pass.strings, in "}");
+            }
+            put(inout pass.strings, in "}");
+        }
+        put(inout pass.strings, in "]");
+    }
+    put(inout pass.strings, in "}");
+    finding.detail_len = pass.strings.len() -% finding.detail_at;
+    finding
+}
+
 fn attach_package_sugars(
     in bytes: Slice[u8],
     json: bool,
@@ -3970,33 +4228,10 @@ fn attach_package_sugars(
         in candidates,
         inout over_limit,
     );
-    let test_matches = self::sugar_import::inactive_sugar_matches(
-        in source,
-        in imports,
-        in candidates,
-    );
-    report_visible_matches(
-        in matches.as_slice(),
-        false,
-        in candidates,
-        in generated,
-        in scopes,
-        in levels.as_slice(),
-        inout pass,
-    );
-    report_visible_matches(
-        in test_matches.as_slice(),
-        true,
-        in candidates,
-        in generated,
-        in scopes,
-        in levels.as_slice(),
-        inout pass,
-    );
     let mut excluded = ChunkSeq::new[GeneratedRange]();
     excluded.extend(in generated);
     excluded.extend(in pass.excluded_bodies.as_slice());
-    let plan_opt = plan_sugar_import(
+    let plan_opt = self::sugar_import::plan_imports(
         in source,
         in imports,
         in candidates,
@@ -4007,123 +4242,66 @@ fn attach_package_sugars(
         rule_for_number(CODE_NUMBER_STD_SUGAR),
         rule_for_number(CODE_NUMBER_SUGAR),
         rule_for_number(COMPREHENSION),
+        0,
+        source.len(),
+        true,
         inout over_limit,
     );
     apply_sugar_availability(inout pass, !over_limit);
-    if let Option::Some(plan) = plan_opt {
-        let rule = plan.rule;
-        let mut finding = no_found();
-        finding.code = CODE_CATALOG_BASE +% rule;
-        finding.start = plan.start;
-        finding.end = plan.end;
-        let needs_import = !plan.path.is_empty();
-        if !needs_import || rule == rule_for_number(COMPREHENSION) || plan.test_only {
-            let mut other_items = ChunkSeq::with_capacity[Found](pass.items.len());
-            for item in pass.items.as_slice() {
-                if item.code == finding.code
-                    && item.start == finding.start
-                    && item.end == finding.end
-                {
-                    if item.denied {
-                        pass.denied = pass.denied -% 1;
-                    }
-                } else {
-                    other_items.push(item);
-                }
+    if let Option::Some(plans) = plan_opt {
+        let plan = plans.selected;
+        let mut additional = plans.additional;
+        let changes_choice = self::sugar_import::changes_another_choice(
+            in plan,
+            in additional.as_slice(),
+        );
+        // A spelling tie affects its own site only. Report the rest of
+        // the traversal at their original coordinates before the driver
+        // checks the first selected edit against a fresh package graph.
+        while let Option::Some(other) = additional.pop() {
+            let found = package_fold_finding(
+                in other,
+                in scopes,
+                in levels.as_slice(),
+                false,
+                inout pass,
+            );
+            if found.denied {
+                pass.denied = pass.denied +% 1;
             }
-            pass.items = other_items;
+            pass.items.push(found);
         }
-        finding.fixable = fix && !plan.ambiguous && generated.is_empty();
-        finding.denied = effective_level(
+        let needs_import = !plan.path.is_empty();
+        let fixable = fix
+            && !plan.ambiguous
+            && !changes_choice
+            && generated.is_empty()
+            && preserves_comments(in bytes, in plan.source.as_slice());
+        let finding = package_fold_finding(
+            in plan,
             in scopes,
             in levels.as_slice(),
-            rule,
-            plan.start,
-            plan.end,
-        )
-            == LEVEL_DENY;
-        finding.message_at = pass.strings.len();
-        put(inout pass.strings, in "fold verbose syntax into sugar '");
-        pass.strings.extend(in plan.name.as_slice());
-        put(inout pass.strings, in "'");
-        if needs_import {
-            put(inout pass.strings, in " and import it from ");
-            pass.strings.extend(in plan.path.as_slice());
-        }
-        if plan.ambiguous {
-            put(inout pass.strings, in " (also matches ");
-            pass.strings.extend(in plan.alternatives.as_slice());
-            put(inout pass.strings, in ")");
-        }
-        finding.message_len = pass.strings.len() -% finding.message_at;
-        finding.detail_at = pass.strings.len();
-        put(inout pass.strings, in "{\"kind\":\"catalog\",\"lint\":");
-        put_json_string(inout pass.strings, in lint_name(rule).as_bytes());
-        if plan.test_only {
-            put(inout pass.strings, in ",\"test_only\":true");
-        }
-        if needs_import {
-            put(inout pass.strings, in ",\"import\":");
-            put_json_string(inout pass.strings, in plan.path.as_slice());
-        }
-        if plan.ambiguous {
-            put(inout pass.strings, in ",\"alternatives\":[");
-            let alternatives = plan.alternatives.as_slice();
-            let mut first: u64 = 0;
-            for i in 0..(alternatives.len() +% 1) {
-                if i == alternatives.len() || alternatives.try_get(i) == Option::Some(44) {
-                    if first != 0 {
-                        put(inout pass.strings, in ",");
-                    }
-                    put_json_string(inout pass.strings, in alternatives[first..i]);
-                    first = i +% 2;
-                }
-            }
-            put(inout pass.strings, in "],\"sugar_choices\":[");
-            let mut comma = false;
-            let available = plan.actions.as_slice();
-            for action in available {
-                if comma {
-                    put(inout pass.strings, in ",");
-                }
-                comma = true;
-                put(inout pass.strings, in "{\"requires_recheck\":true,\"sugar\":");
-                put_json_string(inout pass.strings, in action.name.as_slice());
-                put(inout pass.strings, in ",\"replacement\":");
-                put_json_string(inout pass.strings, in action.replacement.as_slice());
-                if !action.path.is_empty() {
-                    put(inout pass.strings, in ",\"import\":");
-                    put_json_string(inout pass.strings, in action.path.as_slice());
-                    put(inout pass.strings, in ",\"header\":{\"start\":");
-                    put_number(inout pass.strings, action.import_start);
-                    put(inout pass.strings, in ",\"end\":");
-                    put_number(inout pass.strings, action.import_end);
-                    put(inout pass.strings, in ",\"replacement\":");
-                    put_json_string(inout pass.strings, in action.import_text.as_slice());
-                    put(inout pass.strings, in "}");
-                }
-                put(inout pass.strings, in "}");
-            }
-            put(inout pass.strings, in "]");
-        }
-        put(inout pass.strings, in "}");
-        finding.detail_len = pass.strings.len() -% finding.detail_at;
-        if fix && finding.fixable && pass.unavailable_denied.is_empty() {
-            let mut outcome = empty_pass(false, String::new());
+            fixable,
+            inout pass,
+        );
+        // A body edit can change a captured hole or remove the matched
+        // skeleton. Keep this diagnostic and rediscover the fold after
+        // replaying the typed batch against the checked package.
+        if fix
+            && finding.fixable
+            && pass.unavailable_denied.is_empty()
+            && !has_typed_edit(in pass)
+        {
+            apply_module_policy(inout pass, in bytes, in levels.as_slice(), in origin);
+            let mut outcome = pending_outcome(in pass);
             outcome.items.extend(in pass.items.as_slice());
             outcome.denied = pass.denied;
-            outcome.authority_complete = pass.authority_complete;
-            outcome.sugar_complete = pass.sugar_complete;
-            outcome.suppressed = pass.suppressed;
-            outcome.excluded_bodies.extend(in pass.excluded_bodies.as_slice());
-            outcome.unavailable_denied.extend(in pass.unavailable_denied.as_slice());
-            outcome.partial = pass.partial;
-            outcome.compiler_report = pass.compiler_report;
             pass.items.push(finding);
             let provenance = policy_provenance(in config, in origin);
             let mut layout = empty_layout();
             let stdout = render_report(
                 inout layout,
+                in bytes,
                 in pass,
                 in outcome,
                 in levels.as_slice(),
@@ -4241,6 +4419,10 @@ fn code_text(code: u64) -> Str {
 // the authored file's bounds and MAP_INCLUDES. Its other rows describe the
 // loader's replacement ranges. Ordinary sugar mappings keep their own format.
 const MAP_INCLUDES: u64 = 2;
+// A composed mapping stores the word offset of the include table
+// in the first row's otherwise unused original start.
+const MAP_SUGAR_INCLUDES: u64 = 3;
+const MAP_INCLUDE_TABLE: u64 = MAP_ORIG_START;
 const INCLUDE_SITE_WORDS: u64 = 4;
 
 fn include_map(
@@ -4254,6 +4436,7 @@ fn include_map(
         return false;
     }
     let capacity = checked.len() -% base;
+    let header = mappings.len();
     mappings.push(base);
     mappings.push(base);
     mappings.push(0);
@@ -4292,7 +4475,7 @@ fn include_map(
     }
     let end = base +% previous +% tail;
     checked[base +% previous..end].eq(in bytes[original..bytes.len()])
-        && mappings.try_set(MAP_EXP_END, end)
+        && mappings.try_set(header +% MAP_EXP_END, end)
 }
 
 // Only the boundaries of a replaced call are source positions. A span
@@ -4336,6 +4519,12 @@ fn mapped_window(in mappings: Slice[u64]) -> (u64, u64) {
     if mappings.is_empty() || mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
         return (0, NONE);
     }
+    if mappings.try_get(MAP_COPIED) == Option::Some(MAP_SUGAR_INCLUDES) {
+        return (
+            mappings.try_get(MAP_EXP_START).unwrap_or(0),
+            mappings.try_get(MAP_EXP_END).unwrap_or(0),
+        );
+    }
     let mut lo = NONE;
     let mut hi: u64 = 0;
     for r in 0..(mappings.len() / MAP_WORDS) {
@@ -4356,17 +4545,33 @@ fn mapped_window(in mappings: Slice[u64]) -> (u64, u64) {
 }
 
 fn map_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)] {
+    if end < start {
+        return Option::None;
+    }
     if mappings.is_empty() {
         return Option::Some((start, end));
     }
-    if mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
-        if end < start {
+    if mappings.try_get(MAP_COPIED) == Option::Some(MAP_SUGAR_INCLUDES) {
+        let split = mappings.try_get(MAP_INCLUDE_TABLE)?;
+        if split < MAP_WORDS || split >= mappings.len() || split % MAP_WORDS != 0 {
             return Option::None;
         }
+        let first = MAP_WORDS;
+        let (lo, hi) = copied_span(in mappings[first..split], start, end)?;
+        let calls = mappings[split..mappings.len()];
+        let from = include_position(in calls, lo)?;
+        let to = include_position(in calls, hi)?;
+        return Option::Some((from, to));
+    }
+    if mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
         let lo = include_position(in mappings, start)?;
         let hi = include_position(in mappings, end)?;
         return Option::Some((lo, hi));
     }
+    copied_span(in mappings, start, end)
+}
+
+fn copied_span(in mappings: Slice[u64], start: u64, end: u64) -> Option[(u64, u64)] {
     let rows = mappings.len() / MAP_WORDS;
     for r in 0..rows {
         let base = r *% MAP_WORDS;
@@ -4482,6 +4687,51 @@ fn map_view_argument_edits(
     true
 }
 
+copy enum FunctionExtent {
+    Contiguous,
+    DiagnosticOwner,
+}
+
+// A copied header and closing delimiter identify the owner of a diagnostic
+// even if a function spans expansion rows. Edits require a contiguous span.
+fn source_extent(
+    in mappings: Slice[u64],
+    start: u64,
+    end: u64,
+    extent: FunctionExtent,
+) -> Option[(u64, u64)] {
+    if extent == FunctionExtent::Contiguous {
+        return map_span(in mappings, start, end);
+    }
+    if start >= end {
+        return Option::None;
+    }
+    let (lo, _) = map_span(in mappings, start, start +% 1)?;
+    let (_, hi) = map_span(in mappings, end -% 1, end)?;
+    if lo < hi {
+        Option::Some((lo, hi))
+    } else {
+        Option::None
+    }
+}
+
+fn function_spans(
+    in ast: Ast,
+    in order: Slice[u32],
+    in mappings: Slice[u64],
+    extent: FunctionExtent,
+) -> ChunkSeq[u64] {
+    let mut spans = ChunkSeq::with_capacity[u64](order.len() *% FN_SPAN_WORDS);
+    for id in order {
+        let f = lint_fn_node(in ast, id);
+        let (lo, hi) = source_extent(in mappings, widen_u64(f.start), widen_u64(f.end), extent)
+            .unwrap_or((0, 0));
+        spans.push(lo);
+        spans.push(hi);
+    }
+    spans
+}
+
 fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
     let count = fn_spans.len() / FN_SPAN_WORDS;
     let mut best = NONE;
@@ -4498,6 +4748,50 @@ fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
         }
     }
     best
+}
+
+// An expansion may erase the very tag a policy forbids. Check written
+// names on the authored tokens. The checked graph supplies only the
+// enclosing function here, and supplies the receiver type separately for
+// listed_members. Neither generated names nor included text are authored.
+fn listed_source(
+    in ast: Ast,
+    in order: Slice[u32],
+    in bytes: Slice[u8],
+    in levels: Slice[u64],
+    in mappings: Slice[u64],
+    inout findings: ChunkSeq[IdiomFinding],
+) {
+    if !lint_lists(in levels) {
+        return;
+    }
+    let mut diags = diags_new();
+    let tokens = lex_sugar_raw_with_limits(
+        in bytes,
+        inout diags,
+        max_source_bytes(),
+        max_tokens(),
+        max_diagnostics(),
+    );
+    if tokens.limited || tokens.rejected || !diags.code.is_empty() {
+        return;
+    }
+    if mappings.is_empty() {
+        listed_text(in ast, in order, in tokens, in bytes, in levels, inout findings);
+        return;
+    }
+    let before = findings.len();
+    let empty = ChunkSeq::new[u32]();
+    listed_text(in ast, in empty.as_slice(), in tokens, in bytes, in levels, inout findings);
+    if findings.len() == before {
+        return;
+    }
+    let spans = function_spans(in ast, in order, in mappings, FunctionExtent::DiagnosticOwner);
+    for i in before..findings.len() {
+        if let Option::Some(item) = findings.try_get_mut(i) {
+            item.function_index = find_enclosing_fn(in spans.as_slice(), item.start, item.end);
+        }
+    }
 }
 
 // Checked §19.7 Clippy-parity findings (L06xx) for a module whose package
@@ -4541,7 +4835,16 @@ fn catalog_findings(
     idioms.extend(in comprehensions.as_slice());
     let checks = check_findings(in ast, in world, in tokens, in bytes, in sorted);
     idioms.extend(in checks.as_slice());
-    let own = module_checks(in ast, in world, in tokens, in bytes, in sorted);
+    let own = module_checks(
+        in ast,
+        in world,
+        in tokens,
+        in bytes,
+        in sorted,
+        // The catalog only keeps findings. No repair may use a joined import.
+        in "".as_bytes(),
+        Option::Some((lo, hi)),
+    );
     idioms.extend(in own.found.as_slice());
     idioms
 }
@@ -4577,12 +4880,13 @@ fn analyze_pass(
     native_regions: bool,
     lexical_sugar_edits: bool,
 ) -> PassResult {
-    let mut pass = analyze_written(
+    let mut pass = analyze_source_pass(
         in bytes,
         in levels,
         semver_safe,
         native_regions,
         lexical_sugar_edits,
+        in imports_none(),
     );
     if !pass.declined && pass.error.as_bytes().is_empty() {
         report_sugar_uses(in bytes, in levels, inout pass);
@@ -4592,12 +4896,13 @@ fn analyze_pass(
 
 // `analyze_pass` before the sugar uses, which the analyzed module no longer
 // holds.
-fn analyze_written(
+fn analyze_source_pass(
     in bytes: Slice[u8],
     in levels: Slice[u64],
     semver_safe: bool,
     native_regions: bool,
     lexical_sugar_edits: bool,
+    in imports: Imports,
 ) -> PassResult {
     if bytes.len() > MAX_SOURCE_BYTES {
         return empty_pass(true, String::new());
@@ -4624,7 +4929,7 @@ fn analyze_written(
     let mut exp_text = text;
 
     if !lowered.p.d.code.is_empty() || !has_no_diagnostics(in exp_text.as_str()) {
-        match expand_module(in raw_seq, in imports_none()) {
+        match expand_module(in raw_seq, in imports) {
             Result::Err(_) => return empty_pass(true, String::new()),
             Result::Ok(out_mod) => {
                 if !preflight_admits(in out_mod.source.as_slice()) {
@@ -4746,6 +5051,8 @@ fn analyze_package_pass(
     base: u64,
     native_regions: bool,
     in include_sites: Slice[u64],
+    in included_text: Slice[u8],
+    in sugar_map: Slice[u64],
 ) -> PassResult {
     if package_verdict(in bytes) != VERDICT_ADMITTED {
         return declined_stage(in "module preflight declined", 0);
@@ -4756,13 +5063,15 @@ fn analyze_package_pass(
     }
     let mut raw = ChunkSeq::with_capacity[u8](bytes.len());
     raw.extend(in bytes);
-    let mappings = match module_mapping(
+    let mapped = expanded_mapping(
         in bytes,
         in checked_text.as_bytes(),
         base,
         in include_sites,
-        in bytes,
-    ) {
+        in included_text,
+        in sugar_map,
+    );
+    let mappings = match mapped {
         Option::Some(rows) => rows,
         Option::None if include_sites.is_empty() =>
             return declined_stage(in "module bytes do not match checked source", 0),
@@ -5067,43 +5376,31 @@ fn analyze_checked_pass(
         return declined_stage(in "projection analysis refused graph", failure);
     }
     let mut projection_types = ChunkSeq::new[ProjectionTypes]();
+    let mut projection_complete = true;
     let work = word(in result, 0);
     let findings = word(in result, 1);
-    let mut fn_spans = ChunkSeq::new[u64]();
+    let fn_spans = function_spans(
+        in module,
+        in sorted.as_slice(),
+        in mappings,
+        FunctionExtent::Contiguous,
+    );
     let mut fn_body_starts = ChunkSeq::new[u64]();
-    let mut original_body_starts = ChunkSeq::new[u64]();
-    if semver_safe {
-        original_body_starts.resize(sorted.len(), NONE);
-    }
     let mut fn_names = ChunkSeq::new[u64]();
     let mut fn_name_bytes = ChunkSeq::new[u8]();
     let mut fn_effect_counts = ChunkSeq::new[u64]();
     for fi in 0..sorted.len() {
         let node = lint_fn_node(in module, sorted.try_get(fi).unwrap_or(none()));
-        match map_span(in mappings, widen_u64(node.start), widen_u64(node.end)) {
-            Option::Some((os, oe)) => {
-                fn_spans.push(os);
-                fn_spans.push(oe);
-            },
-            Option::None => {
-                fn_spans.push(0);
-                fn_spans.push(0);
-            },
-        }
         let ns = facts.name_starts.try_get(fi).unwrap_or(0);
         let nl = facts.name_lens.try_get(fi).unwrap_or(0);
         fn_names.push(fn_name_bytes.len());
         fn_names.push(nl);
         extend_range(inout fn_name_bytes, in facts.blob.as_slice(), ns, ns +% nl);
         let body_start = lint_body_start(in module, node);
-        fn_body_starts.push(body_start);
-        if semver_safe {
-            let original = match map_span(in mappings, body_start, body_start +% 1) {
-                Option::Some((start, _end)) => start,
-                Option::None => NONE,
-            };
-            let _ = original_body_starts.try_set(fi, original);
-        }
+        fn_body_starts.push(match map_span(in mappings, body_start, body_start +% 1) {
+            Option::Some((start, _end)) => start,
+            Option::None => NONE,
+        });
         fn_effect_counts.push(lint_effect_count(in module, node));
     }
 
@@ -5132,7 +5429,6 @@ fn analyze_checked_pass(
         let mut code_id: u64 = CODE_OVERBROAD;
         let mut emit = true;
         let mut projection_reads = false;
-        let mut strict_projection = false;
         if rule == RULE_UNUSED_EFFECT {
             code_id = CODE_UNUSED_EFFECT;
             effect_index = word(in result.as_slice(), at);
@@ -5218,7 +5514,7 @@ fn analyze_checked_pass(
                 parameter,
             );
             let mut strict = false;
-            if bounded {
+            if bounded && typed_parameter != none() {
                 // Generic field substitution interns new types. Keep these
                 // in file scratch so the shared world remains immutable.
                 if projection_types.is_empty() {
@@ -5228,7 +5524,7 @@ fn analyze_checked_pass(
                     });
                 }
                 if let Option::Some(fields) = projection_types.try_get_mut(0) {
-                    strict = strictly_narrows_projection(
+                    match strictly_narrows_projection(
                         in module,
                         in world,
                         inout fields,
@@ -5236,18 +5532,19 @@ fn analyze_checked_pass(
                         p.projections,
                         in facts.paths.as_slice(),
                         in paths,
-                    );
+                    ) {
+                        Option::Some(narrows) => strict = narrows,
+                        Option::None => projection_complete = false,
+                    };
                 }
+            } else {
+                projection_complete = false;
             }
             let authored_projection = list_len(in module, p.projections) != 0;
-            // The rule reports an unprojected record parameter unless every one of
-            // its fields is written whole, with or without a strictly
-            // narrower signature to offer: a read of the remaining fields only
-            // keeps the finding from being fixable. The analysis has already
-            // dropped the parameters that write every field.
-            let reported = !authored_projection;
-            strict_projection = strict;
-            emit = strict || reported;
+            // The exclusive footprint includes reads. A shared projection
+            // may be useful to a caller, but it does not by itself prove
+            // that a leaf can be removed from this parameter.
+            emit = strict;
             if strict
                 && (!expanded || package_graph)
                 && map_span(in mappings, start, end).is_some()
@@ -5255,7 +5552,7 @@ fn analyze_checked_pass(
                 && (!semver_safe || private_function(in module, fn_id, node.name))
                 && !referenced.try_get(widen_u64(node.name)).unwrap_or(true)
             {
-                let fn_name = match projection_function_name(
+                let fn_name = match authored_function_name(
                     in tokens,
                     in checked_bytes,
                     widen_u64(node.start),
@@ -5331,7 +5628,7 @@ fn analyze_checked_pass(
                 put(inout text.message, in PROJECTION_REVIEW_ADVISORY);
             }
         }
-        if emit && strict_projection && projection_reads {
+        if emit && projection_reads {
             put(
                 inout text.message,
                 in "; consider a shared in projection for the read-only leaves",
@@ -5385,9 +5682,28 @@ fn analyze_checked_pass(
     let skipped = word(in result.as_slice(), skipped_at);
     let mut skips = ChunkSeq::new[SkipEntry]();
     let mut skip_strings = ChunkSeq::new[u8]();
+    let (file_start, file_end) = if package_graph
+        && mappings.try_get(MAP_COPIED) != Option::Some(MAP_INCLUDES)
+    {
+        (
+            mappings.try_get(MAP_EXP_START).unwrap_or(0),
+            mappings.try_get(MAP_EXP_END).unwrap_or(NONE),
+        )
+    } else {
+        (0, NONE)
+    };
     for x in 0..skipped {
         let sat = (skipped_at +% 1) +% (x *% 2);
         let fi = word(in result.as_slice(), sat);
+        // The solver charges opaque callees to callers across the whole
+        // graph. Only a skipped body owned by this file is a local gap.
+        // Check its expanded extent even when its source map is split.
+        if let Option::Some(id) = sorted.try_get(fi) {
+            let node = lint_fn_node(in module, id);
+            if widen_u64(node.end) <= file_start || widen_u64(node.start) >= file_end {
+                continue;
+            }
+        }
         let fs = facts.name_starts.try_get(fi).unwrap_or(0);
         let fl = facts.name_lens.try_get(fi).unwrap_or(0);
         let fn_at = skip_strings.len();
@@ -5586,13 +5902,15 @@ fn analyze_checked_pass(
     );
     idioms.extend(in flow.as_slice());
     append_inout_modes(in module, in modes, in sorted, checked_bytes.len(), inout idioms);
-    append_structural(
+    let coverage = append_structural_window(
         in module,
         in world,
         in tokens,
         in checked_bytes,
         in sorted,
         in facts,
+        file_start,
+        file_end,
         inout idioms,
     );
     let mut perf_repairs = perf_repairs_new();
@@ -5606,23 +5924,41 @@ fn analyze_checked_pass(
         package_graph || !expanded,
         inout perf_repairs,
     );
+    let scan_incomplete = perf_scan_exhausted(in perf_repairs);
     idioms.extend(in perf.as_slice());
     let comprehensions = comprehension_findings(in module, in world, in sorted);
     idioms.extend(in comprehensions.as_slice());
     let checks = check_findings(in module, in world, in tokens, in checked_bytes, in sorted);
     idioms.extend(in checks.as_slice());
     let order = sorted.as_slice();
-    listed_text(in module, in order, in tokens, in checked_bytes, in levels, inout idioms);
     listed_members(in module, in world, in order, in levels, inout idioms);
-    let own = module_checks(in module, in world, in tokens, in checked_bytes, in sorted);
+    let own = module_checks(
+        in module,
+        in world,
+        in tokens,
+        in checked_bytes,
+        in sorted,
+        in bytes,
+        if package_graph {
+            Option::Some((window_lo, window_hi))
+        } else {
+            Option::None
+        },
+    );
     idioms.extend(in own.found.as_slice());
+    let typed = idioms.len();
+    listed_source(in module, in order, in bytes, in levels, in mappings, inout idioms);
     for i in 0..idioms.len() {
         match idioms.try_get(i) {
             Option::None => {},
             Option::Some(item) => {
-                let (orig_start, orig_end) = match map_span(in mappings, item.start, item.end) {
-                    Option::Some(pair) => pair,
-                    Option::None => continue,
+                let (orig_start, orig_end) = if i >= typed {
+                    (item.start, item.end)
+                } else {
+                    match map_span(in mappings, item.start, item.end) {
+                        Option::Some(pair) => pair,
+                        Option::None => continue,
+                    }
                 };
                 let rule = rule_for_number(item.code);
                 let name_start = word(in facts.name_starts.as_slice(), item.function_index);
@@ -5949,9 +6285,7 @@ fn analyze_checked_pass(
         let mut item = items.try_get(i).unwrap_or(no_found());
         if semver_safe && item.edit_kind == EDIT_REPLACE && item.code != CODE_OVERBROAD {
             let owner = find_enclosing_fn(in fn_spans.as_slice(), item.edit_start, item.edit_end);
-            if owner == NONE
-                || item.edit_start < original_body_starts.try_get(owner).unwrap_or(NONE)
-            {
+            if owner == NONE || item.edit_start < fn_body_starts.try_get(owner).unwrap_or(NONE) {
                 item.fixable = false;
                 item.edit_kind = EDIT_NONE;
                 item.has_edit = false;
@@ -5983,19 +6317,25 @@ fn analyze_checked_pass(
             excluded.push(GeneratedRange { start, end });
         }
     }
-    let incomplete_bodies = skipped != 0 || !excluded.is_empty();
+    let incomplete_bodies = !skips.is_empty() || !excluded.is_empty();
+    let mut incomplete = ChunkSeq::new[u64]();
     for rule in 0..lint_count() {
-        let is_denied = lint_severity(in levels, rule) == LEVEL_DENY;
-        let unavailable_configured = lint_configured(in levels, rule) && !lint_available(rule);
-        let skipped_explicit_deny = incomplete_bodies && lint_configured(in levels, rule);
-        let incomplete_configured = lint_configured(in levels, rule)
-            && (incomplete_rule(rule) || surface_sugar_rule(rule));
-        if is_denied && (unavailable_configured || skipped_explicit_deny || incomplete_configured) {
+        let number = lint_code_number(rule);
+        if !coverage.covers(number)
+            || (number == CODE_NUMBER_OVERBROAD && !projection_complete)
+            || (number == LENGTH_ZERO && scan_incomplete)
+        {
+            incomplete.push(rule);
+        }
+        if lint_configured(in levels, rule)
+            && lint_severity(in levels, rule) == LEVEL_DENY
+            && needs_coverage(in incomplete.as_slice(), incomplete_bodies, rule)
+        {
             unavailable_denied.push(rule);
         }
     }
-    if incomplete_bodies {
-        for check in denied_checks(in levels) {
+    for check in denied_checks(in levels) {
+        if needs_coverage(in incomplete.as_slice(), incomplete_bodies, check) {
             unavailable_denied.push(check);
         }
     }
@@ -6003,9 +6343,7 @@ fn analyze_checked_pass(
         match scopes.entries.try_get(i) {
             Option::Some(scope) => {
                 if scope.level == LEVEL_DENY
-                    && (incomplete_bodies
-                        || incomplete_rule(scope.lint)
-                        || surface_sugar_rule(scope.lint))
+                    && needs_coverage(in incomplete.as_slice(), incomplete_bodies, scope.lint)
                     && !has_rule(in unavailable_denied.as_slice(), scope.lint)
                 {
                     unavailable_denied.push(scope.lint);
@@ -6029,13 +6367,13 @@ fn analyze_checked_pass(
         fn_names,
         fn_name_bytes,
         fn_effect_counts,
-        exp_tokens: tokens,
         work,
         denied,
         suppressed,
         scoped_policy: scoped_policy_json(in scopes, in bytes),
         excluded_bodies: excluded,
         unavailable_denied,
+        incomplete,
         expanded,
         authority_complete: false,
         sugar_complete: false,
@@ -6048,7 +6386,44 @@ fn analyze_checked_pass(
 copy struct EffectRange {
     start: u64,
     end: u64,
-    comma: u64,
+}
+
+// Only absorb a gap if it consists of a single whitespace token.
+// In particular, retain a line break after a line comment.
+fn effect_gap(in t: Tokens, left: u64, right: u64) -> bool {
+    let gap = left +% 1;
+    gap +% 1 == right && t.kind.try_get(gap) == Option::Some(k_whitespace())
+}
+
+// Keep each edit tied to one significant token. A prefix takes its
+// following gap, a suffix its preceding one. Comments split the range.
+fn drop_effect_tokens(
+    in tokens: Tokens,
+    in header: Slice[u64],
+    start: u64,
+    end: u64,
+    suffix: bool,
+    finding: u64,
+    inout planned: ChunkSeq[PlannedEdit],
+) {
+    for i in start..end {
+        let tok = header.try_get(i).unwrap_or(0);
+        let mut first = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
+        let mut last = token_end(in tokens, tok);
+        if i > 0 && (i > start || suffix) {
+            let prev = header.try_get(i -% 1).unwrap_or(0);
+            if effect_gap(in tokens, prev, tok) {
+                first = token_end(in tokens, prev);
+            }
+        }
+        if !suffix && i +% 1 == end && end < header.len() {
+            let next = header.try_get(end).unwrap_or(0);
+            if effect_gap(in tokens, tok, next) {
+                last = widen_u64(tokens.start.try_get(next).unwrap_or(0));
+            }
+        }
+        planned.push(PlannedEdit { finding, start: first, end: last, rep_at: 0, rep_len: 0 });
+    }
 }
 
 fn collect_effect_row_edits(
@@ -6066,9 +6441,9 @@ fn collect_effect_row_edits(
     let row = header[(position +% EFFECT_OPEN_WORDS)..j];
     let concrete_end = concrete_row_end(in tokens, in row);
     // The checked mask provides an exact entry count. Record each range
-    // and its optional trailing comma together, rejecting any mismatch.
+    // and use the comma positions to partition the significant tokens.
     let mut entries = ChunkSeq::new[EffectRange]();
-    entries.resize(unused_mask.len(), EffectRange { start: 0, end: 0, comma: NONE });
+    entries.resize(unused_mask.len(), EffectRange { start: 0, end: 0 });
     let mut count: u64 = 0;
     let mut start_tok: u64 = 0;
     let mut depth: u64 = 0;
@@ -6083,91 +6458,70 @@ fn collect_effect_row_edits(
             if start_tok == r || count >= entries.len() {
                 return false;
             }
-            let _ = entries.try_set(count, EffectRange { start: start_tok, end: r, comma: tok });
+            let _ = entries.try_set(count, EffectRange { start: start_tok, end: r });
             count = count +% 1;
             start_tok = r +% 1;
         }
     }
     if start_tok < concrete_end {
-        let _ = entries.try_set(
-            count,
-            EffectRange { start: start_tok, end: concrete_end, comma: NONE },
-        );
+        let _ = entries.try_set(count, EffectRange { start: start_tok, end: concrete_end });
         count = count +% 1;
     }
     if count != entries.len() {
         return false;
     }
-    let mut all_unused = true;
-    for idx in 0..unused_mask.len() {
-        if !unused_mask.try_get(idx).unwrap_or(false) {
-            all_unused = false;
-            break;
-        }
-    }
-    if all_unused {
-        // Keep trivia and the tail. Removing the last named capability
-        // turns eff [Audit | r] into eff [r], preserving row polymorphism.
-        let has_tail = concrete_end < row.len();
-        let start = if has_tail {
-            position +% EFFECT_OPEN_WORDS
-        } else {
-            position
-        };
-        let end = if has_tail { j -% 1 } else { j +% 1 };
-        for idx in start..end {
-            let tok = header.try_get(idx).unwrap_or(0);
-            planned.push(PlannedEdit {
-                finding,
-                start: widen_u64(tokens.start.try_get(tok).unwrap_or(0)),
-                end: token_end(in tokens, tok),
-                rep_at: 0,
-                rep_len: 0,
-            });
-        }
-        return true;
-    }
-
+    // Every retained entry owns the comma separating it from the next
+    // retained entry. Drop each intervening run once, in source order.
+    let base = position +% EFFECT_OPEN_WORDS;
+    let mut first: u64 = 0;
+    let mut last_kept = NONE;
     for idx in 0..entries.len() {
         if unused_mask.try_get(idx).unwrap_or(false) {
-            let range = entries.try_get(idx)
-                .unwrap_or(EffectRange { start: 0, end: 0, comma: NONE });
-            for r in range.start..range.end {
-                let tok = row.try_get(r).unwrap_or(0);
-                let ts = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
-                let te = token_end(in tokens, tok);
-                if ts < te {
-                    planned.push(PlannedEdit {
-                        finding,
-                        start: ts,
-                        end: te,
-                        rep_at: 0,
-                        rep_len: 0,
-                    });
-                }
-            }
-        }
-    }
-    for idx in 0..entries.len() {
-        let tok = entries.try_get(idx)
-            .unwrap_or(EffectRange { start: 0, end: 0, comma: NONE })
-            .comma;
-        if tok == NONE {
             continue;
         }
-        let mut any_after_kept = false;
-        for later in (idx +% 1)..entries.len() {
-            if !unused_mask.try_get(later).unwrap_or(false) {
-                any_after_kept = true;
-            }
+        let entry = entries.try_get(idx).unwrap_or(EffectRange { start: 0, end: 0 });
+        if first < entry.start {
+            drop_effect_tokens(
+                in tokens,
+                in header.as_slice(),
+                base +% first,
+                base +% entry.start,
+                false,
+                finding,
+                inout planned,
+            );
         }
-        if unused_mask.try_get(idx).unwrap_or(false) || !any_after_kept {
-            let ts = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
-            let te = token_end(in tokens, tok);
-            if ts < te {
-                planned.push(PlannedEdit { finding, start: ts, end: te, rep_at: 0, rep_len: 0 });
-            }
-        }
+        last_kept = entry.end;
+        first = entry.end +% 1;
+    }
+    if last_kept == NONE {
+        // An open row retains its variable. An empty closed row loses
+        // the entire clause, leaving a gap before the body or constraints.
+        let has_tail = concrete_end < row.len();
+        let start = if has_tail { base } else { position };
+        let end = if has_tail { j -% 1 } else { j +% 1 };
+        let close = header.try_get(j).unwrap_or(0);
+        let suffix = !has_tail && tokens.kind.try_get(close +% 1) == Option::Some(k_whitespace());
+        drop_effect_tokens(
+            in tokens,
+            in header.as_slice(),
+            start,
+            end,
+            suffix,
+            finding,
+            inout planned,
+        );
+    } else if first < concrete_end {
+        // Drop the last survivor's comma along with the unused suffix.
+        drop_effect_tokens(
+            in tokens,
+            in header.as_slice(),
+            base +% last_kept,
+            base +% concrete_end,
+            true,
+            finding,
+            inout planned,
+        );
     }
     true
 }
@@ -6224,6 +6578,11 @@ fn same_finding(
 fn preserves_coverage(in before: PassResult, in after: PassResult) -> bool {
     if after.partial || after.skips.len() > before.skips.len() {
         return false;
+    }
+    for rule in after.incomplete.as_slice() {
+        if !has_rule(in before.incomplete.as_slice(), rule) {
+            return false;
+        }
     }
     let original = before.skip_strings.as_slice();
     let replayed = after.skip_strings.as_slice();
@@ -6393,15 +6752,7 @@ fn validate_fix_delta(
 }
 
 fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i).unwrap_or(0) != b.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // Diagnostic and scope offsets refer to the original source. Keep authored
@@ -6429,8 +6780,27 @@ fn scoped_policy_json(in scopes: Scopes, in bytes: Slice[u8]) -> ChunkSeq[u8] {
     result
 }
 
+// Before the package driver rechecks an overlay, retain the analysis
+// coverage and carry forward just the findings that were not repaired.
+// A single finding can schedule several edits (an import, or callers).
+fn pending_outcome(in before: PassResult) -> PassResult {
+    let mut outcome = empty_pass(false, String::new());
+    outcome.authority_complete = before.authority_complete;
+    outcome.sugar_complete = before.sugar_complete;
+    outcome.suppressed = before.suppressed;
+    outcome.excluded_bodies.extend(in before.excluded_bodies.as_slice());
+    outcome.unavailable_denied.extend(in before.unavailable_denied.as_slice());
+    outcome.incomplete.extend(in before.incomplete.as_slice());
+    outcome.partial = before.partial;
+    outcome.compiler_report = before.compiler_report;
+    outcome.skips.extend(in before.skips.as_slice());
+    outcome.skip_strings.extend(in before.skip_strings.as_slice());
+    outcome
+}
+
 fn render_report(
     inout layout.{findings, diagnostics, edits, edits_at, edits_end, outcome}: ReportLayout,
+    in source: Slice[u8],
     in before: PassResult,
     in outcome_from: PassResult,
     in levels: Slice[u64],
@@ -6447,11 +6817,7 @@ fn render_report(
     layout.findings = count;
     let skipped = before.skips.len();
     let denied = outcome_from.denied;
-    let remaining_warnings = if changed && before.compiler_report {
-        (outcome_from.items.len() -% denied) -% applied_edits
-    } else {
-        outcome_from.items.len() -% denied
-    };
+    let remaining_warnings = outcome_from.items.len() -% denied;
     let has_unavailable_deny = !outcome_from.unavailable_denied.is_empty();
     if json {
         put(inout o, in "{\n  \"schema_version\": 1,\n  \"status\": ");
@@ -6613,21 +6979,22 @@ fn render_report(
         }
         put(inout o, in "]\n  }\n}\n");
     } else {
+        let lines = lines_of(in source);
         for x in 0..count {
             let s = before.items.try_get(x).unwrap_or(no_found());
             put(inout o, in (if s.denied { "Deny " } else { "Warn " }));
             put(inout o, in code_text(s.code));
             o.push(32);
-            extend_range(
-                inout o,
-                in before.strings.as_slice(),
-                s.function_at,
-                s.function_at +% s.function_len,
-            );
-            o.push(58);
-            put_number(inout o, s.start);
-            put(inout o, in "..");
-            put_number(inout o, s.end);
+            put_position(inout o, in lines, in source, s.start);
+            if s.function_len != 0 {
+                put(inout o, in " in ");
+                extend_range(
+                    inout o,
+                    in before.strings.as_slice(),
+                    s.function_at,
+                    s.function_at +% s.function_len,
+                );
+            }
             put(inout o, in ": ");
             extend_range(
                 inout o,
@@ -6682,6 +7049,7 @@ pub fn analyze_source(
     let mut layout = empty_layout();
     let stdout = render_report(
         inout layout,
+        in bytes,
         in pass,
         in pass,
         in levels,
@@ -6815,7 +7183,46 @@ fn lens_overlay(
     next.extend(in source[action.import_end..plan.start]);
     next.extend(in action.replacement.as_slice());
     next.extend(in source[plan.end..source.len()]);
+    if !preserves_comments(in source, in next.as_slice()) {
+        return Option::None;
+    }
     Option::Some(next)
+}
+
+// A raw editor snapshot cannot parse a sugar declaration as core syntax.
+// Expand only declarations that can stand on their own. Imports need the
+// package resolver, and production expansion cannot vouch for test code.
+pub fn lexical_sugar_source(in bytes: Slice[u8]) -> Option[String] {
+    if bytes.len() > MAX_SOURCE_BYTES || !preflight_admits(in bytes) {
+        return Option::None;
+    }
+    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
+    source.extend(in bytes);
+    if !may_declare_sugar(in source) {
+        return Option::None;
+    }
+    let surface = inspect_module_sugars(in source, true)?;
+    if surface.declarations.is_empty()
+        || !surface.imports.is_empty()
+        || changed_test_items(in bytes, in "".as_bytes())
+    {
+        return Option::None;
+    }
+    expanded_standalone_source(in source)
+}
+
+// A package retry can supply missing names in production or test imports.
+// For a module containing tests the driver must check both graphs.
+pub fn lens_package_surface(in bytes: Slice[u8]) -> bool {
+    if bytes.len() > MAX_SOURCE_BYTES || !preflight_admits(in bytes) {
+        return false;
+    }
+    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
+    source.extend(in bytes);
+    let Option::Some(surface) = inspect_module_sugars(in source, true) else {
+        return false;
+    };
+    surface.has_sugar || !surface.imports.is_empty()
 }
 
 pub fn lexical_sugar_choices(
@@ -6880,6 +7287,14 @@ pub fn lexical_sugar_choices(
         if applied.declined
             || !applied.error.as_bytes().is_empty()
             || applied.candidate.is_empty()
+            || !standalone_folds_equivalent(
+                in bytes,
+                in before,
+                in edits.as_slice(),
+                in applied.candidate.as_slice(),
+                false,
+            )
+                .unwrap_or(false)
         {
             continue;
         }
@@ -7211,6 +7626,8 @@ pub fn lint_prepare_checked_graph_with_origin(
         base,
         native_regions,
         in no_includes.as_slice(),
+        in "".as_bytes(),
+        in no_includes.as_slice(),
     );
     if before.declined {
         return declined_run();
@@ -7239,44 +7656,28 @@ fn apply_scheduled(
     in before: PassResult,
     in scheduled: Slice[PlannedEdit],
 ) -> LintRun {
-    // Encode scheduled edits and apply via @vesper/lint::apply_edits.
+    // Describe the two borrowed buffers without staging the text of each
+    // edit. This gate is shared by the first pass, follow-ups and replay.
+    if scheduled.len() > MAX_EDITS {
+        return failed_run(in "autofix edit limit");
+    }
     let mut edit_words = ChunkSeq::with_capacity[u64](1 +% (scheduled.len() *% EDIT_WORDS));
-    let mut edit_text_bytes = ChunkSeq::new[u8]();
     edit_words.push(scheduled.len());
-    for i in 0..scheduled.len() {
-        let e = scheduled.try_get(i).unwrap_or(no_planned_edit());
-        let exp_start = edit_text_bytes.len();
-        let exp_len = e.end -% e.start;
-        extend_range(inout edit_text_bytes, in bytes, e.start, e.end);
-        let rep_start = edit_text_bytes.len();
-        extend_range(
-            inout edit_text_bytes,
-            in before.reps.as_slice(),
-            e.rep_at,
-            e.rep_at +% e.rep_len,
-        );
+    for e in scheduled {
         edit_words.push(e.start);
         edit_words.push(e.end);
-        edit_words.push(exp_start);
-        edit_words.push(exp_len);
-        edit_words.push(rep_start);
+        edit_words.push(e.start);
+        edit_words.push(e.end -% e.start);
+        edit_words.push(e.rep_at);
         edit_words.push(e.rep_len);
     }
-    let raw_text = match String::from_utf8(in bytes) {
-        Option::Some(t) => t,
-        Option::None => return declined_run(),
-    };
-    let edit_texts = match String::from_utf8(in edit_text_bytes.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return failed_run(in "autofix replacement is not valid UTF-8"),
-    };
     let no_apply_err: u64 = 0;
     let (candidate, apply_err) = handle Fail[LintFail] in {
         (
-            apply_edits(
-                in raw_text.as_str(),
+            apply_source_edits(
+                in bytes,
                 in edit_words.as_slice(),
-                in edit_texts.as_str(),
+                in before.reps.as_slice(),
                 MAX_SOURCE_BYTES,
             ),
             no_apply_err,
@@ -7291,6 +7692,9 @@ fn apply_scheduled(
             return failed_run(in "autofix rejected overlapping or stale source edit");
         }
         return failed_run(in "autofix edit validation failed");
+    }
+    if !preserves_comments(in bytes, in candidate.as_slice()) {
+        return failed_run(in "autofix changed authored comments");
     }
     LintRun {
         partial: false,
@@ -7321,9 +7725,7 @@ fn projection_followups(in pass: PassResult) -> ChunkSeq[PlannedEdit] {
     edits
 }
 
-fn standalone_sugar_world(in bytes: Slice[u8], native_regions: bool) -> Option[LintWorld] {
-    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
-    source.extend(in bytes);
+fn expanded_standalone_source(in source: ChunkSeq[u8]) -> Option[String] {
     let expanded = match expand_module(in source, in imports_none()) {
         Result::Ok(module) => module,
         Result::Err(_) => return Option::None,
@@ -7331,7 +7733,13 @@ fn standalone_sugar_world(in bytes: Slice[u8], native_regions: bool) -> Option[L
     if !preflight_admits(in expanded.source.as_slice()) {
         return Option::None;
     }
-    let text = String::from_utf8(in expanded.source.as_slice())?;
+    String::from_utf8(in expanded.source.as_slice())
+}
+
+fn standalone_sugar_world(in bytes: Slice[u8], native_regions: bool) -> Option[LintWorld] {
+    let mut source = ChunkSeq::with_capacity[u8](bytes.len());
+    source.extend(in bytes);
+    let text = expanded_standalone_source(in source)?;
     let lowered = lower_source(in text.as_str());
     if lowered.desync != 0 || !lowered.p.d.code.is_empty() {
         return Option::None;
@@ -7350,9 +7758,9 @@ fn standalone_folds_equivalent(
     native_regions: bool,
 ) -> Option[bool] {
     let mut ordinary = ChunkSeq::new[PlannedEdit]();
-    let sugar = CODE_CATALOG_BASE +% rule_for_number(CODE_NUMBER_SUGAR);
     for edit in scheduled {
-        if before.items.try_get(edit.finding)?.code != sugar {
+        let finding = before.items.try_get(edit.finding)?;
+        if !surface_sugar_rule(rule_of_item(in finding)) {
             ordinary.push(edit);
         }
     }
@@ -7440,10 +7848,29 @@ fn followup_edits(in pass: PassResult, modes: bool) -> ChunkSeq[PlannedEdit] {
 }
 
 fn schedule_effects(
+    in bytes: Slice[u8],
     in before: PassResult,
     inout scheduled: ChunkSeq[PlannedEdit],
     inout scheduled_finding: ChunkSeq[bool],
 ) -> bool {
+    let mut required = false;
+    for item in before.items.as_slice() {
+        if item.edit_kind == EDIT_EFFECT {
+            required = true;
+            break;
+        }
+    }
+    if !required {
+        return true;
+    }
+    // Checked tokens use graph offsets, potentially after other modules
+    // and expansions. Splice only tokens from the authored header in the
+    // same buffer as the mapped function and body positions.
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in bytes, inout diagnostics);
+    if tokens.rejected || tokens.limited || !diagnostics.code.is_empty() {
+        return false;
+    }
     // Group L0102 effect edits per function so commas and entries are removed cleanly.
     let fn_count = before.fn_spans.len() / FN_SPAN_WORDS;
     let mut mask = ChunkSeq::new[bool]();
@@ -7469,9 +7896,13 @@ fn schedule_effects(
         }
         if any {
             let fs = before.fn_spans.try_get(fi *% FN_SPAN_WORDS).unwrap_or(0);
+            let fe = before.fn_spans.try_get(fi *% FN_SPAN_WORDS +% 1).unwrap_or(0);
             let bs = before.fn_body_starts.try_get(fi).unwrap_or(0);
+            if fs >= bs || bs >= fe || fe > bytes.len() {
+                return false;
+            }
             if !collect_effect_row_edits(
-                in before.exp_tokens,
+                in tokens,
                 fs,
                 bs,
                 in mask.as_slice(),
@@ -7513,8 +7944,16 @@ fn prepare_lint_pass(
             error: before.error,
         };
     }
+    apply_module_policy(inout before, in bytes, in levels.as_slice(), in origin);
     apply_generated_ranges(inout before, in bytes, in generated);
-    apply_authority(inout before, in levels.as_slice(), authority_complete, in unused_authority);
+    if !before.authority_complete {
+        apply_authority(
+            inout before,
+            in levels.as_slice(),
+            authority_complete,
+            in unused_authority,
+        );
+    }
     if fix && before.partial && before.excluded_bodies.is_empty() {
         return failed_run(in "autofix requires checked lint analysis; no changes were made");
     }
@@ -7525,6 +7964,7 @@ fn prepare_lint_pass(
         let mut layout = empty_layout();
         let out_bytes = render_report(
             inout layout,
+            in bytes,
             in before,
             in before,
             in levels.as_slice(),
@@ -7551,7 +7991,7 @@ fn prepare_lint_pass(
     let mut scheduled_finding = ChunkSeq::new[bool]();
     scheduled_finding.resize(before.items.len(), false);
 
-    if !schedule_effects(in before, inout scheduled, inout scheduled_finding) {
+    if !schedule_effects(in bytes, in before, inout scheduled, inout scheduled_finding) {
         return failed_run(in "autofix could not map effect row tokens");
     }
     if !scheduled.is_empty() && !before.skips.is_empty() {
@@ -7661,6 +8101,7 @@ fn prepare_lint_pass(
         let mut layout = empty_layout();
         let out_bytes = render_report(
             inout layout,
+            in bytes,
             in before,
             in before,
             in levels.as_slice(),
@@ -7682,18 +8123,6 @@ fn prepare_lint_pass(
         };
     }
 
-    // Bound the candidate before copying either the old or replacement text.
-    let mut removed: u64 = 0;
-    let mut inserted: u64 = 0;
-    for i in 0..scheduled.len() {
-        let edit = scheduled.try_get(i).unwrap_or(no_planned_edit());
-        removed = removed +% (edit.end -% edit.start);
-        inserted = inserted +% edit.rep_len;
-    }
-    if removed > bytes.len() || inserted > (MAX_SOURCE_BYTES -% (bytes.len() -% removed)) {
-        return failed_run(in CANDIDATE_LIMIT);
-    }
-
     let applied_run = apply_scheduled(in bytes, in before, in scheduled.as_slice());
     if applied_run.declined || !applied_run.error.as_bytes().is_empty() {
         return applied_run;
@@ -7704,12 +8133,7 @@ fn prepare_lint_pass(
         // Keep the original diagnostic spans. The driver will reparse
         // and check every candidate together before any file is replaced.
         let changed = !bytes_equal(in candidate.as_slice(), in bytes);
-        let mut outcome = empty_pass(false, String::new());
-        outcome.authority_complete = before.authority_complete;
-        outcome.sugar_complete = before.sugar_complete;
-        outcome.suppressed = before.suppressed;
-        outcome.excluded_bodies.extend(in before.excluded_bodies.as_slice());
-        outcome.unavailable_denied.extend(in before.unavailable_denied.as_slice());
+        let mut outcome = pending_outcome(in before);
         let mut narrowed = false;
         for i in 0..before.items.len() {
             if !scheduled_finding.try_get(i).unwrap_or(false) {
@@ -7727,6 +8151,7 @@ fn prepare_lint_pass(
         layout.narrowed = narrowed;
         let stdout = render_report(
             inout layout,
+            in bytes,
             in before,
             in outcome,
             in levels.as_slice(),
@@ -7932,7 +8357,7 @@ fn prepare_lint_pass(
             let mut selected = ChunkSeq::new[bool]();
             selected.resize(after.items.len(), false);
             let mut effects = ChunkSeq::new[PlannedEdit]();
-            if !schedule_effects(in after, inout effects, inout selected) {
+            if !schedule_effects(in candidate.as_slice(), in after, inout effects, inout selected) {
                 return failed_run(in "autofix could not map effect row tokens");
             }
             if effects.is_empty() {
@@ -7973,6 +8398,7 @@ fn prepare_lint_pass(
             after = next;
         }
     }
+    apply_module_policy(inout after, in candidate.as_slice(), in levels.as_slice(), in origin);
     if !validate_fix_delta(in before, in after, in scheduled_finding.as_slice(), follow_callers) {
         return failed_run(in "autofix did not cleanly resolve planned findings");
     }
@@ -7983,6 +8409,7 @@ fn prepare_lint_pass(
     layout.narrowed = narrowed;
     let mut out_bytes = render_report(
         inout layout,
+        in bytes,
         in before,
         in after,
         in levels.as_slice(),
@@ -8090,7 +8517,7 @@ test {
     fn test_explicit_empty_policy_and_discovery_are_distinct() -> bool {
         let mut path = ChunkSeq::new[u8]();
         path.extend(in "a\"b.toml".as_bytes());
-        let mut origin = PolicyOrigin { path: path, explicit: true, digest: String::new() };
+        let mut origin = policy_origin(sink path, true, sink String::new());
         let ranges = ChunkSeq::new[GeneratedRange]();
         let source = "fn answer() -> u64 { 42 }";
         let first = lint_prepare_mapped_policy(
@@ -8305,6 +8732,77 @@ test {
         !include_map(in raw.as_bytes(), in text.as_bytes(), 2, in sites.as_slice(), inout overlap)
     }
 
+    fn test_sugar_after_include_requires_both_maps_and_authored_endpoints() -> bool {
+        let raw = "Ainclude_str(\"x\")Bfold!C";
+        let included = "A\"a\"Bfold!C";
+        let checked = "xxA\"a\"BlongerCyy";
+        let mut sites = ChunkSeq::new[u64]();
+        for word in [1u64, 4, 1, 17] {
+            sites.push(word);
+        }
+        let mut rows = ChunkSeq::new[u64]();
+        for word in [0u64, 5, 0, 5, 1, 5, 11, 5, 10, 0, 11, 12, 10, 11, 1] {
+            rows.push(word);
+        }
+        let Option::Some(table) = expanded_mapping(
+            in raw.as_bytes(),
+            in checked.as_bytes(),
+            2,
+            in sites.as_slice(),
+            in included.as_bytes(),
+            in rows.as_slice(),
+        ) else {
+            return false;
+        };
+        let map = table.as_slice();
+        let (start, end) = mapped_window(in map);
+        let Option::Some((lo, hi)) = map_span(in map, 2, 7) else {
+            return false;
+        };
+        let Option::Some((from, to)) = map_span(in map, 13, 14) else {
+            return false;
+        };
+        let Option::Some((owner, limit)) = source_extent(
+            in map,
+            2,
+            14,
+            FunctionExtent::DiagnosticOwner,
+        ) else {
+            return false;
+        };
+        start == 2
+            && end == 14
+            && lo == 0
+            && hi == 18
+            && from == 23
+            && to == 24
+            && owner == 0
+            && limit == raw.as_bytes().len()
+            && source_extent(in map, 2, 14, FunctionExtent::Contiguous).is_none()
+            && source_extent(in map, 2, 13, FunctionExtent::DiagnosticOwner).is_none()
+            && !map_span(in map, 4, 5).is_some()
+            && !map_span(in map, 7, 13).is_some()
+            && !map_span(in map, 13, 15).is_some()
+            && !expanded_mapping(
+                in raw.as_bytes(),
+                in "xxA\"b\"BlongerCyy".as_bytes(),
+                2,
+                in sites.as_slice(),
+                in included.as_bytes(),
+                in rows.as_slice(),
+            )
+                .is_some()
+            && !expanded_mapping(
+                in "Ainclude_str(\"x\")Bfold?C".as_bytes(),
+                in checked.as_bytes(),
+                2,
+                in sites.as_slice(),
+                in included.as_bytes(),
+                in rows.as_slice(),
+            )
+                .is_some()
+    }
+
     fn test_include_report_maps_typed_calls_and_refuses_edits() -> bool {
         let raw = "fn label()->Str { include_str(\"x\") }\nfn mix(x:u64)->u64 { wrapping_add(x, 1) }";
         let text = "fn label()->Str { \"abc\" }\nfn mix(x:u64)->u64 { wrapping_add(x, 1) }";
@@ -8313,21 +8811,33 @@ test {
         sites.push(23);
         sites.push(18);
         sites.push(34);
+        let config = "[lints.vesper]\nlarge_include_file = 'deny'\nmodule_inception = 'warn'\n[lints.settings]\nmax-include-file-size = 2";
+        let policy = module_policy(
+            in anonymous_policy(),
+            module_rules(in config, true),
+            in "src/util/util.ves".as_bytes(),
+            in raw.as_bytes(),
+            in text.as_bytes(),
+            in sites.as_slice(),
+        );
         let checked = Option::Some(PackageLintModule {
             text: str_to_string(in text),
             ast: lower_source(in text).ast,
             base: 0,
             native_regions: false,
             include_sites: sites,
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: ChunkSeq::new[u64](),
         });
         let candidates = ChunkSeq::new[PackageSugarCandidate]();
         let generated = ChunkSeq::new[GeneratedRange]();
         let unused = ChunkSeq::new[u8]();
         let mut expansion = ChunkSeq::new[u8]();
-        let report = lint_prepare_package_with_authority(
+        let report = lint_prepare_package_policy(
             in raw.as_bytes(),
             true,
-            in "",
+            in config,
+            in policy,
             in imports_none(),
             in candidates,
             true,
@@ -8340,6 +8850,12 @@ test {
         );
         if report.declined
             || report.error.as_bytes().len() != 0
+            || !report.denied
+            || report.layout.findings != 3
+            || !contains(in report.stdout.as_slice(), in "(large_include_file)")
+            || !contains(in report.stdout.as_slice(), in "(module_inception)")
+            || !contains(in report.stdout.as_slice(), in "\"remaining_denied\": 1")
+            || !contains(in report.stdout.as_slice(), in "\"remaining_warnings\": 2")
             || !contains(in report.stdout.as_slice(), in "L0623")
             || !contains(in report.stdout.as_slice(), in "\"start\": 58")
         {
@@ -8362,6 +8878,45 @@ test {
         contains(in fix.error.as_bytes(), in "cannot publish edits through an include expansion")
     }
 
+    fn test_caller_recheck_keeps_the_module_denial_after_narrowing() -> bool {
+        let caller = "fn relay(inout p: Pair) { update(inout p); }";
+        let graph = "copy struct Pair { a: u64, b: u64 }\nfn update(inout p.{a}: Pair) { p.a = 1; }\nfn relay(inout p: Pair) { update(inout p); }";
+        let parsed = lower_source(in graph);
+        let config = "[lints.vesper]\nmodule_inception = 'deny'";
+        let sites = ChunkSeq::new[u64]();
+        let policy = module_policy(
+            in anonymous_policy(),
+            module_rules(in config, true),
+            in "src/link/link.ves".as_bytes(),
+            in caller.as_bytes(),
+            in "".as_bytes(),
+            in sites.as_slice(),
+        );
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let plan = lint_prepare_checked_graph_with_origin(
+            in caller.as_bytes(),
+            true,
+            in config,
+            in policy,
+            true,
+            false,
+            in generated.as_slice(),
+            in graph,
+            in parsed.ast,
+            graph.as_bytes().len() -% caller.as_bytes().len(),
+            false,
+            true,
+            in "".as_bytes(),
+        );
+        !plan.declined
+            && plan.error.as_bytes().is_empty()
+            && plan.layout.narrowed
+            && plan.denied
+            && contains(in plan.candidate.as_slice(), in "relay(inout p.{a}: Pair)")
+            && contains(in plan.stdout.as_slice(), in "(module_inception)")
+            && contains(in plan.stdout.as_slice(), in "\"remaining_denied\": 1")
+    }
+
     fn test_package_projection_keeps_authority_and_unavailable_denies() -> bool {
         let text = "fn mix(x:u64)->u64 { wrapping_add(x, 1) }";
         let parsed = lower_source(in text);
@@ -8374,17 +8929,22 @@ test {
         bases.push(0);
         let mut operators = ChunkSeq::new[OperatorIndex]();
         operators.push(sink operator_index(in world.l, in bases.as_slice()));
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
+        let mut unused = ChunkSeq::new[u8]();
+        if !collect_authority(in manifest.as_bytes(), in parsed.ast, inout unused) {
+            return false;
+        }
         let checked = Option::Some(PackageLintModule {
             text: str_to_string(in text),
             ast: parsed.ast,
             base: 0,
             native_regions: false,
             include_sites: ChunkSeq::new[u64](),
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: ChunkSeq::new[u64](),
         });
         let candidates = ChunkSeq::new[PackageSugarCandidate]();
         let generated = ChunkSeq::new[GeneratedRange]();
-        let mut unused = ChunkSeq::new[u8]();
-        unused.push(1);
         let mut expanded = ChunkSeq::new[u8]();
         let mut retry = false;
         let empty = ChunkSeq::new[OperatorIndex]();
@@ -8459,6 +9019,7 @@ test {
             && projected.candidate.len() == 0
             && contains(in projected.stdout.as_slice(), in "L0623")
             && contains(in projected.stdout.as_slice(), in "L0401")
+            && contains(in projected.stdout.as_slice(), in "unused capability in Loom.toml: Fs")
             && contains(in projected.stdout.as_slice(), in "partial compiler graph analysis")
     }
 
@@ -8755,7 +9316,7 @@ test {
             && !contains(in plain.stdout.as_slice(), in "L0623")
     }
 
-    fn test_policy_groups_overrides_and_unavailable_deny() -> bool {
+    fn test_policy_groups_enforce_findings_and_accept_clean_bodies() -> bool {
         let source = "fn f(x: i64) -> bool { x == x }";
         let allowed = lint_prepare(
             in source.as_bytes(),
@@ -8769,10 +9330,10 @@ test {
             in "[lints.vesper.groups]\ncorrectness = \"warn\"\n[lints.vesper]\ntautological_or_identical_op = \"deny\"",
             false,
         );
-        let unavail_group = lint_prepare(
+        let clean = lint_prepare(
             in "fn ok(x: i64) -> i64 { x }".as_bytes(),
             true,
-            in "[lints.vesper.groups]\nperf = \"deny\"",
+            in "[lints.vesper.groups]\nperf = \"deny\"\ncorrectness = \"deny\"",
             false,
         );
         !allowed.declined
@@ -8783,10 +9344,11 @@ test {
             && overridden.denied
             && contains(in overridden.stdout.as_slice(), in "\"code\": \"L0601\"")
             && contains(in overridden.stdout.as_slice(), in "\"severity\": \"deny\"")
-            && !unavail_group.declined
-            && unavail_group.denied
-            && contains(in unavail_group.stdout.as_slice(), in "\"demote_alloc_to_region\"")
-            && contains(in unavail_group.stdout.as_slice(), in "\"status\": \"denied\"")
+            && contains(in overridden.stdout.as_slice(), in "\"unavailable_denied_rules\": []")
+            && !clean.declined
+            && !clean.denied
+            && contains(in clean.stdout.as_slice(), in "\"unavailable\": []")
+            && contains(in clean.stdout.as_slice(), in "\"status\": \"checked\"")
     }
 
     fn test_unavailable_deny_withholds_otherwise_fixable_source() -> bool {
@@ -8800,7 +9362,7 @@ test {
         let denied = lint_prepare(
             in text.as_bytes(),
             true,
-            in "[lints.vesper]\nfield_shorthand = 'deny'\ntautological_or_identical_op = 'deny'",
+            in "[lints.vesper]\nfield_shorthand = 'deny'\nunused_package_capability = 'deny'",
             true,
         );
         !allowed.declined
@@ -8813,11 +9375,11 @@ test {
             && denied.candidate.len() == 0
             && contains(
                 in denied.stdout.as_slice(),
-                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]",
+                in "\"unavailable_denied_rules\": [\"unused_package_capability\"]",
             )
     }
 
-    fn test_incomplete_rule_denies_fail_closed_without_findings() -> bool {
+    fn test_completed_visitors_honor_manifest_and_scoped_denials() -> bool {
         let source = "fn clean(x: i64) -> i64 { x }";
         let configured = lint_prepare(
             in source.as_bytes(),
@@ -8831,16 +9393,19 @@ test {
             in "",
             false,
         );
-        configured.denied
-            && contains(
-                in configured.stdout.as_slice(),
-                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]",
-            )
-            && scoped.denied
-            && contains(
-                in scoped.stdout.as_slice(),
-                in "\"unavailable_denied_rules\": [\"tautological_or_identical_op\"]",
-            )
+        let violation = lint_prepare(
+            in "@deny(tautological_or_identical_op) fn same(x: i64) -> bool { x == x }".as_bytes(),
+            true,
+            in "[lints.vesper.groups]\ncorrectness = 'allow'",
+            false,
+        );
+        !configured.denied
+            && contains(in configured.stdout.as_slice(), in "\"unavailable_denied_rules\": []")
+            && !scoped.denied
+            && contains(in scoped.stdout.as_slice(), in "\"unavailable_denied_rules\": []")
+            && violation.denied
+            && contains(in violation.stdout.as_slice(), in "\"remaining_denied\": 1")
+            && contains(in violation.stdout.as_slice(), in "\"unavailable_denied_rules\": []")
     }
 
     fn test_nested_allow_requires_substantive_reason() -> bool {
@@ -8876,8 +9441,24 @@ test {
             && contains(in block_run.stdout.as_slice(), in "\"suppressed\": 1")
     }
 
+    fn test_listed_local_sugar_reports_the_authored_call_after_expansion() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(a: bool) { unless a { ping(); } }\n";
+        let policy = "[lints.vesper]\ndisallowed_macros = 'deny'\ndisallowed_methods = 'warn'\n[lints.settings]\ndisallowed-macros = [\"unless\"]\ndisallowed-methods = [\"ping\"]";
+        let run = lint_prepare(in source.as_bytes(), true, in policy, false);
+        let report = run.stdout.as_slice();
+        !run.declined
+            && !run.partial
+            && run.denied
+            && contains(in report, in "(disallowed_macros)")
+            && contains(in report, in "\"start\": 99")
+            && contains(in report, in "\"end\": 105")
+            && contains(in report, in "(disallowed_methods)")
+            && contains(in report, in "\"start\": 110")
+            && contains(in report, in "\"function\": \"f\"")
+    }
+
     fn test_sentinel_and_magic_rules_are_off_until_named() -> bool {
-        let source = "const LIMIT: u64 = 4096;\nconst GONE: u64 = 18446744073709551615;\nfn find(x: u64) -> u64 { if x == 0 { GONE } else { x } }\nfn low(x: u64) -> i64 { if x == 0 { return -1; } 1 }\nfn only(x: u64) -> u64 { if x == 0 { return u64::MAX; } u64::MAX }\nfn big(x: u64) -> bool { x > 4096 }\nfn hex(x: u64) -> u64 { x & 0xFF }\nfn plain(x: u64, s: Slice[u8]) -> u64 { let _ = s.try_get(x >> 32); x +% 1 +% 10 +% 16 +% LIMIT }\n";
+        let source = "const LIMIT: u64 = 4096;\nconst GONE: u64 = 18446744073709551615;\nfn find(x: u64) -> u64 { if x == 0 { GONE } else { x } }\nfn low(x: u64) -> i64 { if x == 0 { return -1; } 0 }\nfn order(x: u64) -> i64 { if x == 0 { return -1; } 1 }\nfn only(x: u64) -> u64 { if x == 0 { return u64::MAX; } u64::MAX }\nfn big(x: u64) -> bool { x > 4096 }\nfn hex(x: u64) -> u64 { x & 0xFF }\nfn plain(x: u64, s: Slice[u8]) -> u64 { let _ = s.try_get(x >> 32); x +% 1 +% 10 +% 16 +% LIMIT }\n";
         let quiet = lint_prepare(in source.as_bytes(), true, in "", false);
         let named = lint_prepare(
             in source.as_bytes(),
@@ -8900,10 +9481,61 @@ test {
             && named.denied
             && contains(in text, in "\"function\": \"find\"")
             && contains(in text, in "\"function\": \"low\"")
+            && !contains(in text, in "\"function\": \"order\"")
             && !contains(in text, in "\"function\": \"only\"")
             && contains(in text, in "\"function\": \"big\"")
             && contains(in text, in "\"function\": \"hex\"")
             && !contains(in text, in "\"function\": \"plain\"")
+    }
+
+    fn test_sentinel_rule_covers_comparisons_and_absence_names() -> bool {
+        let config = "[lints.vesper]\nadhoc_sentinel_protocol = 'warn'\n";
+        // The unresolved `use` leaves only syntax to read.
+        let source = "use self::gone::{there};\nfn seen(x: u64) -> bool { x == u64::MAX }\nfn minus(x: i64) -> bool { x != -1 }\nfn limit(x: u64) -> bool { x == MAX_ID }\nfn none_id() -> u64 { 0 }\nfn masked(x: u64) -> u64 { x & u64::MAX }\nconst MAX_ID: u64 = 18446744073709551615;\n";
+        let run = lint_prepare(in source.as_bytes(), true, in config, false);
+        let text = run.stdout.as_slice();
+        let absent = lint_prepare(
+            in "const NO_PARENT: u64 = 0;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        // The `to_raw` of a closed enum is the parser's, with nothing to mark.
+        let derived = "copy enum Slot: repr u32 {\n    @sentinel(4294967295) Empty,\n    @sentinel(4294967294) Gone,\n    Held(u32 is 0..=9),\n}\n";
+        let closed = lint_prepare(in derived.as_bytes(), true, in config, false);
+        // A later "no" counts only beside a value nothing else would hold.
+        let answer = lint_prepare(
+            in "const BRANCH_NO: u64 = 2;\nconst E_MISSING_TYPE: u8 = 5;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        let later = lint_prepare(
+            in "const PARENT_NO_ROW: u64 = 18446744073709551615;\n".as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        let order = "fn order(a: u64, b: u64) -> i32 { if a < b { return -1; } if a > b { 1 } else { 0 } }\n";
+        let ordered = lint_prepare(in order.as_bytes(), true, in config, false);
+        let allowed = lint_prepare(
+            in "@allow(adhoc_sentinel_protocol, reason = \"wire value\")\nconst NO_VOTE: u64 = 0;\n"
+                .as_bytes(),
+            true,
+            in config,
+            false,
+        );
+        contains(in text, in "\"function\": \"seen\"")
+            && contains(in text, in "\"function\": \"minus\"")
+            && contains(in text, in "\"function\": \"none_id\"")
+            && !contains(in text, in "\"function\": \"limit\"")
+            && !contains(in text, in "\"function\": \"masked\"")
+            && contains(in absent.stdout.as_slice(), in "L0607")
+            && !contains(in allowed.stdout.as_slice(), in "L0607")
+            && !contains(in closed.stdout.as_slice(), in "L0607")
+            && !contains(in answer.stdout.as_slice(), in "L0607")
+            && contains(in later.stdout.as_slice(), in "L0607")
+            && !contains(in ordered.stdout.as_slice(), in "L0607")
     }
 
     fn test_total_math_rechecks_unused_effects() -> bool {
@@ -9069,7 +9701,7 @@ test {
             true,
             inout expansion,
         );
-        if lint_refusal(in source.as_bytes()).found {
+        if lint_refusal(in source.as_bytes(), in "".as_bytes()).found {
             return false;
         }
         let lexical = lint_prepare(in source.as_bytes(), true, in "", true);
@@ -9087,6 +9719,254 @@ test {
             && contains(in fixed.candidate.as_slice(), in "decimal\"42\"")
             && suppressed.candidate.len() == 0
             && !contains(in suppressed.stdout.as_slice(), in "\"code\": \"L0503\"")
+    }
+
+    fn test_package_width_helpers_keep_local_repairs_and_authority() -> bool {
+        // Imported functions can fill a wire request by themselves. The
+        // checked graph charges the selected module per body instead.
+        let mut joined = ChunkSeq::new[u8]();
+        for i in 0..MAX_FUNCTIONS {
+            put(inout joined, in "fn helper");
+            push_decimal(inout joined, i);
+            put(inout joined, in "() -> u64 { 0 }\n");
+        }
+        put(inout joined, in "fn shift(n: u64) -> u64 { wrapping_shl_u64(n, 2) }\n");
+        let base = joined.len();
+        let source = "copy struct Pair { a: u64, b: u64 }\nfn save(inout p: Pair) eff [Fail[u64]] { p.a = shift(helper0()); }";
+        put(inout joined, in source);
+        let Option::Some(text) = String::from_utf8(in joined.as_slice()) else {
+            return false;
+        };
+        let parsed = lower_source(in text.as_str());
+        let manifest = "[package]\nname = 'sample'\ncapability_ceiling = ['Fs']\n";
+        let mut unused = ChunkSeq::new[u8]();
+        let complete = collect_authority(in manifest.as_bytes(), in parsed.ast, inout unused);
+        let generated = ChunkSeq::new[GeneratedRange]();
+        // An empty catalog is a checked answer, including when a denied
+        // rule would make unavailable sugar analysis block publication.
+        let checked = Option::Some(PackageLintModule {
+            text,
+            ast: parsed.ast,
+            base,
+            native_regions: true,
+            include_sites: ChunkSeq::new[u64](),
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: ChunkSeq::new[u64](),
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let mut expanded = ChunkSeq::new[u8]();
+        let run = lint_prepare_package_with_authority(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper.groups]\ncorrectness = 'deny'\nsugar = 'deny'",
+            in imports_none(),
+            in candidates,
+            complete,
+            in unused.as_slice(),
+            in generated.as_slice(),
+            true,
+            false,
+            in checked,
+            inout expanded,
+        );
+        !run.declined
+            && !run.partial
+            && !run.denied
+            && run.error.as_bytes().is_empty()
+            && contains(in run.stdout.as_slice(), in "L0401")
+            && contains(in run.candidate.as_slice(), in "fn save(inout p.{a}: Pair) {")
+            && contains(in run.candidate.as_slice(), in "p.a = shift(helper0());")
+            && !contains(in run.candidate.as_slice(), in "fn helper")
+    }
+
+    fn test_effect_splices_use_the_authored_module_coordinates() -> bool {
+        let prefix = "fn other() -> u64 eff [Fail[bool]] { 5 }\n";
+        let source = "fn calculate() -> u64 eff [/* keep */ Fail[RuntimeError]] { 42 }";
+        let mut combined = ChunkSeq::new[u8]();
+        combined.extend(in prefix.as_bytes());
+        combined.extend(in source.as_bytes());
+        let text = match String::from_utf8(in combined.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let run = lint_prepare_checked_graph(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            false,
+            in generated.as_slice(),
+            in text.as_str(),
+            in lower_source(in text.as_str()).ast,
+            prefix.as_bytes().len(),
+            false,
+            true,
+            in "".as_bytes(),
+        );
+        !run.declined
+            && !run.denied
+            && run.error.as_bytes().is_empty()
+            && run.layout.findings == 1
+            && contains(in run.stdout.as_slice(), in "L0102")
+            && contains(in run.candidate.as_slice(), in "fn calculate() -> u64")
+            && contains(in run.candidate.as_slice(), in "/* keep */")
+            && contains(in run.candidate.as_slice(), in "{ 42 }")
+            && !contains(in run.candidate.as_slice(), in "Fail")
+    }
+
+    fn test_checked_repairs_keep_the_authored_sugar_policy_and_spans() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\ncopy struct Pair { v: u64 }\nfn ping() {}\nfn f(b: bool, v: u64) -> Pair { if (b) { ping(); } Pair { v: v } }";
+        let checked = Option::Some(PackageLintModule {
+            text: str_to_string(in source),
+            ast: lower_source(in source).ast,
+            base: 0,
+            native_regions: false,
+            include_sites: ChunkSeq::new[u64](),
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: ChunkSeq::new[u64](),
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let mut expansion = ChunkSeq::new[u8]();
+        let run = lint_prepare_package_with_authority(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nuse_compile_graph_sugar = 'deny'",
+            in imports_none(),
+            in candidates,
+            true,
+            in "".as_bytes(),
+            in generated.as_slice(),
+            true,
+            false,
+            in checked,
+            inout expansion,
+        );
+        !run.declined
+            && run.denied
+            && !run.partial
+            && run.error.as_bytes().is_empty()
+            && expansion.is_empty()
+            && run.layout.edits == 1
+            && contains(in run.stdout.as_slice(), in "L0502")
+            && contains(in run.stdout.as_slice(), in "L0104")
+            && contains(in run.candidate.as_slice(), in "if (b) { ping(); } Pair { v }")
+    }
+
+    fn test_graph_repair_maps_past_existing_sugar_and_imported_generic_methods() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(a: bool) { unless a { ping(); } }\ncopy struct Receipt { n: u64 }\nfn make(n: u64) -> Receipt { Receipt { n: n } }";
+        let prefix = "struct Holder[T] { item: T }\nimpl [T: mod copy] Holder[T] { fn get(in self) -> T { self.item } }\nfn max[T: mod copy + Ord](a: T, b: T) -> T { match b.cmp(a) { Less => a, _ => b } }\n";
+        let mut raw = ChunkSeq::new[u8]();
+        raw.extend(in source.as_bytes());
+        let imports = imports_none();
+        let expanded = match expand_module(in raw, in imports) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let mut graph = ChunkSeq::new[u8]();
+        graph.extend(in prefix.as_bytes());
+        graph.extend(in expanded.source.as_slice());
+        let text = match String::from_utf8(in graph.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let ast = lower_source(in text.as_str()).ast;
+        let checked = Option::Some(PackageLintModule {
+            text,
+            ast,
+            base: prefix.as_bytes().len(),
+            native_regions: false,
+            include_sites: ChunkSeq::new[u64](),
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: expanded.mappings,
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let mut result = ChunkSeq::new[u8]();
+        let fixed = lint_prepare_package_with_authority(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper.groups]\ncorrectness = 'deny'\nsugar = 'deny'",
+            in imports,
+            in candidates,
+            true,
+            in "".as_bytes(),
+            in generated.as_slice(),
+            true,
+            false,
+            in checked,
+            inout result,
+        );
+        !fixed.declined
+            && !fixed.denied
+            && !fixed.partial
+            && fixed.error.as_bytes().is_empty()
+            && result.is_empty()
+            && fixed.layout.edits == 1
+            && contains(in fixed.candidate.as_slice(), in "unless a { ping(); }")
+            && contains(in fixed.candidate.as_slice(), in "Receipt { n }")
+            && !contains(in fixed.candidate.as_slice(), in "Holder")
+    }
+
+    fn test_package_replay_can_fold_after_an_expanded_statement() -> bool {
+        let source = "sugar unless: stmt { rule (unless $c:expr $b:block) => { if $c $b } }\nfn ping() {}\nfn f(a: bool, b: bool) { unless a { ping(); } if (b) { ping(); } }";
+        let mut raw = ChunkSeq::new[u8]();
+        raw.extend(in source.as_bytes());
+        let imports = imports_none();
+        let expanded = match expand_module(in raw, in imports) {
+            Result::Ok(value) => value,
+            Result::Err(_) => return false,
+        };
+        let text = match String::from_utf8(in expanded.source.as_slice()) {
+            Option::Some(value) => value,
+            Option::None => return false,
+        };
+        let ast = lower_source(in text.as_str()).ast;
+        let checked = Option::Some(PackageLintModule {
+            text,
+            ast,
+            base: 0,
+            native_regions: false,
+            include_sites: ChunkSeq::new[u64](),
+            included_text: ChunkSeq::new[u8](),
+            sugar_map: expanded.mappings,
+        });
+        let candidates = ChunkSeq::new[PackageSugarCandidate]();
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let mut result = ChunkSeq::new[u8]();
+        let fixed = lint_prepare_package_with_authority(
+            in source.as_bytes(),
+            true,
+            in "[lints.vesper]\nuse_compile_graph_sugar = 'deny'",
+            in imports,
+            in candidates,
+            true,
+            in "".as_bytes(),
+            in generated.as_slice(),
+            true,
+            false,
+            in checked,
+            inout result,
+        );
+        !fixed.declined
+            && !fixed.denied
+            && !fixed.partial
+            && fixed.error.as_bytes().is_empty()
+            && !result.is_empty()
+            && fixed.layout.edits == 1
+            && contains(
+                in fixed.candidate.as_slice(),
+                in "unless a { ping(); }; unless b { ping(); }",
+            )
+            && !contains(in fixed.candidate.as_slice(), in "if (b)")
+    }
+
+    fn test_editor_retry_requires_the_package_for_test_imports() -> bool {
+        let source = "test { use @demo/dev::unless; fn t(ok: bool) { if !ok { act(); } } }";
+        lens_package_surface(in source.as_bytes())
+            && !lexical_sugar_source(in source.as_bytes()).is_some()
+            && !lens_package_surface(in "fn f() {}".as_bytes())
     }
 
     fn test_sugar_fold_l0502_and_transactional_fix() -> bool {
@@ -9197,6 +10077,12 @@ test {
                 in "fn f(pick: u64) -> u64 {\n    let b = S { pick: pick };\n    g(b.pick, pick) + pick\n}",
             )
                 == 0
+                // A contract clause word ends the expression before it.
+        && pick_uses(in "fn f(pick: bool) -> bool requires pick ensures result { pick }") == 0
+            && pick_uses(in "fn f(pick: bool) ensures pick requires pick decreases pick {}") == 0
+            && pick_uses(in "fn f(pick: bool) requires pick try_ensures Fail[u64](e) => true {}")
+                == 0
+            && pick_uses(in "fn f(pick: bool) {\n    while pick invariant true {}\n}") == 0
             && pick_uses(in "sugar pick: tag_expr { rule (pick{ $p:block }) => { $p } }") == 0
             && pick_uses(
                 in "sugar pick: item { rule (pick model $m:ident) => { fn $m() {} } }",
@@ -9204,6 +10090,105 @@ test {
                 == 0
                 // A call of a function named `rule` is not a pattern.
         && pick_uses(in "fn f() {\n    rule(pick x {})\n}") == 1
+    }
+
+    fn transaction_source(in body: Str, braced: bool) -> ChunkSeq[u8] {
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(
+            in "sugar with_txn: expr { rule (with_txn inout $target:ident on[$error:ty] returning[$ok:ty] $body:block) => { { let snapshot = $target; let outcome: Result[$ok, $error] = handle Fail[$error] in { $body } with { return value => Result::Ok(value), raise(failure, _) => Result::Err(failure), }; match outcome { Result::Ok(value) => Result::Ok(value), Result::Err(failure) => { $target = snapshot; Result::Err(failure) }, } } } } fn update(inout db: u64, cancel: bool) -> Result[u64, u64] {\n    "
+                .as_bytes()
+        );
+        if braced {
+            source.extend(in "{ ".as_bytes());
+        }
+        source.extend(
+            in "let old = db; let pending: Result[u64, u64] = handle Fail[u64] in {".as_bytes()
+        );
+        if braced {
+            source.extend(in " {".as_bytes());
+        }
+        source.extend(in "\n        if cancel { Fail::raise(8u64); }\n        ".as_bytes());
+        source.extend(in body.as_bytes());
+        source.extend(in "\n    }".as_bytes());
+        if braced {
+            source.extend(in " }".as_bytes());
+        }
+        source.extend(
+            in " with { return val => Result::Ok(val), raise(err, _) => Result::Err(err), }; match pending { Result::Ok(val) => Result::Ok(val), Result::Err(err) => { db = old; Result::Err(err) }, }"
+                .as_bytes()
+        );
+        if braced {
+            source.extend(in " }".as_bytes());
+        }
+        source.extend(in "\n}".as_bytes());
+        source
+    }
+
+    fn test_unbraced_transaction_preserves_body_layout_and_scope() -> bool {
+        let clean = transaction_source(in "15u64", false);
+        let fixed = lint_prepare(in clean.as_slice(), true, in "", true);
+        let call = "with_txn inout db on[u64] returning[u64] {\n        if cancel { Fail::raise(8u64); }\n        15u64\n    }";
+        if fixed.declined
+            || !fixed.error.as_bytes().is_empty()
+            || !contains(in fixed.candidate.as_slice(), in call)
+        {
+            return false;
+        }
+        let again = lint_prepare(in fixed.candidate.as_slice(), true, in "", true);
+        let captured = transaction_source(in "old", false);
+        let rejected = lint_prepare(in captured.as_slice(), true, in "", true);
+        !again.declined
+            && again.error.as_bytes().is_empty()
+            && again.candidate.is_empty()
+            && !rejected.declined
+            && rejected.error.as_bytes().is_empty()
+            && rejected.candidate.is_empty()
+    }
+
+    fn test_transaction_fold_rechecks_renamed_bindings_and_free_temporaries() -> bool {
+        let clean = transaction_source(in "15u64", true);
+        let fixed = lint_prepare(in clean.as_slice(), true, in "", true);
+        if fixed.declined
+            || !fixed.error.as_bytes().is_empty()
+            || !contains(
+                in fixed.candidate.as_slice(),
+                in "with_txn inout db on[u64] returning[u64]",
+            )
+        {
+            return false;
+        }
+        let again = lint_prepare(in fixed.candidate.as_slice(), true, in "", true);
+        // The block here reads the snapshot. Moving that reference into a
+        // caller-supplied block would leave it outside the binder's scope.
+        let captured = transaction_source(in "old", true);
+        let retained = lint_prepare(in captured.as_slice(), true, in "", true);
+        !again.declined
+            && again.error.as_bytes().is_empty()
+            && again.candidate.is_empty()
+            && !retained.declined
+            && retained.candidate.is_empty()
+            && !contains(in retained.stdout.as_slice(), in "L0502")
+    }
+
+    fn test_errdefer_statement_replays_cleanup_and_reraise() -> bool {
+        let rule = "sugar errdefer: expr emits eff [Fail] { rule (errdefer($failure:ident) on[$ty:ty] returning[$success_ty:ty] $cleanup:block attempt $body:block commit($success:ident) $finish:block) => { { let outcome: Result[$success_ty, $ty] = handle Fail[$ty] in { $body } with { return value => Result::Ok(value), raise(error, _) => Result::Err(error), }; match outcome { Result::Ok($success) => $finish, Result::Err($failure) => { $cleanup; Fail::raise($failure) }, } } } } ";
+        let mut source = ChunkSeq::new[u8]();
+        source.extend(in rule.as_bytes());
+        source.extend(
+            in "fn send(inout mark: u64, amount: u64) -> Unit eff [Fail[u64]] { { let r: Result[u64, u64] = handle Fail[u64] in { if amount < 4 { Fail::raise(amount); } amount } with { return n => Result::Ok(n), raise(e, _) => Result::Err(e), }; match r { Result::Ok(n) => { mark = n; n }, Result::Err(code) => { { mark = 0; }; Fail::raise(code) }, } }; }"
+                .as_bytes()
+        );
+        let fixed = lint_prepare(in source.as_slice(), true, in "", true);
+        if fixed.declined
+            || !fixed.error.as_bytes().is_empty()
+            || !contains(in fixed.candidate.as_slice(), in "errdefer(code)")
+            || !contains(in fixed.candidate.as_slice(), in "commit(n)")
+            || !contains(in fixed.candidate.as_slice(), in "{ mark = n; n };")
+        {
+            return false;
+        }
+        let again = lint_prepare(in fixed.candidate.as_slice(), true, in "", true);
+        !again.declined && again.error.as_bytes().is_empty() && again.candidate.is_empty()
     }
 
     fn test_transactional_fix_l0102_l0104_l0621_and_comments() -> bool {
@@ -9309,6 +10294,42 @@ test {
             && fixed.candidate.len() == 0
     }
 
+    fn test_l0102_preserves_direct_and_transitive_heap_growth() -> bool {
+        let direct = "fn grows(inout xs: ChunkSeq[u64]) eff [Alloc] { xs.push(1); }";
+        let indirect = "fn add(inout xs: ChunkSeq[u64]) { xs.push(1); } fn grows(inout xs: ChunkSeq[u64]) eff [Alloc] { add(inout xs); }";
+        for source in [direct, indirect] {
+            let report = lint_prepare(in source.as_bytes(), true, in "", false);
+            if report.declined
+                || report.partial
+                || !report.error.as_bytes().is_empty()
+                || contains(in report.stdout.as_slice(), in "L0102")
+            {
+                return false;
+            }
+        }
+        let pure = "fn read(in xs: Slice[u64]) -> u64 eff [Alloc] { xs.len() }";
+        let fixed = lint_prepare(in pure.as_bytes(), true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().is_empty()
+            && contains(in fixed.stdout.as_slice(), in "L0102")
+            && !fixed.candidate.is_empty()
+            && !contains(in fixed.candidate.as_slice(), in "Alloc")
+    }
+
+    fn test_l0102_contracts_alloc_only_after_fusing_the_sequence() -> bool {
+        let source = "copy struct Frame { ok:bool, len:u32 } fn sum_frames(in xs:Slice[Frame])->u64 eff [Alloc, Fail[ArithOverflow]] { let mut ys = ChunkSeq::new[u64](); for x in xs { if x.ok { ys.push(widen_u64(x.len)); } } let mut acc:u64 = 0; for n in ys.as_slice() { acc = acc + n; } acc }";
+        let report = lint_prepare(in source.as_bytes(), true, in "", false);
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        !report.partial
+            && contains(in report.stdout.as_slice(), in "L0612")
+            && !contains(in report.stdout.as_slice(), in "L0102")
+            && !fixed.declined
+            && fixed.error.as_bytes().is_empty()
+            && contains(in fixed.candidate.as_slice(), in "Fail[ArithOverflow]")
+            && !contains(in fixed.candidate.as_slice(), in "Alloc")
+            && !contains(in fixed.candidate.as_slice(), in "ChunkSeq")
+    }
+
     fn test_l0102_handler_clauses_and_recursive_calls() -> bool {
         let source = "effect Ping { fn ping() -> i64; }\neffect Audit { fn event() -> i64; }\nfn nested() -> i64 eff [Ping,Audit] { handle Ping in { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(Ping::ping()) } } with { return v => v, ping(resume) => resume(Audit::event()) } }\nfn reraised() -> i64 eff [Ping,Audit] { handle Ping in { Ping::ping() } with { return v => v, ping(resume) => resume(Ping::ping()) } }\nfn leaf() -> i64 eff [Audit] { 1 }\nfn caller() -> i64 eff [Ping,Audit] { handle Ping in { if Ping::ping() == 0 { leaf() } else { 1 } } with { return v => v, ping(resume) => { let k = resume; k(1) } } }\nfn cycle(done: bool) -> i64 eff [Ping,Audit] { handle Ping in { if done { Ping::ping() } else { cycle(true) } } with { return v => v, ping(resume) => resume(1) } }";
         let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
@@ -9326,13 +10347,29 @@ test {
             && again.candidate.len() == 0
     }
 
+    fn test_l0102_removes_just_the_adjacent_row_spacing() -> bool {
+        let source = "effect A { fn get() -> u64; }\neffect B { fn get() -> u64; }\neffect C { fn get() -> u64; }\nfn pure() -> u64 eff [A, B, C] { 1 }\nfn middle() -> u64 eff [A, B, C] { B::get() }\nfn both() -> u64 eff [A, B, C] { A::get() +% C::get() }\nfn annotated() -> u64 eff [A, // reason\n    B] { B::get() }";
+        let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
+        let candidate = fixed.candidate.as_slice();
+        let again = lint_prepare(in candidate, true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().is_empty()
+            && contains(in candidate, in "fn pure() -> u64 { 1 }")
+            && contains(in candidate, in "fn middle() -> u64 eff [B] { B::get() }")
+            && contains(in candidate, in "fn both() -> u64 eff [A, C] {")
+            && contains(in candidate, in "// reason\n    B] { B::get() }")
+            && !again.declined
+            && again.error.as_bytes().is_empty()
+            && again.candidate.is_empty()
+    }
+
     fn test_l0102_matches_the_handled_label_and_type() -> bool {
         let source = "effect Ask { fn ask() -> u64; }\neffect Audit { fn event() -> u64; }\nfn labeled(flag: bool) -> u64 eff [left: Ask,right: Ask,Audit] { handle local: Ask in { if flag { local.ask() } else { right.ask() } } with { return value => value, ask(resume) => resume(42) } }\nfn fail(flag: bool) -> u64 eff [Fail[u64],stop: Fail[bool],Audit] { handle Fail[u64] in { if flag { Fail::raise(1) } else { stop.raise(false) } } with { return value => value, raise(value, _) => value } }\nfn checked(x: u64) -> u64 eff [Audit,Fail[ArithOverflow]] { handle Fail[ArithOverflow] in { x + 1 } with { return value => value, raise(_, _) => Audit::event() } }";
         let fixed = lint_prepare(in source.as_bytes(), true, in "", true);
         let candidate = fixed.candidate.as_slice();
         !fixed.declined
             && fixed.error.as_bytes().len() == 0
-            && contains(in candidate, in "fn labeled(flag: bool) -> u64 eff [ right: Ask]")
+            && contains(in candidate, in "fn labeled(flag: bool) -> u64 eff [right: Ask]")
             && contains(in candidate, in "fn fail(flag: bool) -> u64 eff [stop: Fail[bool]]")
             && contains(in candidate, in "fn checked(x: u64) -> u64 eff [Audit]")
     }
@@ -9371,6 +10408,48 @@ test {
             )
     }
 
+    fn test_l0613_maps_qualified_symbols_to_authored_parameters_and_calls() -> bool {
+        // Assembly qualifies symbols in the AST while spans continue
+        // to name the original module. Model that with equal-width names.
+        let source = "fn reader(in xs: ChunkSeq[u64]) -> u64 { xs.len() }\nfn length(in s: String) -> u64 { s.len() }\npub fn outer(in ys: ChunkSeq[u64]) -> u64 { reader(in ys) }";
+        let qualified = "fn mod__a(in xs: ChunkSeq[u64]) -> u64 { xs.len() }\nfn mod__b(in s: String) -> u64 { s.len() }\npub fn outer(in ys: ChunkSeq[u64]) -> u64 { mod__a(in ys) }";
+        let expected = "fn reader(in xs: Slice[u64]) -> u64 { xs.len() }\nfn length(in s: Str) -> u64 { s.len() }\npub fn outer(in ys: ChunkSeq[u64]) -> u64 { reader(in ys.as_slice()) }";
+        let lowered = lower_source(in qualified);
+        let excluded = ChunkSeq::new[GeneratedRange]();
+        let run = lint_prepare_checked_graph(
+            in source.as_bytes(),
+            true,
+            in "",
+            true,
+            true,
+            in excluded.as_slice(),
+            in source,
+            in lowered.ast,
+            0,
+            true,
+            false,
+            in "".as_bytes(),
+        );
+        !run.declined
+            && run.error.as_bytes().is_empty()
+            && run.candidate.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_l0613_preserves_raw_names_and_refuses_indirect_calls() -> bool {
+        let raw = "fn r#size(in xs: ChunkSeq[u64]) -> u64 { xs.len() }\npub fn outer(in r#out: ChunkSeq[u64]) -> u64 { size(in r#out) }";
+        let fixed = lint_prepare(in raw.as_bytes(), true, in "", true);
+        let indirect = "fn size(in xs: ChunkSeq[u64]) -> u64 { xs.len() }\npub fn outer(in ys: ChunkSeq[u64]) -> u64 { let f: fn(in ChunkSeq[u64]) -> u64 = r#size; f(in ys) }";
+        let pinned = lint_prepare(in indirect.as_bytes(), true, in "", true);
+        !fixed.declined
+            && fixed.error.as_bytes().is_empty()
+            && contains(in fixed.candidate.as_slice(), in "fn r#size(in xs: Slice[u64])")
+            && contains(in fixed.candidate.as_slice(), in "size(in r#out.as_slice())")
+            && !pinned.declined
+            && pinned.error.as_bytes().is_empty()
+            && contains(in pinned.stdout.as_slice(), in "\"code\": \"L0613\"")
+            && pinned.candidate.is_empty()
+    }
+
     fn test_l0613_rewrites_all_direct_callers_with_the_private_signature() -> bool {
         let source = "fn size(in values: ChunkSeq[u64]) -> u64 { values.len() }\npub fn pair(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> u64 { wrapping_add(size(in left), size(in right)) }";
         let expected = "fn size(in values: Slice[u64]) -> u64 { values.len() }\npub fn pair(in left: ChunkSeq[u64], in right: ChunkSeq[u64]) -> u64 { wrapping_add(size(in left.as_slice()), size(in right.as_slice())) }";
@@ -9393,6 +10472,233 @@ test {
         !run.declined
             && run.error.as_bytes().len() == 0
             && run.candidate.as_slice().eq(in expected.as_bytes())
+    }
+
+    fn test_wrapper_check_visits_declarations_once_without_free_functions() -> bool {
+        let source = "copy struct W { v: u64 }\ntrait Inspect { fn inspect(in self) -> u64; }\nimpl Inspect for W { fn inspect(in self) -> u64 { self.v } }\ntrait Mark { fn mark(in self) -> u64; }\nimpl Mark for W { fn mark(in self) -> u64 { self.v } }";
+        let policy = "[lints.vesper]\nwrapper_only_for_traits = 'warn'";
+        let run = lint_prepare(in source.as_bytes(), true, in policy, true);
+        let other = "pub copy struct A { v: u64 }\ncopy struct B { v: u64 }\ncopy struct C { v: u64, w: u64 }\ntrait Inspect { fn inspect(in self) -> u64; }\nimpl Inspect for A { fn inspect(in self) -> u64 { self.v } }\nimpl Inspect for B { fn inspect(in self) -> u64 { self.v } }\nimpl B { fn get(in self) -> u64 { self.v } }\nimpl Inspect for C { fn inspect(in self) -> u64 { self.v } }";
+        let excluded = lint_prepare(in other.as_bytes(), true, in policy, false);
+        !run.declined
+            && run.error.as_bytes().is_empty()
+            && run.layout.findings == 1
+            && contains(in run.stdout.as_slice(), in "(wrapper_only_for_traits)")
+            && run.candidate.is_empty()
+            && !excluded.declined
+            && excluded.error.as_bytes().is_empty()
+            && !contains(in excluded.stdout.as_slice(), in "(wrapper_only_for_traits)")
+    }
+
+    fn test_cast_operators_require_intrinsics_and_exact_masks() -> bool {
+        let config = "[lints.vesper]\nmanual_widening_cast = 'warn'\nmanual_modular_cast = 'warn'\nmanual_saturating_cast = 'warn'\nmanual_complement = 'warn'";
+        let src = "fn wide(x: u8) -> u64 { widen_u64(x) }\nfn narrow(x: u64) -> u8 { wrapping_u8(x) }\nfn clamp(x: u64) -> u8 { if x > 255 { 255 } else { x as% u8 } }\nfn bits(x: u8) -> u8 { x ^ 255u8 }\nfn keep(x: u16) -> u16 { x ^ 255 }";
+        let run = lint_prepare(in src.as_bytes(), true, in config, true);
+        let local = "fn wrapping_u8(x: u64) -> u8 { (x as% u8) -% 1 }\nfn clamp(x: u64) -> u8 { if x > 255 { 255 } else { wrapping_u8(x) } }\nfn narrow(x: u64) -> u8 { wrapping_u8(x) }\nfn wide(x: u8, widen_u64: fn(u8) -> u64) -> u64 { widen_u64(x) }";
+        let shadow = lint_prepare(in local.as_bytes(), true, in config, true);
+        !run.declined
+            && !run.partial
+            && run.error.as_bytes().is_empty()
+            && contains(in run.candidate.as_slice(), in "{ x :> u64 }")
+            && contains(in run.candidate.as_slice(), in "{ x as% u8 }")
+            && contains(in run.candidate.as_slice(), in "{ x as| u8 }")
+            && contains(in run.candidate.as_slice(), in "{ ~x }")
+            && contains(in run.candidate.as_slice(), in "{ x ^ 255 }")
+            && !shadow.declined
+            && !shadow.partial
+            && shadow.error.as_bytes().is_empty()
+            && shadow.candidate.is_empty()
+            && !contains(in shadow.stdout.as_slice(), in "\"code\": \"L0623\"")
+    }
+
+    fn test_operator_widths_include_checked_mixed_and_wide_conversions() -> bool {
+        let config = "[lints.vesper]\nmanual_widening_cast = 'warn'\nmanual_modular_cast = 'warn'\nmanual_saturating_cast = 'warn'\nmanual_complement = 'warn'";
+        let source = "fn sign(x: u8) -> i16 { widen_i16(x) }\nfn wide(x: i64) -> i128 { widen_i128(x) }\nfn bits(x: i128) -> u128 { wrapping_u128(x) }\nfn invert(x: u128) -> u128 { x ^ u128::MAX }\nfn clamp(x: u128) -> u64 { if x > 18446744073709551615 { u64::MAX } else { x as% u64 } }";
+        let run = lint_prepare(in source.as_bytes(), true, in config, true);
+        !run.declined
+            && !run.partial
+            && run.error.as_bytes().is_empty()
+            && contains(in run.candidate.as_slice(), in "{ x :> i16 }")
+            && contains(in run.candidate.as_slice(), in "{ x :> i128 }")
+            && contains(in run.candidate.as_slice(), in "{ x as% u128 }")
+            && contains(in run.candidate.as_slice(), in "{ ~x }")
+            && contains(in run.candidate.as_slice(), in "{ x as| u64 }")
+    }
+
+    fn test_saturating_operator_requires_the_resolved_standard_call() -> bool {
+        let prefix = "fn vesper_2std__core__saturating__saturating_1add_1u64(a: u64, b: u64) -> u64 { a +| b }\n";
+        let source = "fn f(x: u64, y: u64) -> u64 { vesper_2std__core__saturating__saturating_1add_1u64(x, y) }";
+        let mut combined = ChunkSeq::new[u8]();
+        put(inout combined, in prefix);
+        put(inout combined, in source);
+        let Option::Some(text) = String::from_utf8(in combined.as_slice()) else {
+            return false;
+        };
+        let config = "[lints.vesper]\nmanual_saturating_operator = 'warn'";
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let graph = lint_prepare_checked_graph(
+            in source.as_bytes(),
+            true,
+            in config,
+            true,
+            false,
+            in generated.as_slice(),
+            in text.as_str(),
+            in lower_source(in text.as_str()).ast,
+            prefix.as_bytes().len(),
+            false,
+            true,
+            in "".as_bytes(),
+        );
+        let standalone = lint_prepare(in combined.as_slice(), true, in config, true);
+        let local = lint_prepare_checked_graph(
+            in combined.as_slice(),
+            true,
+            in config,
+            true,
+            false,
+            in generated.as_slice(),
+            in text.as_str(),
+            in lower_source(in text.as_str()).ast,
+            0,
+            false,
+            true,
+            in "".as_bytes(),
+        );
+        !graph.declined
+            && !graph.partial
+            && graph.error.as_bytes().is_empty()
+            && contains(in graph.stdout.as_slice(), in "(manual_saturating_operator)")
+            && contains(in graph.candidate.as_slice(), in "{ x +| y }")
+            && !standalone.declined
+            && standalone.error.as_bytes().is_empty()
+            && !contains(in standalone.stdout.as_slice(), in "(manual_saturating_operator)")
+            && standalone.candidate.is_empty()
+            && !local.declined
+            && !local.partial
+            && local.error.as_bytes().is_empty()
+            && !contains(in local.stdout.as_slice(), in "(manual_saturating_operator)")
+            && local.candidate.is_empty()
+    }
+
+    fn comprehension_run(in imports: Str, authored_start: u64) -> LintRun {
+        let mut src = String::new();
+        src.push_str(in imports);
+        src.push_str(
+            in "fn find(in s: Slice[u64]) -> bool { for x in s { if x > 8 { return true; } } false }\nfn every(in s: Slice[u64]) -> bool { for x in s { if x > 8 { return false; } } true }\nfn peak(in s: Slice[u64]) -> u64 { let mut m = 0u64; for x in s { if x > m { m = x; } } m }\nfn write(inout a: ChunkSeq[u8]) { a.push(1); }\nfn build() -> ChunkSeq[u8] { let mut a = ChunkSeq::new[u8](); write(inout a); write(inout a); write(inout a); a }"
+        );
+        let config = "[lints.vesper]\nmanual_any = 'warn'\nmanual_all = 'warn'\nmanual_max = 'warn'\nunfolded_fmt_append = 'warn'";
+        let generated = ChunkSeq::new[GeneratedRange]();
+        lint_prepare_checked_graph(
+            in src.as_bytes()[authored_start..src.as_bytes().len()],
+            true,
+            in config,
+            true,
+            false,
+            in generated.as_slice(),
+            in src.as_str(),
+            in lower_source(in src.as_str()).ast,
+            authored_start,
+            false,
+            true,
+            in "".as_bytes(),
+        )
+    }
+
+    fn comprehension_advice(in run: LintRun) -> bool {
+        !run.declined
+            && !run.partial
+            && run.error.as_bytes().is_empty()
+            && contains(in run.stdout.as_slice(), in "(manual_any)")
+            && contains(in run.stdout.as_slice(), in "(manual_all)")
+            && contains(in run.stdout.as_slice(), in "(manual_max)")
+            && contains(in run.stdout.as_slice(), in "(unfolded_fmt_append)")
+    }
+
+    fn advice_without_repair(in run: LintRun) -> bool {
+        comprehension_advice(in run)
+            && run.candidate.is_empty()
+            && !contains(in run.stdout.as_slice(), in "\"fixable\": true")
+    }
+
+    fn test_comprehension_advice_needs_the_corresponding_imports_for_repair() -> bool {
+        let other = "use @private-std/core::iter::{any, all, max};\nuse @private-std/fmt::fmt;\n";
+        let sibling = "use @vesper-std/core::iter::{any, all, max};\nuse @vesper-std/fmt::fmt;\n";
+        let test_only = "test {\n    use @vesper-std/core::iter::{any, all, max};\n    use @vesper-std/fmt::fmt;\n}\n";
+        advice_without_repair(in comprehension_run(in "", 0))
+            && advice_without_repair(in comprehension_run(in other, 0))
+            && advice_without_repair(in comprehension_run(in sibling, sibling.as_bytes().len()))
+            && advice_without_repair(in comprehension_run(in test_only, 0))
+    }
+
+    fn test_comprehension_repairs_use_grouped_standard_tags_and_typed_zero() -> bool {
+        let imports = "use @vesper-std/core::iter::{any, all, max};\nuse @vesper-std/fmt::fmt;\n";
+        let run = comprehension_run(in imports, 0);
+        let edited = run.candidate.as_slice();
+        comprehension_advice(in run)
+            && contains(in edited, in "any{ { x > 8 } | x in s }")
+            && contains(in edited, in "all{ { !(x > 8) } | x in s }")
+            && contains(in edited, in "max{ { x }: u64 | x in s } ?? 0")
+            && contains(in edited, in "fmt{ new; write(), write(), write() }")
+    }
+
+    fn test_renamed_imports_do_not_enable_repairs_under_the_original_name() -> bool {
+        let imports = "use @vesper-std/core::iter::{any as some, all, max as largest};\nuse @vesper-std/fmt::fmt as pretty;\n";
+        let run = comprehension_run(in imports, 0);
+        let edited = run.candidate.as_slice();
+        comprehension_advice(in run)
+            && contains(in edited, in "all{ { !(x > 8) } | x in s }")
+            && !contains(in edited, in "any{")
+            && !contains(in edited, in "max{")
+            && !contains(in edited, in "fmt{")
+    }
+
+    fn test_joined_literal_arms_are_one_body_on_replay() -> bool {
+        let src = "fn f(x: u64) -> u64 { match x { 1 => 7, 2 => 7, _ => 4, } }";
+        let config = "[lints.vesper]\nmatch_same_arms = 'warn'";
+        let run = lint_prepare(in src.as_bytes(), true, in config, true);
+        let again = lint_prepare(in run.candidate.as_slice(), true, in config, true);
+        !run.declined
+            && run.error.as_bytes().is_empty()
+            && contains(in run.stdout.as_slice(), in "(match_same_arms)")
+            && contains(in run.candidate.as_slice(), in "1 | 2 => 7")
+            && !again.declined
+            && !again.partial
+            && again.error.as_bytes().is_empty()
+            && !again.denied
+            && !contains(in again.stdout.as_slice(), in "identical branches")
+            && again.layout.findings == 0
+            && again.candidate.is_empty()
+    }
+
+    fn test_contract_parameter_uses_the_original_header_and_erased_body() -> bool {
+        let header = "fn f(a: u64, b: u64) -> u64 ";
+        let contract = "requires b > 0 ensures result == a";
+        let body = " { a }";
+        let mut authored = ChunkSeq::new[u8]();
+        let mut executable = ChunkSeq::new[u8]();
+        put(inout authored, in header);
+        put(inout executable, in header);
+        put(inout authored, in contract);
+        for _ in contract.as_bytes() {
+            executable.push(32);
+        }
+        put(inout authored, in body);
+        put(inout executable, in body);
+        let generated = ChunkSeq::new[GeneratedRange]();
+        let run = lint_verified_contracts(
+            in authored.as_slice(),
+            in executable.as_slice(),
+            true,
+            in "[lints.vesper]\ncontract_only_value = 'warn'",
+            in generated.as_slice(),
+        );
+        !run.declined
+            && run.error.as_bytes().is_empty()
+            && run.layout.findings == 1
+            && contains(in run.stdout.as_slice(), in "(contract_only_value)")
+            && contains(in run.stdout.as_slice(), in "\"function\": \"f\"")
+            && run.candidate.is_empty()
     }
 
     fn test_l0631_erased_parameter_attribution() -> bool {
@@ -9460,6 +10766,47 @@ test {
             && run.candidate.as_slice().eq(in expected.as_bytes())
     }
 
+    fn test_replay_preserves_authored_findings_and_final_outcome() -> bool {
+        let source = "fn original() eff [Fail[RuntimeError]] {}";
+        let clean = "fn changed() {}";
+        let config = "[lints.vesper]\nunused_effect_capability = 'deny'";
+        for json in [false, true] {
+            let original = lint_prepare(in source.as_bytes(), json, in config, true);
+            let final_pass = lint_prepare(in clean.as_bytes(), json, in config, false);
+            if original.candidate.is_empty() || final_pass.denied || final_pass.declined {
+                return false;
+            }
+            let mut layout = original.layout;
+            layout.edits = 12;
+            let merged = replay_report(
+                in original.stdout.as_slice(),
+                inout layout,
+                in final_pass.stdout.as_slice(),
+                final_pass.layout,
+                json,
+            );
+            if !contains(in merged.as_slice(), in "original")
+                || !contains(in merged.as_slice(), in "L0102")
+                || layout.findings != 1
+                || layout.outcome > merged.len()
+            {
+                return false;
+            }
+            if json {
+                if !contains(in merged.as_slice(), in "\"status\": \"checked\"")
+                    || !contains(in merged.as_slice(), in "\"applied_edits\": 12")
+                    || !contains(in merged.as_slice(), in "\"remaining_denied\": 0")
+                    || !merged[layout.edits_at..layout.edits_end].eq(in "12".as_bytes())
+                {
+                    return false;
+                }
+            } else if !contains(in merged.as_slice(), in "changed=true, remaining deny=0") {
+                return false;
+            }
+        }
+        true
+    }
+
     fn test_replay_rejects_substituted_skips_and_wrong_effect_count() -> bool {
         let mut old = empty_pass(false, String::new());
         let mut next = empty_pass(false, String::new());
@@ -9510,16 +10857,47 @@ test {
             && repeat.candidate.len() == 0
     }
 
-    fn test_l0101_reports_reads_that_cover_the_other_fields() -> bool {
+    fn test_l0101_requires_an_unused_leaf_across_reads_and_writes() -> bool {
         let source = "copy struct Pair { hits: u64, limit: u64 }\nfn update(inout pair: Pair) { pair.hits = pair.limit; }\nfn whole(inout both: Pair) { both.hits = 1; both.limit = 2; }";
-        let run = lint_prepare(in source.as_bytes(), true, in "", false);
+        let policy = "[lints.vesper]\noverbroad_inout_projection = 'deny'";
+        let run = lint_prepare(in source.as_bytes(), true, in policy, true);
         !run.declined
             && run.error.as_bytes().len() == 0
+            && run.candidate.is_empty()
+            && !contains(in run.stdout.as_slice(), in "L0101")
+            && contains(in run.stdout.as_slice(), in "\"remaining_denied\": 0")
+    }
+
+    fn test_l0101_exhausted_field_proof_cannot_clear_a_deny() -> bool {
+        // Keep the sole unused field last. Proving coverage of all its
+        // predecessors exhausts the proof budget before reaching it.
+        let mut source = ChunkSeq::new[u8]();
+        put(inout source, in "copy struct Wide { ");
+        for i in 0..MAX_PROJECTION_REPAIR_PATHS {
+            put(inout source, in "f");
+            put_number(inout source, i);
+            put(inout source, in ": u64, ");
+        }
+        put(inout source, in "unused: u64 }\nfn write(inout value: Wide) {\n");
+        for i in 0..MAX_PROJECTION_REPAIR_PATHS {
+            put(inout source, in "value.f");
+            put_number(inout source, i);
+            put(inout source, in " = 1;\n");
+        }
+        put(inout source, in "}\n");
+        let run = lint_prepare(
+            in source.as_slice(),
+            true,
+            in "[lints.vesper]\noverbroad_inout_projection = 'deny'",
+            true,
+        );
+        !run.declined
+            && run.denied
+            && run.candidate.is_empty()
             && contains(
                 in run.stdout.as_slice(),
-                in "inout pair mutates {hits} and reads {limit}; narrower signature needs caller review",
+                in "\"unavailable_denied_rules\": [\"overbroad_inout_projection\"]",
             )
-            && !contains(in run.stdout.as_slice(), in "inout both")
     }
 
     fn test_l0101_narrows_nested_mixed_access_with_signature_exclusions() -> bool {
@@ -9648,7 +11026,7 @@ test {
         let good = "fn first(in v: Slice[u64]) -> Option[u64] { let x = v.try_get(0)?; Option::Some(x) }";
         let bad = "fn first(in v: Slice[u64]) -> Option[u64] { let x = v.try_get(0)?; if x { Option::Some(x) } else { Option::None } }";
         let report = lint_source(in good.as_bytes(), true);
-        let refusal = lint_refusal(in bad.as_bytes());
+        let refusal = lint_refusal(in bad.as_bytes(), in "".as_bytes());
         !report.declined
             && contains(in report.stdout.as_slice(), in "\"status\": \"checked\"")
             && refusal.found

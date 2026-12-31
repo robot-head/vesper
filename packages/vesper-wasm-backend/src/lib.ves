@@ -3,6 +3,7 @@
 
 use @vesper/check-data::pack_text;
 use @vesper/check-data::input::{Ctx, Reader, read_ctx};
+use @vesper/check-data::names::write_source_name;
 use @vesper/check-data::types::display;
 use @vesper/check-data::util::{packed_text_words, push_decimal, put_text_words, w};
 use @vesper/place-ir::{Program, read_program};
@@ -66,6 +67,7 @@ use self::err::{
 use self::ir::{Facts, ir_new, read_facts};
 use self::lower::{L, lowerer_new};
 use self::module::{Builder, builder_new};
+pub use self::module::declares_continuations;
 use self::plan::{Cx, Plan, cx_new, plan};
 use self::simd::vector_refusal;
 use self::tables::{dummy_l, rebuild_l, stage2_heap_mark, stage2_heap_reset, stage2_heap_swap};
@@ -111,6 +113,9 @@ fn define_perm_bytes(insts: u64) -> u64 {
 const MAX_MEMORY_PAGES: u64 = 65536;
 // The most pages a wide (64-bit) heap may ask for: 16 GiB.
 const WIDE_MAX_PAGES: u64 = 262144;
+// The heap limit a build asks for unless told otherwise: every page of a
+// 32-bit memory but the last.
+pub const DEFAULT_HEAP_PAGES: u64 = 65535;
 // Only the internal standalone executable builder may request 32 GiB.
 pub const EXE_BUILDER_PAGES: u64 = 524288;
 
@@ -618,6 +623,17 @@ fn declined_with(in input: Slice[u8], e: WErr, in_function: bool) -> WasmModuleR
     } else {
         push_decimal(inout text, widen_u64(e.construct));
     }
+    if e.fn_sym != 0 {
+        let mut reader = Reader { pos: 0 };
+        let ctx = read_ctx(inout reader, in input);
+        let mut name = ChunkSeq::new[u8]();
+        write_source_name(in ctx.names, e.fn_sym, inout name);
+        if !name.is_empty() {
+            text.extend(in " in '".as_bytes());
+            text.extend(in name.as_slice());
+            text.extend(in "'".as_bytes());
+        }
+    }
     text.extend(in " at site ".as_bytes());
     push_decimal(inout text, e.site);
     WasmModuleResult::WasmDeclined(text)
@@ -955,5 +971,45 @@ test {
             && define_perm_bytes(8411) >= 115692392
             && define_perm_bytes(18560) == wrapping_mul(18560, DEFINE_PERM_BYTES_PER_INST)
             && define_perm_bytes(18560) > 266862920
+    }
+}
+
+test {
+    use self::module::{declares_continuations};
+
+    // A core module's preamble and a type section of one `() -> ()` function
+    // type, then the same with a continuation of it; and a component holding
+    // the second module.
+    fn module_of(switching: bool) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "\0asm\x01\0\0\0".as_bytes());
+        if switching {
+            bytes.extend(in "\x01\x06\x02\x60\0\0\x5d\0".as_bytes());
+        } else {
+            bytes.extend(in "\x01\x04\x01\x60\0\0".as_bytes());
+        }
+        bytes
+    }
+
+    fn component_of(switching: bool) -> ChunkSeq[u8] {
+        let core = module_of(switching);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "\0asm\x0d\0\x01\0".as_bytes());
+        bytes.push(1);
+        bytes.push(wrapping_u8(core.len()));
+        bytes.extend(in core.as_slice());
+        bytes
+    }
+
+    @test
+    fn test_only_a_build_with_continuations_says_it_switches_stacks() -> bool {
+        let plain = module_of(false);
+        let switching = module_of(true);
+        let wrapped = component_of(true);
+        let unwrapped = component_of(false);
+        !declares_continuations(in plain.as_slice())
+            && declares_continuations(in switching.as_slice())
+            && declares_continuations(in wrapped.as_slice())
+            && !declares_continuations(in unwrapped.as_slice())
     }
 }

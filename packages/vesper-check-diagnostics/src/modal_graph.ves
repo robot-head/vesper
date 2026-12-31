@@ -1,5 +1,6 @@
 use @vesper/ast::{Ast, TYPE_FUNCTION, TYPE_NAMED, TYPE_TUPLE, list_at, list_len, none, type_at};
 use @vesper/check-collect::{is_scalar_text, name_text};
+use @vesper/check-collect::signature::enclosing_impl;
 use @vesper/check-data::names::region_handle_name;
 use @vesper/check-data::types::{RESULT_NAME, TyMode};
 use @vesper/check-data::util::{n32, u32_at, u64_at};
@@ -35,13 +36,15 @@ use self::modes_4axis::{
 use self::unknown_types::{adt_node, field_node, fn_node, variant_node};
 
 // A name with no row in the tables `index_names` appends to the graph.
+@allow(adhoc_sentinel_protocol, reason = "the empty slot of the name tables `graph` holds")
 const NO_ROW: u64 = 18446744073709551615;
 
 // The graph holds one word per ADT and then one per alias. `index_names`
 // appends three tables of one word per name symbol (the module's first
 // top-level function of that name, its first nominal row, and the ADT that
 // declares a variant spelled that way), so that a use of a name reads its row
-// instead of scanning every item or declaration.
+// instead of scanning every item or declaration. A final table maps
+// function IDs to their first enclosing impl.
 // A graph with an error has no tables.
 fn graph_rows(in a: Ast) -> u64 {
     a.adts.len() +% a.type_aliases.len()
@@ -51,12 +54,21 @@ pub fn indexed(in a: Ast, in graph: ChunkSeq[u64]) -> bool {
     graph.len() > graph_rows(in a)
 }
 
-fn table_row(in a: Ast, in graph: ChunkSeq[u64], table: u64, name: u32) -> u64 {
-    let names = (graph.len() -% graph_rows(in a)) / NAME_TABLES;
+fn table_row(in a: Ast, in graph: ChunkSeq[u64], table: u64, name: u32) -> Option[u64] {
+    let names = a.names.len();
     if widen_u64(name) >= names {
-        return NO_ROW;
+        return Option::None;
     }
-    u64_at(in graph, graph_rows(in a) +% table *% names +% widen_u64(name))
+    row_in(u64_at(in graph, graph_rows(in a) +% table *% names +% widen_u64(name)))
+}
+
+// The row a graph word holds, if it holds one.
+fn row_in(word: u64) -> Option[u64] {
+    if word == NO_ROW {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
 }
 
 const NAME_TABLES: u64 = 3;
@@ -67,7 +79,18 @@ const CONSTRUCTOR_TABLE: u64 = 2;
 pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {
     let names = a.names.len();
     let first = graph.len();
-    graph.resize(first +% names *% NAME_TABLES, NO_ROW);
+    let owners = first +% names *% NAME_TABLES;
+    graph.resize(owners +% a.fns.len(), NO_ROW);
+    for i in 0..a.impls.len() {
+        if let Option::Some(block) = a.impls.at(i) {
+            for j in 0..list_len(in a, block.methods) {
+                let id = widen_u64(list_at(in a, block.methods, j));
+                if id < a.fns.len() && u64_at(in graph, owners +% id) == NO_ROW {
+                    graph.try_set(owners +% id, i);
+                }
+            }
+        }
+    }
     let functions = first +% FUNCTION_TABLE *% names;
     let nominals = first +% NOMINAL_TABLE *% names;
     let constructors = first +% CONSTRUCTOR_TABLE *% names;
@@ -105,6 +128,22 @@ pub fn index_names(in a: Ast, inout graph: ChunkSeq[u64]) {
     }
 }
 
+// Same first match as enclosing_impl. Unindexed graphs and IDs outside
+// the arena keep the ordered scan, including malformed method lists.
+pub fn method_context(in a: Ast, in graph: ChunkSeq[u64], id: u32) -> (u32, u32) {
+    if !indexed(in a, in graph) || widen_u64(id) >= a.fns.len() {
+        return enclosing_impl(in a, id);
+    }
+    let owners = graph_rows(in a) +% a.names.len() *% NAME_TABLES;
+    let row = u64_at(in graph, owners +% widen_u64(id));
+    if row != NO_ROW {
+        if let Option::Some(block) = a.impls.at(row) {
+            return (block.generics, block.ty);
+        }
+    }
+    (none(), none())
+}
+
 const CONSTRUCTOR_SEPARATOR: Str = "::";
 
 // The first ADT in module order to spell `name` as a variant, bare or behind
@@ -115,12 +154,10 @@ fn note_constructor(inout graph: ChunkSeq[u64], table: u64, names: u64, name: u6
     }
 }
 
-// The ADT whose variant `name` spells, or `NO_ROW`. Only for an indexed graph.
-pub fn constructor_row(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
+// The ADT whose variant `name` spells. Only for an indexed graph.
+pub fn constructor_row(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> Option[u64] {
     table_row(in a, in graph, CONSTRUCTOR_TABLE, name)
 }
-
-pub fn no_row() -> u64 { NO_ROW }
 
 // The first ADT row that can declare `name`, or the ADT count when none does:
 // where a scan for that name starts.
@@ -128,11 +165,13 @@ pub fn first_adt(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
     if !indexed(in a, in graph) {
         return 0;
     }
-    let row = table_row(in a, in graph, NOMINAL_TABLE, name);
-    if row < a.adts.len() {
-        row
-    } else {
-        a.adts.len()
+    match table_row(in a, in graph, NOMINAL_TABLE, name) {
+        Option::Some(row) => if row < a.adts.len() {
+            row
+        } else {
+            a.adts.len()
+        },
+        Option::None => a.adts.len(),
     }
 }
 
@@ -174,11 +213,9 @@ pub fn function_of(in a: Ast, in graph: ChunkSeq[u64], name: u32, absent: u32) -
     if !indexed(in a, in graph) {
         return function_row(in a.m_items, in a.items.items, in a.fns.items, name, absent);
     }
-    let row = table_row(in a, in graph, FUNCTION_TABLE, name);
-    if row == NO_ROW {
-        absent
-    } else {
-        wrapping_u32(row)
+    match table_row(in a, in graph, FUNCTION_TABLE, name) {
+        Option::Some(row) => wrapping_u32(row),
+        Option::None => absent,
     }
 }
 
@@ -190,8 +227,10 @@ pub fn nominal(in a: Ast, in graph: ChunkSeq[u64], name: u32) -> u64 {
         return OWNED;
     }
     let (index, hit) = if indexed(in a, in graph) {
-        let row = table_row(in a, in graph, NOMINAL_TABLE, name);
-        (row, row != NO_ROW)
+        match table_row(in a, in graph, NOMINAL_TABLE, name) {
+            Option::Some(row) => (row, true),
+            Option::None => (0, false),
+        }
     } else {
         nominal_row(in a.adts.items, in a.type_aliases.items, name)
     };
@@ -425,6 +464,27 @@ test {
     use self::gate_diagnostic::{gate_code};
 
     const FIELD_MODE_ERROR: Str = "E0105";
+
+    fn test_method_index_agrees_with_the_enclosing_impl_scan() -> bool {
+        let a = lower_source(
+            in "struct A[T] { value: T } struct B { value: u64 } impl[T] A[T] { fn get(in self) {} } fn get() {} impl B { fn get(in self) {} }"
+        )
+            .ast;
+        let mut graph = ChunkSeq::new[u64]();
+        graph.resize(a.adts.len(), 0);
+        index_names(in a, inout graph);
+        if a.impls.len() != 2 || a.fns.len() != 3 {
+            return false;
+        }
+        for i in 0..a.fns.len() {
+            let (expected, ty) = enclosing_impl(in a, n32(i));
+            let (actual, owner) = method_context(in a, in graph, n32(i));
+            if expected != actual || ty != owner {
+                return false;
+            }
+        }
+        true
+    }
 
     fn blocked(in src: Str) -> bool {
         let a = lower_source(in src).ast;

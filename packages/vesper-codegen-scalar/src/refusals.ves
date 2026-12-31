@@ -14,6 +14,11 @@ pub const WHY_NONE: u64 = 0;
 // Where a reason's stage starts, above its 32-bit detail.
 pub const WHY_STAGE_SHIFT: u64 = 32;
 const WHY_DETAIL_MASK: u64 = 4294967295;
+// An instruction's reason also holds the byte its source starts at, above the
+// stage; 0 when unknown or past what fits.
+const WHY_STAGE_MASK: u64 = 255;
+const WHY_AT_SHIFT: u64 = 40;
+const WHY_AT_LIMIT: u64 = 16777216;
 // Header stages: the function's header is not plain, it captures, it has
 // no blocks, it has a trailer, or its result has no lane.
 pub const WHY_NOT_PLAIN: u64 = 1;
@@ -114,6 +119,9 @@ pub const WHY_HANDLE: u64 = 21;
 // A closure a struct field would hold captures more than the field's words, or
 // something other than a number or `bool` it only reads.
 pub const WHY_HELD_CAPTURE: u64 = 22;
+// A call of a `let`-bound closure is planned in place, which holds no value
+// that owns memory.
+pub const WHY_OWNED_RESULT: u64 = 23;
 // `WHY_HANDLE` details: no handler row, a handler that is not a plain
 // stateless `Fail` handler with one `raise` clause, a `raise` clause the
 // plan cannot bind, a body sharing a whole sequence moved into it, a moved
@@ -151,6 +159,7 @@ pub const HANDLE_NESTED_BLOCKS: u64 = 20;
 pub const SEQ_WHY_LABEL_SHIFT: u64 = 8;
 pub const SEQ_WHY_COUNT_SHIFT: u64 = 20;
 pub const SEQ_WHY_RECEIVER_SHIFT: u64 = 24;
+const OWNED_RESULT_TEXT: Str = "the native build cannot yet call a `let`-bound closure that returns a value owning memory, such as a `ChunkSeq`, `String` or `Box`; write it as a named `fn` that takes what the closure captures";
 const HELD_CAPTURE_TEXT: Str = "a closure kept in a struct field holds at most three captured words, each a number or `bool` it only reads; keep a closure that captures more in a `Box[dyn Fn(..)]` field";
 const SEQ_WHY_OP_MASK: u64 = 255;
 const SEQ_WHY_LABEL_MASK: u64 = 4095;
@@ -245,6 +254,20 @@ pub fn why_of(stage: u64, detail: u64) -> u64 {
     (stage << WHY_STAGE_SHIFT) | (detail & WHY_DETAIL_MASK)
 }
 
+// `why` about the instruction whose source starts at byte `start`.
+pub fn why_at(why: u64, start: u64) -> u64 {
+    if start >= WHY_AT_LIMIT {
+        why
+    } else {
+        why | (start << WHY_AT_SHIFT)
+    }
+}
+
+// The byte `why`'s instruction starts at, or 0.
+pub fn why_source_at(why: u64) -> u64 {
+    why >> WHY_AT_SHIFT
+}
+
 const OP_NAMES: Str = "Const Unit Read Bind Write Unary Binary Tuple Data Project Index Call Indirect Try Closure Handle Vector Tiled Seq Fip Loop Exit";
 const TERM_NAMES: Str = "Return Jump Branch Match Unreachable";
 // The `DROP_*` and `TEMP_*` details by number, from 0 (none).
@@ -284,7 +307,7 @@ fn push_nth(in names: Str, index: u64, inout r#out: ChunkSeq[u8]) {
 
 // The text of reason `why`, such as "instruction Call refused by its arm".
 pub fn push_why(why: u64, inout r#out: ChunkSeq[u8]) {
-    let stage = why >> WHY_STAGE_SHIFT;
+    let stage = (why >> WHY_STAGE_SHIFT) & WHY_STAGE_MASK;
     let detail = why & WHY_DETAIL_MASK;
     if stage == WHY_NOT_PLAIN {
         r#out.extend(in "the header is not plain".as_bytes());
@@ -353,6 +376,8 @@ pub fn push_why(why: u64, inout r#out: ChunkSeq[u8]) {
         push_nth(in SPLIT_NAMES, detail, inout r#out);
     } else if stage == WHY_FIELD_HOME {
         r#out.extend(in "a value built in a field is not planned".as_bytes());
+    } else if stage == WHY_OWNED_RESULT {
+        r#out.extend(in OWNED_RESULT_TEXT.as_bytes());
     } else if stage == WHY_HELD_CAPTURE {
         r#out.extend(in HELD_CAPTURE_TEXT.as_bytes());
     } else if stage == WHY_HANDLE {
@@ -361,5 +386,17 @@ pub fn push_why(why: u64, inout r#out: ChunkSeq[u8]) {
     } else {
         r#out.extend(in "reason ".as_bytes());
         push_decimal(inout r#out, why);
+    }
+}
+
+test {
+    fn test_a_reason_keeps_its_instruction_position() -> bool {
+        let why = why_of(WHY_CAPTURES, 0);
+        let placed = why_at(why, 120);
+        let mut plain = ChunkSeq::new[u8]();
+        push_why(why, inout plain);
+        let mut text = ChunkSeq::new[u8]();
+        push_why(placed, inout text);
+        why_source_at(placed) == 120 && why_source_at(why) == 0 && text.len() == plain.len()
     }
 }

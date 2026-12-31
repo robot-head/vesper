@@ -2,6 +2,7 @@ use @vesper/ast::{Ast, ast_new, lower_wire_fields};
 use @vesper/ast::merge::{merge_modal_module, merge_wire_declarations, merger_new};
 use @vesper/ast::wire::{has_wire, names_views};
 use @vesper/ast::wire_consts::{collect_wire_consts, stamp_wire_consts_from, wire_consts_new};
+use @vesper/check-data::names::GENERATED_PRELUDE_FILE;
 use @vesper/check-data::util::{
     stage2_heap_mark,
     stage2_heap_reset,
@@ -11,6 +12,7 @@ use @vesper/check-data::util::{
     stage2_scratch_map,
 };
 use @vesper/check-diagnostics::source_contracts::erase_contracts;
+use @vesper/check-diagnostics::index_typestate::{Typestate, typestate};
 use @vesper/check-lower-input::package_modes::{
     GhostSummary,
     checked_ghost_proof,
@@ -23,6 +25,7 @@ use @vesper/check-lower-input::package_modes::{
     project_in_package,
 };
 use @vesper/check-lower-input::wire::{
+    declares_wire_error,
     lower_package_wires,
     note_package_methods,
     package_wires,
@@ -33,6 +36,7 @@ use @vesper/check-names-packages::{
     Assembly,
     assemble_next_bytes,
     assembly_diagnostics_text,
+    assembly_file_is,
     assembly_has_diagnostics,
     assembly_parse_errors,
     assembly_source,
@@ -173,6 +177,11 @@ pub fn check_package_ghosts(
             // Keeping ghost code adds the capsule definitions to a module that
             // seals values, so only a test module of that kind keeps it.
             let runtime = !ghost_tests || (needs_capsule(in m.ast) && !has_ghost_test(in m.ast));
+            // A parameter's change of index was proved on the merged modules. It
+            // is erased first: the walk reads the indices the projection removes.
+            if let Typestate::TypestateErased(erased) = typestate(in m.ast) {
+                m.ast = erased;
+            }
             m.ast = project_in_package(in m.ast, in merged.ast, length, runtime);
         }
     }
@@ -213,7 +222,11 @@ fn functions_end(in a: Ast) -> u64 {
 // views, then makes each `wire struct` the plain struct of its values. Whether
 // that needs the whole package, as a module read on its own does not know the
 // wire structs of another. A refused view leaves its diagnostic in `err`.
-pub fn lower_module_wires(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) -> bool {
+pub fn lower_module_wires(
+    in a: Assembly,
+    inout mods: ChunkSeq[AssembledModule],
+    inout err: ChunkSeq[u8],
+) -> bool {
     let mut consts = wire_consts_new();
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(i) {
@@ -228,7 +241,7 @@ pub fn lower_module_wires(inout mods: ChunkSeq[AssembledModule], inout err: Chun
         }
     }
     if views {
-        project_module_views(inout mods, inout err);
+        project_module_views(in a, inout mods, inout err);
     }
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get_mut(i) {
@@ -240,7 +253,11 @@ pub fn lower_module_wires(inout mods: ChunkSeq[AssembledModule], inout err: Chun
 
 // Projects the wire views of the modules against the wire structs they all
 // declare, and gives the root module the checks the projections call.
-fn project_module_views(inout mods: ChunkSeq[AssembledModule], inout err: ChunkSeq[u8]) {
+fn project_module_views(
+    in a: Assembly,
+    inout mods: ChunkSeq[AssembledModule],
+    inout err: ChunkSeq[u8],
+) {
     let mut declarations = merger_new();
     for i in 0..mods.len() {
         if let Option::Some(m) = mods.try_get(i) {
@@ -268,8 +285,16 @@ fn project_module_views(inout mods: ChunkSeq[AssembledModule], inout err: ChunkS
             }
         }
     }
+    let mut declared = false;
+    for i in 0..mods.len() {
+        if let Option::Some(m) = mods.try_get(i) {
+            if assembly_file_is(in a, m.file, in GENERATED_PRELUDE_FILE) {
+                declared = declared || declares_wire_error(in m.ast);
+            }
+        }
+    }
     if let Option::Some(root) = mods.try_get_mut(0) {
-        wire_support(in pkg, inout root.ast);
+        wire_support(in pkg, inout root.ast, declared);
     }
 }
 

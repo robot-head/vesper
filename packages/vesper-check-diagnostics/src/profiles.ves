@@ -57,6 +57,7 @@ use @vesper/ast::simd::{
     vector_lane_bits,
 };
 use @vesper/check-collect::name_text;
+use @vesper/check-data::names::TILE_ACTIVE_MASK;
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::vector_methods::{
     FIXED_MASK,
@@ -73,7 +74,6 @@ use self::pact_ast::{AstCloner, clone_function, cloner_new, fn_at, substitute_in
 use self::simd_types::{Axis, Parameter, default_argument, inferred_shape};
 
 const ITEM_FN: u8 = 2;
-const NO_INDEX: u64 = 18446744073709551615;
 
 const INSTANCE_SEPARATOR: Str = "$isa$";
 const PATH_SEPARATOR: Str = "::";
@@ -84,6 +84,8 @@ pub const MASK_TYPE: Str = REGISTER_MASK;
 const REGISTER_PATH: Str = "VVec::";
 const PREDICATE_PATH: Str = "VMask::";
 const TILE_LOAD: Str = "TiledSeq::load_tile_vec";
+const TILE_LOAD_METHOD: Str = "load_tile_vec";
+const TILE_SEQUENCE: Str = "TiledSeq::";
 
 pub const FAULT_NOT_A_PARAMETER: u8 = 0;
 pub const FAULT_BOUND_SHAPE: u8 = 1;
@@ -286,18 +288,17 @@ pub fn uses_vector_syntax(in a: Ast) -> bool {
     false
 }
 
-fn kernel_named(in kernels: Kernels, name: u32) -> u64 {
+fn kernel_named(in kernels: Kernels, name: u32) -> Option[u64] {
     for k in 0..kernels.names.len() {
         if half(in kernels.names.as_slice(), k) == name {
-            return k;
+            return Option::Some(k);
         }
     }
-    NO_INDEX
+    Option::None
 }
 
 fn ensure_kernel(inout kernels: Kernels, node: u32, name: u32) -> u64 {
-    let kernel = kernel_named(in kernels, name);
-    if kernel != NO_INDEX {
+    if let Option::Some(kernel) = kernel_named(in kernels, name) {
         return kernel;
     }
     let fresh = kernels.nodes.len();
@@ -328,21 +329,24 @@ fn find_kernels(in a: Ast, inout plan.{kernels, faults, unsupported}: Plan) {
             continue;
         }
         let node = function_named(in a, bound.owner);
-        let mut position = NO_INDEX;
+        let mut position: Option[u64] = Option::None;
         if node != none() {
             let generics = fn_at(in a, node).generics;
             for g in 0..list_len(in a, generics) {
                 let declared = generic_at(in a, list_at(in a, generics, g));
                 if !declared.row && declared.name == bound.param {
-                    position = g;
+                    position = Option::Some(g);
                     break;
                 }
             }
         }
-        if position == NO_INDEX {
-            add_fault(inout plan, FAULT_NOT_A_PARAMETER, none(), bound.start, bound.end);
-            continue;
-        }
+        let position = match position {
+            Option::Some(found) => found,
+            Option::None => {
+                add_fault(inout plan, FAULT_NOT_A_PARAMETER, none(), bound.start, bound.end);
+                continue;
+            },
+        };
         let axis = if is_profile_bound(in a, bound) {
             Axis::Profile
         } else {
@@ -392,7 +396,7 @@ fn find_kernels(in a: Ast, inout plan.{kernels, faults, unsupported}: Plan) {
     for i in 0..a.m_bounds.len() {
         let bound = bound_at(in a, i);
         if !is_simd_bound(in a, bound)
-            && kernel_named(in plan.kernels, bound.owner) != NO_INDEX
+            && kernel_named(in plan.kernels, bound.owner).is_some()
             && list_len(in a, trait_ref_at(in a, bound.trait_ref).args) != 0
         {
             plan.unsupported = true;
@@ -541,13 +545,15 @@ fn request(inout a: Ast, inout plan: Plan, kernel: u64, sink args: ChunkSeq[u32]
 
 // Arguments of a nested call may name one of the enclosing kernel's
 // type variables. Only the first instance still contains those variables.
-fn actual_symbol(in plan: Plan, caller: u64, name: u32) -> u32 {
-    if caller != NO_INDEX && name != none() {
-        let kernel = word(in plan.of_kernel.as_slice(), caller);
-        if let Option::Some(row) = plan.rows.try_get(caller) {
-            for p in plan.kernels.params.as_slice() {
-                if p.kernel == kernel && p.name == name {
-                    return half(in plan.arguments.as_slice()[row.start..row.end], p.position);
+fn actual_symbol(in plan: Plan, caller: Option[u64], name: u32) -> u32 {
+    if let Option::Some(caller) = caller {
+        if name != none() {
+            let kernel = word(in plan.of_kernel.as_slice(), caller);
+            if let Option::Some(row) = plan.rows.try_get(caller) {
+                for p in plan.kernels.params.as_slice() {
+                    if p.kernel == kernel && p.name == name {
+                        return half(in plan.arguments.as_slice()[row.start..row.end], p.position);
+                    }
                 }
             }
         }
@@ -564,19 +570,16 @@ fn valid_profile(in a: Ast, name: u32) -> bool {
     false
 }
 
-fn called_instance(inout a: Ast, inout plan: Plan, id: u32, caller: u64) -> u64 {
+fn called_instance(inout a: Ast, inout plan: Plan, id: u32, caller: Option[u64]) -> Option[u64] {
     let call = expr_at(in a, id);
     if call.kind != EX_CALL {
-        return NO_INDEX;
+        return Option::None;
     }
     let callee = expr_at(in a, call.a);
     if callee.kind != EX_NAME {
-        return NO_INDEX;
+        return Option::None;
     }
-    let kernel = kernel_named(in plan.kernels, callee.a);
-    if kernel == NO_INDEX {
-        return NO_INDEX;
-    }
+    let kernel = kernel_named(in plan.kernels, callee.a)?;
     let f = fn_at(in a, half(in plan.kernels.nodes.as_slice(), kernel));
     let count = list_len(in a, f.generics);
     let written = list_len(in a, call.b);
@@ -624,9 +627,9 @@ fn called_instance(inout a: Ast, inout plan: Plan, id: u32, caller: u64) -> u64 
     }
     if let Option::Some(reason) = fault {
         add_fault(inout plan, reason, callee.a, call.start, call.end);
-        return NO_INDEX;
+        return Option::None;
     }
-    request(inout a, inout plan, kernel, sink args)
+    Option::Some(request(inout a, inout plan, kernel, sink args))
 }
 
 // Point the call at its concrete instance. Its ordinary type and effect
@@ -686,7 +689,7 @@ fn rename_profile_path(inout a: Ast, id: u32, param: u32, profile: u32) {
 fn profile_binding(in plan: Plan, kernel: u64, instance: u64) -> (u32, u32) {
     for p in plan.kernels.params.as_slice() {
         if p.kernel == kernel && p.axis == Axis::Profile {
-            return (p.name, actual_symbol(in plan, instance, p.name));
+            return (p.name, actual_symbol(in plan, Option::Some(instance), p.name));
         }
     }
     (none(), none())
@@ -726,8 +729,13 @@ fn instantiate(inout a: Ast, inout plan: Plan, authored: u64) {
     for id in 0..authored {
         let call = expr_at(in a, wrapping_u32(id));
         if !in_kernel(in a, in plan.kernels, call.start) {
-            let found = called_instance(inout a, inout plan, wrapping_u32(id), NO_INDEX);
-            if found != NO_INDEX {
+            let caller: Option[u64] = Option::None;
+            if let Option::Some(found) = called_instance(
+                inout a,
+                inout plan,
+                wrapping_u32(id),
+                caller,
+            ) {
                 retarget(inout a, in plan, wrapping_u32(id), found);
             }
         }
@@ -756,8 +764,12 @@ fn instantiate(inout a: Ast, inout plan: Plan, authored: u64) {
             for id in 0..authored {
                 let call = expr_at(in a, wrapping_u32(id));
                 if f.start <= call.start && call.start < f.end {
-                    let found = called_instance(inout a, inout plan, wrapping_u32(id), next);
-                    if found != NO_INDEX {
+                    if let Option::Some(found) = called_instance(
+                        inout a,
+                        inout plan,
+                        wrapping_u32(id),
+                        Option::Some(next),
+                    ) {
                         plan.held_calls.push(wrapping_u32(id));
                         plan.held_instances.push(found);
                     }
@@ -766,8 +778,13 @@ fn instantiate(inout a: Ast, inout plan: Plan, authored: u64) {
         } else {
             for id in low..high {
                 rename_profile_path(inout a, wrapping_u32(id), param, profile);
-                let found = called_instance(inout a, inout plan, wrapping_u32(id), NO_INDEX);
-                if found != NO_INDEX {
+                let caller: Option[u64] = Option::None;
+                if let Option::Some(found) = called_instance(
+                    inout a,
+                    inout plan,
+                    wrapping_u32(id),
+                    caller,
+                ) {
                     retarget(inout a, in plan, wrapping_u32(id), found);
                 }
             }
@@ -1171,6 +1188,9 @@ fn names_vector(in a: Ast) -> bool {
             || starts_with(in bytes, in MASK_TYPE)
             || starts_with(in bytes, in VECTOR_PREFIX)
             || starts_with(in bytes, in MASK_PREFIX)
+            || symbol_eq(in a, wrapping_u32(i), in TILE_LOAD_METHOD)
+            || symbol_eq(in a, wrapping_u32(i), in TILE_ACTIVE_MASK)
+            || symbol_has_prefix(in a, wrapping_u32(i), in TILE_SEQUENCE)
         {
             return true;
         }
@@ -1178,8 +1198,7 @@ fn names_vector(in a: Ast) -> bool {
     false
 }
 
-// Whether `a` may call a method of a profile vector or mask: it names one of
-// their types and calls a method an operation of theirs has.
+// A tile can produce a vector or mask without naming its type.
 pub fn may_call_vector_methods(in a: Ast) -> bool {
     if !names_vector(in a) {
         return false;

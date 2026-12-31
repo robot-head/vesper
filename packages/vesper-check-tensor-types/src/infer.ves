@@ -257,9 +257,8 @@ const PRECONDITION_ROUNDS: u64 = 16;
 // `pool_arity` of an unknown operation.
 const UNKNOWN_POOL_OP: u64 = 9;
 
-// `field_index`: no index, and the most digits it reads.
+// The most digits `field_index` reads.
 const OR_BINDINGS_MESSAGE: Str = "or-pattern alternatives must bind the same names";
-const NO_INDEX: u64 = 18446744073709551615;
 const MAX_INDEX_DIGITS: u64 = 18;
 
 // ----- small helpers ------------------------------------------------------------------
@@ -1333,15 +1332,16 @@ fn opaque(
     end: u64,
     in what: Str,
 ) -> bool {
-    let base_name = last_segment(inout state, name);
-    if base_name == state.tensor_name
-        || base_name == state.lease_name
-        || base_name == state.seq_name
-        || base_name == state.dims_name
+    // A name behind a path, such as a variant `Token::Dims`, is a declared one
+    // that only shares its last part with a built-in type.
+    if name == state.tensor_name
+        || name == state.lease_name
+        || name == state.seq_name
+        || name == state.dims_name
     {
         let message_start = state.diag_text.len();
         state.diag_text.push(APOSTROPHE);
-        state.names.write(base_name, inout state.diag_text);
+        state.names.write(name, inout state.diag_text);
         put(
             inout state.diag_text,
             in "' values are created and consumed only by Tensor and KvCachePool operations; a source program cannot ",
@@ -1410,17 +1410,17 @@ fn variant_fields(
     }
 }
 
-// Index of the last binding named `name` in `names`, or NONE (a later
-// binding of a name replaces an earlier one, as in Rust's map).
-fn last_binding(in names: ChunkSeq[u32], name: u32) -> u64 {
+// Index of the last binding named `name` in `names` (a later binding of a
+// name replaces an earlier one, as in Rust's map).
+fn last_binding(in names: ChunkSeq[u32], name: u32) -> Option[u64] {
     let mut i = names.len();
     loop {
         if i == 0 {
-            return NO_INDEX;
+            return Option::None;
         }
         i = i -% 1;
         if u32_at(in names, i) == name {
-            return i;
+            return Option::Some(i);
         }
     }
 }
@@ -1455,12 +1455,12 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
         }
         let mut same = true;
         for k in 0..names.len() {
-            if last_binding(in first_names, u32_at(in names, k)) == NO_INDEX {
+            if last_binding(in first_names, u32_at(in names, k)).is_none() {
                 same = false;
             }
         }
         for k in 0..first_names.len() {
-            if last_binding(in names, u32_at(in first_names, k)) == NO_INDEX {
+            if last_binding(in names, u32_at(in first_names, k)).is_none() {
                 same = false;
             }
         }
@@ -1478,24 +1478,25 @@ fn or_pattern(inout state: St, inout ctx: Cx, in ast: Ast, node: PatNode, ty: u3
         }
         for k in 0..names.len() {
             let name = u32_at(in names, k);
-            if last_binding(in names, name) != k {
+            if last_binding(in names, name) != Option::Some(k) {
                 continue;
             }
-            let at = last_binding(in first_names, name);
-            let original = u32_at(in first_tys, at);
-            let actual = u32_at(in tys, k);
-            let joined = join(
-                inout state,
-                in ctx,
-                in ast,
-                original,
-                actual,
-                NONE,
-                widen_u64(choice.start),
-                widen_u64(choice.end),
-                in "or-pattern binding",
-            );
-            let _ = first_tys.try_set(at, joined);
+            if let Option::Some(at) = last_binding(in first_names, name) {
+                let original = u32_at(in first_tys, at);
+                let actual = u32_at(in tys, k);
+                let joined = join(
+                    inout state,
+                    in ctx,
+                    in ast,
+                    original,
+                    actual,
+                    NONE,
+                    widen_u64(choice.start),
+                    widen_u64(choice.end),
+                    in "or-pattern binding",
+                );
+                let _ = first_tys.try_set(at, joined);
+            }
         }
         return_vector[u32](inout state.vectors.ids, sink names);
         return_vector[u32](inout state.vectors.ids, sink tys);
@@ -1551,21 +1552,21 @@ fn pattern(inout state: St, inout ctx: Cx, in ast: Ast, pat_id: u32, ty: u32) {
     }
 }
 
-// A tuple field name as an index (`f.parse::<usize>()`), or NO_INDEX.
-fn field_index(in state: St, field_name: u32) -> u64 {
+// A tuple field name as an index (`f.parse::<usize>()`).
+fn field_index(in state: St, field_name: u32) -> Option[u64] {
     let n = state.names.size(field_name);
     if n == 0 || n > MAX_INDEX_DIGITS {
-        return NO_INDEX;
+        return Option::None;
     }
     let mut value: u64 = 0;
     for i in 0..n {
         let byte = state.names.byte(field_name, i);
         if byte < DIGIT_ZERO || byte > DIGIT_NINE {
-            return NO_INDEX;
+            return Option::None;
         }
         value = (value *% DECIMAL) +% (widen_u64(byte) -% widen_u64(DIGIT_ZERO));
     }
-    value
+    Option::Some(value)
 }
 
 // The type of an element of the array or tuple `ty`: the one a literal `index`
@@ -1622,9 +1623,10 @@ fn field(inout state: St, in ctx: Cx, ty: u32, field_name: u32, start: u64, end:
         return state.unknown;
     }
     if node.kind == T_TUPLE {
-        let i = field_index(in state, field_name);
-        if i < widen_u64(node.arity) {
-            return ty_item(in state, ty, i);
+        if let Option::Some(i) = field_index(in state, field_name) {
+            if i < widen_u64(node.arity) {
+                return ty_item(in state, ty, i);
+            }
         }
         return state.unknown;
     }
@@ -4019,7 +4021,15 @@ pub fn expr(inout state: St, inout ctx: Cx, in ast: Ast, expr_id: u32, expected:
         ctx.loop_want = outer_want;
         ctx.break_ty = outer_break;
         // A loop that nothing breaks out of yields no value.
-        return if broken == NONE { state.never } else { broken };
+        if broken == NONE {
+            return state.never;
+        }
+        // A `break` value that differs from a wanted shape is reported there,
+        // and not again for what holds the loop.
+        if expected != NONE && ty_node(in state, expected).kind == T_TENSOR {
+            return expected;
+        }
+        return broken;
     }
     if kind == EX_FOR {
         let mut element = expr(inout state, inout ctx, in ast, node.b, NONE);

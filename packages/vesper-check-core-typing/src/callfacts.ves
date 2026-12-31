@@ -372,7 +372,9 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
     }
     set_memo(inout sm, f, CallRange { state: RANGE_PENDING, lo: v_zero(), hi: v_zero() });
     let mut written = take_vector[u32](inout sm.buffers);
-    written_names(in ck, body, inout written, inout sm.buffers);
+    let mut bound = take_vector[u32](inout sm.buffers);
+    let mut returns = take_vector[u32](inout sm.buffers);
+    collect_body(in ck, body, inout written, inout bound, inout returns, inout sm.buffers);
     let mut scope = ChunkSeq::new[Sc]();
     for j in 0..w(sig.param_count) {
         match ck.params.try_get(add(w(sig.param_start), j)) {
@@ -385,9 +387,6 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
     // value is unbounded gives no summary. Its value is taken with only
     // the parameters in scope, and only names no pattern of the body
     // rebinds keep their bounds there.
-    let mut bound = take_vector[u32](inout sm.buffers);
-    let mut returns = take_vector[u32](inout sm.buffers);
-    collect_returns(in ck, body, inout bound, inout returns, inout sm.buffers);
     for i in 0..bound.len() {
         push_name(inout scope, u32_at(in bound, i), no_bounds());
     }
@@ -412,12 +411,13 @@ fn callee_range(in ck: Ck, inout sm: Sm, f: u32) -> B {
     r#out
 }
 
-// The `return`s of a body (NONE32 for a bare one) and the names its
-// patterns bind (`let`, `match` arms, `for`, closure parameters, handler
-// state and clauses).
-fn collect_returns(
+// Find the names the body can write, its `return`s (NONE32 for a bare
+// one) and the names its patterns bind (`let`, `match` arms, `for`,
+// closure parameters, handler state and clauses) in one walk.
+fn collect_body(
     in ck: Ck,
     id: u32,
+    inout written: ChunkSeq[u32],
     inout bound: ChunkSeq[u32],
     inout returns: ChunkSeq[u32],
     inout buffers: ChunkSeq[ChunkSeq[u32]],
@@ -426,7 +426,9 @@ fn collect_returns(
         return;
     }
     let e = ck.ex(id);
-    if e.kind == E_RETURN {
+    if e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE || e.kind == E_CALL {
+        note_writes(in ck, e, inout written);
+    } else if e.kind == E_RETURN {
         returns.push(if e.y != 0 { e.x } else { NONE32 });
     } else if e.kind == E_BLOCK {
         for i in 0..w(e.n) {
@@ -471,7 +473,14 @@ fn collect_returns(
     let mut kids = take_vector[u32](inout buffers);
     children(in ck, e, inout kids);
     for i in 0..kids.len() {
-        collect_returns(in ck, u32_at(in kids, i), inout bound, inout returns, inout buffers);
+        collect_body(
+            in ck,
+            u32_at(in kids, i),
+            inout written,
+            inout bound,
+            inout returns,
+            inout buffers,
+        );
     }
     return_vector[u32](inout buffers, sink kids);
 }
@@ -498,25 +507,15 @@ fn by_value(in ck: Ck, callee: Ex, i: u64) -> bool {
         || spells(in ck, callee.x, ROTATE_RIGHT)
 }
 
-// `written_names`: names assigned anywhere in the body (closures included)
-// or that a call may write: an argument it lends `inout` or passes to a
-// callee not known to take it by value, and a method receiver.
-fn written_names(
-    in ck: Ck,
-    id: u32,
-    inout r#out: ChunkSeq[u32],
-    inout buffers: ChunkSeq[ChunkSeq[u32]],
-) {
-    if id == NONE32 {
-        return;
-    }
-    let e = ck.ex(id);
+// Assignments, arguments a call may lend inout and method receivers.
+// The traversal includes the bodies of closures.
+fn note_writes(in ck: Ck, e: Ex, inout r#out: ChunkSeq[u32]) {
     if e.kind == E_ASSIGN || e.kind == E_ARRAY_WRITE {
         let root = place_root(in ck, e.x);
         if root != NONE32 {
             r#out.push(root);
         }
-    } else if e.kind == E_CALL {
+    } else {
         let callee = ck.ex(e.x);
         for i in 0..w(e.n) {
             let a = arg_at(in ck, e, i);
@@ -534,12 +533,6 @@ fn written_names(
             }
         }
     }
-    let mut kids = take_vector[u32](inout buffers);
-    children(in ck, e, inout kids);
-    for i in 0..kids.len() {
-        written_names(in ck, u32_at(in kids, i), inout r#out, inout buffers);
-    }
-    return_vector[u32](inout buffers, sink kids);
 }
 
 // `Summary::value`.

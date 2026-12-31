@@ -25,6 +25,7 @@ use @vesper/vasm::{GridStatus, format_file};
 pub use @vesper/vasm::is_assembly_path;
 pub use @vesper/vasm::style::is_assembly;
 use @vesper/front::lex::{
+    follows_operand,
     lex_format_with_limits,
     lex_spec_with_limits,
     lex_sugar_raw_with_limits,
@@ -70,6 +71,12 @@ pub use self::diff::{
 // CST events of @vesper/front (`Event`, `NodeKind` in its tree.ves).
 const EV_START_BASE: u64 = 2147483648;
 const EV_FINISH: u64 = 4294967295;
+
+@allow(adhoc_sentinel_protocol, reason = "the finish event's word in the parser's stream")
+fn finishes(event: u64) -> bool {
+    event == EV_FINISH
+}
+
 const NODE_ITEM: u64 = 201;
 const NODE_EXPR: u64 = 202;
 const NODE_PATTERN: u64 = 203;
@@ -357,7 +364,7 @@ fn charge(inout w.{used, max}: Work, n: u64) eff [Fail[FmtFail]] {
 // source being formatted; the two literal texts the formatter adds, " " and
 // "\n", are their own kinds. A concatenation's children are a run of `kids`.
 
-const D_NIL: u8 = 0;
+const D_EMPTY_DOC: u8 = 0;
 const D_TEXT: u8 = 1;
 const D_COMMENT: u8 = 2;
 const D_HARD: u8 = 3;
@@ -370,8 +377,8 @@ const D_GROUP: u8 = 8;
 const D_SPACE: u8 = 9;
 const D_NEWLINE: u8 = 10;
 
-// No width: the node holds a line break.
-const NONE: u64 = 18446744073709551615;
+// The width of a node that holds a line break: wider than any line.
+const MAX_WIDTH: u64 = 18446744073709551615;
 const LINE_WIDTH: u64 = 100;
 // The break level of a return type (`-> T`), the weakest, and of an empty
 // separator (`G_EMPTY`), as strong as a cast.
@@ -383,9 +390,7 @@ const RETURN_BREAK_LEVEL: u8 = 1;
 // the header when it fits there.
 const CLAUSE_BREAK_LEVEL: u8 = 0;
 const EMPTY_BREAK_LEVEL: u8 = 12;
-// A node id that names no node (`concat4` skips it), and the mask of the low
-// 32 bits of a word.
-const NO_ID: u64 = 4294967295;
+// The mask of the low 32 bits of a word.
 const U32_MASK: u64 = 4294967295;
 // The layout stack's entries: the id in the low 32 bits, then the flat bit,
 // then the indent from bit 33 up.
@@ -447,7 +452,7 @@ fn u32_at(in s: Slice[u32], i: u64) -> u64 {
 fn kind_at(in d: Doc, id: u64) -> u8 {
     match d.kind.try_get(id) {
         Option::Some(k) => k,
-        Option::None => D_NIL,
+        Option::None => D_EMPTY_DOC,
     }
 }
 
@@ -512,27 +517,47 @@ fn begin(inout d.{w.max, w.used, kind, max_nodes}: Doc) eff [Fail[FmtFail]] {
     }
 }
 
-// `Doc::Text` or `Doc::Comment` of `src[s..e]`.
+// Where the line comment `src[s..e]` ends without the CR of a CRLF line break.
+// The lexer takes that CR into the comment; written out, it would leave the
+// comment's line ending unlike every other.
+fn comment_end(in src: Slice[u8], s: u64, e: u64) -> u64 {
+    if e > s && byte(in src, e -% 1) == CR {
+        e -% 1
+    } else {
+        e
+    }
+}
+
+// `Doc::Text` or `Doc::Comment` of `src[s..e]`. A comment of a `// fmt: off`
+// region keeps every byte; elsewhere a line comment drops a CR before its
+// line feed.
 fn push_text(
     inout d.{a, b, depth, kind, max_nodes, w.max, w.used, width}: Doc,
     in src: Slice[u8],
     s: u64,
     e: u64,
     comment: bool,
+    verbatim: bool,
 ) -> u64 eff [Fail[FmtFail]] {
     begin(inout d);
     charge(inout d.w, e -% s);
     let line_comment = comment
+        && !verbatim
         && (e -% s) >= 2
         && byte(in src, s) == SLASH
         && byte(in src, s +% 1) == SLASH;
-    let width = if line_comment || has_break(in src, s, e) {
-        NONE
+    let end = if line_comment {
+        comment_end(in src, s, e)
     } else {
-        chars(in src, s, e)
+        e
+    };
+    let width = if line_comment || has_break(in src, s, end) {
+        MAX_WIDTH
+    } else {
+        chars(in src, s, end)
     };
     let kind = if comment { D_COMMENT } else { D_TEXT };
-    add_node(inout d, kind, s, e, width, 1)
+    add_node(inout d, kind, s, end, width, 1)
 }
 
 // The text of a `// fmt: off` region: `src[s..e]` as it is, with each of its
@@ -541,7 +566,7 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
     let mut diags = diags_new();
     let t = lex_format_with_limits(in src[s..e], inout diags, HARD_SOURCE_BYTES, HARD_TOKENS, 1);
     if t.rejected || !diags.code.is_empty() {
-        return push_text(inout d, in src, s, e, false);
+        return push_text(inout d, in src, s, e, false, true);
     }
     let mut ids = take_buffer[u32](inout d.w.ids);
     let mut at = s;
@@ -553,17 +578,17 @@ fn push_region(inout d: Doc, in src: Slice[u8], s: u64, e: u64) -> u64 eff [Fail
         let cs = s +% widen_u64(t.start.try_get(i).unwrap_or(0));
         let ce = s +% token_end(in t, i);
         if cs > at {
-            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false)));
+            ids.push(wrapping_u32(push_text(inout d, in src, at, cs, false, true)));
         }
-        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true)));
+        ids.push(wrapping_u32(push_text(inout d, in src, cs, ce, true, true)));
         at = ce;
     }
     if ids.is_empty() {
         recycle[u32](inout d.w.ids, sink ids);
-        return push_text(inout d, in src, s, e, false);
+        return push_text(inout d, in src, s, e, false, true);
     }
     if at < e {
-        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false)));
+        ids.push(wrapping_u32(push_text(inout d, in src, at, e, false, true)));
     }
     let concat = push_concat(inout d, in ids.as_slice());
     recycle[u32](inout d.w.ids, sink ids);
@@ -576,7 +601,7 @@ fn push_leaf(inout d.{a, b, depth, kind, max_nodes, w.max, w.used, width}: Doc, 
     eff [Fail[FmtFail]] {
     begin(inout d);
     let width = if kind == D_HARD || kind == D_NEWLINE {
-        NONE
+        MAX_WIDTH
     } else if kind == D_SOFT_SPACE || kind == D_SPACE {
         1
     } else {
@@ -630,9 +655,7 @@ fn push_concat_range(inout d: Doc, in ids: Slice[u32], start: u64, end: u64) -> 
             depth = child;
         }
         let w = width_at(in d, id);
-        if width != NONE {
-            width = if w == NONE { NONE } else { cadd(width, w) };
-        }
+        width = width +| w;
         d.kids.push(wrapping_u32(id));
     }
     add_node(inout d, D_CONCAT, first, n, width, depth)
@@ -862,7 +885,7 @@ fn render(inout d: Doc, in src: Slice[u8], root: u64) -> ChunkSeq[u8] eff [Fail[
                 LINE_WIDTH -% column
             };
             let width = width_at(in d, inner);
-            let fits = if width != NONE && width <= available {
+            let fits = if width <= available {
                 let room = available -% width;
                 following_width(inout d, in src, in stack.as_slice(), room) <= room
             } else {
@@ -1196,9 +1219,9 @@ fn gate(
     let mut steps = take_buffer[u64](inout w.words);
     steps.push(0);
     // Per delimiter level: the chain count where the latest `if` that does
-    // not continue an `else` started (NONE for none).
-    let mut if_bases = take_buffer[u64](inout w.words);
-    if_bases.push(NONE);
+    // not continue an `else` started, if one has.
+    let mut if_bases = ChunkSeq::new[Option[u64]]();
+    if_bases.push(Option::None);
     let mut total: u64 = 0;
     let mut previous: u8 = K_EOF;
     let mut previous_start: u64 = 0;
@@ -1235,9 +1258,9 @@ fn gate(
             // chain of any length counts like a single `if`.
             let base = match if_bases.try_get(ifs) {
                 Option::Some(b) => b,
-                Option::None => NONE,
+                Option::None => Option::None,
             };
-            if base != NONE {
+            if let Option::Some(base) = base {
                 counter = base;
                 step = 0;
             }
@@ -1247,7 +1270,7 @@ fn gate(
         }
         after_block = false;
         if k == K_IF && previous != K_ELSE {
-            if_bases.try_set(ifs, counter);
+            if_bases.try_set(ifs, Option::Some(counter));
         }
         let kind_step = chain_step(k, in src, s, e);
         if kind_step == STEP_END {
@@ -1270,7 +1293,7 @@ fn gate(
             stack.push(k);
             counts.push(0);
             steps.push(0);
-            if_bases.push(NONE);
+            if_bases.push(Option::None);
             if stack.len() > max_depth {
                 fail(E_DEPTH);
             }
@@ -1316,7 +1339,6 @@ fn gate(
     if !stack.is_empty() {
         fail_at(src.len());
     }
-    recycle[u64](inout w.words, sink if_bases);
     recycle[u64](inout w.words, sink steps);
     recycle[u64](inout w.words, sink counts);
     recycle[u8](inout w.bytes, sink stack);
@@ -1388,13 +1410,12 @@ struct Atoms {
     flags: ChunkSeq[u8],
     // The token's index in the parser's token table.
     raw: ChunkSeq[u32],
-    // `Piece::sugar_gap` (`SGAP_NONE` for none), and the precedence of a
-    // `G_OPERATOR` one.
-    sgap: ChunkSeq[u8],
+    // `Piece::sugar_gap`, and the precedence of a `G_OPERATOR` one.
+    sgap: ChunkSeq[Option[u8]],
     slevel: ChunkSeq[u8],
 }
 
-const G_NONE: u8 = 0;
+const G_GLUED: u8 = 0;
 const G_SOFT: u8 = 1;
 const G_EMPTY: u8 = 2;
 const G_OPERATOR: u8 = 3;
@@ -1413,10 +1434,8 @@ const CLAUSE_TRY_ENSURES: Str = "try_ensures";
 // Only from the sugar layout: a single space that never breaks.
 const G_SPACE: u8 = 6;
 const G_ARM_BODY: u8 = 7;
-const SGAP_NONE: u8 = 255;
 // No closing delimiter: the top-level sequence.
-const NO_END: u8 = 255;
-const FILL_NONE: u8 = 0;
+const FILL_OFF: u8 = 0;
 const FILL_SCALARS: u8 = 2;
 const MAX_PACKED_SCALAR_BYTES: u64 = 20;
 // A table of scalars has at least two rows of at least two columns.
@@ -1556,7 +1575,7 @@ fn ends_operand(k: u8) -> bool {
 
 fn gap(p: u8, c: u8, block: bool, after_block: bool) -> u8 {
     if p == K_DOLLAR || c == K_BANG && (p == K_LOWER || p == K_UPPER) {
-        return G_NONE;
+        return G_GLUED;
     }
     if p == K_COMMENT || p == K_SEMI {
         return G_HARD;
@@ -1589,12 +1608,12 @@ fn gap(p: u8, c: u8, block: bool, after_block: bool) -> u8 {
         return G_EMPTY;
     }
     if c == K_COLON_COLON {
-        return G_NONE;
+        return G_GLUED;
     }
     if (c == K_DOT_DOT || c == K_DOT_DOT_EQ) && ends_operand(p)
         || (p == K_DOT_DOT || p == K_DOT_DOT_EQ) && starts_range_bound(c)
     {
-        return G_NONE;
+        return G_GLUED;
     }
     if c == K_ARROW {
         return G_RETURN;
@@ -1619,21 +1638,21 @@ fn gap(p: u8, c: u8, block: bool, after_block: bool) -> u8 {
         || c == K_R_PAREN
         || c == K_R_BRACKET
     {
-        return G_NONE;
+        return G_GLUED;
     }
     if p == K_DOT || p == K_COLON_COLON || p == K_AT || p == K_AT_AT {
         return if p == K_AT && c == K_AT {
             G_SOFT
         } else {
-            G_NONE
+            G_GLUED
         };
     }
     if (c == K_L_PAREN || c == K_L_BRACKET) && (ends_operand(p) || p == K_BANG || p == K_FN) {
-        return G_NONE;
+        return G_GLUED;
     }
     // These contextual words are names before a call's parentheses.
     if c == K_L_PAREN && (p == K_EFF || p == K_EFFECT || p == K_HANDLE) {
-        return G_NONE;
+        return G_GLUED;
     }
     G_SOFT
 }
@@ -1651,7 +1670,7 @@ fn break_at(in breaks: Slice[LayoutBreak], i: u64) -> LayoutBreak {
 }
 
 // `Chain`: the member chain of the operand at the end of a line, its flat
-// width so far (NONE: it holds a line break) and each `.` break with the
+// width so far (MAX_WIDTH: it holds a line break) and each `.` break with the
 // width before it. A short receiver keeps its first step (`self.f`), and a
 // chain whose one method call ends it keeps its dots on one line when that
 // call could not fit on a line of its own anyway (`out.rows.push(Row {`).
@@ -1681,11 +1700,7 @@ fn chain_push(
     call: bool,
     kind: u8,
 ) eff [Fail[FmtFail]] {
-    chain.width = if chain.width == NONE || width == NONE {
-        NONE
-    } else {
-        cadd(chain.width, width)
-    };
+    chain.width = chain.width +| width;
     if call && !chain.dots.is_empty() {
         chain.calls = chain.calls +% 1;
         chain.ends_with_call = true;
@@ -1697,7 +1712,7 @@ fn chain_push(
 fn dot_at(in dots: Slice[ChainDot], i: u64) -> ChainDot {
     match dots.try_get(i) {
         Option::Some(dot) => dot,
-        Option::None => ChainDot { at: 0, before: NONE },
+        Option::None => ChainDot { at: 0, before: MAX_WIDTH },
     }
 }
 
@@ -1715,16 +1730,16 @@ fn chain_finish(
     }
     let first = dot_at(in chain.dots.as_slice(), 0).at;
     let before_last = dot_at(in chain.dots.as_slice(), n -% 1).before;
-    // The last step's flat width on a line of its own, or NONE when it holds
-    // a line break.
-    let alone = if chain.width == NONE || before_last == NONE {
-        NONE
+    // The last step's flat width on a line of its own, or MAX_WIDTH when it
+    // holds a line break.
+    let alone = if chain.width == MAX_WIDTH || before_last == MAX_WIDTH {
+        MAX_WIDTH
     } else {
         // The step's `.` follows the indent.
         cadd(cadd(cadd(indent, INDENT_WIDTH), 1), chain.width -% before_last)
     };
     let mut kept: u64 = 0;
-    if chain.calls == 1 && chain.ends_with_call && (alone == NONE || alone > LINE_WIDTH) {
+    if chain.calls == 1 && chain.ends_with_call && alone > LINE_WIDTH {
         kept = n;
     } else {
         loop {
@@ -1732,7 +1747,7 @@ fn chain_finish(
                 break;
             }
             let root = dot_at(in chain.dots.as_slice(), kept).before;
-            if root == NONE || root > CHAIN_ROOT_WIDTH {
+            if root > CHAIN_ROOT_WIDTH {
                 break;
             }
             kept = kept +% 1;
@@ -1740,7 +1755,7 @@ fn chain_finish(
     }
     for i in 0..kept {
         let offset = break_at(in breaks.as_slice(), dot_at(in chain.dots.as_slice(), i).at).offset;
-        let _ = line.try_set(offset, wrapping_u32(push_leaf(inout d, D_NIL)));
+        let _ = line.try_set(offset, wrapping_u32(push_leaf(inout d, D_EMPTY_DOC)));
     }
     // No other break follows the chain's dots: an operator ends it.
     let total = breaks.len();
@@ -1751,11 +1766,9 @@ fn chain_finish(
     chain = new_chain();
 }
 
-fn layout_continuation(inout d: Doc, lead: u64, content: u64, level: u8, arm: bool) -> u64
+fn layout_continuation(inout d: Doc, lead: Option[u64], content: u64, level: u8, arm: bool) -> u64
     eff [Fail[FmtFail]] {
-    if lead == NONE {
-        content
-    } else {
+    if let Option::Some(lead) = lead {
         let continuation = push_concat2(inout d, lead, content);
         if level == OR_PATTERN_PRECEDENCE {
             // A pattern that breaks puts each alternative on its own line.
@@ -1770,12 +1783,14 @@ fn layout_continuation(inout d: Doc, lead: u64, content: u64, level: u8, arm: bo
         } else {
             push_nest(inout d, INDENT_WIDTH, continuation)
         }
+    } else {
+        content
     }
 }
 
 // Each recursive operand contains only stronger breaks, bounding the
 // stack by the number of precedence levels even for long chains. `trail`
-// (or NONE) ends the outermost group, so it breaks exactly when that group's
+// (if any) ends the outermost group, so it breaks exactly when that group's
 // weakest breaks do.
 fn layout_line(
     in ids: ChunkSeq[u32],
@@ -1784,7 +1799,7 @@ fn layout_line(
     end: u64,
     first: u64,
     last: u64,
-    trail: u64,
+    trail: Option[u64],
     inout d: Doc,
 ) -> u64 eff [Fail[FmtFail]] {
     if first == last {
@@ -1800,7 +1815,7 @@ fn layout_line(
     let mut segments = take_buffer[u32](inout d.w.ids);
     let mut operand = start;
     let mut child = first;
-    let mut lead = NONE;
+    let mut lead: Option[u64] = Option::None;
     for i in first..last {
         let b = break_at(in breaks.as_slice(), i);
         if b.level == weakest {
@@ -1812,7 +1827,7 @@ fn layout_line(
                     b.offset,
                     child,
                     i,
-                    NONE,
+                    Option::None,
                     inout d,
                 );
                 segments.push(wrapping_u32(layout_continuation(
@@ -1820,19 +1835,25 @@ fn layout_line(
                     lead,
                     rhs,
                     weakest,
-                    trail == NONE,
+                    trail == Option::None,
                 )));
             }
-            lead = w32(in ids.as_slice(), b.offset);
+            lead = Option::Some(w32(in ids.as_slice(), b.offset));
             operand = b.offset +% 1;
             child = i +% 1;
         }
     }
-    let rhs = layout_line(in ids, in breaks, operand, end, child, last, NONE, inout d);
+    let rhs = layout_line(in ids, in breaks, operand, end, child, last, Option::None, inout d);
     // A head's `{` breaks with its arm's body, so that body stays in the
     // arm's group.
-    segments.push(wrapping_u32(layout_continuation(inout d, lead, rhs, weakest, trail == NONE)));
-    if trail != NONE {
+    segments.push(wrapping_u32(layout_continuation(
+        inout d,
+        lead,
+        rhs,
+        weakest,
+        trail == Option::None,
+    )));
+    if let Option::Some(trail) = trail {
         segments.push(wrapping_u32(trail));
     }
     let concat = push_concat(inout d, in segments.as_slice());
@@ -1851,7 +1872,7 @@ fn concat_group(
             let concat = push_concat(inout d, in ids.as_slice());
             push_group(inout d, concat)
         } else {
-            layout_line(in ids, in breaks, 0, ids.len(), 0, breaks.len(), NONE, inout d)
+            layout_line(in ids, in breaks, 0, ids.len(), 0, breaks.len(), Option::None, inout d)
         };
         r#out.push(wrapping_u32(group));
         ids.truncate(0);
@@ -1875,7 +1896,16 @@ fn head_group(
         let concat = push_concat(inout d, in ids.as_slice());
         push_group(inout d, concat)
     } else {
-        layout_line(in ids, in breaks, 0, ids.len(), 0, breaks.len(), separator, inout d)
+        layout_line(
+            in ids,
+            in breaks,
+            0,
+            ids.len(),
+            0,
+            breaks.len(),
+            Option::Some(separator),
+            inout d,
+        )
     };
     r#out.push(wrapping_u32(group));
     ids.truncate(0);
@@ -2005,14 +2035,15 @@ fn scalar_list(in at: Atoms, start: u64, end: u8) -> bool {
     }
 }
 
-fn concat4(inout d: Doc, a: u64, b: u64, c: u64, e: u64) -> u64 eff [Fail[FmtFail]] {
+fn concat4(inout d: Doc, a: u64, b: u64, c: Option[u64], e: Option[u64]) -> u64
+    eff [Fail[FmtFail]] {
     let mut ids = take_buffer[u32](inout d.w.ids);
     ids.push(wrapping_u32(a));
     ids.push(wrapping_u32(b));
-    if c != NO_ID {
+    if let Option::Some(c) = c {
         ids.push(wrapping_u32(c));
     }
-    if e != NO_ID {
+    if let Option::Some(e) = e {
         ids.push(wrapping_u32(e));
     }
     let concat = push_concat(inout d, in ids.as_slice());
@@ -2154,11 +2185,11 @@ fn tagged_layout(in at: Atoms, open: u64) -> u8 {
 const SHORT_IF_ELSE_WIDTH: u64 = 50;
 
 // Where a short `if c { a } else { b }` starting at `start` ends: the index
-// of its last `}` (NONE: it is not one), when each branch holds one
+// of its last `}`, if it is one: when each branch holds one
 // expression and no comment, its one-line width is at most
 // SHORT_IF_ELSE_WIDTH, and it ends the expression it is in. rustfmt keeps
 // such an `if` on one line.
-fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
+fn short_if_else(in at: Atoms, start: u64, end: Option[u8], in src: Slice[u8]) -> Option[u64] {
     let n = at.kind.len();
     // 0: condition, 1: first branch, 2: `else`, 3: its `{`, 4: second branch.
     let mut state: u8 = 0;
@@ -2169,26 +2200,22 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
     let mut prev: u8 = 0;
     let mut unary = false;
     let mut i = start;
-    let mut close = NONE;
-    loop {
+    let close = loop {
         if i >= n {
-            return NONE;
+            return Option::None;
         }
         let kind = akind(in at, i);
-        let sugar = match at.sgap.try_get(i) {
-            Option::Some(g) => g,
-            Option::None => SGAP_NONE,
-        };
+        let sugar = sugar_gap(in at, i);
         // A comment, a statement, a separator or a sugar boundary (`else` on
         // its own line in a template) can break the line, so the `if` cannot
         // be one group.
         if kind == K_COMMENT
             || kind == K_BLOCK_COMMENT
             || kind == K_SEMI
-            || i > start && sugar != SGAP_NONE
+            || i > start && sugar != Option::None
             || depth == 0 && (kind == K_COMMA || kind == K_ARROW)
         {
-            return NONE;
+            return Option::None;
         }
         if has_prev && spaced(prev, kind, unary) {
             width = width +% 1;
@@ -2196,7 +2223,7 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
         width = width
             +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
         if width > SHORT_IF_ELSE_WIDTH {
-            return NONE;
+            return Option::None;
         }
         unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
             && !(has_prev && ends_operand(prev));
@@ -2208,28 +2235,27 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
                 tokens = 0;
                 depth = 1;
             } else {
-                return NONE;
+                return Option::None;
             }
         } else if kind == K_R_BRACE && depth == 1 && (state == 1 || state == 4) {
             if tokens == 0 {
-                return NONE;
+                return Option::None;
             }
             if state == 4 {
-                close = i;
-                break;
+                break i;
             }
             state = 2;
             depth = 0;
         } else if kind == K_ELSE && depth == 0 && state == 2 {
             state = 3;
         } else if depth == 0 && state != 0 {
-            return NONE;
+            return Option::None;
         } else if kind == K_L_PAREN || kind == K_L_BRACKET {
             depth = depth +% 1;
             tokens = tokens +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET || kind == K_R_BRACE {
             if depth == 0 {
-                return NONE;
+                return Option::None;
             }
             depth = depth -% 1;
             tokens = tokens +% 1;
@@ -2237,22 +2263,22 @@ fn short_if_else(in at: Atoms, start: u64, end: u8, in src: Slice[u8]) -> u64 {
             tokens = tokens +% 1;
         }
         i = i +% 1;
-    }
+    };
     let next = close +% 1;
     if next >= n {
-        return close;
+        return Option::Some(close);
     }
     let k = akind(in at, next);
-    if end != NO_END && k == end
+    if end == Option::Some(k)
         || k == K_SEMI
         || k == K_COMMA
         || k == K_R_PAREN
         || k == K_R_BRACKET
         || k == K_R_BRACE
     {
-        close
+        Option::Some(close)
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -2267,21 +2293,21 @@ const SHORT_ITEM_ENSURES: Str = "ensures";
 const SHORT_ITEM_DECREASES: Str = "decreases";
 
 // Where a short item starting at `start` (its `fn` or `struct`) ends: the
-// index of its closing `}` (NONE: it is not short), when its one-line width
+// index of its closing `}`, if it is short: when its one-line width
 // is at most SHORT_ITEM_WIDTH, it has no comment, statement, nested block,
 // separator, `where` or effect clause, and it is the whole of its line.
-fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
+fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> Option[u64] {
     let n = at.kind.len();
     let function = akind(in at, start) == K_FN;
     let mut i = start +% 1;
     // The name, and a function's empty parameter list.
     if i >= n || akind(in at, i) != (if function { K_LOWER } else { K_UPPER }) {
-        return NONE;
+        return Option::None;
     }
     i = i +% 1;
     if function {
         if akind(in at, i) != K_L_PAREN || akind(in at, i +% 1) != K_R_PAREN {
-            return NONE;
+            return Option::None;
         }
         i = i +% 2;
     }
@@ -2301,19 +2327,16 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
     let mut tokens: u64 = 0;
     loop {
         if i >= n {
-            return NONE;
+            return Option::None;
         }
         let kind = akind(in at, i);
-        let sugar = match at.sgap.try_get(i) {
-            Option::Some(g) => g,
-            Option::None => SGAP_NONE,
-        };
+        let sugar = sugar_gap(in at, i);
         if kind == K_COMMENT
             || kind == K_BLOCK_COMMENT
             || kind == K_SEMI
             || kind == K_LET
             || kind == K_EFF
-            || sugar != SGAP_NONE
+            || sugar != Option::None
             || kind == K_COMMA && depth == (if body { 1 } else { 0 })
             || depth == 0
                 && !body
@@ -2342,7 +2365,7 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
                         w32(in at.end.as_slice(), i),
                     ))
         {
-            return NONE;
+            return Option::None;
         }
         if spaced(prev, kind, unary) {
             width = width +% 1;
@@ -2350,20 +2373,20 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
         width = width
             +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
         if width > SHORT_ITEM_WIDTH {
-            return NONE;
+            return Option::None;
         }
         unary = (kind == K_MINUS || kind == K_BANG || kind == K_TILDE)
             && !(prev != K_EOF && ends_operand(prev));
         if kind == K_L_BRACE {
             if body || depth != 0 {
-                return NONE;
+                return Option::None;
             }
             body = true;
             depth = 1;
             tokens = 0;
         } else if kind == K_R_BRACE {
             if !body || depth != 1 || tokens == 0 {
-                return NONE;
+                return Option::None;
             }
             break;
         } else if kind == K_L_PAREN || kind == K_L_BRACKET {
@@ -2371,7 +2394,7 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
             tokens = tokens +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET {
             if depth <= (if body { 1 } else { 0 }) {
-                return NONE;
+                return Option::None;
             }
             depth = depth -% 1;
             tokens = tokens +% 1;
@@ -2383,9 +2406,9 @@ fn short_item(in at: Atoms, start: u64, in src: Slice[u8]) -> u64 {
     }
     // A struct's one field has a name and a type.
     if !function && tokens < SHORT_STRUCT_FIELD_TOKENS {
-        return NONE;
+        return Option::None;
     }
-    i
+    Option::Some(i)
 }
 
 // Whether a space separates two tokens on one line, for the width estimates
@@ -2402,15 +2425,26 @@ fn spaced(prev: u8, kind: u8, unary: bool) -> bool {
         true
     } else {
         let g = gap(prev, kind, false, prev == K_R_BRACE);
-        g != G_NONE && g != G_EMPTY
+        g != G_GLUED && g != G_EMPTY
+    }
+}
+
+fn past(last: Option[u64], pos: u64) -> bool {
+    match last {
+        Option::Some(last) => pos > last,
+        Option::None => false,
+    }
+}
+
+fn sugar_gap(in at: Atoms, i: u64) -> Option[u8] {
+    match at.sgap.try_get(i) {
+        Option::Some(gap) => gap,
+        Option::None => Option::None,
     }
 }
 
 fn sugar_at(in at: Atoms, i: u64) -> bool {
-    match at.sgap.try_get(i) {
-        Option::Some(g) => g != SGAP_NONE,
-        Option::None => false,
-    }
+    sugar_gap(in at, i) != Option::None
 }
 
 // Where `block_argument` is relative to a closure's parameters.
@@ -2420,9 +2454,9 @@ const PARAMS_AFTER: u8 = 2;
 
 // A call's last argument that is a block or a closure with a block body,
 // after arguments with no braces, comments or other closures in them. Returns
-// the block's `{`, or NONE, and sets `width` to the width of the arguments up
+// the block's `{`, if it has one, and sets `width` to the width of the arguments up
 // to and including it.
-fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) -> u64 {
+fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) -> Option[u64] {
     let n = at.kind.len();
     let mut i = open +% 1;
     let mut depth: u64 = 0;
@@ -2433,7 +2467,7 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
     let mut params = PARAMS_OUTSIDE;
     loop {
         if i >= n {
-            return NONE;
+            return Option::None;
         }
         let kind = akind(in at, i);
         if kind == K_COMMENT
@@ -2442,7 +2476,7 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
             || kind == K_R_BRACE
             || sugar_at(in at, i)
         {
-            return NONE;
+            return Option::None;
         }
         // The first token of an argument.
         let starts = depth == 0 && (!has_prev || prev == K_COMMA);
@@ -2451,16 +2485,16 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
                 || (aflags(in at, i) & ATOM_TAGGED) != 0
                 || !(params == PARAMS_AFTER || starts && params == PARAMS_OUTSIDE)
             {
-                return NONE;
+                return Option::None;
             }
             width = width +% 1;
             if has_prev {
                 width = width +% 1;
             }
-            return i;
+            return Option::Some(i);
         }
         if params == PARAMS_AFTER && depth == 0 && kind == K_COMMA {
-            return NONE;
+            return Option::None;
         }
         // Spaced as `sequence` spaces a closure's parameters: they hug their
         // pipes.
@@ -2481,7 +2515,7 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
             } else if params == PARAMS_INSIDE {
                 params = PARAMS_AFTER;
             } else {
-                return NONE;
+                return Option::None;
             }
         }
         if space {
@@ -2497,7 +2531,7 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
             depth = depth +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET {
             if depth == 0 {
-                return NONE;
+                return Option::None;
             }
             depth = depth -% 1;
         }
@@ -2511,7 +2545,8 @@ fn block_argument(in at: Atoms, open: u64, in src: Slice[u8], inout width: u64) 
 // `n32(match x {`), or a last argument that is a block or a closure with a
 // block body, after arguments that stay on that line too
 // (`fold(xs, 0, |a, x| {`). `open` is the call's `(`. Returns the width of
-// the arguments up to and including the delimiter that breaks, or NONE.
+// the arguments up to and including the delimiter that breaks, if it is such
+// an argument.
 // Whether the `(` at `open` groups one operand, which hugs its parentheses
 // like rustfmt (`(b || c)`): no comma, comment, block or sugar boundary
 // inside, so its contents can break without leaving their line's `(`.
@@ -2542,16 +2577,13 @@ fn grouping_paren(in at: Atoms, open: u64) -> bool {
     false
 }
 
-// `arm_body` when the arm's body can't stay on the `=>` line.
-const NO_ARM_BODY: (u64, u64) = (NONE, 0);
-
 // Where a match arm's body that can stay on the `=>` line ends: the index of
 // its closing delimiter and the number of `?` after it, when the body is one
 // struct literal, call, method call, tuple or array (`Row { .. }`,
 // `Some(f(x))`, `out.push(r)`, `(a, b)`, `[a, b]`) that ends the arm.
 // rustfmt keeps such a body's first line after the `=>` when the body does
 // not fit on a line of its own.
-fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
+fn arm_body(in at: Atoms, start: u64, end: Option[u8]) -> Option[(u64, u64)] {
     let n = at.kind.len();
     // The path before a call's `(` or a struct literal's `{`: names joined
     // by `::`, or a method's receiver and name joined by `.` (K_EOF: no
@@ -2590,7 +2622,7 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
         false
     };
     if !opens_body || sugar_at(in at, open) || (flags & ATOM_TAGGED) != 0 {
-        return NO_ARM_BODY;
+        return Option::None;
     }
     let mut depth: u64 = 0;
     for i in open..n {
@@ -2599,7 +2631,7 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
             depth = depth +% 1;
         } else if k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE {
             if depth == 0 {
-                return NO_ARM_BODY;
+                return Option::None;
             }
             depth = depth -% 1;
             if depth == 0 {
@@ -2612,27 +2644,23 @@ fn arm_body(in at: Atoms, start: u64, end: u8) -> (u64, u64) {
                     tries = tries +% 1;
                 }
                 let after = akind(in at, (i +% 1) +% tries);
-                if after == K_COMMA || after == K_EOF || after == end {
-                    return (i, tries);
+                if after == K_COMMA || after == K_EOF || end == Option::Some(after) {
+                    return Option::Some((i, tries));
                 }
-                return NO_ARM_BODY;
+                return Option::None;
             }
         }
     }
-    NO_ARM_BODY
+    Option::None
 }
 
-// The flat width of `line[from..to]` after `base` columns, or NONE when one
-// of them holds a line break.
+// The flat width of `line[from..to]` after `base` columns, or MAX_WIDTH when
+// one of them holds a line break.
 fn span_width(in d: Doc, in line: ChunkSeq[u32], from: u64, to: u64, base: u64) -> u64
     eff [Fail[FmtFail]] {
     let mut total = base;
     for i in from..to {
-        let w = width_at(in d, w32(in line.as_slice(), i));
-        if total == NONE || w == NONE {
-            return NONE;
-        }
-        total = cadd(total, w);
+        total = total +| width_at(in d, w32(in line.as_slice(), i));
     }
     total
 }
@@ -2669,7 +2697,7 @@ fn hug_arm_body(
         line.len(),
         cadd(cadd(indent, INDENT_WIDTH), comma_width),
     );
-    if alone != NONE && alone <= LINE_WIDTH {
+    if alone <= LINE_WIDTH {
         return;
     }
     // The first line: the arm up to `=>`, a space, the body's path and its
@@ -2683,11 +2711,11 @@ fn hug_arm_body(
         return;
     }
     let pattern_width = span_width(in d, in line, 0, offset, line_start);
-    if pattern_width == NONE {
+    if pattern_width == MAX_WIDTH {
         return;
     }
     let head = span_width(in d, in line, offset +% 1, last, cadd(pattern_width, 1));
-    if head == NONE || cadd(head, 1) > LINE_WIDTH {
+    if head >= LINE_WIDTH {
         return;
     }
     // The pattern before `=>` keeps its own breaks (`A\n| B => Row {`), in a
@@ -2696,7 +2724,7 @@ fn hug_arm_body(
     if at == 0 {
         let _ = line.try_set(offset, wrapping_u32(space));
     } else {
-        let pattern = layout_line(in line, in breaks, 0, offset, 0, at, NONE, inout d);
+        let pattern = layout_line(in line, in breaks, 0, offset, 0, at, Option::None, inout d);
         let mut hugged = ChunkSeq::with_capacity[u32](docs -% offset);
         hugged.push(wrapping_u32(pattern));
         hugged.push(wrapping_u32(space));
@@ -2708,16 +2736,16 @@ fn hug_arm_body(
     breaks.truncate(0);
 }
 
-fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
+fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> Option[u64] {
     let n = at.kind.len();
     let mut i = open +% 1;
     if i >= n {
-        return NONE;
+        return Option::None;
     }
     let mut width: u64 = 0;
     // The `{` of a block or closure after the arguments before it.
     let mut delimiter = block_argument(in at, open, in src, inout width);
-    if delimiter == NONE && akind(in at, i) == K_MATCH {
+    if delimiter == Option::None && akind(in at, i) == K_MATCH {
         width = 0;
         // `match` and its scrutinee, up to the `{` of its arms.
         let mut depth: u64 = 0;
@@ -2726,7 +2754,7 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
         let mut unary = false;
         loop {
             if i >= n {
-                return NONE;
+                return Option::None;
             }
             let kind = akind(in at, i);
             if kind == K_COMMENT
@@ -2735,14 +2763,14 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
                 || depth == 0 && kind == K_COMMA
                 || sugar_at(in at, i)
             {
-                return NONE;
+                return Option::None;
             }
             if kind == K_L_BRACE && depth == 0 {
                 if i < (open +% 3) {
-                    return NONE;
+                    return Option::None;
                 }
                 width = width +% 2;
-                delimiter = i;
+                delimiter = Option::Some(i);
                 break;
             }
             if has_prev && spaced(prev, kind, unary) {
@@ -2758,15 +2786,15 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
                 depth = depth +% 1;
             } else if kind == K_R_PAREN || kind == K_R_BRACKET {
                 if depth == 0 {
-                    return NONE;
+                    return Option::None;
                 }
                 depth = depth -% 1;
             } else if kind == K_L_BRACE || kind == K_R_BRACE {
-                return NONE;
+                return Option::None;
             }
             i = i +% 1;
         }
-    } else if delimiter == NONE {
+    } else if delimiter == Option::None {
         // A path: `Row`, `ast::Node`, `wrap`, `Option::Some`.
         width = 0;
         if akind(in at, i) == K_SINK && akind(in at, i +% 1) == K_UPPER {
@@ -2777,7 +2805,7 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
         let mut name = true;
         loop {
             if i >= n {
-                return NONE;
+                return Option::None;
             }
             let kind = akind(in at, i);
             if (kind == K_LOWER || kind == K_UPPER) && name {
@@ -2787,7 +2815,7 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
             } else {
                 if kind == K_L_PAREN && !name && i > (open +% 1) {
                     width = width +% 1;
-                    delimiter = i;
+                    delimiter = Option::Some(i);
                     break;
                 }
                 if kind == K_L_BRACE
@@ -2797,13 +2825,13 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
                     && tagged_layout(in at, i) == TAG_NO
                 {
                     width = width +% 2;
-                    delimiter = i;
+                    delimiter = Option::Some(i);
                     break;
                 }
-                return NONE;
+                return Option::None;
             }
             if sugar_at(in at, i) {
-                return NONE;
+                return Option::None;
             }
             width = width
                 +% chars(in src, w32(in at.start.as_slice(), i), w32(in at.end.as_slice(), i));
@@ -2811,18 +2839,19 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
         }
     }
     // The delimiter holds something and closes right before the call's `)`.
+    let delimiter = delimiter?;
     let mut depth: u64 = 0;
     let mut j = delimiter;
     loop {
         if j >= n || sugar_at(in at, j) {
-            return NONE;
+            return Option::None;
         }
         let kind = akind(in at, j);
         if kind == K_L_PAREN || kind == K_L_BRACKET || kind == K_L_BRACE {
             depth = depth +% 1;
         } else if kind == K_R_PAREN || kind == K_R_BRACKET || kind == K_R_BRACE {
             if depth == 0 {
-                return NONE;
+                return Option::None;
             }
             depth = depth -% 1;
             if depth == 0 {
@@ -2833,9 +2862,9 @@ fn overflow_argument(in at: Atoms, open: u64, in src: Slice[u8]) -> u64 {
     }
     let after = j +% 1;
     if j > (delimiter +% 1) && after < n && akind(in at, after) == K_R_PAREN {
-        width
+        Option::Some(width)
     } else {
-        NONE
+        Option::None
     }
 }
 
@@ -2869,8 +2898,7 @@ copy struct ListCommas {
     // The list's trailing comma follows whether it breaks.
     normal: bool,
     // The atom of the comma the source typed before the closing delimiter
-    // (NONE: it has none).
-    typed: u64,
+    typed: Option[u64],
 }
 
 // The trailing comma of the list whose atoms start at `start`: a comma ends
@@ -2906,7 +2934,7 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
             commas = commas +% 1;
         } else if k == K_SEMI && depth == 0 && open == K_L_BRACKET {
             // `[x; n]` repeats an element: no comma follows its length.
-            return ListCommas { normal: false, typed: NONE };
+            return ListCommas { normal: false, typed: Option::None };
         }
     }
     let mut last = close;
@@ -2916,7 +2944,7 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
         }
         last = last -% 1;
     }
-    let none = ListCommas { normal: false, typed: NONE };
+    let none = ListCommas { normal: false, typed: Option::None };
     if close >= n || last != close || last == start {
         return none;
     }
@@ -2934,7 +2962,12 @@ fn list_commas(in at: Atoms, start: u64, open: u8, decl: bool) -> ListCommas {
     if open == K_L_PAREN && elements < MIN_PAREN_ELEMENTS && !decl {
         return none;
     }
-    ListCommas { normal: true, typed: if typed { last -% 1 } else { NONE } }
+    let comma = if typed {
+        Option::Some(last -% 1)
+    } else {
+        Option::None
+    };
+    ListCommas { normal: true, typed: comma }
 }
 
 // Whether the bracket at atom `open` begins a sugar pattern's tokens (`rule (..)`,
@@ -3084,7 +3117,7 @@ fn delimited(
                 && !(in_type && mode));
     let close = close_of(c);
     let empty = pos < n && akind(in at, pos) == close;
-    let mut start = push_text(inout d, in src, cs, ce, false);
+    let mut start = push_text(inout d, in src, cs, ce, false, false);
     // A line comment after a block's `{` on its line stays there
     // (`fn f() { // note`).
     if is_block
@@ -3104,6 +3137,7 @@ fn delimited(
             w32(in at.start.as_slice(), pos),
             w32(in at.end.as_slice(), pos),
             true,
+            false,
         );
         let mut parts = take_buffer[u32](inout d.w.ids);
         parts.push(wrapping_u32(start));
@@ -3121,7 +3155,7 @@ fn delimited(
     {
         FILL_SCALARS
     } else {
-        FILL_NONE
+        FILL_OFF
     };
     // A call's one argument, or a closure after its others, stays on
     // the call's line when its first line fits there, as in rustfmt
@@ -3145,31 +3179,30 @@ fn delimited(
                 && (prev != K_BANG || previous_unary))
         && grouping_paren(in at, pos -% 1);
     // The column after the `(`.
-    let mut after_open = NONE;
+    let mut after_open: Option[u64] = Option::None;
     if call || grouping {
         let mut at_column = line_start;
         for i in 0..line.len() {
             let w = width_at(in d, w32(in line.as_slice(), i));
-            at_column = if at_column == NONE || w == NONE {
-                NONE
-            } else {
-                at_column +% w
-            };
+            at_column = at_column +| w;
         }
-        if at_column != NONE {
-            after_open = at_column +% 1;
+        if at_column != MAX_WIDTH {
+            after_open = Option::Some(at_column +% 1);
         }
     }
-    let mut overflow = NONE;
-    if call && after_open != NONE {
-        let head = overflow_argument(in at, pos -% 1, in src);
-        if head != NONE && (after_open +% head) <= LINE_WIDTH {
-            overflow = after_open;
+    let mut overflow: Option[u64] = Option::None;
+    if call {
+        if let Option::Some(column) = after_open {
+            if let Option::Some(head) = overflow_argument(in at, pos -% 1, in src) {
+                if (column +% head) <= LINE_WIDTH {
+                    overflow = after_open;
+                }
+            }
         }
     }
     // A hugging call does not indent its contents, nor does a call
     // whose argument stays on its line, nor a parenthesized operand.
-    let inner_indent = if tagged == TAG_HUG || overflow != NONE || grouping {
+    let inner_indent = if tagged == TAG_HUG || overflow != Option::None || grouping {
         indent
     } else {
         cadd(indent, INDENT_WIDTH)
@@ -3187,11 +3220,11 @@ fn delimited(
         if layout.decl && d.compact_items {
             list_commas(in at, inner_start, c, true)
         } else {
-            ListCommas { normal: false, typed: NONE }
+            ListCommas { normal: false, typed: Option::None }
         }
     } else if d.pattern > 0
         || tagged == TAG_HUG
-        || overflow != NONE
+        || overflow != Option::None
         || grouping
         || attribute_args
         || empty
@@ -3203,26 +3236,26 @@ fn delimited(
             && !(is_record && record_fields(in at, inner_start))
             && !(has_prev && prev == K_COLON_COLON)
     {
-        ListCommas { normal: false, typed: NONE }
+        ListCommas { normal: false, typed: Option::None }
     } else {
         list_commas(in at, inner_start, c, false)
     };
     let inner = sequence(
         in at,
         inout pos,
-        close,
+        Option::Some(close),
         is_block,
         fill,
         tagged == TAG_HUG,
         layout.items,
         layout.decl,
         inner_indent,
-        if overflow != NONE {
-            overflow
-        } else if grouping && after_open != NONE {
-            after_open
-        } else {
-            inner_indent
+        match overflow {
+            Option::Some(column) => column,
+            Option::None => match after_open {
+                Option::Some(column) if grouping => column,
+                _ => inner_indent,
+            },
         },
         inout d,
         in src,
@@ -3257,21 +3290,23 @@ fn delimited(
         let last_end = w32(in at.end.as_slice(), pos -% 1);
         let broke = has_break(in src, ce, w32(in at.start.as_slice(), inner_start))
             || has_break(in src, last_end, w32(in at.start.as_slice(), pos));
-        if broke && commas.typed == NONE {
+        if broke && commas.typed == Option::None {
             d.edits.push(wrapping_u32(last_end));
             d.edits.push(0);
             d.edits.push(wrapping_u32(EDIT_INSERT));
-        } else if !broke && commas.typed != NONE {
-            let from = w32(in at.start.as_slice(), commas.typed);
-            d.edits.push(wrapping_u32(from));
-            d.edits.push(wrapping_u32(w32(in at.end.as_slice(), commas.typed) -% from));
-            d.edits.push(wrapping_u32(EDIT_DELETE));
+        } else if !broke {
+            if let Option::Some(comma) = commas.typed {
+                let from = w32(in at.start.as_slice(), comma);
+                d.edits.push(wrapping_u32(from));
+                d.edits.push(wrapping_u32(w32(in at.end.as_slice(), comma) -% from));
+                d.edits.push(wrapping_u32(EDIT_DELETE));
+            }
         }
     }
     let fs = w32(in at.start.as_slice(), pos);
     let fe = w32(in at.end.as_slice(), pos);
     pos = pos +% 1;
-    let finish = push_text(inout d, in src, fs, fe, false);
+    let finish = push_text(inout d, in src, fs, fe, false, false);
     let next = akind(in at, pos);
     let params = c == K_L_PAREN
         && !empty
@@ -3288,9 +3323,9 @@ fn delimited(
                     in "where".as_bytes(),
                 ));
     let node = if empty {
-        concat4(inout d, start, finish, NO_ID, NO_ID)
-    } else if overflow != NONE || grouping {
-        let all = concat4(inout d, start, inner, finish, NO_ID);
+        concat4(inout d, start, finish, Option::None, Option::None)
+    } else if overflow != Option::None || grouping {
+        let all = concat4(inout d, start, inner, Option::Some(finish), Option::None);
         push_group(inout d, all)
     } else {
         let lead = push_leaf(
@@ -3307,7 +3342,7 @@ fn delimited(
                 D_SOFT_EMPTY
             },
         );
-        let content = concat4(inout d, lead, inner, NO_ID, NO_ID);
+        let content = concat4(inout d, lead, inner, Option::None, Option::None);
         // A hugging call does not indent: its block nests its own lines.
         let nest = if tagged == TAG_HUG {
             content
@@ -3328,7 +3363,7 @@ fn delimited(
                 D_SOFT_EMPTY
             },
         );
-        let all = concat4(inout d, start, nest, trail, finish);
+        let all = concat4(inout d, start, nest, Option::Some(trail), Option::Some(finish));
         // A parameter list before `->` shares its line's group, so it
         // breaks whenever the signature with its return type cannot
         // fit on one line; a short `if`'s branch shares the `if`'s. A
@@ -3356,10 +3391,27 @@ fn last_arm_comment(in at: Atoms, pos: u64, has_prev: bool, prev: u8) -> bool {
         && akind(in at, pos +% 1) == K_R_BRACE
 }
 
+// Only a standalone annotation has a proof meaning. Its continuations must
+// have the very same indentation as its first line. The tokens alone don't
+// distinguish a continued clause from a shorter one followed by a comment.
+fn proof_clause_lines(in src: Slice[u8], marker: u64) -> u64 {
+    match clause(in src, marker) {
+        Option::Some(c) => 1 +% newlines(in src, c.start, c.end),
+        Option::None => 0,
+    }
+}
+
+fn proof_needs_break(in src: Slice[u8], start: u64, end: u64, indent: u64) -> bool {
+    let lines = proof_clause_lines(in src, start);
+    // A flat clause that only fits outside the header's continuation nest
+    // must not alternate between one and two lines when proofs are wrapped.
+    lines > 1 || lines == 1 && indent +% INDENT_WIDTH +% (end -% start) > LINE_WIDTH
+}
+
 fn sequence(
     in at: Atoms,
     inout pos: u64,
-    end: u8,
+    end: Option[u8],
     block: bool,
     fill: u8,
     hug: bool,
@@ -3381,9 +3433,12 @@ fn sequence(
     in src: Slice[u8],
 ) -> u64 eff [Fail[FmtFail]] {
     let n = at.kind.len();
-    let list = end != NO_END && !block;
+    let list = end != Option::None && !block;
     // A table of scalars keeps the source's rows.
-    let rows = fill == FILL_SCALARS && table_rows(in src, in at, pos, end, indent);
+    let rows = match end {
+        Option::Some(kind) => fill == FILL_SCALARS && table_rows(in src, in at, pos, kind, indent),
+        Option::None => false,
+    };
     let mut output = take_buffer[u32](inout d.w.ids);
     let mut line = ChunkSeq::new[u32]();
     let mut breaks = ChunkSeq::new[LayoutBreak]();
@@ -3417,9 +3472,9 @@ fn sequence(
     // The member chain being built on `line` (`out.rows.push(..)`).
     let mut chain = new_chain();
     // A short `if c { a } else { b }` laid out on `line` as one group: the
-    // index of its last `}` (NONE: none is open), and where its docs and
+    // index of its last `}` while one is open, and where its docs and
     // breaks start on `line`.
-    let mut short_close = NONE;
+    let mut short_close: Option[u64] = Option::None;
     // Inside a closure's parameters (`|x: T|`), after its opening `|`.
     let mut closure_params = false;
     // Right after a closure's opening `|`.
@@ -3437,10 +3492,10 @@ fn sequence(
     // The item being laid out has an `fn`, so its block holds statements.
     let mut item_fn = false;
     // A match arm's body that may stay on the `=>` line: the index of its
-    // break in `breaks` and of its last atom (NONE: none is open), and the
+    // break in `breaks` and of its last atom while one is open, and the
     // number of `?` after its closing delimiter.
     let mut arm_at: u64 = 0;
-    let mut arm_last = NONE;
+    let mut arm_last: Option[u64] = Option::None;
     let mut arm_tries: u64 = 0;
     // The head of a `struct` or `enum` item is being laid out, up to its body.
     let mut decl_head = false;
@@ -3449,12 +3504,14 @@ fn sequence(
             break;
         }
         let c = akind(in at, pos);
-        if end != NO_END && c == end {
+        if end == Option::Some(c) {
             break;
         }
         // An `if` used as a value (`let x = if ..`, an argument, a match
         // arm, a block's last expression), as rustfmt decides.
-        let starts_short_if = short_close == NONE && c == K_IF && !(has_prev && prev == K_ELSE);
+        let starts_short_if = short_close == Option::None
+            && c == K_IF
+            && !(has_prev && prev == K_ELSE);
         // An `if` that starts a statement is a value only as its block's last
         // expression.
         let starts_statement = block
@@ -3464,39 +3521,33 @@ fn sequence(
                 || prev == K_COMMENT
                 || prev == K_BLOCK_COMMENT);
         // An item that stays on one line (`fn zero() -> u64 { 0 }`).
-        let starts_short_item = short_close == NONE
+        let starts_short_item = short_close == Option::None
             && items
             && (c == K_STRUCT || d.compact_items && c == K_FN);
         let short_if_close = if starts_short_item {
-            let last = short_item(in at, pos, in src);
             // The tour preserves an author's choice of a one-line field
             // or a separate editable line, including its trailing comma.
-            if !d.compact_items
-                && last != NONE
-                && has_break(
-                    in src,
-                    w32(in at.start.as_slice(), pos),
-                    w32(in at.end.as_slice(), last),
-                )
-            {
-                NONE
-            } else {
-                last
+            match short_item(in at, pos, in src) {
+                Option::Some(last) if !d.compact_items
+                    && has_break(
+                        in src,
+                        w32(in at.start.as_slice(), pos),
+                        w32(in at.end.as_slice(), last),
+                    ) => Option::None,
+                found => found,
             }
         } else if starts_short_if {
-            let close = short_if_else(in at, pos, end, in src);
-            let next = close +% 1;
-            if close == NONE
-                || !starts_statement
-                || next >= n
-                || end != NO_END && akind(in at, next) == end
-            {
-                close
-            } else {
-                NONE
+            match short_if_else(in at, pos, end, in src) {
+                Option::Some(close) if !starts_statement
+                    || (close +% 1) >= n
+                    || end != Option::None && end == Option::Some(akind(in at, close +% 1)) =>
+                {
+                    Option::Some(close)
+                },
+                _ => Option::None,
             }
         } else {
-            NONE
+            Option::None
         };
         let f = aflags(in at, pos);
         let blank = (f & ATOM_BLANK) != 0;
@@ -3506,7 +3557,7 @@ fn sequence(
         let trailing_comment = c == K_COMMENT
             && (f & ATOM_SAME_LINE) != 0
             && has_prev
-            && (prev == K_SEMI || prev == K_COMMA);
+            && (prev == K_SEMI || prev == K_COMMA || prev == K_R_BRACE);
         // `{` after `.` or `::` opens a list, not a block: a tagged literal or
         // a `use` group (`use a::{b, c};`), which stays on one line when it fits.
         let opens_block = c == K_L_BRACE && (!has_prev || (prev != K_DOT && prev != K_COLON_COLON));
@@ -3522,7 +3573,7 @@ fn sequence(
         // The block a hugging tagged call opens with.
         let hugged = hug && is_block && !has_prev;
         // A branch of a short `if` breaks only with the whole `if`.
-        let soft_block = is_block && short_close != NONE;
+        let soft_block = is_block && short_close != Option::None;
         // The block after an `if`, `match`, `for` or `while` head.
         let after_head = is_block && head;
         let cs0 = w32(in at.start.as_slice(), pos);
@@ -3541,18 +3592,25 @@ fn sequence(
             && has_prev
             && (prev == K_AT && c == K_LOWER
                 || package && (c == K_LOWER || c == K_MINUS || c == K_SLASH || c == K_INT));
-        let sugar = match at.sgap.try_get(pos) {
-            Option::Some(g) => g,
-            Option::None => SGAP_NONE,
-        };
+        let sugar = sugar_gap(in at, pos);
         let spacing = if !has_prev {
-            G_NONE
-        } else if trailing_comment {
+            G_GLUED
+        } else if trailing_comment
+            || c == K_COMMENT
+                && (f & ATOM_SAME_LINE) != 0
+                && ce0 -% cs0 >= MARKER.len()
+                && text_is(in src, cs0, cs0 +% MARKER.len(), in MARKER.as_bytes())
+        {
+            // Moving an inline marker onto a line of its own would activate it.
             G_SPACE
+        } else if c == K_COMMENT && proof_needs_break(in src, cs0, ce0, indent) {
+            // Close an indented return type or effect row before the whole
+            // annotation, so its first line doesn't inherit a different nest.
+            G_HARD
         } else if after_attribute {
             G_HARD
-        } else if sugar != SGAP_NONE {
-            sugar
+        } else if let Option::Some(gap) = sugar {
+            gap
         } else if prev == K_LOWER
             && !glued
             && (c == K_L_PAREN || c == K_L_BRACKET)
@@ -3588,20 +3646,26 @@ fn sequence(
         } else if prev == K_TILDE && c == K_GT && glued
             || in_type && c == K_L_PAREN && (prev == K_COPY || prev == K_AFFINE || prev == K_LINEAR)
         {
-            G_NONE
+            G_GLUED
         } else if hug && previous_hugged {
             // The clause after a hugged block follows its `}`, and a `:` or
             // `,` stays glued to it.
-            if gap(prev, c, block, false) == G_NONE {
-                G_NONE
+            if gap(prev, c, block, false) == G_GLUED {
+                G_GLUED
             } else {
                 G_SPACE
             }
         } else if previous_clause_word && (c == K_L_PAREN || c == K_L_BRACKET) {
             // `ensures (a || b) && c`: an operand, not a call.
             G_SPACE
+        } else if prev == K_QUESTION && c == K_QUESTION {
+            // Joined, the two marks would read as `??`.
+            G_SPACE
+        } else if c == K_COALESCE && follows_operand(akind(in at, pos +% 1)) {
+            // Two `?` after an operand, not the `??` operator.
+            G_GLUED
         } else if previous_unary || package {
-            G_NONE
+            G_GLUED
         } else if items
             && ends_operand(prev)
             && (c == K_EFF || is_clause_word(in src, in at, pos))
@@ -3628,15 +3692,15 @@ fn sequence(
                 g
             }
         } else {
-            G_NONE
+            G_GLUED
         };
         // A `|` that follows no operand opens a closure's parameters, and the
         // next `|` closes them: only a bitwise `|` breaks like an operator.
         // The parameters hug their pipes, as in `|x: T| e`.
-        let or_pattern = c == K_PIPE && sugar == SGAP_NONE && pattern_follows(in at, pos);
+        let or_pattern = c == K_PIPE && sugar == Option::None && pattern_follows(in at, pos);
         let spacing = if or_pattern && spacing != G_HARD {
             G_OPERATOR
-        } else if c == K_PIPE && sugar == SGAP_NONE && !or_pattern {
+        } else if c == K_PIPE && sugar == Option::None && !or_pattern {
             let operator = spacing == G_OPERATOR;
             if closure_params {
                 closure_params = false;
@@ -3648,7 +3712,7 @@ fn sequence(
                 } else if spacing == G_HARD {
                     spacing
                 } else {
-                    G_NONE
+                    G_GLUED
                 }
             } else {
                 // A `|` after an operand that isn't spaced as an operator
@@ -3659,14 +3723,14 @@ fn sequence(
             }
         } else if closure_open {
             closure_open = false;
-            if spacing == G_HARD { spacing } else { G_NONE }
+            if spacing == G_HARD { spacing } else { G_GLUED }
         } else if closure_params && has_prev && prev == K_COMMA {
             G_SPACE
         } else {
             spacing
         };
         // Anything but an attached token ends the operand and its chain.
-        if is_block || spacing != G_NONE && spacing != G_EMPTY {
+        if is_block || spacing != G_GLUED && spacing != G_EMPTY {
             chain_finish(inout chain, inout line, inout breaks, indent, inout d);
         }
         let after_comma = has_prev && prev == K_COMMA;
@@ -3762,7 +3826,7 @@ fn sequence(
                 OR_LITERAL_PRECEDENCE
             } else if or_pattern {
                 OR_PATTERN_PRECEDENCE
-            } else if sugar == G_OPERATOR {
+            } else if sugar == Option::Some(G_OPERATOR) {
                 at.slevel.try_get(pos).unwrap_or(0)
             } else if c == K_PIPE {
                 PIPE_PRECEDENCE
@@ -3770,10 +3834,14 @@ fn sequence(
                 infix_precedence(c)
             };
             if level == ARM_BODY_PRECEDENCE && !head {
-                let (close, tries) = arm_body(in at, pos, end);
                 arm_at = breaks.len();
-                arm_tries = tries;
-                arm_last = if close == NONE { NONE } else { close +% tries };
+                if let Option::Some((close, tries)) = arm_body(in at, pos, end) {
+                    arm_tries = tries;
+                    arm_last = Option::Some(close +% tries);
+                } else {
+                    arm_tries = 0;
+                    arm_last = Option::None;
+                }
             }
             breaks.push(LayoutBreak { offset: line.len(), level });
             line.push(wrapping_u32(lead));
@@ -3798,7 +3866,7 @@ fn sequence(
             }
             line_start = indent;
         }
-        if short_if_close != NONE {
+        if short_if_close != Option::None {
             short_close = short_if_close;
             short_docs = line.len();
             short_breaks = breaks.len();
@@ -3848,7 +3916,7 @@ fn sequence(
             {
                 push_region(inout d, in src, cs, ce)
             } else {
-                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT)
+                push_text(inout d, in src, cs, ce, c == K_COMMENT || c == K_BLOCK_COMMENT, false)
             };
             (node, false, false)
         };
@@ -3861,8 +3929,8 @@ fn sequence(
         }
         // The arm's body ends: it stays on the `=>` line when it can't fit
         // on a line of its own but its first line fits after the `=>`.
-        if arm_last != NONE && pos > arm_last {
-            arm_last = NONE;
+        if past(arm_last, pos) {
+            arm_last = Option::None;
             // A method call's chain ends with the body, so its dots that
             // stay together are glued before the body is measured.
             chain_finish(inout chain, inout line, inout breaks, indent, inout d);
@@ -3879,8 +3947,8 @@ fn sequence(
         }
         // The short `if` ends: it becomes one group that breaks like any
         // other `if`, with the breaks in its condition kept on one line.
-        if short_close != NONE && pos > short_close {
-            short_close = NONE;
+        if past(short_close, pos) {
+            short_close = Option::None;
             // Unless the line broke inside the `if`, which `short_if_else`
             // rules out, leaving nothing to group.
             if short_docs <= line.len() && short_breaks <= breaks.len() {
@@ -3889,7 +3957,7 @@ fn sequence(
                     let glue = push_leaf(
                         inout d,
                         if b.level == EMPTY_BREAK_LEVEL {
-                            D_NIL
+                            D_EMPTY_DOC
                         } else {
                             D_SPACE
                         },
@@ -3997,7 +4065,7 @@ fn layout_parents(inout w.{bytes}: Work, in ev: ChunkSeq[u32], n: u64) -> ChunkS
     let mut stack = take_buffer[u8](inout w.bytes);
     for i in 0..ev.len() {
         let e = u32_at(in ev.as_slice(), i);
-        if e == EV_FINISH {
+        if finishes(e) {
             let depth = stack.len();
             if depth > 0 {
                 stack.truncate(depth -% 1);
@@ -4031,7 +4099,7 @@ fn atoms(inout w.{bytes}: Work, in src: Slice[u8], in t: Tokens, in ev: ChunkSeq
         end: ChunkSeq::with_capacity[u32](cap),
         flags: ChunkSeq::with_capacity[u8](cap),
         raw: ChunkSeq::with_capacity[u32](cap),
-        sgap: ChunkSeq::new[u8](),
+        sgap: ChunkSeq::new[Option[u8]](),
         slevel: ChunkSeq::new[u8](),
     };
     let mut blank = false;
@@ -4091,7 +4159,7 @@ fn atoms(inout w.{bytes}: Work, in src: Slice[u8], in t: Tokens, in ev: ChunkSeq
 }
 
 // Whether two gated sources have the same significant tokens (kinds and
-// texts).
+// texts) and each annotation still covers the same comment tokens.
 fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -> bool {
     let na = ta.kind.len();
     let nb = tb.kind.len();
@@ -4125,10 +4193,17 @@ fn same_pieces(in a: Slice[u8], in ta: Tokens, in b: Slice[u8], in tb: Tokens) -
             return false;
         }
         let s = tok_start(in ta, i);
-        let e = tok_end(in ta, i);
+        let mut e = tok_end(in ta, i);
         let s2 = tok_start(in tb, j);
-        let e2 = tok_end(in tb, j);
-        if (e -% s) != (e2 -% s2) {
+        let mut e2 = tok_end(in tb, j);
+        if tok_kind(in ta, i) == K_COMMENT {
+            e = comment_end(in a, s, e);
+            e2 = comment_end(in b, s2, e2);
+        }
+        if (e -% s) != (e2 -% s2)
+            || tok_kind(in ta, i) == K_COMMENT
+                && proof_clause_lines(in a, s) != proof_clause_lines(in b, s2)
+        {
             return false;
         }
         for x in 0..(e -% s) {
@@ -4184,20 +4259,20 @@ fn has_kind(in t: Tokens, k: u8) -> bool {
 // of the significant tokens where it starts and ends.
 fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> ChunkSeq[u64] {
     let mut r#out = ChunkSeq::new[u64]();
-    // Per open node: the index of its row in `out`, or NONE.
-    let mut open = take_buffer[u64](inout w.words);
+    // Per open node: the index of its row in `out`, when it is tracked.
+    let mut open = ChunkSeq::new[Option[u64]]();
     let mut seen: u64 = 0;
     for i in 0..ev.len() {
         let e = u32_at(in ev.as_slice(), i);
-        if e == EV_FINISH {
+        if finishes(e) {
             let depth = open.len();
             if depth > 0 {
                 let row = match open.try_get(depth -% 1) {
                     Option::Some(r) => r,
-                    Option::None => NONE,
+                    Option::None => Option::None,
                 };
-                open.truncate(depth -% 1);
-                if row != NONE {
+                let _ = open.pop();
+                if let Option::Some(row) = row {
                     r#out.try_set(row +% 2, seen);
                 }
             }
@@ -4206,12 +4281,12 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
             let tracked = (kind >= NODE_SUGAR_ITEM && kind <= NODE_SUGAR_PAT)
                 || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG);
             if tracked {
-                open.push(r#out.len());
+                open.push(Option::Some(r#out.len()));
                 r#out.push(kind);
                 r#out.push(seen);
                 r#out.push(seen);
             } else {
-                open.push(NONE);
+                open.push(Option::None);
             }
         } else {
             let k = tok_kind(in t, e);
@@ -4220,7 +4295,6 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
             }
         }
     }
-    recycle[u64](inout w.words, sink open);
     r#out
 }
 
@@ -4252,22 +4326,30 @@ fn same_words(in a: Slice[u64], in b: Slice[u64]) -> bool {
     true
 }
 
+// Whether there is an atom `at_atom` of kind `kind`.
+fn follows(in at: Atoms, at_atom: Option[u64], kind: u8) -> bool {
+    match at_atom {
+        Option::Some(i) => akind(in at, i) == kind,
+        Option::None => false,
+    }
+}
+
 // `Layout::previous_code`: the last atom before `i` that is not a comment.
-fn previous_code(in at: Atoms, i: u64) -> u64 {
+fn previous_code(in at: Atoms, i: u64) -> Option[u64] {
     let mut p = i;
     loop {
         if p == 0 {
-            return NONE;
+            return Option::None;
         }
         p = p -% 1;
         if !is_comment(akind(in at, p)) {
-            return p;
+            return Option::Some(p);
         }
     }
 }
 
 fn set_gap(inout at.{sgap, slevel}: Atoms, i: u64, gap: u8, level: u8) {
-    at.sgap.try_set(i, gap);
+    at.sgap.try_set(i, Option::Some(gap));
     at.slevel.try_set(i, level);
 }
 
@@ -4292,10 +4374,10 @@ fn join_level(inout at: Atoms, i: u64, gap: u8, level: u8) {
 
 // `Layout::clause_boundary`.
 fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
-    let brace = previous_code(in at, i);
-    if brace == NONE || akind(in at, brace) != K_R_BRACE {
-        return;
-    }
+    let brace = match previous_code(in at, i) {
+        Option::Some(found) if akind(in at, found) == K_R_BRACE => found,
+        _ => return,
+    };
     let a = w32(in at.end.as_slice(), brace);
     let b = w32(in at.start.as_slice(), i);
     let mut newline = false;
@@ -4326,18 +4408,18 @@ fn clause_boundary(inout at: Atoms, in src: Slice[u8], i: u64) {
     }
 }
 
-// `Layout::operator`: the atom after the operator, or NONE.
-fn sugar_operator(inout at: Atoms, in p: P, i: u64) -> u64 {
+// `Layout::operator`: the atom after the operator, if one starts here.
+fn sugar_operator(inout at: Atoms, in p: P, i: u64) -> Option[u64] {
     let raw = w32(in at.raw.as_slice(), i);
     let (tier, raw_end) = sugar_operator_at(in p, raw);
     if tier == 0 {
-        return NONE;
+        return Option::None;
     }
     // Operators cannot contain trivia, so their raw and atom lengths agree.
     let end = i +% (raw_end -% raw);
     let quoted = i > 0 && akind(in at, i -% 1) == K_BACKTICK;
     if quoted {
-        join(inout at, i, G_NONE);
+        join(inout at, i, G_GLUED);
     } else {
         join_level(inout at, i, G_OPERATOR, wrapping_u8(tier / 2));
     }
@@ -4346,18 +4428,18 @@ fn sugar_operator(inout at: Atoms, in p: P, i: u64) -> u64 {
         if j >= end {
             break;
         }
-        join(inout at, j, G_NONE);
+        join(inout at, j, G_GLUED);
         j = j +% 1;
     }
     if end < at.kind.len() {
         let next = akind(in at, end);
         if quoted && next == K_BACKTICK {
-            join(inout at, end, G_NONE);
+            join(inout at, end, G_GLUED);
         } else if !is_comment(next) {
             join(inout at, end, G_SPACE);
         }
     }
-    end
+    Option::Some(end)
 }
 
 fn ascii_punctuation(in src: Slice[u8], s: u64, e: u64) -> bool {
@@ -4403,7 +4485,7 @@ fn sugar_group(
         };
         if k == K_DOT || k == K_PIPE {
             let after = sugar_operator(inout at, in p, i);
-            if after != NONE {
+            if let Option::Some(after) = after {
                 i = after;
                 continue;
             }
@@ -4429,7 +4511,7 @@ fn sugar_group(
                 if k == K_L_BRACE && prev == K_LOWER {
                     mark_tagged(inout at, i);
                 }
-                G_NONE
+                G_GLUED
             } else {
                 G_SPACE
             };
@@ -4440,7 +4522,7 @@ fn sugar_group(
             // Template repetitions are token trees too. Keep their
             // separator and quantifier with the matching `$(...)`.
             let pc = previous_code(in at, i);
-            parens.push(pc != NONE && akind(in at, pc) == K_DOLLAR);
+            parens.push(follows(in at, pc, K_DOLLAR));
         } else if k == K_R_PAREN {
             let depth = parens.len();
             let repeat = if depth == 0 {
@@ -4456,7 +4538,7 @@ fn sugar_group(
                 let k1 = if a1 < end { akind(in at, a1) } else { K_EOF };
                 let k2 = if a2 < end { akind(in at, a2) } else { K_EOF };
                 if a1 < end && (k1 == K_STAR || k1 == K_PLUS) {
-                    join(inout at, a1, G_NONE);
+                    join(inout at, a1, G_GLUED);
                 } else if a2 < end
                     && ascii_punctuation(
                         in src,
@@ -4465,8 +4547,8 @@ fn sugar_group(
                     )
                     && (k2 == K_STAR || k2 == K_PLUS)
                 {
-                    join(inout at, a1, G_NONE);
-                    join(inout at, a2, G_NONE);
+                    join(inout at, a1, G_GLUED);
+                    join(inout at, a2, G_GLUED);
                 }
             }
         }
@@ -4489,7 +4571,7 @@ fn annotate(
 ) {
     let n = at.kind.len();
     for _ in 0..n {
-        at.sgap.push(SGAP_NONE);
+        at.sgap.push(Option::None);
         at.slevel.push(0);
     }
     let mut covered: u64 = 0;
@@ -4506,7 +4588,7 @@ fn annotate(
             continue;
         }
         if kind == NODE_TAGGED_LITERAL {
-            join(inout at, start +% 1, G_NONE);
+            join(inout at, start +% 1, G_GLUED);
             if akind(in at, start +% 1) == K_L_BRACE {
                 mark_tagged(inout at, start +% 1);
             }
@@ -4516,13 +4598,13 @@ fn annotate(
             clause_boundary(inout at, in src, start);
         } else if kind == NODE_SUGAR_STMT || kind == NODE_SUGAR_ITEM {
             let pc = previous_code(in at, start);
-            if pc != NONE && akind(in at, pc) == K_R_BRACE {
+            if follows(in at, pc, K_R_BRACE) {
                 set_gap(inout at, start, G_HARD, 0);
             }
         } else if kind == NODE_SUGAR_HOLE {
             // In a typed hole the sort is the final token: `$name:sort`.
             if akind(in at, end -% 1) == K_LOWER && end >= 2 && akind(in at, end -% 2) == K_COLON {
-                join(inout at, end -% 1, G_NONE);
+                join(inout at, end -% 1, G_GLUED);
             }
         } else if kind == NODE_SUGAR_DECL {
             if akind(in at, start) == K_AT {
@@ -4650,7 +4732,7 @@ fn verbatim_atoms(in src: Slice[u8], in at: Atoms) -> Atoms {
         end: ChunkSeq::with_capacity[u32](n),
         flags: ChunkSeq::with_capacity[u8](n),
         raw: ChunkSeq::with_capacity[u32](n),
-        sgap: ChunkSeq::new[u8](),
+        sgap: ChunkSeq::new[Option[u8]](),
         slevel: ChunkSeq::new[u8](),
     };
     let mut i: u64 = 0;
@@ -4671,7 +4753,7 @@ fn verbatim_atoms(in src: Slice[u8], in at: Atoms) -> Atoms {
                 a.flags.push(aflags(in at, first));
                 a.raw.push(at.raw.try_get(first).unwrap_or(0));
                 if annotated {
-                    a.sgap.push(SGAP_NONE);
+                    a.sgap.push(Option::None);
                     a.slevel.push(0);
                 }
                 i = stop;
@@ -4691,7 +4773,7 @@ fn push_atom(inout a: Atoms, in at: Atoms, i: u64, annotated: bool) {
     a.flags.push(aflags(in at, i));
     a.raw.push(at.raw.try_get(i).unwrap_or(0));
     if annotated {
-        a.sgap.push(at.sgap.try_get(i).unwrap_or(SGAP_NONE));
+        a.sgap.push(sugar_gap(in at, i));
         a.slevel.push(at.slevel.try_get(i).unwrap_or(0));
     }
 }
@@ -4727,9 +4809,9 @@ fn render_folded(
     let root = sequence(
         in at,
         inout pos,
-        NO_END,
+        Option::None,
         false,
-        FILL_NONE,
+        FILL_OFF,
         false,
         true,
         false,
@@ -4770,7 +4852,7 @@ fn once_tokens(
     // Ordinary modules use the compiler parser. Its batch mode skips the
     // contents of test blocks, so parse those in surface mode as well.
     let test_block = contains_test_block(in src, in t);
-    let mut core_error = NONE;
+    let mut core_error: Option[u64] = Option::None;
     if !test_block {
         // `parse_with_limits(HARD_SOURCE_BYTES, HARD_TOKENS)`: the default
         // diagnostic limit and parse depth, over the core lexer's tokens
@@ -4798,7 +4880,7 @@ fn once_tokens(
         if p.d.code.is_empty() {
             return layout(in src, in p, ChunkSeq::new[u64](), in lim, inout w, false);
         }
-        core_error = first_diag(in p);
+        core_error = Option::Some(first_diag(in p));
         charge(inout w, ntok *% PARSE_UNITS_PER_TOKEN);
     }
     let mut d = diags_new();
@@ -4816,14 +4898,16 @@ fn once_tokens(
     read_hints(inout st);
     let p = parse_surface_tokens(in src, sink st, sink d, max_diagnostics(), hard_depth(), true);
     if !p.d.code.is_empty() {
-        if core_error != NONE {
-            fail_at(core_error);
+        if let Option::Some(error) = core_error {
+            fail_at(error);
         }
         fail_at(first_diag(in p));
     }
     let nodes = surface_nodes(inout w, in p.ev, in p.t);
-    if nodes.is_empty() && core_error != NONE {
-        fail_at(core_error);
+    if nodes.is_empty() {
+        if let Option::Some(error) = core_error {
+            fail_at(error);
+        }
     }
     if !macro_tokens_in_groups(inout w, in src, in p) {
         fail(E_MACRO);
@@ -4995,7 +5079,7 @@ fn macro_tokens_in_groups(inout w.{words}: Work, in src: Slice[u8], in p: P) -> 
     let mut previous_end: u64 = 0;
     for i in 0..p.ev.len() {
         let e = u32_at(in p.ev.as_slice(), i);
-        if e == EV_FINISH {
+        if finishes(e) {
             let n = open.len();
             if n > 0 {
                 let k = open.try_get(n -% 1).unwrap_or(0);
@@ -5169,7 +5253,7 @@ fn proof_layout(
     let mut i = 0u64;
     let mut prev = K_EOF;
     let mut depth = 0u64;
-    let mut trigger_depth = NONE;
+    let mut trigger_depth: Option[u64] = Option::None;
     let mut after_trigger = false;
     let mut binder = false;
     let mut tight_after = false;
@@ -5193,7 +5277,7 @@ fn proof_layout(
         let close = k == K_PIPE && binder;
         let unary = k == K_BANG || k == K_MINUS && !operand;
         let g = gap(prev, k, false, false);
-        let spaced = g != G_NONE && g != G_EMPTY && prev != K_L_PAREN && prev != K_L_BRACKET;
+        let spaced = g != G_GLUED && g != G_EMPTY && prev != K_L_PAREN && prev != K_L_BRACKET;
         if prev != K_EOF
             && !close
             && !tight_after
@@ -5216,14 +5300,14 @@ fn proof_layout(
             flat.push(SPACE);
         }
         flat.extend(in src[tok_start(in t, i)..tok_end(in t, last)]);
-        after_trigger = k == K_R_BRACKET && depth == trigger_depth;
+        after_trigger = k == K_R_BRACKET && trigger_depth == Option::Some(depth);
         if after_trigger {
-            trigger_depth = NONE;
+            trigger_depth = Option::None;
         }
         if k == K_L_PAREN || k == K_L_BRACKET || k == K_L_BRACE {
             depth = depth +% 1;
             if prev == k_spec_hash() && k == K_L_BRACKET {
-                trigger_depth = depth;
+                trigger_depth = Option::Some(depth);
             }
         } else if depth > 0 && (k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE) {
             depth = depth -% 1;
@@ -5600,28 +5684,30 @@ fn newlines(in src: Slice[u8], s: u64, e: u64) -> u64 {
     count
 }
 
-// The first token after `i` that is not whitespace (NONE: the end).
-fn next_token(in t: Tokens, i: u64) -> u64 {
+// The first token after `i` that is not whitespace, if there is one.
+fn next_token(in t: Tokens, i: u64) -> Option[u64] {
     let n = t.kind.len();
     let mut j = i +% 1;
     loop {
         if j >= n {
-            return NONE;
+            return Option::None;
         }
         let k = tok_kind(in t, j);
         if k == K_EOF {
-            return NONE;
+            return Option::None;
         }
         if k != K_WHITESPACE {
-            return j;
+            return Option::Some(j);
         }
         j = j +% 1;
     }
 }
 
-// `format_with_proof_comments`: `format`, then the standalone `// @verify`
-// comments of its output wrapped to the same ribbon, in one call. Text the
-// comment pass cannot lex keeps the layout `format` gave it.
+// One pass wraps the annotated clauses. Changing the number of lines can
+// change the indentation of a function header, so allow a second wrap at
+// the resulting column. All code layouts share the same work allowance.
+const MAX_PROOF_REFLOWS: u64 = 2;
+
 pub fn format_with_proof_comments(
     in source: Str,
     max_input_bytes: u64,
@@ -5631,40 +5717,67 @@ pub fn format_with_proof_comments(
     max_depth: u64,
     max_work: u64,
 ) -> ChunkSeq[u8] eff [Fail[FmtFail]] {
-    let formatted = format(
-        in source,
+    // Assembly has no proof comments to wrap.
+    if is_assembly(in source.as_bytes()) {
+        return format(
+            in source,
+            max_input_bytes,
+            max_output_bytes,
+            max_tokens,
+            max_doc_nodes,
+            max_depth,
+            max_work,
+        );
+    }
+    let mut lim = Limits {
+        compact_items: true,
         max_input_bytes,
         max_output_bytes,
         max_tokens,
         max_doc_nodes,
         max_depth,
         max_work,
-    );
-    if is_assembly(in source.as_bytes()) {
-        return formatted;
-    }
-    let text = match String::from_utf8(in formatted.as_slice()) {
-        Option::Some(t) => t,
-        Option::None => return formatted,
     };
-    handle Fail[FmtFail] in {
-        format_comments(in text.as_str(), max_input_bytes, max_output_bytes)
-    } with {
-        return v => v,
-        raise(_e, _) => formatted,
+    let mut w = work_new(max_work);
+    let mut formatted = format_work(in source.as_bytes(), in lim, inout w, true);
+    lim.max_input_bytes = max_output_bytes;
+    let mut reflows = 0u64;
+    loop {
+        let text = match String::from_utf8(in formatted.as_slice()) {
+            Option::Some(t) => t,
+            Option::None => return formatted,
+        };
+        let candidate = handle Fail[FmtFail] in {
+            format_comments(in text.as_str(), max_output_bytes, max_output_bytes)
+        } with {
+            return v => Option::Some(v),
+            raise(_e, _) => Option::None,
+        };
+        let wrapped = match candidate {
+            Option::Some(v) => v,
+            Option::None => return formatted,
+        };
+        if same_source_bytes(in formatted.as_slice(), in wrapped.as_slice()) {
+            return wrapped;
+        }
+        if reflows == MAX_PROOF_REFLOWS {
+            fail(E_IDEMPOTENT);
+        }
+        reflows = reflows +% 1;
+        formatted = format_work(in wrapped.as_slice(), in lim, inout w, true);
     }
 }
 
-// The `;` that ends the statement whose `use` is token `u` (NONE: none).
-fn use_end(in t: Tokens, u: u64) -> u64 {
+// The `;` that ends the statement whose `use` is token `u`, if one does.
+fn use_end(in t: Tokens, u: u64) -> Option[u64] {
     let n = t.kind.len();
     let mut i = u +% 1;
     loop {
         if i >= n {
-            return NONE;
+            return Option::None;
         }
         if tok_kind(in t, i) == K_SEMI {
-            return i;
+            return Option::Some(i);
         }
         i = i +% 1;
     }
@@ -5748,8 +5861,8 @@ fn record_use(
 ) -> bool {
     // The significant tokens between `use` and `;`.
     sig.clear();
-    let mut brace = NONE;
-    let mut close = NONE;
+    let mut brace: Option[u64] = Option::None;
+    let mut close: Option[u64] = Option::None;
     for i in (s +% 1)..e {
         let k = tok_kind(in t, i);
         if k == K_WHITESPACE {
@@ -5757,17 +5870,17 @@ fn record_use(
         }
         let at = sig.len();
         if k == K_L_BRACE {
-            if brace != NONE {
+            if brace != Option::None {
                 return false;
             }
-            brace = at;
+            brace = Option::Some(at);
         } else if k == K_R_BRACE {
-            if brace == NONE || close != NONE {
+            if brace == Option::None || close != Option::None {
                 return false;
             }
-            close = at;
+            close = Option::Some(at);
         } else if k == K_COMMA {
-            if brace == NONE || close != NONE {
+            if brace == Option::None || close != Option::None {
                 return false;
             }
         } else if !(k == K_LOWER
@@ -5796,25 +5909,24 @@ fn record_use(
     }
     // The module path ends before the `::` that opens the braces or that
     // precedes the one name.
-    let mut separator = NONE;
-    if brace != NONE {
-        if close != m -% 1 || brace < IMPORT_PREFIX_MIN || brace == NONE {
+    let mut found: Option[u64] = Option::None;
+    if let Option::Some(open) = brace {
+        if close != Option::Some(m -% 1) || open < IMPORT_PREFIX_MIN {
             return false;
         }
-        separator = brace -% 1;
+        found = Option::Some(open -% 1);
     } else {
         for j in 0..m {
             if tok_kind(in t, w32(in sig.as_slice(), j)) == K_COLON_COLON {
-                separator = j;
+                found = Option::Some(j);
             }
         }
     }
-    if separator == NONE
-        || separator == 0
-        || tok_kind(in t, w32(in sig.as_slice(), separator)) != K_COLON_COLON
-    {
-        return false;
-    }
+    let separator = match found {
+        Option::Some(j) if j != 0 && tok_kind(in t, w32(in sig.as_slice(), j)) == K_COLON_COLON =>
+            j,
+        _ => return false,
+    };
     // A module path is written without spaces (`@a/b::c`); spaced tokens
     // (`@a/b c::`) are a syntax error that joining them would hide.
     for j in 1..(separator +% 1) {
@@ -5827,18 +5939,20 @@ fn record_use(
     // The item ranges of `sig`.
     starts.clear();
     ends.clear();
-    if brace != NONE {
-        let mut from = brace +% 1;
-        for j in (brace +% 1)..close {
+    if let Option::Some(open) = brace {
+        // A list that never closes holds no item.
+        let stop = close.unwrap_or(0);
+        let mut from = open +% 1;
+        for j in (open +% 1)..stop {
             if tok_kind(in t, w32(in sig.as_slice(), j)) == K_COMMA {
                 starts.push(wrapping_u32(from));
                 ends.push(wrapping_u32(j));
                 from = j +% 1;
             }
         }
-        if from < close {
+        if from < stop {
             starts.push(wrapping_u32(from));
-            ends.push(wrapping_u32(close));
+            ends.push(wrapping_u32(stop));
         }
     } else {
         starts.push(wrapping_u32(separator +% 1));
@@ -5902,7 +6016,7 @@ fn record_use(
     u.first.push(wrapping_u32(s));
     u.last.push(wrapping_u32(e));
     u.joined.push(if joined { 1 } else { 0 });
-    u.braced.push(if brace != NONE { 1 } else { 0 });
+    u.braced.push(if brace != Option::None { 1 } else { 0 });
     true
 }
 
@@ -5915,7 +6029,7 @@ fn collect_uses(inout w.{ids}: Work, in src: Slice[u8], in t: Tokens) -> Uses {
     let mut ends = take_buffer[u32](inout w.ids);
     let mut depth: u64 = 0;
     // The previous token that is not whitespace, and its kind.
-    let mut before = NONE;
+    let mut before: Option[u64] = Option::None;
     let mut before_kind = K_EOF;
     let mut i: u64 = 0;
     loop {
@@ -5930,30 +6044,38 @@ fn collect_uses(inout w.{ids}: Work, in src: Slice[u8], in t: Tokens) -> Uses {
         if depth == 0
             && k == K_LOWER
             && text_is(in src, tok_start(in t, i), tok_end(in t, i), TAG_USE.as_bytes())
-            && (before == NONE
+            && (before == Option::None
                 || before_kind == K_SEMI
                 || before_kind == K_R_BRACE
                 || is_comment(before_kind))
         {
-            let e = use_end(in t, i);
-            if e != NONE {
+            if let Option::Some(e) = use_end(in t, i) {
                 // A comment right above the statement or on its line
                 // belongs to it, and keeps it where it is.
                 let mut plain = true;
-                if before != NONE && is_comment(before_kind) {
-                    plain = newlines(in src, tok_end(in t, before), tok_start(in t, i))
-                        >= BLANK_LINE_BREAKS;
+                if let Option::Some(comment) = before {
+                    if is_comment(before_kind) {
+                        plain = newlines(in src, tok_end(in t, comment), tok_start(in t, i))
+                            >= BLANK_LINE_BREAKS;
+                    }
                 }
-                let after = next_token(in t, e);
-                if plain && after != NONE && is_comment(tok_kind(in t, after)) {
-                    plain = newlines(in src, tok_end(in t, e), tok_start(in t, after)) > 0;
+                if let Option::Some(after) = next_token(in t, e) {
+                    if plain && is_comment(tok_kind(in t, after)) {
+                        plain = newlines(in src, tok_end(in t, e), tok_start(in t, after)) > 0;
+                    }
                 }
                 if plain {
                     let count = u.last.len();
-                    let joined = count > 0
-                        && before == w32(in u.last.as_slice(), count -% 1)
-                        && newlines(in src, tok_end(in t, before), tok_start(in t, i))
-                            < BLANK_LINE_BREAKS;
+                    // Whether this statement follows the last one collected
+                    // with no blank line between them.
+                    let joined = if count > 0 {
+                        let last = w32(in u.last.as_slice(), count -% 1);
+                        before == Option::Some(last)
+                            && newlines(in src, tok_end(in t, last), tok_start(in t, i))
+                                < BLANK_LINE_BREAKS
+                    } else {
+                        false
+                    };
                     let _ = record_use(
                         inout u,
                         in src,
@@ -5966,7 +6088,7 @@ fn collect_uses(inout w.{ids}: Work, in src: Slice[u8], in t: Tokens) -> Uses {
                         inout ends,
                     );
                 }
-                before = e;
+                before = Option::Some(e);
                 before_kind = K_SEMI;
                 i = e +% 1;
                 continue;
@@ -5977,7 +6099,7 @@ fn collect_uses(inout w.{ids}: Work, in src: Slice[u8], in t: Tokens) -> Uses {
         } else if (k == K_R_PAREN || k == K_R_BRACKET || k == K_R_BRACE) && depth > 0 {
             depth = depth -% 1;
         }
-        before = i;
+        before = Option::Some(i);
         before_kind = k;
         i = i +% 1;
     }
@@ -6412,7 +6534,7 @@ pub copy struct Hash32 {
 // and, for text and comment nodes, their bytes in order.
 
 // `ProofError` as a code; `resource` names a `Resource` limit (`R_`).
-const P_NONE: u64 = 0;
+const P_OK: u64 = 0;
 const P_INVALID_LIMITS: u64 = 1;
 const P_RESOURCE: u64 = 2;
 const P_INVALID_DOCUMENT: u64 = 3;
@@ -6473,7 +6595,7 @@ pub copy struct ProofFail {
 }
 
 pub fn no_proof_fail() -> ProofFail {
-    ProofFail { code: P_NONE, resource: 0, fmt: FmtFail { code: 0, offset: 0 } }
+    ProofFail { code: P_OK, resource: 0, fmt: FmtFail { code: 0, offset: 0 } }
 }
 
 fn proof_fail(code: u64) -> ProofFail {
@@ -6537,7 +6659,7 @@ fn work(inout b.{remaining}: Budget, units: u64) -> bool {
     true
 }
 
-// `Budget::metadata`: the error, or `P_NONE`.
+// `Budget::metadata`: the error, or `P_OK`.
 fn metadata(inout b.{metadata, remaining, max_metadata}: Budget, bytes: u64) -> ProofFail {
     if b.metadata > (U64_MAX -% bytes) {
         return resource(R_ARITHMETIC);
@@ -6569,11 +6691,11 @@ fn project(
     }
     let mut b = Budget { remaining: l.max_work, metadata: 0, max_metadata: l.max_metadata_bytes };
     let f = metadata(inout b, SIZE_DOCUMENT_MODEL);
-    if f.code != P_NONE {
+    if f.code != P_OK {
         return f;
     }
     let f = metadata(inout b, l.max_depth *% SIZE_FRAME);
-    if f.code != P_NONE {
+    if f.code != P_OK {
         return f;
     }
     // The stack: node, depth, next child.
@@ -6610,7 +6732,7 @@ fn project(
                 return resource(R_DEPTH);
             }
             let f = metadata(inout b, SIZE_MODEL_DOC);
-            if f.code != P_NONE {
+            if f.code != P_OK {
                 return f;
             }
             build_work = build_work +% (SIZE_MODEL_DOC +% 4);
@@ -6632,14 +6754,14 @@ fn project(
                     return resource(R_TEXT);
                 }
                 let f = metadata(inout b, len);
-                if f.code != P_NONE {
+                if f.code != P_OK {
                     return f;
                 }
                 build_work = build_work +% len;
                 if k == D_COMMENT {
                     m.comments = m.comments +% 1;
                     let f = metadata(inout b, SIZE_STRING +% len);
-                    if f.code != P_NONE {
+                    if f.code != P_OK {
                         return f;
                     }
                     build_work = build_work +% (SIZE_STRING +% len);
@@ -6766,7 +6888,7 @@ fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLi
     let opaque = first.opaque;
     let mut m = model_new();
     let f = project(in first.doc, first.root, in src, in pl, inout m, inout w);
-    if f.code != P_NONE {
+    if f.code != P_OK {
         return verified_fail(f);
     }
     let first_nodes = first.nodes;
@@ -6790,15 +6912,7 @@ fn capture(in original: Slice[u8], in lim: Limits, inout w: Work, in pl: ProofLi
             fail(E_IDEMPOTENT);
         }
     }
-    let mut changed = original.len() != output.len();
-    if !changed {
-        for i in 0..original.len() {
-            if byte(in original, i) != byte(in output.as_slice(), i) {
-                changed = true;
-                break;
-            }
-        }
-    }
+    let changed = !same_source_bytes(in original, in output.as_slice());
     // Pay for the source association before it runs.
     let assoc = ((src.len() *% 8) +% (lim.max_tokens *% SIZE_TOKEN))
         +% ((output.len() *% 2) +% (m.text_bytes *% 2));
@@ -6822,7 +6936,7 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
         raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
     };
     let src = source.as_bytes();
-    if v.fail.code != P_NONE {
+    if v.fail.code != P_OK {
         return v;
     }
     // The comments, in order, are the source's comment tokens.
@@ -6844,7 +6958,11 @@ pub fn format_for_verification(in source: Str) -> Verified eff [Ffi[Blake3]] {
             Option::None => 0,
         };
         let e = token_end(in t, i);
-        if !comment_is(in v.model, c, in src[a..e]) {
+        // The output's comment is the source's, or the source's line comment
+        // without its CR.
+        if !comment_is(in v.model, c, in src[a..e])
+            && !(k == K_COMMENT && comment_is(in v.model, c, in src[a..comment_end(in src, a, e)]))
+        {
             same = false;
             break;
         }
@@ -7503,52 +7621,8 @@ fn recovery_check(
     let after = recovery_snapshot(in r#out, after_tokens.kind.len(), in after_lim, inout w);
     charge(inout w, cadd(before_tokens.kind.len(), after_tokens.kind.len()));
     charge(inout w, cadd(src.len(), r#out.len()));
-    // The same tokens apart from whitespace, spelled the same.
-    let mut i: u64 = 0;
-    let mut j: u64 = 0;
-    let na = before_tokens.kind.len();
-    let nb = after_tokens.kind.len();
-    loop {
-        loop {
-            if i >= na {
-                break;
-            }
-            let k = tok_kind(in before_tokens, i);
-            if k != K_WHITESPACE && k != K_EOF {
-                break;
-            }
-            i = i +% 1;
-        }
-        loop {
-            if j >= nb {
-                break;
-            }
-            let k = tok_kind(in after_tokens, j);
-            if k != K_WHITESPACE && k != K_EOF {
-                break;
-            }
-            j = j +% 1;
-        }
-        if i >= na && j >= nb {
-            break;
-        }
-        if i >= na || j >= nb {
-            fail(E_CONSERVATION);
-        }
-        if tok_kind(in before_tokens, i) != tok_kind(in after_tokens, j)
-            || !same_text(
-                in src,
-                tok_start(in before_tokens, i),
-                tok_end(in before_tokens, i),
-                in r#out,
-                tok_start(in after_tokens, j),
-                tok_end(in after_tokens, j),
-            )
-        {
-            fail(E_CONSERVATION);
-        }
-        i = i +% 1;
-        j = j +% 1;
+    if !same_pieces(in src, in before_tokens, in r#out, in after_tokens) {
+        fail(E_CONSERVATION);
     }
     if !inventory_equal(in src, in before, in r#out, in after, inout w) {
         fail(E_CONSERVATION);
@@ -7634,6 +7708,41 @@ pub fn recovery_formatted(in r: RecoveryFormat) -> u64 {
 }
 
 test {
+    fn test_proof_conservation_includes_the_extent_of_an_annotation() -> bool {
+        let original = "// @verify requires n > 1\r\n// @verify     && n < 8\r\n";
+        let aligned = "\t// @verify requires n > 1\r\n\t// @verify     && n < 8\r\n";
+        let detached = "    // @verify requires n > 1\r\n// @verify     && n < 8\r\n";
+        handle Fail[FmtFail] in {
+            let a = lex_hard(in original.as_bytes());
+            let b = lex_hard(in aligned.as_bytes());
+            let c = lex_hard(in detached.as_bytes());
+            same_pieces(in original.as_bytes(), in a, in aligned.as_bytes(), in b)
+                && !same_pieces(in original.as_bytes(), in a, in detached.as_bytes(), in c)
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_proof_capture_projects_the_canonical_source() -> bool {
+        let pl = proof_limits_default();
+        let lim = proof_format_limits();
+        let mut w = work_new(lim.max_work +% pl.max_work);
+        w.used = pl.max_work;
+        let src = "use @a/b::{z,y};\n// keep  this\nfn f()->u64{g(1,2,)}";
+        let v = handle Fail[FmtFail] in {
+            capture(in src.as_bytes(), in lim, inout w, in pl)
+        } with {
+            return v => v,
+            raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
+        };
+        let expected = "use @a/b::{y, z};\n// keep  this\nfn f() -> u64 { g(1, 2) }\n";
+        v.fail.code == P_OK
+            && v.changed
+            && v.model.comments == 1
+            && v.output.as_slice().eq(in expected.as_bytes())
+    }
+
     // The proof model lists a region's comments like any others.
     fn test_fmt_off_comments_stay_in_the_proof_model() -> bool {
         let pl = proof_limits_default();
@@ -7647,6 +7756,6 @@ test {
             return v => v,
             raise(e, _k) => verified_fail(ProofFail { code: P_FORMATTER, resource: 0, fmt: e }),
         };
-        v.fail.code == P_NONE && v.model.comments == 4
+        v.fail.code == P_OK && v.model.comments == 4
     }
 }

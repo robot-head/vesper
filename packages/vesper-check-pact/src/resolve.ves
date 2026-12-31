@@ -6,6 +6,7 @@ use @vesper/check-data::pack_text;
 use @vesper/check-data::input::Reader;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{
+    ASSOC_STAND_IN,
     EffNode,
     RowNode,
     TyKind,
@@ -53,7 +54,6 @@ use self::tyops::{
 };
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 const INFERRED_TRAIT_ARG_PREFIX: Str = "_arg";
 
 pub const ST_NONE: u8 = 0;
@@ -277,25 +277,26 @@ fn sig_has_self_par(in decls: Decls, syms: Sy, sig: Sig) -> bool {
     sig.par_count > 0 && par_at(in decls, w(sig.par_start)).name == syms.self_param
 }
 
-fn trait_method_sig(in decls: Decls, tr_idx: u64, method: u32) -> (bool, Sig) {
+fn trait_method_sig(in decls: Decls, tr_idx: u64, method: u32) -> Option[Sig] {
     let trait_row = trait_at(in decls, tr_idx);
     for i in 0..w(trait_row.method_count) {
         let sig = sig_at(in decls, add(w(trait_row.method_start), i));
         if sig.name == method {
-            return (true, sig);
+            return Option::Some(sig);
         }
     }
-    (false, sig_at(in decls, NONE64))
+    Option::None
 }
 
 fn trait_has_method(in decls: Decls, tr_idx: u64, method: u32) -> bool {
-    let (found, _) = trait_method_sig(in decls, tr_idx, method);
-    found
+    trait_method_sig(in decls, tr_idx, method).is_some()
 }
 
 fn trait_has_receiver_method(in decls: Decls, syms: Sy, tr_idx: u64, method: u32) -> bool {
-    let (found, sig) = trait_method_sig(in decls, tr_idx, method);
-    found && sig_has_self_par(in decls, syms, sig)
+    match trait_method_sig(in decls, tr_idx, method) {
+        Option::Some(sig) => sig_has_self_par(in decls, syms, sig),
+        Option::None => false,
+    }
 }
 
 fn trait_has_any_static_method(in decls: Decls, syms: Sy, trait_row: TraitRow) -> bool {
@@ -400,23 +401,23 @@ fn infer_self_from_type(in types: Types, syms: Sy, pattern: u32, actual: u32) ->
     NONE32
 }
 
-pub fn find_trait_idx(in decls: Decls, name: u32) -> u64 {
+pub fn find_trait_idx(in decls: Decls, name: u32) -> Option[u64] {
     for i in 0..decls.traits.len() {
         if trait_at(in decls, i).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
-fn find_model_conf_idx(in decls: Decls, model_name: u32) -> u64 {
+fn find_model_conf_idx(in decls: Decls, model_name: u32) -> Option[u64] {
     for i in 0..decls.confs.len() {
         let conf = conf_at(in decls, i);
         if conf.model && conf.model_name == model_name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn put_impl_key(
@@ -592,18 +593,22 @@ fn trim_end_len(in bytes: Slice[u8]) -> u64 {
     len
 }
 
-fn unique_assoc_trait(in decls: Decls, in names: Names, assoc: u32) -> (bool, u64, ChunkSeq[u8]) {
+fn unique_assoc_trait(
+    in decls: Decls,
+    in names: Names,
+    assoc: u32,
+) -> (Option[u64], ChunkSeq[u8]) {
     let mut matches: u64 = 0;
-    let mut candidate = NONE64;
+    let mut candidate: Option[u64] = Option::None;
     for trait_idx in 0..decls.traits.len() {
         let trait_row = trait_at(in decls, trait_idx);
         if trait_has_assoc(in decls, trait_row, assoc) {
-            candidate = trait_idx;
+            candidate = Option::Some(trait_idx);
             matches = matches +% 1;
         }
     }
     if matches == 1 {
-        return (true, candidate, ChunkSeq::new[u8]());
+        return (candidate, ChunkSeq::new[u8]());
     }
     let mut msg = ChunkSeq::new[u8]();
     if matches == 0 {
@@ -617,7 +622,7 @@ fn unique_assoc_trait(in decls: Decls, in names: Names, assoc: u32) -> (bool, u6
         put_str(inout msg, "' is declared by several traits; write <T as Trait>::");
         put_sym(inout msg, in names, assoc);
     }
-    (false, NONE64, msg)
+    (Option::None, msg)
 }
 
 pub fn put_bytes(inout r#out: ChunkSeq[u8], in bytes: Slice[u8]) {
@@ -757,7 +762,6 @@ fn sig_contains_projection(in types: Types, syms: Sy, in decls: Decls, sig: Sig)
 
 const STUB_BOUND_SEP: Str = "$$";
 const STUB_WHERE_PREFIX: Str = "$$w";
-const SYNTH_ASSOC_PREFIX: Str = "$assoc$";
 
 fn bound_stub(
     inout sess: PactSession,
@@ -902,8 +906,37 @@ copy struct GenericBound {
     arg_count: u32,
 }
 
-pub fn row_arg_in_env(inout types: Types, in env_params: ChunkSeq[Gen], raw_ty: u32) -> u32 {
+pub fn row_arg_in_env(
+    inout types: Types,
+    syms: Sy,
+    in env_params: ChunkSeq[Gen],
+    raw_ty: u32,
+) -> u32 {
     let node = node_at(in types, raw_ty);
+    // A row written in brackets: each entry is an effect of the row, and a
+    // lone row variable is the row itself.
+    if node.kind == K_NAMED && node.name == syms.bracket {
+        let mut effs = ChunkSeq::new[EffNode]();
+        let mut args = ChunkSeq::new[u32]();
+        for i in 0..w(node.n) {
+            let entry = types.arg(raw_ty, i);
+            let named = node_at(in types, entry);
+            if w(node.n) == 1 && named.n == 0 {
+                for p in 0..env_params.len() {
+                    let g = gen_at(in env_params, p);
+                    if g.row && g.name == named.name {
+                        return row_arg_in_env(inout types, syms, in env_params, entry);
+                    }
+                }
+            }
+            effs.push(EffNode { label: 0, name: named.name, a: n32(args.len()), n: named.n });
+            for j in 0..w(named.n) {
+                args.push(types.arg(entry, j));
+            }
+        }
+        let row_id = types.mk_row(in effs, in args, 0);
+        return types.row_type(row_id);
+    }
     if node.kind == K_NAMED && node.n == 0 {
         for i in 0..env_params.len() {
             let g = gen_at(in env_params, i);
@@ -933,10 +966,10 @@ fn add_gen_bounds(
             continue;
         }
         let trait_name = bound.trait_name;
-        let tr_idx = find_trait_idx(in sess.decls, trait_name);
-        if tr_idx == NONE64 {
-            continue;
-        }
+        let tr_idx = match find_trait_idx(in sess.decls, trait_name) {
+            Option::Some(index) => index,
+            Option::None => continue,
+        };
         let trait_row = trait_at(in sess.decls, tr_idx);
         let arg_tys_at = w(bound.arg_start);
         let raw_count = w(bound.arg_count);
@@ -965,7 +998,7 @@ fn add_gen_bounds(
             } else {
                 let trait_gen = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), pos_idx));
                 let arg_ty = if trait_gen.row {
-                    row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                    row_arg_in_env(inout sess.ctx.types, sess.syms, in env_params, raw_ty)
                 } else {
                     raw_ty
                 };
@@ -1043,8 +1076,7 @@ pub fn read_cx_header(
             for wi in 0..w(conf.where_count) {
                 let where_decl = where_at(in sess.decls, add(w(conf.where_start), wi));
                 let tref = tref_at(in sess.decls, w(where_decl.tref));
-                let tr_idx = find_trait_idx(in sess.decls, tref.name);
-                if tr_idx != NONE64 {
+                if let Option::Some(tr_idx) = find_trait_idx(in sess.decls, tref.name) {
                     let trait_row = trait_at(in sess.decls, tr_idx);
                     let pos_count = tref_pos_count(
                         in sess.ctx.types,
@@ -1067,7 +1099,12 @@ pub fn read_cx_header(
                                 ai,
                             );
                             let arg_ty = if trait_gen.row {
-                                row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                                row_arg_in_env(
+                                    inout sess.ctx.types,
+                                    sess.syms,
+                                    in env_params,
+                                    raw_ty,
+                                )
                             } else {
                                 raw_ty
                             };
@@ -1117,8 +1154,7 @@ pub fn read_cx_header(
         for _ in 0..arg_count {
             scratch.call_args.push(u32_at(in tmap, reader.word(in bytes)));
         }
-        let tr_idx = find_trait_idx(in sess.decls, trait_sym);
-        if tr_idx != NONE64 {
+        if let Option::Some(tr_idx) = find_trait_idx(in sess.decls, trait_sym) {
             let trait_row = trait_at(in sess.decls, tr_idx);
             let mut pos_count: u64 = 0;
             for ai in 0..scratch.call_args.len() {
@@ -1144,7 +1180,7 @@ pub fn read_cx_header(
                             add(w(trait_row.gen_start), pos_idx),
                         );
                         let arg_ty = if trait_gen.row {
-                            row_arg_in_env(inout sess.ctx.types, in env_params, raw_ty)
+                            row_arg_in_env(inout sess.ctx.types, sess.syms, in env_params, raw_ty)
                         } else {
                             raw_ty
                         };
@@ -1202,15 +1238,14 @@ pub fn select_in_cx(
     let arg_start = n32(args.len());
     let mut infer_names = ChunkSeq::new[u32]();
     let mut infer_kinds = ChunkSeq::new[u8]();
-    let trait_index = find_trait_idx(in sess.decls, trait_name);
-    if trait_index != NONE64 {
+    if let Option::Some(trait_index) = find_trait_idx(in sess.decls, trait_name) {
         let trait_row = trait_at(in sess.decls, trait_index);
         for i in 0..w(trait_row.gen_count) {
             let param = gen_at(in sess.decls.gens, add(w(trait_row.gen_start), i));
             let mut ty = targs.try_get(i).unwrap_or(0);
             if i < targs.len() && ty != sess.ctx.types.infer {
                 if param.row {
-                    ty = row_arg_in_env(inout sess.ctx.types, in context.env_params, ty);
+                    ty = row_arg_in_env(inout sess.ctx.types, sess.syms, in context.env_params, ty);
                 }
             } else {
                 let mut text = ChunkSeq::new[u8]();
@@ -1323,72 +1358,15 @@ fn resolve_call_one_core(
             return none_outcome();
         }
         method = tail;
-        let tr_idx = find_trait_idx(in sess.decls, head);
-        if tr_idx != NONE64 {
+        if let Option::Some(tr_idx) = find_trait_idx(in sess.decls, head) {
             let _ = keys.try_set(key_count, n32(tr_idx));
             key_count = key_count +% 1;
-            let (found_sig, sig) = trait_method_sig(in sess.decls, tr_idx, method);
-            if found_sig && !sig_has_self_par(in sess.decls, sess.syms, sig) {
-                if targ0 != NONE32 && node_at(in sess.ctx.types, targ0).kind != K_INFER {
-                    receiver = targ0;
-                    consumed_targ0 = true;
-                } else {
-                    let from_res = infer_self_from_type(
-                        in sess.ctx.types,
-                        sess.syms,
-                        sig.result,
-                        expected,
-                    );
-                    if from_res != NONE32 {
-                        receiver = from_res;
-                    } else if sig.par_count > 0 && receiver != NONE32 {
-                        let par0 = par_at(in sess.decls, w(sig.par_start));
-                        let from_par = infer_self_from_type(
-                            in sess.ctx.types,
-                            sess.syms,
-                            par0.ty,
-                            receiver,
-                        );
-                        receiver = from_par;
-                    } else {
-                        receiver = NONE32;
-                    }
-                }
-                if receiver == NONE32 || node_at(in sess.ctx.types, receiver).kind == K_INFER {
-                    let mut msg = diag_prefix("E0607", span_start, span_end);
-                    let body = msg.len();
-                    put_str(inout msg, "cannot infer Self for static trait function '");
-                    put_sym(inout msg, in sess.ctx.names, head);
-                    put_str(inout msg, "::");
-                    put_sym(inout msg, in sess.ctx.names, method);
-                    put_str(inout msg, "'; call Type::");
-                    put_sym(inout msg, in sess.ctx.names, method);
-                    put_str(inout msg, "(...) or ");
-                    put_sym(inout msg, in sess.ctx.names, head);
-                    put_str(inout msg, "::");
-                    put_sym(inout msg, in sess.ctx.names, method);
-                    put_str(inout msg, "[Type](...)");
-                    return finish_diag(sink msg, body);
-                }
-            }
-        } else {
-            let model_conf_idx = find_model_conf_idx(in sess.decls, head);
-            if model_conf_idx != NONE64 {
-                let model_conf = conf_at(in sess.decls, model_conf_idx);
-                let tref = tref_at(in sess.decls, w(model_conf.tref));
-                let model_trait_idx = find_trait_idx(in sess.decls, tref.name);
-                if model_trait_idx == NONE64 {
-                    return none_outcome();
-                }
-                let _ = keys.try_set(key_count, n32(model_trait_idx));
-                key_count = key_count +% 1;
-                brand = head;
-                let (found_sig, sig) = trait_method_sig(in sess.decls, model_trait_idx, method);
-                if found_sig && !sig_has_self_par(in sess.decls, sess.syms, sig) {
-                    if model_conf.gen_count == 0 {
-                        receiver = model_conf.self_ty;
-                    } else if targ0 != NONE32 && node_at(in sess.ctx.types, targ0).kind != K_INFER {
+            let found = trait_method_sig(in sess.decls, tr_idx, method);
+            if let Option::Some(sig) = found {
+                if !sig_has_self_par(in sess.decls, sess.syms, sig) {
+                    if targ0 != NONE32 && node_at(in sess.ctx.types, targ0).kind != K_INFER {
                         receiver = targ0;
+                        consumed_targ0 = true;
                     } else {
                         let from_res = infer_self_from_type(
                             in sess.ctx.types,
@@ -1398,6 +1376,66 @@ fn resolve_call_one_core(
                         );
                         if from_res != NONE32 {
                             receiver = from_res;
+                        } else if sig.par_count > 0 && receiver != NONE32 {
+                            let par0 = par_at(in sess.decls, w(sig.par_start));
+                            let from_par = infer_self_from_type(
+                                in sess.ctx.types,
+                                sess.syms,
+                                par0.ty,
+                                receiver,
+                            );
+                            receiver = from_par;
+                        } else {
+                            receiver = NONE32;
+                        }
+                    }
+                    if receiver == NONE32 || node_at(in sess.ctx.types, receiver).kind == K_INFER {
+                        let mut msg = diag_prefix("E0607", span_start, span_end);
+                        let body = msg.len();
+                        put_str(inout msg, "cannot infer Self for static trait function '");
+                        put_sym(inout msg, in sess.ctx.names, head);
+                        put_str(inout msg, "::");
+                        put_sym(inout msg, in sess.ctx.names, method);
+                        put_str(inout msg, "'; call Type::");
+                        put_sym(inout msg, in sess.ctx.names, method);
+                        put_str(inout msg, "(...) or ");
+                        put_sym(inout msg, in sess.ctx.names, head);
+                        put_str(inout msg, "::");
+                        put_sym(inout msg, in sess.ctx.names, method);
+                        put_str(inout msg, "[Type](...)");
+                        return finish_diag(sink msg, body);
+                    }
+                }
+            }
+        } else {
+            if let Option::Some(model_conf_idx) = find_model_conf_idx(in sess.decls, head) {
+                let model_conf = conf_at(in sess.decls, model_conf_idx);
+                let tref = tref_at(in sess.decls, w(model_conf.tref));
+                let Option::Some(model_trait_idx) = find_trait_idx(in sess.decls, tref.name) else {
+                    return none_outcome();
+                };
+                let _ = keys.try_set(key_count, n32(model_trait_idx));
+                key_count = key_count +% 1;
+                brand = head;
+                let found = trait_method_sig(in sess.decls, model_trait_idx, method);
+                if let Option::Some(sig) = found {
+                    if !sig_has_self_par(in sess.decls, sess.syms, sig) {
+                        if model_conf.gen_count == 0 {
+                            receiver = model_conf.self_ty;
+                        } else if targ0 != NONE32
+                            && node_at(in sess.ctx.types, targ0).kind != K_INFER
+                        {
+                            receiver = targ0;
+                        } else {
+                            let from_res = infer_self_from_type(
+                                in sess.ctx.types,
+                                sess.syms,
+                                sig.result,
+                                expected,
+                            );
+                            if from_res != NONE32 {
+                                receiver = from_res;
+                            }
                         }
                     }
                 }
@@ -1889,21 +1927,12 @@ fn sess_sy_dummy() -> Sy {
         never: NONE32,
         unit: NONE32,
         empty: NONE32,
+        bracket: NONE32,
     }
 }
 
 fn eq_bytes(in lhs: Slice[u8], in rhs: Slice[u8]) -> bool {
-    if lhs.len() != rhs.len() {
-        return false;
-    }
-    for i in 0..lhs.len() {
-        let lhs_byte = lhs.try_get(i).unwrap_or(0);
-        let rhs_byte = rhs.try_get(i).unwrap_or(0);
-        if lhs_byte != rhs_byte {
-            return false;
-        }
-    }
-    true
+    lhs.eq(in rhs)
 }
 
 fn stack_contains(in stack: Slice[ChunkSeq[u8]], in what: Slice[u8]) -> bool {
@@ -2161,28 +2190,26 @@ fn normalize_rec(
         let trait_ty = proj_trait_ty(in sess.ctx.types, ty);
         let assoc = proj_assoc(in sess.ctx.types, ty);
 
-        let mut tr_idx: u64 = NONE64;
-        if proj_trait_name != NONE32 {
-            tr_idx = find_trait_idx(in sess.decls, proj_trait_name);
-            if tr_idx == NONE64 {
-                let mut msg = diag_prefix("E0612", span_start, span_end);
-                let body = msg.len();
-                put_str(inout msg, "unknown trait '");
-                put_sym(inout msg, in sess.ctx.names, proj_trait_name);
-                put_str(inout msg, "' in a projection");
-                return (false, 0, finish_diag(sink msg, body));
+        let tr_idx = if proj_trait_name != NONE32 {
+            match find_trait_idx(in sess.decls, proj_trait_name) {
+                Option::Some(index) => index,
+                Option::None => {
+                    let mut msg = diag_prefix("E0612", span_start, span_end);
+                    let body = msg.len();
+                    put_str(inout msg, "unknown trait '");
+                    put_sym(inout msg, in sess.ctx.names, proj_trait_name);
+                    put_str(inout msg, "' in a projection");
+                    return (false, 0, finish_diag(sink msg, body));
+                },
             }
         } else {
-            let (unique_ok, unique_idx, unique_msg) = unique_assoc_trait(
-                in sess.decls,
-                in sess.ctx.names,
-                assoc,
-            );
-            if !unique_ok {
-                return (false, 0, err_diag("E0612", span_start, span_end, in unique_msg));
+            let (unique, unique_msg) = unique_assoc_trait(in sess.decls, in sess.ctx.names, assoc);
+            match unique {
+                Option::Some(index) => index,
+                Option::None =>
+                    return (false, 0, err_diag("E0612", span_start, span_end, in unique_msg)),
             }
-            tr_idx = unique_idx;
-        }
+        };
 
         let trait_row = trait_at(in sess.decls, tr_idx);
         if !trait_has_assoc(in sess.decls, trait_row, assoc) {
@@ -2310,7 +2337,7 @@ fn normalize_rec(
                                 && same_type(in sess.ctx.types, sess.syms, goal.self_ty, self_ty)
                             {
                                 let mut synth_name = ChunkSeq::new[u8]();
-                                put_str(inout synth_name, in SYNTH_ASSOC_PREFIX);
+                                put_str(inout synth_name, in ASSOC_STAND_IN);
                                 put_sym(inout synth_name, in sess.ctx.names, self_node.name);
                                 synth_name.push(36);
                                 put_sym(inout synth_name, in sess.ctx.names, trait_row.name);

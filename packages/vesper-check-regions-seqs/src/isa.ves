@@ -49,9 +49,11 @@ use @vesper/ast::simd::{
     stored_register,
     vector_lane_bits,
 };
+use @vesper/check-data::names::{TILE_ACTIVE_MASK, TILE_ACTIVE_MASK_PATH};
 use @vesper/check-data::util::{WorkVectors, push_decimal, return_vector, take_vector, work_vectors};
 use @vesper/check-data::vector_methods::{MASK_PREFIX, VECTOR_PREFIX};
 
+const TILE_LOAD_VEC: Str = "load_tile_vec";
 const NONE: u32 = 4294967295;
 const NO_TY: u32 = 4294967295;
 
@@ -113,6 +115,7 @@ const I_EXTRACT: u8 = 8;
 const I_REPLACE: u8 = 9;
 const I_SHUFFLE: u8 = 10;
 // A reserved namespace's unknown name (`Some(Err(()))`).
+@allow(adhoc_sentinel_protocol, reason = "a class of method name, not an absent value")
 const I_UNKNOWN: u8 = 255;
 
 fn u32_at(in seq: Slice[u32], i: u64) -> u32 {
@@ -297,6 +300,8 @@ pub struct I {
     slice_name: u32,
     load_tile_vec_path: u32,
     load_tile_vec_name: u32,
+    tile_mask_path: u32,
+    tile_mask_name: u32,
 }
 
 fn i_new(inout ast.{names}: Ast) -> I {
@@ -338,7 +343,9 @@ fn i_new(inout ast.{names}: Ast) -> I {
         chunk_seq_name: ast.names.intern(in "ChunkSeq").id(),
         slice_name: ast.names.intern(in "Slice").id(),
         load_tile_vec_path: ast.names.intern(in "TiledSeq::load_tile_vec").id(),
-        load_tile_vec_name: ast.names.intern(in "load_tile_vec").id(),
+        load_tile_vec_name: ast.names.intern(in TILE_LOAD_VEC).id(),
+        tile_mask_path: ast.names.intern(in TILE_ACTIVE_MASK_PATH).id(),
+        tile_mask_name: ast.names.intern(in TILE_ACTIVE_MASK).id(),
     };
     // Type 0 is Other.
     let no_items: ChunkSeq[u32] = ChunkSeq::new[u32]();
@@ -641,8 +648,8 @@ fn ast_row_profiles(in ast: Ast, effects: u32, inout r#out: ChunkSeq[u8]) {
 }
 
 // A lane count: `u16`'s parse of the name's text, `strict` for
-// `is_lane_count` (digits only, no sign). NONE when not one.
-fn lane_count(in ast: Ast, sym: u32, strict: bool) -> u64 {
+// `is_lane_count` (digits only, no sign).
+fn lane_count(in ast: Ast, sym: u32, strict: bool) -> Option[u64] {
     let mut spelling = String::new();
     if sym != NONE {
         let _ = ast.names.resolve_into(symbol_from_id(sym), inout spelling);
@@ -653,7 +660,7 @@ fn lane_count(in ast: Ast, sym: u32, strict: bool) -> u64 {
         i = 1;
     }
     if i >= text.len() {
-        return 4294967295;
+        return Option::None;
     }
     let mut value: u64 = 0;
     loop {
@@ -662,20 +669,23 @@ fn lane_count(in ast: Ast, sym: u32, strict: bool) -> u64 {
         }
         let byte = u8_at(in text, i);
         if byte < 48 || byte > 57 {
-            return 4294967295;
+            return Option::None;
         }
         value = (value *% 10) +% (widen_u64(byte) -% 48);
         if value > 65535 {
-            return 4294967295;
+            return Option::None;
         }
         i = i +% 1;
     }
-    value
+    Option::Some(value)
 }
 
 // A shape's bits (`Shape::new`): 0 unless 128, 256 or 512.
-fn shape_bits(elem: u64, lanes: u64) -> u64 {
-    if elem == 0 || lanes == 4294967295 {
+fn shape_bits(elem: u64, count: Option[u64]) -> u64 {
+    let Option::Some(lanes) = count else {
+        return 0;
+    };
+    if elem == 0 {
         return 0;
     }
     let bits = elem *% lanes;
@@ -762,6 +772,7 @@ fn required_profile(bits: u64) -> u8 {
 }
 
 // `Intrinsic::lookup`, in the classes the walk distinguishes.
+@allow(adhoc_sentinel_protocol, reason = "a class of method name, not an absent value")
 fn intrinsic(in ast: Ast, name: u32) -> u8 {
     let mut spelling = String::new();
     if name != NONE {
@@ -1421,17 +1432,25 @@ fn calling(in ast: Ast, name: u32) -> ChunkSeq[u8] {
     what
 }
 
-// `load_tile_vec`'s explicit profile and result width.
-fn load_tile_vec(
+// A tile load and its mask require the same profile and result width.
+fn tile_operation(
     in ast: Ast,
     inout walk: I,
+    mask: bool,
     profile: u8,
     call: ExprNode,
     in available: ChunkSeq[u8],
 ) {
+    let operation = if mask {
+        TILE_ACTIVE_MASK
+    } else {
+        TILE_LOAD_VEC
+    };
     if profile != 0 {
         let mut what: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        what.extend(in "calling 'load_tile_vec[".as_bytes());
+        what.extend(in "calling '".as_bytes());
+        what.extend(in operation.as_bytes());
+        what.extend(in "[".as_bytes());
         profile_name(profile, inout what);
         what.extend(in ", ...]'".as_bytes());
         require(inout walk, profile, in available, in what, call.start, call.end);
@@ -1439,7 +1458,7 @@ fn load_tile_vec(
     let bits = shape_of(in ast, in walk, walk.recorded(call.start, call.end));
     if bits != 0 {
         let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        name.extend(in "load_tile_vec".as_bytes());
+        name.extend(in operation.as_bytes());
         vector_width(inout walk, bits, in available, in name, call.start, call.end);
     }
 }
@@ -1577,7 +1596,7 @@ fn expr_with_buffers(
                         }
                     }
                 }
-            } else if callee_name == walk.load_tile_vec_path {
+            } else if callee_name == walk.load_tile_vec_path || callee_name == walk.tile_mask_path {
                 let type_arg_count = list_len(in ast, node.b);
                 let profile = if type_arg_count == 3 {
                     type_arg_profile(in ast, node.b, 1)
@@ -1586,7 +1605,8 @@ fn expr_with_buffers(
                 } else {
                     0
                 };
-                load_tile_vec(in ast, inout walk, profile, node, in available);
+                let mask = callee_name == walk.tile_mask_path;
+                tile_operation(in ast, inout walk, mask, profile, node, in available);
             } else if func != 0 {
                 register_call(in ast, inout walk, callee_name, node);
                 schedule_dispatched(inout walk, func -% 1, in available);
@@ -1622,13 +1642,14 @@ fn expr_with_buffers(
                     expr_at(in ast, callee.a).start,
                     expr_at(in ast, callee.a).end,
                 );
-                if callee.b == walk.load_tile_vec_name && is_tiled_seq(in walk, base_ty) {
+                let mask = callee.b == walk.tile_mask_name;
+                if (callee.b == walk.load_tile_vec_name || mask) && is_tiled_seq(in walk, base_ty) {
                     let profile = if list_len(in ast, node.b) == 2 {
                         type_arg_profile(in ast, node.b, 0)
                     } else {
                         0
                     };
-                    load_tile_vec(in ast, inout walk, profile, node, in available);
+                    tile_operation(in ast, inout walk, mask, profile, node, in available);
                 } else {
                     name.clear();
                     if walk.kind(base_ty) == TK_NAMED {
@@ -1839,8 +1860,8 @@ fn copy_u8(in seq: ChunkSeq[u8]) -> ChunkSeq[u8] {
 }
 
 // The body expression whose span is `start..end`, among the tree's
-// functions; NONE when none.
-fn body_at(in ast: Ast, start: u64, end: u64) -> u32 {
+// functions.
+fn body_at(in ast: Ast, start: u64, end: u64) -> Option[u32] {
     for i in 0..ast.fns.len() {
         let func = fn_at(in ast, wrapping_u32(i));
         if func.body == NONE {
@@ -1848,10 +1869,10 @@ fn body_at(in ast: Ast, start: u64, end: u64) -> u32 {
         }
         let body = expr_at(in ast, func.body);
         if w64(body.start) == start && w64(body.end) == end {
-            return func.body;
+            return Option::Some(func.body);
         }
     }
-    NONE
+    Option::None
 }
 
 // `vector::check_world` on the input's world and `source`'s tree: one
@@ -2019,11 +2040,12 @@ pub fn isa_text_for_target(
         }
         let start = u64_at(in bodies.as_slice(), (i *% 3) +% 1);
         let end = u64_at(in bodies.as_slice(), (i *% 3) +% 2);
-        let body = if body_ids.is_empty() {
+        let found = if body_ids.is_empty() {
             body_at(in ast, start, end)
         } else {
-            body_ids.try_get(i).unwrap_or(NONE)
+            body_ids.try_get(i)
         };
+        let body = found.unwrap_or(NONE);
         if body == NONE
             || w64(expr_at(in ast, body).start) != start
             || w64(expr_at(in ast, body).end) != end

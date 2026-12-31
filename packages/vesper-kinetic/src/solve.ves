@@ -36,6 +36,10 @@ pub const MAN: u64 = 41;
 pub const POINT: u64 = 8;
 pub const JOINT: u64 = 37;
 pub const SCRATCH: u64 = 20;
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the body word of the ground in the manifold and joint words"
+)
 const NONE: u32 = 4294967295;
 const F32_EXP: u32 = 2139095040;
 // 0x7f800000
@@ -209,6 +213,10 @@ fn qscale(q: Q4, s: f32) -> Q4 {
     Q4 { x: q.x * s, y: q.y * s, z: q.z * s, w: q.w * s }
 }
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the body word of the ground, for the modules that build those words"
+)
 // The "no body" index of a manifold or joint body word.
 pub fn no_body() -> u32 { NONE }
 
@@ -1061,7 +1069,6 @@ fn clamp_bound(x: f32, bound: f32) -> f32 {
     fmax(-bound, if x < bound { x } else { bound })
 }
 
-// One XPBD positional part; returns the new λ.
 // How far the impulse `p` at arm `ra` on `a` and `-p` at `rb` on `b` moves
 // the two joint points towards each other: `K p`, with `K` the effective mass
 // matrix's inverse.
@@ -1088,8 +1095,7 @@ fn across(v: V3, free: V3) -> V3 {
     vsub(v, vscale(free, vdot(free, v)))
 }
 
-// Column `k` of the matrix that solves for an impulse across `free`: `K + αI`
-// across it, and the identity along it.
+// Column `k` of `K + αI` across `free`.
 fn joint_column(
     in b: Slice[f32],
     a: u32,
@@ -1103,13 +1109,38 @@ fn joint_column(
     let e = unit_e(k, 1.0);
     let pe = across(e, free);
     let r = vadd(point_response(in b, a, ob, ra, rb, pe), vscale(pe, alpha));
-    vadd(across(r, free), vscale(free, vdot(free, e)))
+    across(r, free)
+}
+
+fn largest_magnitude(v: V3) -> f32 {
+    fmax(fmax(v.x, -v.x), fmax(fmax(v.y, -v.y), fmax(v.z, -v.z)))
+}
+
+// `vlength`, for an impulse whose squared components leave f32.
+fn wide_length(v: V3) -> f32 {
+    let length = vlength(v);
+    if finite32(length) {
+        return length;
+    }
+    let largest = largest_magnitude(v);
+    largest * vlength(vscale(v, 1.0 / largest))
+}
+
+// A matrix whose largest entry is below this is scaled up to one before it is
+// solved: the determinant, a product of three entries, would leave f32.
+const JOINT_SMALL_RESPONSE: f32 = 0.000001;
+
+// The new λ of a positional part, and the length of the impulse it applied.
+copy struct Pushed {
+    lambda: f32,
+    impulse: f32,
 }
 
 // Pulls the two joint points together by `delta`, solving its components at
 // once: an impulse along `delta` alone also turns a light body, which leaves a
 // new error at right angles. `free` is the unit axis the joint lets the points
-// move along, or zero.
+// move along, or zero. The matrix solved is `K + αI` across `free` and the
+// identity along it.
 fn positional_part(
     inout b: Slice[f32],
     a: u32,
@@ -1120,15 +1151,25 @@ fn positional_part(
     free: V3,
     alpha: f32,
     lambda: f32,
-) -> f32 {
+) -> Pushed {
+    let unmoved = Pushed { lambda, impulse: 0.0 };
     let c = vlength(delta);
     if !(c > 0.0) {
-        return lambda;
+        return unmoved;
     }
     let n = vscale(delta, 1.0 / c);
-    let c0 = joint_column(in b, a, ob, ra, rb, alpha, free, 0);
-    let c1 = joint_column(in b, a, ob, ra, rb, alpha, free, 1);
-    let c2 = joint_column(in b, a, ob, ra, rb, alpha, free, 2);
+    let k0 = joint_column(in b, a, ob, ra, rb, alpha, free, 0);
+    let k1 = joint_column(in b, a, ob, ra, rb, alpha, free, 1);
+    let k2 = joint_column(in b, a, ob, ra, rb, alpha, free, 2);
+    let largest = fmax(largest_magnitude(k0), fmax(largest_magnitude(k1), largest_magnitude(k2)));
+    let scale: f32 = if largest > 0.0 && largest < JOINT_SMALL_RESPONSE {
+        1.0 / largest
+    } else {
+        1.0
+    };
+    let c0 = vadd(vscale(k0, scale), vscale(free, vdot(free, unit_e(0, 1.0))));
+    let c1 = vadd(vscale(k1, scale), vscale(free, vdot(free, unit_e(1, 1.0))));
+    let c2 = vadd(vscale(k2, scale), vscale(free, vdot(free, unit_e(2, 1.0))));
     let m = M3 {
         a00: c0.x,
         a01: c1.x,
@@ -1142,19 +1183,19 @@ fn positional_part(
     };
     let d = det3(m);
     if !(finite32(d) && d > 0.0) {
-        return lambda;
+        return unmoved;
     }
-    let rhs = vsub(delta, vscale(n, alpha * lambda));
+    let rhs = vscale(vsub(delta, vscale(n, alpha * lambda)), scale);
     let p = V3 {
         x: det3(with_col(m, 0, rhs)) / d,
         y: det3(with_col(m, 1, rhs)) / d,
         z: det3(with_col(m, 2, rhs)) / d,
     };
     if !(finite32(p.x) && finite32(p.y) && finite32(p.z)) {
-        return lambda;
+        return unmoved;
     }
     apply_positional_to(inout b, a, ob, ra, rb, p);
-    lambda + vdot(p, n)
+    Pushed { lambda: lambda + vdot(p, n), impulse: wide_length(p) }
 }
 
 fn rot_weight(in b: Slice[f32], a: u32, ob: u32, n: V3) -> f32 {
@@ -1585,9 +1626,11 @@ fn project_joint(
         d
     };
     let lp = base +% J_LAMBDA_POS;
-    let lambda = positional_part(inout b, a, ob, ra, pts.rb, delta, free, alpha, gf(in jf, lp));
-    sf(inout jf, lp, lambda);
-    sf(inout jf, base +% J_LAST_LAMBDA, lambda);
+    let pushed = positional_part(inout b, a, ob, ra, pts.rb, delta, free, alpha, gf(in jf, lp));
+    sf(inout jf, lp, pushed.lambda);
+    // The impulse is not parallel to the error when the effective mass is
+    // anisotropic, so the joint's force comes from its length.
+    sf(inout jf, base +% J_LAST_LAMBDA, pushed.impulse);
     let friction = gf(in jf, base +% J_FRICTION);
     for _round in 0..u(2) {
         if !(friction > 0.0 && static_joint_friction(inout b, in jf, a, ob, kind, k, h2)) {
@@ -1599,11 +1642,8 @@ fn project_joint(
         let p2 = joint_points(in b, in jf, a, ob, k);
         // Only a hinge gets here, which holds its points on every axis.
         let apart = vsub(p2.pb, p2.pa);
-        sf(
-            inout jf,
-            lp,
-            positional_part(inout b, a, ob, p2.ra, p2.rb, apart, free, alpha, gf(in jf, lp)),
-        );
+        let held = positional_part(inout b, a, ob, p2.ra, p2.rb, apart, free, alpha, gf(in jf, lp));
+        sf(inout jf, lp, held.lambda);
     }
 }
 

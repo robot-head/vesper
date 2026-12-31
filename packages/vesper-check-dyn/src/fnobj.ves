@@ -24,8 +24,10 @@ use @vesper/ast::{
     ImplNode,
     LIT_INT,
     Lit,
+    PAT_CONSTRUCTOR,
     ParamNode,
     StmtNode,
+    TYPE_NAMED,
     TraitNode,
     TraitRefNode,
     VariantNode,
@@ -133,6 +135,17 @@ const X_LITERAL: u8 = 1;
 const X_NAME: u8 = 2;
 const X_FIELD: u8 = 7;
 const X_INDEX: u8 = 8;
+// The library types whose payloads `bind_arm` follows, and their constructors.
+const OPTION_TYPE: Str = "Option";
+const RESULT_TYPE: Str = "Result";
+const SOME_CONSTRUCTOR: Str = "Some";
+const OK_CONSTRUCTOR: Str = "Ok";
+const ERR_CONSTRUCTOR: Str = "Err";
+// The type argument of `Result` that `Err` holds.
+const RESULT_ERROR_ARG: u64 = 1;
+// A constructor pattern lists its path and its payload; the payload is second.
+const CONSTRUCTOR_PARTS: u64 = 2;
+const CONSTRUCTOR_PAYLOAD: u64 = 1;
 // The `sink` passing mode.
 const PASS_SINK: u8 = 2;
 // The `inout` passing mode.
@@ -377,6 +390,32 @@ fn bind(inout ctx: D, pat: u32, ast_ty: u32) {
     }
 }
 
+// Binds the names of a `match` arm's pattern. A function object taken out of
+// an `Option` or a `Result` keeps its type, so that it can be called.
+fn bind_arm(inout ctx: D, pat: u32, scrutinee: u32) {
+    let node = pt(in ctx, pat);
+    let ty_node = ty(in ctx, scrutinee);
+    if node.kind == PAT_CONSTRUCTOR
+        && ll(in ctx, node.b) == CONSTRUCTOR_PARTS
+        && ty_node.kind == TYPE_NAMED
+    {
+        let option = ctx.ast.names.symbol_eq(symbol_from_id(ty_node.a), in OPTION_TYPE);
+        let result = ctx.ast.names.symbol_eq(symbol_from_id(ty_node.a), in RESULT_TYPE);
+        let error = result && sym_ends_with(in ctx.ast, node.a, in ERR_CONSTRUCTOR);
+        let value = (option && sym_ends_with(in ctx.ast, node.a, in SOME_CONSTRUCTOR))
+            || (result && sym_ends_with(in ctx.ast, node.a, in OK_CONSTRUCTOR));
+        let at: u64 = if error { RESULT_ERROR_ARG } else { 0 };
+        if (error || value) && at < ll(in ctx, ty_node.b) {
+            let payload = la(in ctx, ty_node.b, at);
+            if is_fn_object(in ctx, Option::Some(payload)) {
+                bind(inout ctx, la(in ctx, node.b, CONSTRUCTOR_PAYLOAD), payload);
+                return;
+            }
+        }
+    }
+    bind(inout ctx, pat, ctx.t_infer);
+}
+
 // ---------------------------------------------------------------- spans
 
 // `Lowering::span`: the next synthetic span (start..start+1), recorded with the
@@ -567,13 +606,12 @@ fn put_kind(in ctx: D, kind: u32, inout r#out: ChunkSeq[u8]) -> bool {
 // `erase`: every function-object type in `ast_ty` replaced by its hidden
 // trait's object type; returns `ast_ty` itself when nothing changes.
 fn erase(inout ctx: D, ast_ty: u32) -> u32 {
-    if ctx.executable && boxed_fn_sig(in ctx, ast_ty) != NONE {
+    if ctx.executable && boxed_fn_sig(in ctx, ast_ty).is_some() {
         // The executable form holds the object itself: its enum is an
         // owned value, and a box would hide its `call`.
         return erase(inout ctx, la(in ctx, ty(in ctx, ast_ty).b, 0));
     }
-    let sig = fn_sig(in ctx, ast_ty);
-    if sig != NONE {
+    if let Option::Some(sig) = fn_sig(in ctx, ast_ty) {
         let kind = fn_kind(in ctx, ast_ty);
         let erased_sig = erase_sig(inout ctx, sig);
         let name = hidden_trait(inout ctx, kind, erased_sig);
@@ -1005,7 +1043,7 @@ fn is_fn_object(in ctx: D, value_ty: Option[u32]) -> bool {
     let Option::Some(found) = value_ty else {
         return false;
     };
-    any_fn_sig(in ctx, found) != NONE
+    any_fn_sig(in ctx, found).is_some()
 }
 
 // `name.trim_end_matches("::new")` as a symbol.
@@ -1032,6 +1070,22 @@ fn trim_new(inout ctx.{buf, ast}: D, name: u32) -> u32 {
         ctx.buf.push_char(widen_u32(sym_byte(in ctx.ast, name, i)));
     }
     intern_buf(inout ctx)
+}
+
+// The type of the variable of a loop over `low..high`: that of an end which is
+// not a literal, or `i64` when both are literals or the type is not evident.
+fn range_type(inout ctx: D, low: u32, high: u32) -> u32 {
+    let low_literal = ex(in ctx, low).kind == X_LITERAL;
+    let high_literal = ex(in ctx, high).kind == X_LITERAL;
+    if low_literal && high_literal {
+        return ctx.t_i64;
+    }
+    let found = infer(inout ctx, if low_literal { high } else { low });
+    if found == ctx.t_infer {
+        ctx.t_i64
+    } else {
+        found
+    }
 }
 
 // `infer`: the type a `let` without an annotation binds, when evident
@@ -1107,7 +1161,7 @@ fn shape(inout ctx: D, func: u32, inout r#out: ChunkSeq[u32]) {
     let fnode = fn_at(in ctx, func);
     for i in 0..ll(in ctx, fnode.params) {
         let param_ty = param_at(in ctx, la(in ctx, fnode.params, i)).ty;
-        if any_fn_sig(in ctx, param_ty) != NONE {
+        if any_fn_sig(in ctx, param_ty).is_some() {
             let id = tid(inout ctx, param_ty);
             r#out.push(id);
         } else {
@@ -1320,8 +1374,7 @@ fn lower_opt(inout ctx: D, expr: u32, expected: u32) {
 fn lower(inout ctx: D, expr: u32, expected: u32) {
     let node = ex(in ctx, expr);
     if expected != NONE && node.kind == 15 {
-        let sig = fn_sig(in ctx, expected);
-        if sig != NONE {
+        if let Option::Some(sig) = fn_sig(in ctx, expected) {
             let object_kind = fn_kind(in ctx, expected);
             coerce(inout ctx, expr, object_kind, sig);
             return;
@@ -1338,15 +1391,14 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
             let mut object = NONE;
             if ll(in ctx, node.b) > 0 {
                 let type_arg = la(in ctx, node.b, 0);
-                if fn_sig(in ctx, type_arg) != NONE {
+                if fn_sig(in ctx, type_arg).is_some() {
                     object = type_arg;
                 }
-            } else if expected != NONE && boxed_fn_sig(in ctx, expected) != NONE {
+            } else if expected != NONE && boxed_fn_sig(in ctx, expected).is_some() {
                 object = la(in ctx, ty(in ctx, expected).b, 0);
             }
             if object != NONE {
-                let sig = fn_sig(in ctx, object);
-                if sig != NONE {
+                if let Option::Some(sig) = fn_sig(in ctx, object) {
                     let object_kind = fn_kind(in ctx, object);
                     coerce(inout ctx, arg, object_kind, sig);
                     if ctx.executable {
@@ -1442,10 +1494,11 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
         lower_opt(inout ctx, node.c, expected);
     } else if kind == 14 {
         lower(inout ctx, node.a, NONE);
+        let scrutinee = infer(inout ctx, node.a);
         let len = ll(in ctx, node.b) / 2;
         for i in 0..len {
             let mark = env_mark(in ctx);
-            bind(inout ctx, la(in ctx, node.b, i *% 2), ctx.t_infer);
+            bind_arm(inout ctx, la(in ctx, node.b, i *% 2), scrutinee);
             lower(inout ctx, la(in ctx, node.b, inc(i *% 2)), expected);
             env_restore(inout ctx, mark);
         }
@@ -1474,8 +1527,9 @@ fn lower(inout ctx: D, expr: u32, expected: u32) {
     } else if kind == 18 {
         lower(inout ctx, node.b, NONE);
         let mark = env_mark(in ctx);
-        let bind_ty = if ex(in ctx, node.b).kind == 19 {
-            ctx.t_i64
+        let range = ex(in ctx, node.b);
+        let bind_ty = if range.kind == 19 {
+            range_type(inout ctx, range.a, range.b)
         } else {
             ctx.t_infer
         };
@@ -1542,7 +1596,7 @@ fn call(inout ctx: D, expr: u32) {
             let receiver_node = ty(in ctx, receiver_ty);
             if receiver_node.kind == 1 && ll(in ctx, receiver_node.b) == 1 {
                 let elem_ty = la(in ctx, receiver_node.b, 0);
-                if boxed_fn_sig(in ctx, elem_ty) != NONE {
+                if boxed_fn_sig(in ctx, elem_ty).is_some() {
                     push_element = elem_ty;
                 }
             }
@@ -1568,7 +1622,7 @@ fn call(inout ctx: D, expr: u32) {
         let lend = arg.pass == 1
             && ex(in ctx, arg.expr).kind == 15
             && want != NONE
-            && fn_sig(in ctx, want) != NONE;
+            && fn_sig(in ctx, want).is_some();
         let _ = lends.try_set(i, if lend { 1 } else { 0 });
         if lend {
             last_lend = i;
@@ -1657,10 +1711,10 @@ fn calls_mutable_element(in ctx: D, callee: u32, callee_object: bool) -> bool {
         return false;
     };
     let mut object = found;
-    if boxed_fn_sig(in ctx, object) != NONE {
+    if boxed_fn_sig(in ctx, object).is_some() {
         object = la(in ctx, ty(in ctx, object).b, 0);
     }
-    fn_sig(in ctx, object) != NONE && fn_kind(in ctx, object) == ctx.known.fn_mut
+    fn_sig(in ctx, object).is_some() && fn_kind(in ctx, object) == ctx.known.fn_mut
 }
 
 // Writes `sink` on argument `arg`.

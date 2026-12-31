@@ -28,18 +28,7 @@ use self::boolean_contract::{
     take_word,
     unlocated,
 };
-use self::record_layout::{
-    CANCEL,
-    CancelDecl,
-    Layout,
-    NO_FIELD,
-    Name,
-    Rank,
-    Shape,
-    append,
-    name,
-    signature,
-};
+use self::record_layout::{CANCEL, CancelDecl, Layout, Name, Rank, Shape, append, name, signature};
 use self::record_place::{Exit, Outcome, OutcomeContract, Recursion, RecursionContracts};
 use self::scalar_view::{begins_view, take_view};
 copy struct Expr {
@@ -47,7 +36,8 @@ copy struct Expr {
     root: u32,
     old: bool,
     math: bool,
-    shape: u64,
+    // The record shape of a whole-record operand, whose `value` is unused.
+    shape: Option[u64],
 }
 
 copy struct ErrorBinding {
@@ -70,14 +60,14 @@ fn atom(
     if old && (!post || !take_word(inout p, in src, in "(")) {
         return Option::None;
     }
-    let mut term = NO_FIELD;
-    let mut shape = NO_FIELD;
+    let mut term: Option[u64] = Option::None;
+    let mut shape: Option[u64] = Option::None;
     let mut root = 0u32;
     if !old && take_word(inout p, in src, in "u64") {
         if !take_word(inout p, in src, in "::") || !take_word(inout p, in src, in "MAX") {
             return Option::None;
         }
-        term = top;
+        term = Option::Some(top);
     } else if !old && (kind(in p) == k_int() || kind(in p) == k_suffixed_int()) {
         let start = w32(in p.tokens.start, p.pos);
         let end = token_end(in p.tokens, p.pos);
@@ -94,7 +84,7 @@ fn atom(
         if !ok {
             return Option::None;
         }
-        term = literal(inout arena, value);
+        term = Option::Some(literal(inout arena, value));
         advance(inout p);
     } else {
         let Option::Some(n) = name(inout p, k_lower()) else {
@@ -115,7 +105,7 @@ fn atom(
                     root,
                     old: false,
                     math,
-                    shape: NO_FIELD,
+                    shape: Option::None,
                 });
             },
             Option::None => {},
@@ -125,26 +115,26 @@ fn atom(
         let end = p.last_end;
         let field = if take_word(inout p, in src, in ".") && !begins_view(in p, in src) {
             match name(inout p, k_lower()) {
-                Option::Some(f) => widen_u64(f.sym),
+                Option::Some(f) => Option::Some(widen_u64(f.sym)),
                 Option::None => return Option::None,
             }
         } else {
             p.pos = pos;
             p.last_end = end;
-            NO_FIELD
+            Option::None
         };
         for i in 0..layout.slots.len() {
             match layout.slots.try_get(i) {
                 Option::Some(s) => if s.root.sym == root {
-                    if field == NO_FIELD && s.shape != NO_FIELD {
+                    if field.is_none() && s.shape.is_some() {
                         shape = s.shape;
                         break;
                     }
                     if s.field == field {
                         term = if old {
-                            entry.try_get(i).unwrap_or(NO_FIELD)
+                            entry.try_get(i)
                         } else {
-                            current.try_get(i).unwrap_or(NO_FIELD)
+                            current.try_get(i)
                         };
                         break;
                     }
@@ -153,14 +143,14 @@ fn atom(
             }
         }
     }
-    if (term == NO_FIELD && shape == NO_FIELD) || (old && !take_word(inout p, in src, in ")")) {
+    if (term.is_none() && shape.is_none()) || (old && !take_word(inout p, in src, in ")")) {
         return Option::None;
     }
     let math = take_word(inout p, in src, in ".");
-    if math && (shape != NO_FIELD || !take_view(inout p, in src)) {
+    if math && (shape.is_some() || !take_view(inout p, in src)) {
         return Option::None;
     }
-    Option::Some(Expr { value: term, root, old, math, shape })
+    Option::Some(Expr { value: term.unwrap_or(0), root, old, math, shape })
 }
 
 fn expr(
@@ -222,21 +212,21 @@ fn field(
     in entry: Slice[u64],
     in current: Slice[u64],
     x: Expr,
-    member: u64,
-) -> u64 {
+    member: Option[u64],
+) -> Option[u64] {
     for i in 0..layout.slots.len() {
         match layout.slots.try_get(i) {
             Option::Some(s) => if s.root.sym == x.root && s.field == member {
                 return if x.old {
-                    entry.try_get(i).unwrap_or(NO_FIELD)
+                    entry.try_get(i)
                 } else {
-                    current.try_get(i).unwrap_or(NO_FIELD)
+                    current.try_get(i)
                 };
             },
             Option::None => {},
         }
     }
-    NO_FIELD
+    Option::None
 }
 
 fn formula(
@@ -286,29 +276,30 @@ fn formula(
         if x.shape != y.shape || x.math != y.math {
             return false;
         }
-        if x.shape != NO_FIELD {
+        if x.shape.is_some() {
             if !equal {
                 return false;
             }
             for s in layout.slots {
                 if s.root.sym == x.root {
-                    let lhs = field(
+                    let Option::Some(lhs) = field(
                         in layout,
                         in entry.as_slice(),
                         in current.as_slice(),
                         x,
                         s.field,
-                    );
-                    let rhs = field(
+                    ) else {
+                        return false;
+                    };
+                    let Option::Some(rhs) = field(
                         in layout,
                         in entry.as_slice(),
                         in current.as_slice(),
                         y,
                         s.field,
-                    );
-                    if lhs == NO_FIELD || rhs == NO_FIELD {
+                    ) else {
                         return false;
-                    }
+                    };
                     goals.push(Inequality { lhs, rhs, strict: false });
                     goals.push(Inequality { lhs: rhs, rhs: lhs, strict: false });
                 }
@@ -636,7 +627,7 @@ pub fn verify_with_receipts(
             }
             for i in 0..layout.slots.len() {
                 if let Option::Some(slot) = layout.slots.try_get(i) {
-                    if slot.root.sym == rank.sym && slot.shape == NO_FIELD && !slot.writable {
+                    if slot.root.sym == rank.sym && slot.shape.is_none() && !slot.writable {
                         layout.rank = Option::Some(Rank { slot: i, start: at, end: p.last_end });
                     }
                 }

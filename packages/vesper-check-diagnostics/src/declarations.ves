@@ -24,21 +24,20 @@ use @vesper/check-data::types::TyMode;
 use @vesper/check-data::util::{return_vector, take_vector};
 use @vesper/check-data::world::{Bounds, bounds_new, mode_of};
 use self::unknown_types::{
+    BodySites,
     FINDING_ISA_ENTRY,
     FINDING_REGION_ARITY,
     FINDING_REGION_LABEL,
+    FINDING_TYPE_ARITY,
     FINDING_UNKNOWN_EFFECT,
     FINDING_UNREAD,
     FINDING_VECTOR,
     TypeFinding,
-    body_sites,
     effect_at,
     effect_decl_node,
     fn_node,
-    is_effect_op,
     is_isa_entry,
     row_names,
-    sites_of,
     stmt_node,
     type_names,
     type_written,
@@ -47,7 +46,7 @@ use self::unknown_types::{
 // `FieldNode::modality` of a field with no modality written.
 const NO_MODALITY: u8 = 3;
 
-fn adt_at(in a: Ast, i: u64) -> AdtNode {
+pub fn adt_at(in a: Ast, i: u64) -> AdtNode {
     a.adts.get_or(
         idx_from_raw[AdtNode](wrapping_u32(i)),
         AdtNode {
@@ -202,8 +201,8 @@ pub const DECL_VECTOR_SHAPE: u8 = 8;
 // AST effect node).
 pub const DECL_ISA_ENTRY: u8 = 9;
 pub const DECL_LINEAR_SUSPENSION: u8 = 10;
-// `valid_type`'s E0101 for a type `name` written with `count` arguments where
-// it takes `other` (`certain_rows.ves`).
+// E0205 for the type `name` given `count` type arguments where it takes
+// `other` (`certain_rows.ves`).
 pub const DECL_TYPE_ARITY: u8 = 11;
 // E0201 for a value `name` nothing binds (`certain_rows.ves`).
 pub const DECL_UNKNOWN_NAME: u8 = 12;
@@ -292,6 +291,8 @@ fn push_unknown(in names: Slice[TypeFinding], start: u64, end: u64, inout rows: 
             DECL_VECTOR_SHAPE
         } else if finding.kind == FINDING_ISA_ENTRY {
             DECL_ISA_ENTRY
+        } else if finding.kind == FINDING_TYPE_ARITY {
+            DECL_TYPE_ARITY
         } else {
             DECL_UNKNOWN_TYPE
         };
@@ -334,15 +335,7 @@ fn text_before(in x: Slice[u8], in y: Slice[u8]) -> bool {
 }
 
 pub fn same_bytes(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if x.try_get(i).unwrap_or(0) != y.try_get(i).unwrap_or(0) {
-            return false;
-        }
-    }
-    true
+    x.eq(in y)
 }
 
 // The world's ADT named `text`, or `NO_MATCH`.
@@ -366,9 +359,14 @@ fn world_adt_named(in ck: Ck, in text: Slice[u8]) -> u64 {
 // With `types`, the unknown type names of the declared types
 // (unknown_types.ves) add their E0101 rows in place: the caller checked that
 // the module's declared sites are all walkable.
-pub fn declaration_rows(in a: Ast, inout ck: Ck, types: bool) -> Option[ChunkSeq[DeclRow]] {
+pub fn declaration_rows(
+    in a: Ast,
+    inout ck: Ck,
+    types: bool,
+    in bodies: Slice[BodySites],
+) -> Option[ChunkSeq[DeclRow]] {
     let mut broken = take_vector[u64](inout ck.work.words);
-    let checked = declaration_rows_with_buffers(in a, in ck, types, inout broken);
+    let checked = declaration_rows_with_buffers(in a, in ck, types, in bodies, inout broken);
     return_vector[u64](inout ck.work.words, sink broken);
     checked
 }
@@ -377,6 +375,7 @@ fn declaration_rows_with_buffers(
     in a: Ast,
     in ck: Ck,
     types: bool,
+    in bodies: Slice[BodySites],
     inout broken: ChunkSeq[u64],
 ) -> Option[ChunkSeq[DeclRow]] {
     let mut names = ChunkSeq::new[TypeFinding]();
@@ -525,12 +524,14 @@ fn declaration_rows_with_buffers(
             return Option::None;
         }
     }
-    let sites = body_sites(in a);
     for i in 0..a.fns.len() {
         let f = fn_at(in a, i);
         let mut found: ChunkSeq[DeclRow] = ChunkSeq::new[DeclRow]();
-        let operation = types && is_effect_op(in a, i);
-        if types && !operation {
+        let unwalked = match bodies.try_get(i) {
+            Option::Some(body) => body.unwalked,
+            Option::None => false,
+        };
+        if types && !unwalked {
             names.clear();
             if !type_names(in a, in ck, f.result, f.generics, inout names) {
                 return Option::None;
@@ -539,7 +540,7 @@ fn declaration_rows_with_buffers(
         }
         for p in 0..list_len(in a, f.params) {
             let param = param_at(in a, list_at(in a, f.params, p));
-            if types && !operation {
+            if types && !unwalked {
                 names.clear();
                 if !type_names(in a, in ck, param.ty, f.generics, inout names) {
                     return Option::None;
@@ -555,78 +556,16 @@ fn declaration_rows_with_buffers(
                 found.push(row(DECL_DUP_PARAM, widen_u64(param.start), widen_u64(param.end)));
             }
         }
-        if types && !operation {
+        if types && !unwalked {
             names.clear();
             if !row_names(in a, in ck, f, inout names) {
                 return Option::None;
             }
             push_unknown(in names.as_slice(), widen_u64(f.start), widen_u64(f.end), inout found);
         }
-        if types && !operation {
-            let lets = sites_of(in sites.lets, f);
-            for l in 0..lets.len() {
-                let st = stmt_node(in a, lets.try_get(l).unwrap_or(0));
-                names.clear();
-                if !type_names(in a, in ck, st.ty, f.generics, inout names) {
-                    return Option::None;
-                }
-                let value = expr_at(in a, st.value);
-                let before = found.len();
-                push_unknown(
-                    in names.as_slice(),
-                    widen_u64(value.start),
-                    widen_u64(value.end),
-                    inout found,
-                );
-                for r in before..found.len() {
-                    let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
-                    site.body = true;
-                    let _ = found.try_set(r, site);
-                }
-            }
-            // The effect type arguments of each handler of the body come where
-            // core typing checks the handler, as a closure's annotations do.
-            for h in sites_of(in sites.handlers, f) {
-                let handler = expr_at(in a, h);
-                let effect = effect_at(in a, handler.a);
-                if is_isa_entry(in a, effect) {
-                    continue;
-                }
-                for t in 0..list_len(in a, effect.args) {
-                    let arg = list_at(in a, effect.args, t);
-                    if !closure_site(in a, in ck, f, arg, handler.start, handler.end, inout found) {
-                        return Option::None;
-                    }
-                }
-            }
-            let closures = sites_of(in sites.closures, f);
-            for c in 0..closures.len() {
-                let closure = expr_at(in a, closures.try_get(c).unwrap_or(0));
-                if !closure_site(
-                    in a,
-                    in ck,
-                    f,
-                    closure.c,
-                    closure.start,
-                    closure.end,
-                    inout found,
-                ) {
-                    return Option::None;
-                }
-                for p in 0..list_len(in a, closure.a) {
-                    let param = param_at(in a, list_at(in a, closure.a, p));
-                    if !closure_site(
-                        in a,
-                        in ck,
-                        f,
-                        param.ty,
-                        param.start,
-                        param.end,
-                        inout found,
-                    ) {
-                        return Option::None;
-                    }
-                }
+        if let Option::Some(body) = bodies.try_get(i) {
+            if !body.unwalked && !body_rows(in a, in ck, f, in body, inout names, inout found) {
+                return Option::None;
             }
         }
         for r in 0..found.len() {
@@ -636,6 +575,65 @@ fn declaration_rows_with_buffers(
         }
     }
     Option::Some(rows)
+}
+
+// Body annotations in the order used by the unknown-name check.
+fn body_rows(
+    in a: Ast,
+    in ck: Ck,
+    f: FnNode,
+    in body: BodySites,
+    inout names: ChunkSeq[TypeFinding],
+    inout found: ChunkSeq[DeclRow],
+) -> bool {
+    for id in body.lets.as_slice() {
+        let st = stmt_node(in a, id);
+        names.clear();
+        if !type_names(in a, in ck, st.ty, f.generics, inout names) {
+            return false;
+        }
+        let value = expr_at(in a, st.value);
+        let before = found.len();
+        push_unknown(
+            in names.as_slice(),
+            widen_u64(value.start),
+            widen_u64(value.end),
+            inout found,
+        );
+        for r in before..found.len() {
+            let mut site = found.try_get(r).unwrap_or(row(DECL_DUP_PARAM, 0, 0));
+            site.body = true;
+            let _ = found.try_set(r, site);
+        }
+    }
+    // The effect type arguments of each handler of the body come where
+    // core typing checks the handler, as a closure's annotations do.
+    for id in body.handlers.as_slice() {
+        let handler = expr_at(in a, id);
+        let effect = effect_at(in a, handler.a);
+        if is_isa_entry(in a, effect) {
+            continue;
+        }
+        for t in 0..list_len(in a, effect.args) {
+            let arg = list_at(in a, effect.args, t);
+            if !closure_site(in a, in ck, f, arg, handler.start, handler.end, inout found) {
+                return false;
+            }
+        }
+    }
+    for id in body.closures.as_slice() {
+        let closure = expr_at(in a, id);
+        if !closure_site(in a, in ck, f, closure.c, closure.start, closure.end, inout found) {
+            return false;
+        }
+        for p in 0..list_len(in a, closure.a) {
+            let param = param_at(in a, list_at(in a, closure.a, p));
+            if !closure_site(in a, in ck, f, param.ty, param.start, param.end, inout found) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // The rows of one annotation of a closure of `f`: its result (the closure's

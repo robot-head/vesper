@@ -27,7 +27,6 @@
 
 use self::grammar::parse_document;
 
-pub const NONE: u32 = 4294967295;
 // End of input for `byte_at`.
 pub const EOF: u64 = 256;
 
@@ -81,8 +80,8 @@ pub copy struct Node {
     s: u64,
     e: u64,
     // A table, inline table, array or array of tables: its entries.
-    first: u32,
-    last: u32,
+    first: Option[u32],
+    last: Option[u32],
     count: u32,
     // A string: its decoded bytes `text[a..a + b]`. An integer: its value
     // (two's complement). A boolean: 0 or 1. A float: `a` is the start of
@@ -102,7 +101,7 @@ pub copy struct Ent {
     ks: u64,
     ke: u64,
     child: u32,
-    next: u32,
+    next: Option[u32],
 }
 
 // One part of a parsed key path.
@@ -161,11 +160,11 @@ impl Doc {
             return Option::None;
         }
         let bytes = name.as_bytes();
-        let mut entry = parent_node.first;
+        let mut next = parent_node.first;
         loop {
-            if entry == NONE {
+            let Option::Some(entry) = next else {
                 return Option::None;
-            }
+            };
             let row = ent(in self.ents, entry);
             if row.has_key && row.klen == bytes.len() {
                 let mut matches = true;
@@ -179,7 +178,7 @@ impl Doc {
                     return Option::Some(row.child);
                 }
             }
-            entry = row.next;
+            next = row.next;
         }
     }
 
@@ -202,16 +201,16 @@ impl Doc {
             return Option::None;
         }
         let mut fields = ChunkSeq::new[TableField]();
-        let mut entry = table.first;
+        let mut next = table.first;
         loop {
-            if entry == NONE {
+            let Option::Some(entry) = next else {
                 break;
-            }
+            };
             let row = ent(in self.ents, entry);
             let mut name = ChunkSeq::new[u8]();
             name.extend(in self.text[row.koff..(row.koff +% row.klen)]);
             fields.push(TableField { name, value: row.child });
-            entry = row.next;
+            next = row.next;
         }
         Option::Some(fields)
     }
@@ -221,18 +220,18 @@ impl Doc {
         if table.kind != K_TABLE && table.kind != K_INLINE {
             return Option::None;
         }
-        let mut entry = table.first;
+        let mut next = table.first;
         let mut at: u64 = 0;
         loop {
-            if entry == NONE {
+            let Option::Some(entry) = next else {
                 return Option::None;
-            }
+            };
             let row = ent(in self.ents, entry);
             if at == index {
                 return Option::Some(row);
             }
             at = at +% 1;
-            entry = row.next;
+            next = row.next;
         }
     }
 
@@ -294,16 +293,16 @@ impl Doc {
         Option::Some(self.child_values(array.first))
     }
 
-    fn child_values(in self, first: u32) -> ChunkSeq[u32] {
+    fn child_values(in self, first: Option[u32]) -> ChunkSeq[u32] {
         let mut values = ChunkSeq::new[u32]();
-        let mut entry = first;
+        let mut next = first;
         loop {
-            if entry == NONE {
+            let Option::Some(entry) = next else {
                 break;
-            }
+            };
             let row = ent(in self.ents, entry);
             values.push(row.child);
-            entry = row.next;
+            next = row.next;
         }
         values
     }
@@ -590,8 +589,8 @@ pub fn empty_node(kind: u8) -> Node {
         has_span: false,
         s: 0,
         e: 0,
-        first: NONE,
-        last: NONE,
+        first: Option::None,
+        last: Option::None,
         count: 0,
         a: 0,
         b: 0,
@@ -615,8 +614,8 @@ pub fn ent(in ents: ChunkSeq[Ent], id: u32) -> Ent {
             hash: 0,
             ks: 0,
             ke: 0,
-            child: NONE,
-            next: NONE,
+            child: 0,
+            next: Option::None,
         },
     }
 }
@@ -648,39 +647,40 @@ pub fn text_eq(in text: ChunkSeq[u8], a: u64, alen: u64, b: u64, blen: u64) -> b
     true
 }
 
-// The entry of table `c` with key `p`, or NONE.
+// The entry of table `c` with key `p`, when it has one.
 pub fn lookup(
     in nodes: ChunkSeq[Node],
     in ents: ChunkSeq[Ent],
     in text: ChunkSeq[u8],
     c: u32,
     p: Part,
-) -> u32 {
-    let mut e = node(in nodes, c).first;
+) -> Option[u32] {
+    let mut next = node(in nodes, c).first;
     loop {
-        if e == NONE {
+        let Option::Some(e) = next else {
             break;
-        }
+        };
         let x = ent(in ents, e);
         if x.hash == p.hash && text_eq(in text, x.koff, x.klen, p.koff, p.klen) {
-            return e;
+            return Option::Some(e);
         }
-        e = x.next;
+        next = x.next;
     }
-    NONE
+    Option::None
 }
 
 // Appends entry `e` (already in `ents`, unlinked) to container `c`.
 pub fn link(inout nodes: ChunkSeq[Node], inout ents: ChunkSeq[Ent], c: u32, e: u32) {
     let mut n = node(in nodes, c);
-    if n.last == NONE {
-        n.first = e;
-    } else {
-        let mut l = ent(in ents, n.last);
-        l.next = e;
-        ents.try_set(widen_u64(n.last), l);
+    match n.last {
+        Option::None => n.first = Option::Some(e),
+        Option::Some(last) => {
+            let mut l = ent(in ents, last);
+            l.next = Option::Some(e);
+            ents.try_set(widen_u64(last), l);
+        },
     }
-    n.last = e;
+    n.last = Option::Some(e);
     n.count = n.count +% 1;
     nodes.try_set(widen_u64(c), n);
 }
@@ -689,34 +689,35 @@ pub fn link(inout nodes: ChunkSeq[Node], inout ents: ChunkSeq[Ent], c: u32, e: u
 // entry is left without its key.
 pub fn unlink(inout nodes: ChunkSeq[Node], inout ents: ChunkSeq[Ent], c: u32, e: u32) {
     let mut n = node(in nodes, c);
-    let mut prev = NONE;
-    let mut cur = n.first;
+    let mut prev: Option[u32] = Option::None;
+    let mut walk = n.first;
     loop {
-        if cur == NONE {
+        let Option::Some(cur) = walk else {
             return;
-        }
+        };
         if cur == e {
             break;
         }
-        prev = cur;
-        cur = ent(in ents, cur).next;
+        prev = Option::Some(cur);
+        walk = ent(in ents, cur).next;
     }
     let next = ent(in ents, e).next;
-    if prev == NONE {
-        n.first = next;
-    } else {
-        let mut p = ent(in ents, prev);
-        p.next = next;
-        ents.try_set(widen_u64(prev), p);
+    match prev {
+        Option::None => n.first = next,
+        Option::Some(before) => {
+            let mut p = ent(in ents, before);
+            p.next = next;
+            ents.try_set(widen_u64(before), p);
+        },
     }
-    if n.last == e {
+    if n.last == Option::Some(e) {
         n.last = prev;
     }
     n.count = n.count -% 1;
     nodes.try_set(widen_u64(c), n);
     let mut x = ent(in ents, e);
     x.has_key = false;
-    x.next = NONE;
+    x.next = Option::None;
     ents.try_set(widen_u64(e), x);
 }
 
@@ -998,11 +999,11 @@ fn dump_span(inout r#out: ChunkSeq[u8], has: bool, s: u64, e: u64) {
 }
 
 fn dump_entries(inout r#out: ChunkSeq[u8], in d: Doc, in src: Slice[u8], n: Node, keyed: bool) {
-    let mut e = n.first;
+    let mut next = n.first;
     loop {
-        if e == NONE {
+        let Option::Some(e) = next else {
             break;
-        }
+        };
         let x = ent(in d.ents, e);
         if keyed {
             dump_bytes(inout r#out, in d.text.as_slice(), x.koff, x.klen);
@@ -1011,7 +1012,7 @@ fn dump_entries(inout r#out: ChunkSeq[u8], in d: Doc, in src: Slice[u8], n: Node
         }
         dump_item(inout r#out, in d, in src, x.child);
         r#out.push(59);
-        e = x.next;
+        next = x.next;
     }
 }
 

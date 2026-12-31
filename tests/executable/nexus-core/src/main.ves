@@ -111,6 +111,63 @@ struct World {
     mems: ChunkSeq[ChunkSeq[u8]],
     insts: ChunkSeq[CoreInstance],
     stores: ChunkSeq[CoreStore],
+    refs: Refs,
+}
+
+// The trace holds the GC references of a heap that numbers every allocation
+// with one counter, and each slot of this heap counts its own. A reference is
+// the same object when it names the same slot, so the replay pairs each
+// recorded reference with the one it was answered with and passes that one
+// back wherever a later row passes the recorded one.
+struct Refs {
+    recorded: ChunkSeq[u64],
+    answered: ChunkSeq[u64],
+}
+
+// A reference holds the top bit, its slot's generation and its slot. The bound
+// on the generation keeps a negative number from being read as a reference.
+const REF_TAG: u64 = 9223372036854775808;
+const REF_SLOTS: u64 = 4096;
+const REF_GENERATIONS: u64 = 1048576;
+const REF_SLOT_MASK: u64 = 4294967295;
+const REF_SLOT_BITS: u64 = 32;
+
+fn is_ref(value: u64) -> bool {
+    value & REF_TAG != 0
+        && value & REF_SLOT_MASK < REF_SLOTS
+        && (value ^ REF_TAG) >> REF_SLOT_BITS < REF_GENERATIONS
+}
+
+fn paired(in refs: Refs, recorded: u64) -> Option[u64] {
+    for i in 0..refs.recorded.len() {
+        if refs.recorded.try_get(i).unwrap_or(0) == recorded {
+            return refs.answered.try_get(i);
+        }
+    }
+    Option::None
+}
+
+fn as_answered(in refs: Refs, sink values: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut answered = ChunkSeq::new[u64]();
+    for i in 0..values.len() {
+        let value = values.try_get(i).unwrap_or(0);
+        answered.push(paired(in refs, value).unwrap_or(value));
+    }
+    answered
+}
+
+fn same_ref(got: u64, recorded: u64, inout refs: Refs) -> bool {
+    if !is_ref(got) || !is_ref(recorded) || got & REF_SLOT_MASK != recorded & REF_SLOT_MASK {
+        return false;
+    }
+    match paired(in refs, recorded) {
+        Option::Some(known) => known == got,
+        Option::None => {
+            refs.recorded.push(recorded);
+            refs.answered.push(got);
+            true
+        },
+    }
 }
 
 fn word(in text: Slice[u8], in ix: Index, c: Call, i: u64) -> u64 {
@@ -230,7 +287,10 @@ fn same_lane(got: u64, recorded: u64) -> bool {
 }
 
 // Whether two result words are the same value: a scalar, or half of a vector.
-fn same_value(got: u64, recorded: u64) -> bool {
+fn same_value(got: u64, recorded: u64, inout refs: Refs) -> bool {
+    if paired(in refs, recorded).is_some() || (got != recorded && is_ref(recorded)) {
+        return same_ref(got, recorded, inout refs);
+    }
     got == recorded
         || same_nan(got, recorded, F64_NAN, F64_SIGN)
         || same_lane(got & F32_MASK, recorded & F32_MASK)
@@ -238,22 +298,37 @@ fn same_value(got: u64, recorded: u64) -> bool {
 }
 
 // Whether a run, the memory it left and the result words are the recorded ones.
-fn run_matches(in text: Slice[u8], in ix: Index, c: Call, run: WasmRun, image: u64) -> bool {
+fn run_matches(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    run: WasmRun,
+    image: u64,
+    inout refs: Refs,
+) -> bool {
     run.status == answer(in text, in ix, c, RESULT_STATUS)
-        && same_value(run.value, answer(in text, in ix, c, RESULT_VALUE))
+        && same_value(run.value, answer(in text, in ix, c, RESULT_VALUE), inout refs)
         && run.consumed == answer(in text, in ix, c, RESULT_CONSUMED)
         && image == answer(in text, in ix, c, RESULT_RUN_IMAGE)
 }
 
-fn words_match(in text: Slice[u8], in ix: Index, c: Call, k: u64, in got: Slice[u64]) -> bool {
+fn words_match(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    k: u64,
+    in got: Slice[u64],
+    inout refs: Refs,
+) -> bool {
     let (a, b) = result_at(in text, in ix, c, k);
     let expected = decode_words(in text[a..b]);
-    expected.as_slice().len() == got.len() && all_equal(in expected.as_slice(), in got)
+    expected.as_slice().len() == got.len() && all_equal(in expected.as_slice(), in got, inout refs)
 }
 
-fn all_equal(in expected: Slice[u64], in got: Slice[u64]) -> bool {
+fn all_equal(in expected: Slice[u64], in got: Slice[u64], inout refs: Refs) -> bool {
     for i in 0..expected.len() {
-        if !same_value(got.try_get(i).unwrap_or(0), expected.try_get(i).unwrap_or(0)) {
+        let answered = got.try_get(i).unwrap_or(0);
+        if !same_value(answered, expected.try_get(i).unwrap_or(0), inout refs) {
             return false;
         }
     }
@@ -270,7 +345,7 @@ const CORE_RESULTS: u64 = 5;
 fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, several: bool) -> bool {
     let module = bytes(in text, in ix, c, CORE_BYTES);
     let export = label(in text, in ix, c, CORE_EXPORT);
-    let args = words(in text, in ix, c, CORE_ARGS);
+    let args = as_answered(in w.refs, words(in text, in ix, c, CORE_ARGS));
     let id = word(in text, in ix, c, CORE_BUFFER);
     let budget = word(in text, in ix, c, CORE_BUDGET);
     ensure_buffer(inout w, id);
@@ -287,8 +362,15 @@ fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, severa
                     budget,
                     inout results[0..n],
                 );
-                run_matches(in text, in ix, c, run, digest(in m.as_slice()))
-                    && words_match(in text, in ix, c, RESULT_RUN_WORDS, in results.as_slice())
+                run_matches(in text, in ix, c, run, digest(in m.as_slice()), inout w.refs)
+                    && words_match(
+                        in text,
+                        in ix,
+                        c,
+                        RESULT_RUN_WORDS,
+                        in results.as_slice(),
+                        inout w.refs,
+                    )
             } else {
                 let run = wasm_core(
                     in module.as_slice(),
@@ -297,7 +379,7 @@ fn replay_core(in text: Slice[u8], in ix: Index, c: Call, inout w: World, severa
                     inout m[0..m.len()],
                     budget,
                 );
-                run_matches(in text, in ix, c, run, digest(in m.as_slice()))
+                run_matches(in text, in ix, c, run, digest(in m.as_slice()), inout w.refs)
             }
         },
         Option::None => false,
@@ -316,7 +398,7 @@ const RESULTS_AFTER_EXPORT: u64 = 4;
 
 fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, first: u64) -> bool {
     let export = label(in text, in ix, c, first);
-    let args = words(in text, in ix, c, first +% ARGS_AFTER_EXPORT);
+    let args = as_answered(in w.refs, words(in text, in ix, c, first +% ARGS_AFTER_EXPORT));
     let id = word(in text, in ix, c, first +% BUFFER_AFTER_EXPORT);
     let budget = word(in text, in ix, c, first +% BUDGET_AFTER_EXPORT);
     let mut results = words(in text, in ix, c, first +% RESULTS_AFTER_EXPORT);
@@ -342,13 +424,21 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                                     budget,
                                     inout results[0..n],
                                 );
-                                run_matches(in text, in ix, c, run, digest(in m.as_slice()))
+                                run_matches(
+                                    in text,
+                                    in ix,
+                                    c,
+                                    run,
+                                    digest(in m.as_slice()),
+                                    inout w.refs,
+                                )
                                     && words_match(
                                         in text,
                                         in ix,
                                         c,
                                         RESULT_RUN_WORDS,
                                         in results.as_slice(),
+                                        inout w.refs,
                                     )
                             },
                             Option::None => false,
@@ -363,13 +453,14 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                             budget,
                             inout results[0..n],
                         );
-                        run_matches(in text, in ix, c, run, digest(in m.as_slice()))
+                        run_matches(in text, in ix, c, run, digest(in m.as_slice()), inout w.refs)
                             && words_match(
                                 in text,
                                 in ix,
                                 c,
                                 RESULT_RUN_WORDS,
                                 in results.as_slice(),
+                                inout w.refs,
                             )
                     } else {
                         let run = wasm_invoke(
@@ -380,13 +471,14 @@ fn replay_invoke(in text: Slice[u8], in ix: Index, c: Call, inout w: World, firs
                             budget,
                             inout results[0..n],
                         );
-                        run_matches(in text, in ix, c, run, digest(in m.as_slice()))
+                        run_matches(in text, in ix, c, run, digest(in m.as_slice()), inout w.refs)
                             && words_match(
                                 in text,
                                 in ix,
                                 c,
                                 RESULT_RUN_WORDS,
                                 in results.as_slice(),
+                                inout w.refs,
                             )
                     }
                 },
@@ -621,10 +713,17 @@ fn replay_import(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> b
 }
 
 // Whether a call that answers one word answered as recorded.
-fn value_matches(in text: Slice[u8], in ix: Index, c: Call, found: Result[u64, u64]) -> bool {
+fn value_matches(
+    in text: Slice[u8],
+    in ix: Index,
+    c: Call,
+    found: Result[u64, u64],
+    inout refs: Refs,
+) -> bool {
     match found {
         Result::Ok(v) =>
-            returned(in text, c) && same_value(v, answer(in text, in ix, c, RESULT_ANSWER)),
+            returned(in text, c)
+                && same_value(v, answer(in text, in ix, c, RESULT_ANSWER), inout refs),
         Result::Err(e) => !returned(in text, c) && e == answer(in text, in ix, c, RESULT_ANSWER),
     }
 }
@@ -753,9 +852,16 @@ fn replay_read(in text: Slice[u8], in ix: Index, c: Call, inout w: World, member
                     in ix,
                     c,
                     try_read_member(in guest, member, in export.as_str()),
+                    inout w.refs,
                 )
             } else {
-                value_matches(in text, in ix, c, try_read_global(in guest, in export.as_str()))
+                value_matches(
+                    in text,
+                    in ix,
+                    c,
+                    try_read_global(in guest, in export.as_str()),
+                    inout w.refs,
+                )
             }
         },
         Option::None => false,
@@ -826,6 +932,7 @@ fn replay_attach(in text: Slice[u8], in ix: Index, c: Call, inout w: World) -> b
             in ix,
             c,
             try_attach(inout guest, in library.as_str(), in module.as_slice()),
+            inout w.refs,
         ),
         Option::None => false,
     }
@@ -883,7 +990,7 @@ fn replay_attach_member(
                             budget,
                         )
                     };
-                    value_matches(in text, in ix, c, found)
+                    value_matches(in text, in ix, c, found, inout w.refs)
                         && digest(in m.as_slice()) == answer(in text, in ix, c, RESULT_IMAGE)
                 },
                 Option::None => false,
@@ -976,6 +1083,7 @@ fn replay(in text: Slice[u8]) -> bool {
         mems: ChunkSeq::new[ChunkSeq[u8]](),
         insts: ChunkSeq::new[CoreInstance](),
         stores: ChunkSeq::new[CoreStore](),
+        refs: Refs { recorded: ChunkSeq::new[u64](), answered: ChunkSeq::new[u64]() },
     };
     for i in 0..call_count(in ix) {
         if !replay_row(in text, in ix, call(in ix, i), inout w) {

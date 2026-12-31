@@ -77,7 +77,6 @@ use @vesper/lsp-features::{
     KIND_ENUM,
     KIND_FUNCTION,
     KIND_STRUCT,
-    NO_REASON,
     OPAQUE_CONTEXT,
     RESERVED_DECLARATION,
     SITE_OPAQUE,
@@ -104,6 +103,7 @@ use self::recovery::{
     DECLARATION_WORDS,
     DECL_KIND,
     DECL_STATUS,
+    DEFAULT_LIMIT,
     DIAGNOSTIC_END,
     DIAGNOSTIC_HEAD_WORDS,
     DIAGNOSTIC_START,
@@ -118,8 +118,6 @@ use self::recovery::{
     LEAF_WORDS,
     NINE_DIGIT,
     NODE_WORDS,
-    NONE64,
-    NO_LIMIT_OVERRIDE,
     SITE_END,
     SITE_OWNER,
     SITE_START,
@@ -131,6 +129,7 @@ use self::recovery::{
     TABLE_STRUCT,
     ZERO_DIGIT,
     number,
+    optional_row_word,
 };
 
 const WORD_BYTES: u64 = 8;
@@ -183,7 +182,7 @@ const DECL_NAME: u64 = 1;
 const DECL_SPAN: u64 = 3;
 const SITE_KIND: u64 = 2;
 const SITE_RECEIVER: u64 = 4;
-const SITE_ABSENT_WORDS: u64 = 5;
+const BARE_SITE_WORDS: u64 = 5;
 const SITE_PROJECTIONS: u64 = 7;
 
 // The table's declaration kinds and the gate's tags for them.
@@ -217,9 +216,14 @@ const RECURSIVE_CONTEXT: u64 = 10;
 const AMBIGUOUS_CONTEXT: u64 = 11;
 const GUARD_UNSUPPORTED: u64 = 12;
 const INVALID_CONTEXT: u64 = 13;
-// A failure Rust answers with a resource error that this port does not
-// reproduce (NO_REASON, the walk found nothing, is the gate's).
-const DECLINE: u64 = 254;
+// What a check of the context or of one function finds: nothing against it, the
+// reason it cannot be checked on its own, or a failure Rust answers with a
+// resource error that this port does not reproduce.
+copy enum Finding {
+    FindOpen,
+    FindBlocked(u64),
+    FindDeclined,
+}
 
 // How `scoped_recovery` answers: it cannot (the caller keeps its fallback),
 // the analysis failed with a reason the metadata reports, or it ran.
@@ -393,12 +397,12 @@ fn gate_input(in bytes: Slice[u8], in rows: Slice[u64], in t: Tables) -> ChunkSe
             declaration_end(in rows, in t, d),
         );
         let name = declaration_word(in rows, in t, d, DECL_NAME);
-        if name == NONE64 {
+        if let Option::Some(at) = optional_row_word(name) {
+            put_word(inout o, 1);
+            put_span_words(inout o, at, declaration_word(in rows, in t, d, DECL_NAME +% 1));
+        } else {
             put_word(inout o, 0);
             put_span_words(inout o, 0, 0);
-        } else {
-            put_word(inout o, 1);
-            put_span_words(inout o, name, declaration_word(in rows, in t, d, DECL_NAME +% 1));
         }
     }
     put_word(inout o, t.sites);
@@ -414,12 +418,12 @@ fn gate_input(in bytes: Slice[u8], in rows: Slice[u64], in t: Tables) -> ChunkSe
             },
         );
         let owner = word_at(in rows, site +% SITE_OWNER);
-        if owner == NONE64 {
-            put_word(inout o, 0);
-            put_word(inout o, 0);
-        } else {
+        if let Option::Some(index) = optional_row_word(owner) {
             put_word(inout o, 1);
-            put_word(inout o, owner);
+            put_word(inout o, index);
+        } else {
+            put_word(inout o, 0);
+            put_word(inout o, 0);
         }
         put_span_words(
             inout o,
@@ -427,10 +431,10 @@ fn gate_input(in bytes: Slice[u8], in rows: Slice[u64], in t: Tables) -> ChunkSe
             word_at(in rows, site +% SITE_END),
         );
         let projections = word_at(in rows, site +% SITE_RECEIVER);
-        if projections == NONE64 {
-            site = site +% SITE_ABSENT_WORDS;
+        if let Option::Some(count) = optional_row_word(projections) {
+            site = site +% (SITE_PROJECTIONS +% (count *% SPAN_WORDS));
         } else {
-            site = site +% (SITE_PROJECTIONS +% (projections *% SPAN_WORDS));
+            site = site +% BARE_SITE_WORDS;
         }
     }
     put_word(inout o, t.leaves);
@@ -533,27 +537,11 @@ fn name_bytes(in a: Ast, sym: u32) -> ChunkSeq[u8] {
 }
 
 fn bytes_equal(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    if x.len() != y.len() {
-        return false;
-    }
-    for i in 0..x.len() {
-        if x.try_get(i) != y.try_get(i) {
-            return false;
-        }
-    }
-    true
+    x.eq(in y)
 }
 
 fn bytes_less(in x: Slice[u8], in y: Slice[u8]) -> bool {
-    let n = if x.len() < y.len() { x.len() } else { y.len() };
-    for i in 0..n {
-        let p = x.try_get(i).unwrap_or(0);
-        let q = y.try_get(i).unwrap_or(0);
-        if p != q {
-            return p < q;
-        }
-    }
-    x.len() < y.len()
+    x.cmp(in y) < 0
 }
 
 fn contains_symbol(in list: Slice[u32], sym: u32) -> bool {
@@ -651,55 +639,55 @@ fn has_effect(in a: Ast, in c: Context, name: u32) -> bool {
 }
 
 // `Context::ty`.
-fn context_type(in a: Ast, in c: Context, t: u32, local_infer: bool) -> u64 {
+fn context_type(in a: Ast, in c: Context, t: u32, local_infer: bool) -> Finding {
     let n = type_at(in a, t);
     if n.kind == TYPE_NAMED {
         let known = has_adt(in a, in c, n.a);
         let builtin = primitive(in a, n.a);
         if list_len(in a, n.b) == 0 && (builtin || known) {
-            return NO_REASON;
+            return Finding::FindOpen;
         }
         if !known && !builtin {
-            return UNKNOWN_DEPENDENCY;
+            return Finding::FindBlocked(UNKNOWN_DEPENDENCY);
         }
-        return UNSUPPORTED_TYPE;
+        return Finding::FindBlocked(UNSUPPORTED_TYPE);
     }
     if n.kind == TYPE_TUPLE {
         for i in 0..list_len(in a, n.a) {
             let r = context_type(in a, in c, list_at(in a, n.a, i), false);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == TYPE_INFER && local_infer {
-        return NO_REASON;
+        return Finding::FindOpen;
     }
-    UNSUPPORTED_TYPE
+    Finding::FindBlocked(UNSUPPORTED_TYPE)
 }
 
 // `Context::row`.
-fn context_row(in a: Ast, in c: Context, e: u32) -> u64 {
+fn context_row(in a: Ast, in c: Context, e: u32) -> Finding {
     let row = effects_at(in a, e);
     if row.tail != none() {
-        return UNSUPPORTED_TYPE;
+        return Finding::FindBlocked(UNSUPPORTED_TYPE);
     }
     for i in 0..list_len(in a, row.instances) {
         let effect = effect_node_at(in a, list_at(in a, row.instances, i));
         let args = list_len(in a, effect.args);
         if symbol_eq(in a, effect.name, in "Fail") && args == 1 {
             let r = context_type(in a, in c, list_at(in a, effect.args, 0), false);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         } else if !has_effect(in a, in c, effect.name) {
-            return UNKNOWN_DEPENDENCY;
+            return Finding::FindBlocked(UNKNOWN_DEPENDENCY);
         } else if args != 0 {
-            return UNSUPPORTED_TYPE;
+            return Finding::FindBlocked(UNSUPPORTED_TYPE);
         }
     }
-    NO_REASON
+    Finding::FindOpen
 }
 
 // The index of the first `::` in `text`, or the length when there is none.
@@ -780,9 +768,8 @@ fn reserved_variant(in a: Ast, name: u32) -> bool {
         || symbol_eq(in a, name, in "Overflow")
 }
 
-// `Context::expand` over the nominal types reachable from `adt`: 1 when the
-// type is recursive, 0 when it is not, `DECLINE` when a budget Rust charges
-// is spent.
+// `Context::expand` over the nominal types reachable from `adt`: blocked when
+// the type is recursive, declined when a budget Rust charges is spent.
 fn expand(
     in a: Ast,
     in c: Context,
@@ -791,16 +778,16 @@ fn expand(
     inout types: ChunkSeq[u32],
     depth: u64,
     inout remaining: u64,
-) -> u64 {
+) -> Finding {
     if remaining == 0 {
-        return DECLINE;
+        return Finding::FindDeclined;
     }
     remaining = remaining -% 1;
     if depth > editor_limits().depth {
-        return DECLINE;
+        return Finding::FindDeclined;
     }
     if contains_symbol(in path.as_slice(), adt) {
-        return 1;
+        return Finding::FindBlocked(RECURSIVE_CONTEXT);
     }
     path.push(adt);
     let node = adt_at(in a, adt);
@@ -812,7 +799,7 @@ fn expand(
             while types.len() > mark {
                 let top = types.pop().unwrap_or(0);
                 if remaining == 0 {
-                    return DECLINE;
+                    return Finding::FindDeclined;
                 }
                 remaining = remaining -% 1;
                 let t = type_at(in a, top);
@@ -829,7 +816,7 @@ fn expand(
                                 depth +% 1,
                                 inout remaining,
                             );
-                            if r != 0 {
+                            if r != Finding::FindOpen {
                                 return r;
                             }
                         }
@@ -843,42 +830,41 @@ fn expand(
         }
     }
     path.truncate((path.len()) -% 1);
-    0
+    Finding::FindOpen
 }
 
-// `Context::validate`: the reason no function can be checked, or
-// `NO_REASON`, or `DECLINE`.
+// `Context::validate`: blocked for the reason no function can be checked.
 fn validate(
     in a: Ast,
     in c: Context,
     inout cost: u64,
     inout names: ChunkSeq[u32],
     inout members: ChunkSeq[u32],
-) -> u64 {
+) -> Finding {
     let adts = sorted_order(in a, in adt_names(in a, in c).as_slice());
     names.clear();
     for k in 0..adts.len() {
         let adt = adt_at(in a, c.adts.try_get(adts.try_get(k).unwrap_or(0)).unwrap_or(0));
         if list_len(in a, adt.generics) != 0 {
-            return UNSUPPORTED_CONTEXT;
+            return Finding::FindBlocked(UNSUPPORTED_CONTEXT);
         }
         for v in 0..list_len(in a, adt.variants) {
             let variant = variant_at(in a, list_at(in a, adt.variants, v));
             if reserved_variant(in a, variant.name)
                 || contains_symbol(in names.as_slice(), variant.name)
             {
-                return AMBIGUOUS_CONTEXT;
+                return Finding::FindBlocked(AMBIGUOUS_CONTEXT);
             }
             names.push(variant.name);
             members.clear();
             for f in 0..list_len(in a, variant.fields) {
                 let field = field_at(in a, list_at(in a, variant.fields, f));
                 if contains_symbol(in members.as_slice(), field.name) {
-                    return AMBIGUOUS_CONTEXT;
+                    return Finding::FindBlocked(AMBIGUOUS_CONTEXT);
                 }
                 members.push(field.name);
                 let r = context_type(in a, in c, field.ty, false);
-                if r != NO_REASON {
+                if r != Finding::FindOpen {
                     return r;
                 }
             }
@@ -891,13 +877,13 @@ fn validate(
             c.effects.try_get(effects.try_get(k).unwrap_or(0)).unwrap_or(0),
         );
         if list_len(in a, effect.generics) != 0 {
-            return UNSUPPORTED_CONTEXT;
+            return Finding::FindBlocked(UNSUPPORTED_CONTEXT);
         }
         members.clear();
         for o in 0..list_len(in a, effect.ops) {
             let op = fn_node_at(in a, list_at(in a, effect.ops, o));
             if contains_symbol(in members.as_slice(), op.name) {
-                return AMBIGUOUS_CONTEXT;
+                return Finding::FindBlocked(AMBIGUOUS_CONTEXT);
             }
             members.push(op.name);
             let row = effects_at(in a, op.effects);
@@ -906,7 +892,7 @@ fn validate(
                 || row.tail != none()
                 || list_len(in a, row.instances) != 0
             {
-                return UNSUPPORTED_CONTEXT;
+                return Finding::FindBlocked(UNSUPPORTED_CONTEXT);
             }
             for p in 0..list_len(in a, op.params) {
                 let r = context_type(
@@ -915,12 +901,12 @@ fn validate(
                     param_at(in a, list_at(in a, op.params, p)).ty,
                     false,
                 );
-                if r != NO_REASON {
+                if r != Finding::FindOpen {
                     return r;
                 }
             }
             let r = context_type(in a, in c, op.result, false);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
@@ -933,16 +919,13 @@ fn validate(
     for k in 0..adts.len() {
         let adt = c.adts.try_get(adts.try_get(k).unwrap_or(0)).unwrap_or(0);
         let r = expand(in a, in c, adt, inout names, inout members, 0, inout remaining);
-        if r == DECLINE {
-            return DECLINE;
-        }
-        if r != 0 {
-            return RECURSIVE_CONTEXT;
+        if r != Finding::FindOpen {
+            return r;
         }
     }
     // `Context::validate`'s nominal cost: the type nodes the expansion visited.
     cost = ((editor_limits().type_nodes) -% remaining) +% 1;
-    NO_REASON
+    Finding::FindOpen
 }
 
 // ------------------------------------------------------------- the walk
@@ -969,9 +952,9 @@ fn walk_pattern(
     inout scope: ChunkSeq[u32],
     inout remaining: u64,
     inout work: u64,
-) -> u64 {
+) -> Finding {
     if remaining == 0 {
-        return DECLINE;
+        return Finding::FindDeclined;
     }
     remaining = remaining -% 1;
     work = work +% 1;
@@ -992,23 +975,23 @@ fn walk_pattern(
                 inout remaining,
                 inout work,
             );
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
     } else if n.kind == PAT_CONSTRUCTOR {
         if !constructor(in a, in c, n.a) {
-            return UNKNOWN_DEPENDENCY;
+            return Finding::FindBlocked(UNKNOWN_DEPENDENCY);
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
             let r = walk_pattern(in a, in c, child, inout scope, inout remaining, inout work);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
     }
-    NO_REASON
+    Finding::FindOpen
 }
 
 fn visit(
@@ -1019,7 +1002,7 @@ fn visit(
     depth: u64,
     inout remaining: u64,
     inout work: u64,
-) -> u64 {
+) -> Finding {
     walk_expr(in a, in c, e, inout scope, depth +% 1, inout remaining, inout work)
 }
 
@@ -1032,18 +1015,18 @@ fn walk_expr(
     depth: u64,
     inout remaining: u64,
     inout work: u64,
-) -> u64 {
+) -> Finding {
     if remaining == 0 {
-        return DECLINE;
+        return Finding::FindDeclined;
     }
     remaining = remaining -% 1;
     work = work +% 1;
     if depth > editor_limits().depth {
-        return DECLINE;
+        return Finding::FindDeclined;
     }
     let n = expr_at(in a, e);
     if n.kind == EX_LITERAL {
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_NAME {
         if !contains_symbol(in scope.as_slice(), n.a) && !constructor(in a, in c, n.a) {
@@ -1053,9 +1036,9 @@ fn walk_expr(
             } else {
                 UNKNOWN_DEPENDENCY
             };
-            return reason;
+            return Finding::FindBlocked(reason);
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_TUPLE {
         for i in 0..list_len(in a, n.a) {
@@ -1068,24 +1051,24 @@ fn walk_expr(
                 inout remaining,
                 inout work,
             );
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_STRUCT {
         if !constructor(in a, in c, n.a) {
-            return UNKNOWN_DEPENDENCY;
+            return Finding::FindBlocked(UNKNOWN_DEPENDENCY);
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
             let child = list_at(in a, n.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
             let r = visit(in a, in c, child, inout scope, depth, inout remaining, inout work);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_BLOCK {
         let mut inner = copied(in scope.as_slice(), inout work);
@@ -1093,20 +1076,20 @@ fn walk_expr(
             let s = stmt_at(in a, list_at(in a, n.a, i));
             if s.kind == STMT_LET {
                 let r = context_type(in a, in c, s.ty, true);
-                if r != NO_REASON {
+                if r != Finding::FindOpen {
                     return r;
                 }
                 let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
-                if v != NO_REASON {
+                if v != Finding::FindOpen {
                     return v;
                 }
                 let p = walk_pattern(in a, in c, s.pat, inout inner, inout remaining, inout work);
-                if p != NO_REASON {
+                if p != Finding::FindOpen {
                     return p;
                 }
             } else {
                 let v = visit(in a, in c, s.value, inout inner, depth, inout remaining, inout work);
-                if v != NO_REASON {
+                if v != Finding::FindOpen {
                     return v;
                 }
             }
@@ -1114,18 +1097,18 @@ fn walk_expr(
         if n.b != none() {
             return visit(in a, in c, n.b, inout inner, depth, inout remaining, inout work);
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_CALL {
         if list_len(in a, n.b) != 0 {
-            return UNSUPPORTED_FUNCTION;
+            return Finding::FindBlocked(UNSUPPORTED_FUNCTION);
         }
         let callee = expr_at(in a, n.a);
         if callee.kind != EX_NAME {
-            return UNSUPPORTED_FUNCTION;
+            return Finding::FindBlocked(UNSUPPORTED_FUNCTION);
         }
         if contains_symbol(in scope.as_slice(), callee.a) {
-            return UNSUPPORTED_FUNCTION;
+            return Finding::FindBlocked(UNSUPPORTED_FUNCTION);
         }
         if !operation(in a, in c, callee.a) && !constructor(in a, in c, callee.a) {
             let global = contains_symbol(in c.functions.as_slice(), callee.a);
@@ -1134,16 +1117,16 @@ fn walk_expr(
             } else {
                 UNKNOWN_DEPENDENCY
             };
-            return reason;
+            return Finding::FindBlocked(reason);
         }
         for i in 0..list_len(in a, n.c) {
             let arg = arg_at(in a, list_at(in a, n.c, i));
             let r = visit(in a, in c, arg.expr, inout scope, depth, inout remaining, inout work);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_FIELD {
         return visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
@@ -1153,26 +1136,26 @@ fn walk_expr(
     }
     if n.kind == EX_INDEX {
         let first = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
-        if first != NO_REASON {
+        if first != Finding::FindOpen {
             return first;
         }
         return visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_BINARY || n.kind == EX_ASSIGN {
         let first = visit(in a, in c, n.b, inout scope, depth, inout remaining, inout work);
-        if first != NO_REASON {
+        if first != Finding::FindOpen {
             return first;
         }
         return visit(in a, in c, n.c, inout scope, depth, inout remaining, inout work);
     }
     if n.kind == EX_IF {
         let condition = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
-        if condition != NO_REASON {
+        if condition != Finding::FindOpen {
             return condition;
         }
         let mut then_scope = copied(in scope.as_slice(), inout work);
         let then = visit(in a, in c, n.b, inout then_scope, depth, inout remaining, inout work);
-        if then != NO_REASON {
+        if then != Finding::FindOpen {
             return then;
         }
         if n.c != none() {
@@ -1187,11 +1170,11 @@ fn walk_expr(
                 inout work,
             );
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     if n.kind == EX_MATCH {
         let value = visit(in a, in c, n.a, inout scope, depth, inout remaining, inout work);
-        if value != NO_REASON {
+        if value != Finding::FindOpen {
             return value;
         }
         for i in 0..(list_len(in a, n.b) / PAIR_WORDS) {
@@ -1199,18 +1182,18 @@ fn walk_expr(
             let pattern = list_at(in a, n.b, i *% PAIR_WORDS);
             let body = list_at(in a, n.b, (i *% PAIR_WORDS) +% PAIR_SECOND);
             let p = walk_pattern(in a, in c, pattern, inout inner, inout remaining, inout work);
-            if p != NO_REASON {
+            if p != Finding::FindOpen {
                 return p;
             }
             let r = visit(in a, in c, body, inout inner, depth, inout remaining, inout work);
-            if r != NO_REASON {
+            if r != Finding::FindOpen {
                 return r;
             }
         }
-        return NO_REASON;
+        return Finding::FindOpen;
     }
     // Try, closures, handlers, loops, ranges, break, continue and return.
-    UNSUPPORTED_FUNCTION
+    Finding::FindBlocked(UNSUPPORTED_FUNCTION)
 }
 
 // `Context::function`.
@@ -1220,23 +1203,23 @@ fn walk_function(
     f: u32,
     inout work: u64,
     inout scope: ChunkSeq[u32],
-) -> u64 {
+) -> Finding {
     let node = fn_node_at(in a, f);
     if list_len(in a, node.generics) != 0 || node.body == none() {
-        return UNSUPPORTED_FUNCTION;
+        return Finding::FindBlocked(UNSUPPORTED_FUNCTION);
     }
     for i in 0..list_len(in a, node.params) {
         let r = context_type(in a, in c, param_at(in a, list_at(in a, node.params, i)).ty, false);
-        if r != NO_REASON {
+        if r != Finding::FindOpen {
             return r;
         }
     }
     let result = context_type(in a, in c, node.result, false);
-    if result != NO_REASON {
+    if result != Finding::FindOpen {
         return result;
     }
     let row = context_row(in a, in c, node.effects);
-    if row != NO_REASON {
+    if row != Finding::FindOpen {
         return row;
     }
     scope.clear();
@@ -1247,7 +1230,7 @@ fn walk_function(
         }
     }
     if scope.len() != list_len(in a, node.params) {
-        return UNSUPPORTED_FUNCTION;
+        return Finding::FindBlocked(UNSUPPORTED_FUNCTION);
     }
     work = work +% ((scope.len()) *% NAME_REF_BYTES);
     let mut remaining = editor_limits().ast_nodes;
@@ -1345,14 +1328,14 @@ fn records_after_count(in fields: Slice[u8], inout r#out: ChunkSeq[u8]) -> u64 {
 }
 
 // The checker over `text` (a component, or the context items alone): its
-// diagnostics' records appended to `out`, or `DECLINE` when the checker does
+// diagnostics' records appended to `out`, or `false` when the checker does
 // not answer.
-fn check_text(in text: Str, inout r#out: ChunkSeq[u8], inout count: u64) -> u64 {
+fn check_text(in text: Str, inout r#out: ChunkSeq[u8], inout count: u64) -> bool {
     match checked_all(in text) {
-        CheckedFields::Declined(_) => DECLINE,
+        CheckedFields::Declined(_) => false,
         CheckedFields::Fields(n, fields) => {
             count = count +% (records_after_count(in fields.as_slice(), inout r#out));
-            NO_REASON
+            true
         },
     }
 }
@@ -1619,11 +1602,11 @@ fn open_analysis(
         inout scratch.names,
         inout scratch.members,
     );
-    if global == DECLINE {
+    if global == Finding::FindDeclined {
         return declined();
     }
     let mut staging = module;
-    if global == NO_REASON {
+    if global == Finding::FindOpen {
         staging = (staging +% context_bytes)
             +% ((costs.function_count *% context_bytes) +% costs.functions);
     }
@@ -1638,7 +1621,7 @@ fn open_analysis(
     let mut semantic = gate_result;
     semantic.clear();
     let mut covered = ChunkSeq::with_capacity[Coverage](functions.len());
-    if global == NO_REASON && functions.len() != complete_count {
+    if global == Finding::FindOpen && functions.len() != complete_count {
         let only_context = match blanked(
             in bytes,
             in rows,
@@ -1655,8 +1638,7 @@ fn open_analysis(
             return declined();
         }
         let before = count;
-        let verdict = check_text(in only_context.as_str(), inout semantic, inout count);
-        if verdict == DECLINE {
+        if !check_text(in only_context.as_str(), inout semantic, inout count) {
             return declined();
         }
         if count != before {
@@ -1686,8 +1668,8 @@ fn open_analysis(
         let d = item.declaration;
         let start = declaration_start(in rows, in t, d);
         let end = declaration_end(in rows, in t, d);
-        if global != NO_REASON {
-            pending.push(global);
+        if let Finding::FindBlocked(reason) = global {
+            pending.push(reason);
             pending.push(start);
             pending.push(end);
             continue;
@@ -1711,25 +1693,24 @@ fn open_analysis(
         }
         let mut work: u64 = 0;
         let walked = walk_function(in a, in context, item.node, inout work, inout scratch.names);
-        if walked == DECLINE {
+        if walked == Finding::FindDeclined {
             return declined();
         }
         total_work = total_work +% work;
-        if walked == NO_REASON {
+        if walked == Finding::FindOpen {
             let check_work = (work *% nominal_cost) *% CHECK_WORK_FACTOR;
             total_work = total_work +% check_work;
         }
         if total_work > open.left {
             return declined();
         }
-        if walked != NO_REASON {
-            pending.push(walked);
+        if let Finding::FindBlocked(reason) = walked {
+            pending.push(reason);
             pending.push(start);
             pending.push(end);
             continue;
         }
-        let verdict = check_text(in component.as_str(), inout semantic, inout count);
-        if verdict != NO_REASON {
+        if !check_text(in component.as_str(), inout semantic, inout count) {
             return declined();
         }
         let name = declaration_word(in rows, in t, d, DECL_NAME);
@@ -1740,14 +1721,14 @@ fn open_analysis(
             end,
         });
     }
-    if global != NO_REASON {
+    if let Finding::FindBlocked(reason) = global {
         for d in 0..t.declarations {
             if declaration_word(in rows, in t, d, DECL_STATUS) != STATUS_COMPLETE
                 || declaration_word(in rows, in t, d, DECL_KIND) == TABLE_FUNCTION
             {
                 continue;
             }
-            pending.push(global);
+            pending.push(reason);
             pending.push(declaration_start(in rows, in t, d));
             pending.push(declaration_end(in rows, in t, d));
         }

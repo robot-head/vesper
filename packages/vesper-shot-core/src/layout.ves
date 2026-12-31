@@ -81,7 +81,6 @@ const MARK_RECORD_BYTES: u64 = 4;
 const ANCHOR_X_AT: u64 = 2;
 const ANCHOR_Y_AT: u64 = 4;
 const HALF_SHIFT: u32 = 1;
-const NO_ATTACHMENT: i64 = 0;
 
 // ------------------------------------------------------------ lookups
 
@@ -706,32 +705,88 @@ fn ligated_flag(components: u64) -> u64 {
     0
 }
 
-// A negative coverage test for contextual substitutions. Collisions
-// merely take the normal coverage path. All bits set disables the test.
-const ALL_GLYPHS: u64 = 18446744073709551615;
-const FILTER_MASK: u64 = 63;
-fn glyph_bit(glyph: u64) -> u64 {
-    wrapping_shl_u64(1, wrapping_u32(glyph & FILTER_MASK))
+const EVERY_POSITION: u64 = 18446744073709551615;
+const POSITION_MASK: u64 = 63;
+const GLYPH_BUCKET_MASK: u64 = 1023;
+const STAGE_ENTRY: u64 = 2;
+const MAX_INDEXED_COVERAGE: u64 = 64;
+const MAX_INDEXED_SUBTABLES: u64 = 8;
+
+// Build the inverse of each lookup's start set once per glyph run.
+// A bit represents positions modulo 64. Collisions only force the
+// general path to check a few more glyphs.
+fn index_positions(in glyphs: ChunkSeq[u64], inout positions: ChunkSeq[u64]) {
+    positions.clear();
+    positions.resize(GLYPH_BUCKET_MASK +% 1, 0);
+    for i in 0..glyphs.len() {
+        let key = at_seq(in glyphs, i) & GLYPH_BUCKET_MASK;
+        let bits = at_seq(in positions, key);
+        positions.try_set(key, bits | wrapping_shl_u64(1, wrapping_u32(i & POSITION_MASK)));
+    }
 }
 
-fn first_glyphs(in b: Slice[u8], lookup: u64, count: u64, kind: u64) -> u64 {
-    if count != 1 || kind != LOOKUP_TYPE_CHAIN {
-        return ALL_GLYPHS;
+// A stage consists of (lookup, mask) pairs in application order.
+// Substitution can remove glyphs or create a match for a later lookup.
+pub fn gsub_stage(in font: Font, in stage: ChunkSeq[u64], inout s: Shaped) {
+    if stage.is_empty() || s.glyphs.is_empty() {
+        return;
     }
-    let sub = lookup +% u16_at(in b, lookup +% LOOKUP_SUBTABLES_AT);
-    if u16_at(in b, sub) == CHAIN_FORMAT_COVERAGE {
-        return ALL_GLYPHS;
+    let mut positions = take_indices(inout s.work);
+    index_positions(in s.glyphs, inout positions);
+    let mut k: u64 = 0;
+    while k < stage.len() {
+        let lookup = at_seq(in stage, k);
+        let mask = at_seq(in stage, k +% 1);
+        if substitute_run(in font, lookup, mask, inout s, in positions) {
+            index_positions(in s.glyphs, inout positions);
+        }
+        k = k +% STAGE_ENTRY;
     }
-    let cov = sub +% u16_at(in b, sub +% FIELD_1);
-    let n = u16_at(in b, cov +% FIELD_1);
-    if u16_at(in b, cov) != COVERAGE_FORMAT_LIST || n > FILTER_MASK {
-        return ALL_GLYPHS;
+    return_indices(inout s.work, sink positions);
+}
+
+// Single, ligature and class-based contextual subtables store their
+// first coverage after the format. Chaining format 3 instead starts
+// with counted backtrack and input coverage offsets.
+fn first_coverage(in b: Slice[u8], sub: u64, kind: u64) -> u64 {
+    if kind == LOOKUP_TYPE_CHAIN && u16_at(in b, sub) == CHAIN_FORMAT_COVERAGE {
+        let backtrack = u16_at(in b, sub +% FIELD_1);
+        let first = sub +% FIELD_3 +% backtrack *% U16_BYTES;
+        return sub +% u16_at(in b, first);
+    }
+    sub +% u16_at(in b, sub +% FIELD_1)
+}
+
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "EVERY_POSITION is the mask with the bit of every position set"
+)
+// A large or non-list coverage takes the normal path. Never discard
+// a whole lookup just because one of its subtables cannot match.
+fn candidate_positions(
+    in b: Slice[u8],
+    lookup: u64,
+    count: u64,
+    kind: u64,
+    in positions: ChunkSeq[u64],
+) -> u64 {
+    if positions.is_empty() || count > MAX_INDEXED_SUBTABLES {
+        return EVERY_POSITION;
     }
     let mut bits: u64 = 0;
-    let mut at = cov +% FIELD_2;
-    for i in 0..n {
-        bits = bits | glyph_bit(u16_at(in b, at));
-        at = at +% U16_BYTES;
+    for j in 0..count {
+        let mut sub_type: u64 = 0;
+        let sub = subtable_of(in b, lookup, j, kind, LOOKUP_TYPE_EXTENSION, inout sub_type);
+        let cov = first_coverage(in b, sub, sub_type);
+        let n = u16_at(in b, cov +% FIELD_1);
+        if u16_at(in b, cov) != COVERAGE_FORMAT_LIST || n > MAX_INDEXED_COVERAGE {
+            return EVERY_POSITION;
+        }
+        let mut at = cov +% FIELD_2;
+        for i in 0..n {
+            bits = bits | at_seq(in positions, u16_at(in b, at) & GLYPH_BUCKET_MASK);
+            at = at +% U16_BYTES;
+        }
     }
     bits
 }
@@ -739,24 +794,50 @@ fn first_glyphs(in b: Slice[u8], lookup: u64, count: u64, kind: u64) -> u64 {
 // Runs the GSUB lookup `index` over the whole run for the glyphs whose mask
 // has a bit of `mask`.
 pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
+    let positions = ChunkSeq::new[u64]();
+    substitute_run(in font, index, mask, inout s, in positions);
+}
+
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "EVERY_POSITION is the mask with the bit of every position set"
+)
+fn substitute_run(
+    in font: Font,
+    index: u64,
+    mask: u64,
+    inout s: Shaped,
+    in positions: ChunkSeq[u64],
+) -> bool {
     let b = font.bytes.as_slice();
     let lookup = lookup_at(in b, font.lookup_list, index);
     if lookup == 0 {
-        return;
+        return false;
     }
     let kind = u16_at(in b, lookup);
     let flags = u16_at(in b, lookup +% LOOKUP_FLAGS_AT);
     // RightToLeft only affects cursive positioning, never GSUB.
     if (flags | (FLAG_RTL | FLAG_IGNORE_MARKS)) != (FLAG_RTL | FLAG_IGNORE_MARKS) {
-        return;
+        return false;
     }
     let count = u16_at(in b, lookup +% LOOKUP_SUBTABLE_COUNT_AT);
-    let coverage = first_glyphs(in b, lookup, count, kind);
+    let mut candidates = candidate_positions(in b, lookup, count, kind, in positions);
+    if candidates == 0 {
+        return false;
+    }
+    let mut changed = false;
     let mut pos: u64 = 0;
     while pos < s.glyphs.len() {
-        if (coverage & glyph_bit(at_seq(in s.glyphs, pos))) == 0 {
-            pos = pos +% 1;
-            continue;
+        if candidates != EVERY_POSITION {
+            // Rotate the current position to bit zero. Wrapping shifts
+            // reduce both counts modulo the word size.
+            let offset = wrapping_u32(pos & POSITION_MASK);
+            let bits = wrapping_shr_u64(candidates, offset)
+                | wrapping_shl_u64(candidates, 0 -% offset);
+            pos = pos +% widen_u64(trailing_zeros_u64(bits));
+            if pos >= s.glyphs.len() {
+                break;
+            }
         }
         let mut used: u64 = 0;
         if (at_seq(in s.masks, pos) & mask) != 0
@@ -788,9 +869,14 @@ pub fn gsub_run(in font: Font, index: u64, mask: u64, inout s: Shaped) {
         }
         if used == 0 {
             used = 1;
+        } else {
+            // A nested lookup may have changed the remaining glyphs.
+            candidates = EVERY_POSITION;
+            changed = true;
         }
         pos = pos +% used;
     }
+    changed
 }
 
 // ------------------------------------------------------------ GPOS
@@ -889,7 +975,7 @@ fn attach(
 ) {
     s.xoffs.try_set(pos, base_x -% mark_x);
     s.yoffs.try_set(pos, base_y -% mark_y);
-    s.attach.try_set(pos, wrapping_i64(base_pos) -% wrapping_i64(pos));
+    s.attach.try_set(pos, Option::Some(wrapping_i64(base_pos) -% wrapping_i64(pos)));
 }
 
 // Mark-to-base attachment (format 1) of the mark at `pos`.
@@ -1077,11 +1163,11 @@ pub fn propagate_attachments(inout s: Shaped, rtl: bool) {
 }
 
 fn propagate_one(inout s: Shaped, total: u64, i: u64, rtl: bool) {
-    let chain = at_i64(in s.attach.as_slice(), i);
-    if chain == NO_ATTACHMENT {
-        return;
-    }
-    s.attach.try_set(i, NO_ATTACHMENT);
+    let chain = match s.attach.try_get(i) {
+        Option::Some(Option::Some(chain)) => chain,
+        _ => return,
+    };
+    s.attach.try_set(i, Option::None);
     let target = wrapping_i64(i) +% chain;
     if target < 0 {
         return;

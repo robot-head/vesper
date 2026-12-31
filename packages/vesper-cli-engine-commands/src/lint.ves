@@ -10,13 +10,16 @@ use @vesper/driver::{Args, args_count, eq};
 use @vesper/driver::guidance::{explain_topic, render_features, render_lint_rules};
 use @vesper/driver::triple::{is_freestanding, is_source_target, is_wasi_target, vsys_target_index};
 use self::forge::push_json_str;
+use self::test::codegen_package;
 
 const OPTION_PREFIX: u8 = 45;
+// The package `vesper lint` with no path reports on.
+const CURRENT_DIR: Str = ".";
+const CODEGEN_FAILED: Str = "lint requires the package's [[codegen]] steps to run";
 const MAX_CONFIG_PATH: u64 = 4096;
 const QUOTE: u8 = 39;
 const LINT_DIVERGE_ENV: Str = "VESPER_LINT_DIVERGE";
 const DIVERGE_PARSE_NAME: Str = "parse";
-const DIVERGE_CHECK_NAME: Str = "check";
 const DIVERGE_FORMAT_NAME: Str = "format";
 const DIVERGE_IDEMPOTENCE_NAME: Str = "idempotence";
 const DIVERGE_PARSE_ERR: Str = "autofix rejected: injected parse divergence";
@@ -24,21 +27,21 @@ const DIVERGE_CHECK_ERR: Str = "autofix rejected: injected check divergence";
 const DIVERGE_FORMAT_ERR: Str = "autofix rejected: injected format divergence";
 const DIVERGE_IDEMPOTENCE_ERR: Str = "autofix rejected: injected idempotence divergence";
 
-// The injected rejection that `value` asks for, or an empty text.
-fn diverge_rejection(in value: Slice[u8]) -> Str {
-    if value.is_empty() {
-        ""
-    } else if eq(in value, in DIVERGE_PARSE_NAME) {
-        DIVERGE_PARSE_ERR
-    } else if eq(in value, in DIVERGE_CHECK_NAME) {
-        DIVERGE_CHECK_ERR
-    } else if eq(in value, in DIVERGE_FORMAT_NAME) {
-        DIVERGE_FORMAT_ERR
-    } else if eq(in value, in DIVERGE_IDEMPOTENCE_NAME) {
-        DIVERGE_IDEMPOTENCE_ERR
-    } else {
-        DIVERGE_CHECK_ERR
+// The message of the divergence `value` injects, empty when it asks for none.
+fn diverge_rejection(in value: Slice[u8]) -> ChunkSeq[u8] {
+    let mut message = ChunkSeq::new[u8]();
+    if !value.is_empty() {
+        if eq(in value, in DIVERGE_PARSE_NAME) {
+            message.extend(in DIVERGE_PARSE_ERR.as_bytes());
+        } else if eq(in value, in DIVERGE_FORMAT_NAME) {
+            message.extend(in DIVERGE_FORMAT_ERR.as_bytes());
+        } else if eq(in value, in DIVERGE_IDEMPOTENCE_NAME) {
+            message.extend(in DIVERGE_IDEMPOTENCE_ERR.as_bytes());
+        } else {
+            message.extend(in DIVERGE_CHECK_ERR.as_bytes());
+        }
     }
+    message
 }
 
 const TARGET_CHECK_FAILED: Str = "lint --target requires a package that passes `vesper check --target` for that target";
@@ -101,7 +104,88 @@ pub fn refuse_targeted_lint(json: bool) -> i64 eff [Ffi[StdFs], Fail[PrintFailed
 
 // `types_unchecked` is set when the checker cannot answer for the package under
 // `--target`: the run is then reported as partial.
-pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
+// A `lint` of a package directory with `[[codegen]]` steps.
+pub struct CodegenLint {
+    pub root: ChunkSeq[u8],
+    // The `--target` value, empty for the host.
+    pub target: ChunkSeq[u8],
+    pub json: bool,
+}
+
+// The package with `[[codegen]]` steps that `args` lints, whose generated
+// modules the caller hands to `run_lint`. Only a lint of the whole directory
+// reads generated modules, and a command line `run_lint` refuses runs no
+// step.
+pub fn codegen_lint_package(in args: Args) -> Option[CodegenLint] eff [Ffi[StdFs]] {
+    let n = args_count(in args);
+    let mut root = ChunkSeq::new[u8]();
+    let mut has_root = false;
+    let mut target = ChunkSeq::new[u8]();
+    let mut has_config = false;
+    let mut json = false;
+    let mut fix = false;
+    let mut semver_safe = false;
+    let mut i: u64 = 1;
+    while i < n {
+        let arg_buf = arg(in args, i);
+        let arg_text = arg_buf.as_slice();
+        if eq(in arg_text, in "--config") {
+            i = i +% 1;
+            if has_config || i >= n || !is_config_path(in arg(in args, i).as_slice()) {
+                return Option::None;
+            }
+            has_config = true;
+        } else if eq(in arg_text, in "--target") {
+            i = i +% 1;
+            if !target.is_empty() || i >= n {
+                return Option::None;
+            }
+            target = arg(in args, i);
+            if !is_source_target(in target.as_slice()) {
+                return Option::None;
+            }
+        } else if eq(in arg_text, in "--json") {
+            json = true;
+        } else if eq(in arg_text, in "--fix") {
+            fix = true;
+        } else if eq(in arg_text, in "--semver-safe") {
+            semver_safe = true;
+        } else if !has_root && (arg_text.is_empty() || byte_at(in arg_text, 0) != OPTION_PREFIX) {
+            root.extend(in arg_text);
+            has_root = true;
+        } else {
+            return Option::None;
+        }
+        i = i +% 1;
+    }
+    if semver_safe && !fix {
+        return Option::None;
+    }
+    if !has_root {
+        root.extend(in CURRENT_DIR.as_bytes());
+    }
+    if !codegen_package(in root.as_slice()) {
+        return Option::None;
+    }
+    Option::Some(CodegenLint { root, target, json })
+}
+
+// Whether `run_lint` takes `path` as the value of `--config`.
+fn is_config_path(in path: Slice[u8]) -> bool {
+    path.len() <= MAX_CONFIG_PATH && (path.is_empty() || byte_at(in path, 0) != OPTION_PREFIX)
+}
+
+// The `--json` report of a package whose `[[codegen]]` steps did not run,
+// after their own diagnostics.
+pub fn refuse_codegen_lint() -> i64 eff [Ffi[StdFs], Fail[PrintFailed]] {
+    let config = ChunkSeq::new[u8]();
+    emit_invalid(true, in CODEGEN_FAILED.as_bytes(), false, in config.as_slice())
+}
+
+// `types_unchecked` is set when the checker cannot answer for the package under
+// `--target`: the run is then reported as partial. `generated` holds the records
+// that mount a package's generated modules.
+pub fn run_lint(in args: Args, types_unchecked: bool, in generated: Slice[u8]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[HybridCommands], Fail[PrintFailed]] {
     let n = args_count(in args);
     let mut json = false;
@@ -279,7 +363,7 @@ pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
         if let Option::Some(raw) = var_bytes(in LINT_DIVERGE_ENV) {
             let message = diverge_rejection(in raw.as_slice());
             if !message.is_empty() {
-                return emit_invalid(json, in message.as_bytes(), has_config, in config.as_slice());
+                return emit_invalid(json, in message.as_slice(), has_config, in config.as_slice());
             }
         }
     }
@@ -295,6 +379,7 @@ pub fn run_lint(in args: Args, types_unchecked: bool) -> i64
             has_config,
             in config.as_slice(),
             types_unchecked,
+            in generated,
         )
     } with {
         return v => v,

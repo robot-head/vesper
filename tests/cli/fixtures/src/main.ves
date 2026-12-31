@@ -1,48 +1,62 @@
 // Replays data/cli.calls on the compiler named by $VESPER (see @vesper-test/cli), and checks that every fixture has a row.
 use @vesper-std/env::{var};
+use @vesper-std/fs::IoError;
+use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
 use @vesper-test/cli::{fixtures_have_rows, replay_all};
 
 const COMPILER_VARIABLE: Str = "VESPER";
 const REPO_VARIABLE: Str = "VESPER_REPO";
-// The fewest rows the golden must still hold (recorded: 523).
-const LEAST_ROWS: u64 = 470;
+// The rows the golden holds, so that a deleted row fails the replay.
+const ROWS: u64 = 777;
 
-// The directories of `.ves` fixtures that a row must name: the reject families, the atomic
-// programs, the `dyn` objects the compiler boxes, ISA profiles and trace effects.
-const FIXTURE_DIRECTORY_COUNT: u64 = 30;
+// Every directory under this one holds reject fixtures, and a row must name each of them.
+const REJECT_DIRECTORY: Str = "tests/reject";
+
+// The other directories of `.ves` fixtures that a row must name: the atomic programs, the `dyn`
+// objects the compiler boxes, ISA profiles and trace effect programs.
+const FIXTURE_DIRECTORY_COUNT: u64 = 6;
 
 fn fixture_directory(index: u64) -> Str {
     match index {
-        0 => "tests/reject/bounded_generics",
-        1 => "tests/reject/closed_enums",
-        2 => "tests/reject/contend_strip",
-        3 => "tests/reject/continuation_fission",
-        4 => "tests/reject/destination_holes",
-        5 => "tests/reject/dyn_box",
-        6 => "tests/reject/dyn_effects",
-        7 => "tests/reject/dyn_fn",
-        8 => "tests/reject/dyn_trait",
-        9 => "tests/reject/for_sequences",
-        10 => "tests/reject/out_destinations",
-        11 => "tests/reject/refined_method_calls",
-        12 => "tests/reject/refinement_ranges",
-        13 => "tests/reject/source_models",
-        14 => "tests/reject/source_traits",
-        15 => "tests/reject/type_names",
-        16 => "tests/reject/vector",
-        17 => "tests/reject/vector_f32",
-        18 => "tests/reject/vector_slice_io",
-        19 => "tests/accept/atomic_run",
-        20 => "tests/accept/destination_holes",
-        21 => "tests/accept/dyn_objects",
-        22 => "tests/fixtures/trace_effects/accept",
-        23 => "tests/reject/closure_modes",
-        24 => "tests/reject/effect_rows",
-        25 => "tests/reject/lent_callbacks",
-        26 => "tests/reject/literal_typing",
-        27 => "tests/reject/reported_errors",
-        28 => "tests/accept/isa_profiles",
+        0 => "tests/accept/atomic_run",
+        1 => "tests/accept/destination_holes",
+        2 => "tests/accept/dyn_objects",
+        3 => "tests/fixtures/trace_effects/accept",
+        4 => "tests/accept/isa_profiles",
         _ => "tests/fixtures/trace_effects/reject",
+    }
+}
+
+// Whether a row names every fixture of every directory under `REJECT_DIRECTORY`.
+fn reject_fixtures_have_rows(in repo: Str) -> bool eff [Ffi[StdFs]] {
+    let mut location = String::new();
+    location.push_str(in repo);
+    location.push_str(in "/");
+    location.push_str(in REJECT_DIRECTORY);
+    handle Fail[IoError] in {
+        let listing = list_dir(in location.as_str());
+        let mut named = entry_count(in listing) > 0;
+        for k in 0..entry_count(in listing) {
+            match entry_path(in listing, k) {
+                Option::Some(family) => {
+                    let mut directory = String::new();
+                    directory.push_str(in REJECT_DIRECTORY);
+                    directory.push_str(in "/");
+                    directory.push_str(in family.as_str());
+                    let covered = fixtures_have_rows(
+                        in repo,
+                        in directory.as_str(),
+                        golden().as_bytes(),
+                    );
+                    named = covered && named;
+                },
+                Option::None => (),
+            }
+        }
+        named
+    } with {
+        return ok => ok,
+        raise(_, _) => false,
     }
 }
 
@@ -63,15 +77,13 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         Option::Some(repo) => repo,
         Option::None => String::new(),
     };
-    let mut named = true;
+    let mut named = reject_fixtures_have_rows(in repo.as_str());
     for index in 0..FIXTURE_DIRECTORY_COUNT {
         let directory = fixture_directory(index);
         let covered = fixtures_have_rows(in repo.as_str(), in directory, golden().as_bytes());
         named = covered && named;
     }
-    if replay_all(in compiler.as_str(), in repo.as_str(), golden().as_bytes(), LEAST_ROWS)
-        && named
-    {
+    if replay_all(in compiler.as_str(), in repo.as_str(), golden().as_bytes(), ROWS) && named {
         EXIT_MATCHED
     } else {
         EXIT_DIFFERED

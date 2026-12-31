@@ -1,5 +1,4 @@
-// Vesper port of vesper-alloc: the bookkeeping
-// of a Strata region (manuscript section 15.2/15.3).
+// Strata region accounting and owner-local slabs (Chapter 13).
 //
 // A `Book` decides everything a region decides: where an allocation goes
 // (chunk fit, spare reuse, the growth policy and the reservation bound), the
@@ -8,24 +7,27 @@
 // retention, and the element metadata of region vectors (length, capacity,
 // amortized growth, in-place growth at the tip, relocation and freezing).
 //
-// The Rust crate keeps the memory: chunks come from its `ChunkBacking` and
-// payloads are Rust values, so it reads and writes bytes at the addresses
-// this library returns, runs destructors, and returns chunks to the backing.
-// Work for Rust is queued on `pending` (see `Action`) and taken with
+// The backing owns the bytes. It reads and writes at the addresses this
+// library returns, runs destructors, and releases chunks. Work for the
+// backing is queued on `pending` (see `Action`) and taken with
 // `book_take_pending` after an operation that reports it.
 //
 // When an operation needs a new chunk it changes nothing and answers
-// `Need { cap, align }`. Rust obtains that chunk from its backing and repeats
+// `Need { cap, align }`. The caller obtains the chunk and repeats
 // the same call with `fresh_base`/`fresh_cap` set; the book is unchanged in
 // between, so the repeated call takes the same path and adopts the chunk.
 //
-// Codes shared with src/region/port.rs: the slot `Kind` and `State`, and
-// the `ConfigError` index of `Fault::Config`.
-// - A finalizer (`fin`, `edrop`) is the address of a Rust drop function, or 0.
+// `self::records` names the slot `Kind` and `State` codes and the
+// `ConfigError` index that `Fault::Config` carries. A finalizer (`fin`,
+// `edrop`) is the address of a drop function, or 0.
 
 pub use self::config::{
     config_check,
     book_new,
+    bounded_book,
+    REGION_MAX_ALLOCATIONS,
+    REGION_MAX_CHECKPOINTS,
+    REGION_SERIAL_COUNT,
     book_stats,
     book_take_pending,
     book_view,
@@ -34,7 +36,7 @@ pub use self::config::{
 pub use self::allocation::{book_alloc, book_alloc_raw, book_alloc_elems, book_try_alloc};
 pub use self::bytes::{book_extend, book_release, book_take};
 pub use self::marks::{book_checkpoint, book_commit, book_reset, book_finish};
-pub use self::placement::{book_rewind};
+pub use self::placement::{book_rewind, region_rewind};
 pub use self::growth::{book_grow};
 pub use self::elements::{
     book_try_push,
@@ -49,7 +51,7 @@ pub use self::btree::{
     BTREE_MIN,
     BTREE_MAX_HEIGHT,
     BTREE_MAX_LEN_LIMIT,
-    BTREE_NONE,
+    BTREE_SLAB_LIMIT,
     BTREE_REBALANCE_BORROW_RIGHT,
     BTREE_REBALANCE_MERGE_RIGHT,
     BTREE_REBALANCE_BORROW_LEFT,
@@ -74,6 +76,8 @@ pub use self::btree::{
     btree_after_inner_remove,
     btree_stats_height,
 };
+pub use self::shard::{REMOTE_BATCH, ShardSlab, SlabKey, shard_slab};
+pub use self::remote::{Returned, SlabInbox, slab_inbox};
 pub use self::slab::{
     SLAB_CLASS_OK,
     SLAB_CLASS_INVALID_ALIGN,
@@ -117,77 +121,25 @@ pub use self::slab::{
     sharded_stats_accumulate,
 };
 pub use self::arena::{
-    VA_INIT_OK,
-    VA_INIT_ZERO_RESERVE,
-    VA_INIT_BAD_MAX_ALLOCS,
-    VA_INIT_SIZE_OVERFLOW,
+    VIRTUAL_PAGE,
     VA_ALLOC_OK,
     VA_ALLOC_INVALID_ALIGN,
     VA_ALLOC_TOO_MANY_ALLOCS,
     VA_ALLOC_SIZE_OVERFLOW,
     VA_ALLOC_EXHAUSTED,
     VIRTUAL_HUGE_PAGE,
-    VIRTUAL_COMMIT_STEP,
-    VIRTUAL_VEC_MIN_GROWTH,
-    VIRTUAL_CHUNK_RESERVE_FACTOR,
-    VIRTUAL_CHUNK_ALIGN_SLACK,
-    VA_RESOLVE_OK,
-    VA_RESOLVE_CROSS_ARENA,
-    VA_RESOLVE_STALE,
     VA_EXTEND_OK,
     VA_EXTEND_NOT_TIP,
     VA_EXTEND_PROTECTED,
     VA_EXTEND_SIZE_OVERFLOW,
     VA_EXTEND_EXHAUSTED,
-    HOLE_NOOP,
-    HOLE_MERGE_BOTH,
-    HOLE_MERGE_PREV,
-    HOLE_MERGE_NEXT,
-    HOLE_INSERT,
-    FLAT_LIVE_PER_GROUP,
-    FLAT_MAX_GROUP_BYTES,
-    FLAT_HARD_MAX_GROUPS,
-    FLAT_CONTROL_EMPTY,
-    FLAT_HALF_LANES,
-    FLAT_RESERVE_OK,
-    FLAT_RESERVE_OVERFLOW,
-    FLAT_RESERVE_CAPACITY_LIMIT,
-    VirtualArenaInit,
     VirtualAllocPlan,
     VirtualExtendPlan,
-    VirtualVecGrowth,
-    VirtualHoleSplit,
     VirtualReserveLayout,
-    VirtualHugeTrim,
-    FlatGroupsPlan,
-    FlatReservePlan,
-    virtual_arena_config_validate,
     virtual_arena_plan_alloc,
-    virtual_arena_resolve,
     virtual_arena_plan_extend,
-    virtual_arena_can_checkpoint,
-    virtual_elem_layout_valid,
-    virtual_vec_growth_plan,
-    virtual_vec_alloc_bytes,
-    virtual_chunk_config_validate,
-    virtual_chunk_reservation_for,
-    virtual_align_offset,
-    virtual_chunk_hole_action,
-    virtual_chunk_take_hole,
     virtual_commit_target,
-    virtual_release_tail_start,
     virtual_reserve_layout,
-    virtual_huge_trim,
-    smaps_range_overlaps,
-    smaps_accumulate_kb,
-    smaps_anon_huge_bytes,
-    flat_tag,
-    flat_groups_for,
-    flat_layout_valid,
-    flat_config_validate,
-    flat_plan_reserve,
-    flat_probe_group,
-    flat_first_vacant_lane,
 };
 pub use self::layout::{
     TILED_LAYOUT_OK,
@@ -271,7 +223,7 @@ pub copy struct Mark {
     cursor: u64,
 }
 
-// Work the Rust side does, in queue order.
+// Work the backing does, in queue order.
 pub copy enum Action {
     // Run the drop function `fin` on the value at `addr`.
     Finalize {
@@ -292,8 +244,7 @@ pub copy enum Action {
     },
 }
 
-// Every failure the book reports. The Rust side maps each to the crate's
-// AllocError, HandleError, RegionError or ConfigError.
+// Every failure the book reports.
 pub copy enum Fault {
     InvalidAlignment(u64),
     AlignmentTooLarge {
@@ -399,7 +350,7 @@ pub copy struct View {
     lin: bool,
 }
 
-// A successful bump in the current chunk. A null address means retry.
+// A successful bump in the current chunk.
 pub copy struct Bump {
     addr: u64,
     slot: u64,
@@ -411,7 +362,7 @@ pub copy struct ByteRange {
     len: u64,
 }
 
-// A run of elements `from..to` at `base`, for the Rust side to drop or move.
+// A run of elements `from..to` at `base`, for the backing to drop or move.
 pub copy struct Span {
     base: u64,
     from: u64,
@@ -458,4 +409,71 @@ pub copy enum Place {
         align: u64,
     },
     Fail(Fault),
+}
+
+test {
+    fn test_rewind_checks_order_before_dropping_values() -> bool {
+        let mut b = book_new(Cfg {
+            initial: 64,
+            max_chunk: 64,
+            max_reserved: 64,
+            max_align: 8,
+            max_allocations: 4,
+            max_checkpoints: 2,
+            retained: 0,
+        });
+        let Result::Ok(older) = book_checkpoint(inout b) else {
+            return false;
+        };
+        let Result::Ok(newer) = book_checkpoint(inout b) else {
+            return false;
+        };
+        let Placed::Done { serial, .. } = book_alloc(inout b, 8, 8, 1, 11, false, 4096, 64) else {
+            return false;
+        };
+        let Placed::Done { .. } = book_alloc(inout b, 8, 8, 1, 22, false, 0, 0) else {
+            return false;
+        };
+        let Result::Err(Fault::Stale) = region_rewind(inout b, older) else {
+            return false;
+        };
+        let before = book_stats(in b);
+        if before.used != 16
+            || before.tracked != 2
+            || before.checkpoints != 2
+            || before.epoch != 0
+            || !b.pending.is_empty()
+        {
+            return false;
+        }
+        let Result::Ok(_) = book_commit(inout b, newer) else {
+            return false;
+        };
+        let Result::Ok(2) = region_rewind(inout b, older) else {
+            return false;
+        };
+        let actions = book_take_pending(inout b);
+        let Option::Some(Action::Finalize { fin: 22, addr: 4104 }) = actions.try_get(0) else {
+            return false;
+        };
+        let Option::Some(Action::Finalize { fin: 11, addr: 4096 }) = actions.try_get(1) else {
+            return false;
+        };
+        let Placed::Done { serial: next, addr: 4096, .. } = book_alloc(
+            inout b,
+            8,
+            8,
+            1,
+            0,
+            false,
+            0,
+            0,
+        ) else {
+            return false;
+        };
+        let Result::Err(Fault::Stale) = book_view(in b, 0, serial, 1) else {
+            return false;
+        };
+        next > serial && book_stats(in b).used == 8 && b.marks.is_empty()
+    }
 }

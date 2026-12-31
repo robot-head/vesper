@@ -56,8 +56,6 @@ use @vesper/prism-http1::routing::{
 use @vesper/prism-router::{RouteFault, RouterLimits};
 use @vesper/prism-target::{ParsedTarget, TargetError, TargetLimits, Utf8Policy, target_parse};
 
-// The route id of a resolution that matched nothing.
-const UNROUTED: u64 = 18446744073709551615;
 // Returned when a check raised an error it did not expect.
 const UNEXPECTED_ERROR: u8 = 200;
 
@@ -182,7 +180,10 @@ fn check_rejected_segments() -> bool {
         && refused("/.%2e/", TargetError::DotSegment)
         && refused("/a//b", TargetError::EmptySegment)
         && refused("/a//", TargetError::EmptySegment)
-        && refused("//a", TargetError::InvalidSyntax)
+        && refused("//", TargetError::EmptySegment)
+        && refused("///a", TargetError::EmptySegment)
+        && refused("//a//b", TargetError::EmptySegment)
+        && refused("//..", TargetError::DotSegment)
         && refused("/a\\b", TargetError::InvalidSyntax)
         && refused("/a#frag", TargetError::InvalidSyntax)
         && refused("/\u{e9}", TargetError::InvalidSyntax)
@@ -192,6 +193,8 @@ fn check_rejected_segments() -> bool {
         && refused("/a?b=%g0", TargetError::InvalidEscape)
         // Dots that are not whole segments are ordinary data.
     && segments("/a.b/.../..c", "a.b|...|..c", false)
+    // One empty segment in front is part of the path.
+    && segments("//a", "|a", false) && segments("//a/b/", "|a|b", true)
 }
 
 fn check_utf8_policy() -> bool {
@@ -326,15 +329,15 @@ fn get(inout r: Router, in pattern: Str) -> bool {
     insert(inout r, "GET", pattern) == Option::None
 }
 
-// The route `method` and `raw` match, or `UNROUTED`.
-fn route_of(in r: Router, in method: Str, in raw: Str) -> u64 eff [Fail[RouteFault]] {
+// The route `method` and `raw` match.
+fn route_of(in r: Router, in method: Str, in raw: Str) -> Option[u64] eff [Fail[RouteFault]] {
     match parse(raw) {
         Result::Ok(target) => match router_resolve(in r, in method.as_bytes(), in target) {
-            Routed::RoutedTo(found) => found.route,
-            Routed::RoutedDisallowed(_) => UNROUTED,
-            Routed::RoutedNowhere => UNROUTED,
+            Routed::RoutedTo(found) => Option::Some(found.route),
+            Routed::RoutedDisallowed(_) => Option::None,
+            Routed::RoutedNowhere => Option::None,
         },
-        Result::Err(_) => UNROUTED,
+        Result::Err(_) => Option::None,
     }
 }
 
@@ -365,7 +368,7 @@ fn check_double_decode() -> bool eff [Fail[RouteFault]] {
         && segments("/%252F", "%2F", false)
         && unique_value("/?next=%2541", "next", "%41")
         // Routing compares the singly decoded bytes: `%2561` is `%61`.
-    && route_of(in r, "GET", "/%61") == 0
+    && route_of(in r, "GET", "/%61") == Option::Some(0)
         && captures(in r, "/%2561", 1, "p", "%61")
         // A literal route may not be written with escapes.
     && insert(inout strict, "GET", "/%61") == Option::Some(RouteFault::InvalidPattern)
@@ -373,13 +376,13 @@ fn check_double_decode() -> bool eff [Fail[RouteFault]] {
 
 fn precedence(in r: Router, new: u64, id: u64, posts: u64, new_posts: u64) -> bool
     eff [Fail[RouteFault]] {
-    route_of(in r, "GET", "/users/new") == new
+    route_of(in r, "GET", "/users/new") == Option::Some(new)
         && captures(in r, "/users/42", id, "id", "42")
-        && route_of(in r, "GET", "/users/new/posts") == new_posts
-        && route_of(in r, "GET", "/users/42/posts") == posts
-        && route_of(in r, "GET", "/users/%6Eew") == new
-        && route_of(in r, "GET", "/users") == UNROUTED
-        && route_of(in r, "GET", "/users/42/") == UNROUTED
+        && route_of(in r, "GET", "/users/new/posts") == Option::Some(new_posts)
+        && route_of(in r, "GET", "/users/42/posts") == Option::Some(posts)
+        && route_of(in r, "GET", "/users/%6Eew") == Option::Some(new)
+        && route_of(in r, "GET", "/users") == Option::None
+        && route_of(in r, "GET", "/users/42/") == Option::None
 }
 
 fn check_static_precedence() -> bool eff [Fail[RouteFault]] {
@@ -405,6 +408,18 @@ fn check_backtracking() -> bool eff [Fail[RouteFault]] {
         && captures(in r, "/a/b/c", 1, "x", "b")
         // A trailing slash is significant: only the third route has one.
     && captures(in r, "/a/b/c/", 2, "y", "a")
+}
+
+// A parameter never captures the empty segment of a path that begins `//`.
+fn check_empty_segment() -> bool eff [Fail[RouteFault]] {
+    let mut r = router_new(default_router_limits());
+    get(inout r, "/:a/:b")
+        && get(inout r, "/x")
+        && get(inout r, "/:a")
+        && captures(in r, "/y/x", 0, "a", "y")
+        && route_of(in r, "GET", "/x") == Option::Some(1)
+        && route_of(in r, "GET", "//x") == Option::None
+        && route_of(in r, "GET", "//x/y") == Option::None
 }
 
 fn rejected(inout r: Router, in pattern: Str) -> bool {
@@ -504,7 +519,8 @@ fn check_methods() -> bool eff [Fail[RouteFault]] {
         && insert(inout other, "POST", "/u/:id")
             == Option::None
             // A higher-precedence path is not abandoned for another route's method.
-    && allowed(in other, "POST", "/u/new", "GET, HEAD") && route_of(in r, "GET", "*") == UNROUTED
+    && allowed(in other, "POST", "/u/new", "GET, HEAD")
+        && route_of(in r, "GET", "*") == Option::None
 }
 
 fn work_exhausted_at(in r: Router, in raw: Str) -> bool {
@@ -541,7 +557,7 @@ fn check_route_limits() -> bool eff [Fail[RouteFault]] {
         return false;
     }
     insert(inout r, "GET", "/z") == Option::Some(RouteFault::RouteLimit)
-        && route_of(in r, "GET", "/b/c/d") == 1
+        && route_of(in r, "GET", "/b/c/d") == Option::Some(1)
         && work_exhausted_at(in r, "/a/a/y")
         && zero_routes_refused()
 }
@@ -749,6 +765,9 @@ fn run_routes() -> u8 eff [Fail[RouteFault]] {
     }
     if !check_route_limits() {
         return 11;
+    }
+    if !check_empty_segment() {
+        return 14;
     }
     0
 }

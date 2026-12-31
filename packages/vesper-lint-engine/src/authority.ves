@@ -7,8 +7,11 @@ use @vesper/ast::{
     EX_CALL,
     EX_NAME,
     FnNode,
+    GENERIC_DEFAULT_WORDS,
     GenericNode,
+    TYPE_FUNCTION,
     TYPE_NAMED,
+    TYPE_ROW,
     TypeAliasNode,
     capability_leaf,
     expr_at,
@@ -32,7 +35,7 @@ pub const UNUSED_AUTHORITY: u64 = 401;
 // Ends each name that `collect_authority` writes.
 pub const UNUSED_SEPARATOR: u8 = b'\n';
 
-const NO_CAPABILITY: u8 = 0;
+const OTHER_CAPABILITY: u8 = 0;
 const FS_CAPABILITY: u8 = 1;
 const NET_CAPABILITY: u8 = 2;
 const ENV_CAPABILITY: u8 = 3;
@@ -41,6 +44,8 @@ const STD_NET: u8 = 5;
 const STD_ENV: u8 = 6;
 const MAX_CAPABILITY: u8 = STD_ENV;
 const MAX_BRIDGE_WORK: u64 = 1000000;
+const EX_CLOSURE: u8 = 15;
+const EX_HANDLE: u8 = 16;
 
 pub struct AuthorityAudit {
     pub complete: bool,
@@ -151,7 +156,7 @@ fn effect_capability(in name: Slice[u8]) -> u8 {
     } else if effect_item(in name, in "Env") {
         ENV_CAPABILITY
     } else {
-        NO_CAPABILITY
+        OTHER_CAPABILITY
     }
 }
 
@@ -169,7 +174,7 @@ fn host_capability(in name: Slice[u8]) -> u8 {
     } else if name.eq(in capability_name(STD_ENV).as_bytes()) {
         STD_ENV
     } else {
-        NO_CAPABILITY
+        OTHER_CAPABILITY
     }
 }
 
@@ -370,6 +375,76 @@ fn resolve_bridge(
     concrete
 }
 
+fn mark_row(inout rows: ChunkSeq[bool], row: u32) -> bool {
+    if row == none() {
+        return true;
+    }
+    if widen_u64(row) >= rows.len() {
+        return false;
+    }
+    let _ = rows.try_set(widen_u64(row), true);
+    true
+}
+
+// Lowering keeps the defining rows of effect aliases and capability
+// declarations in the same arena as their uses. Follow the checked rows
+// that refer to those instances. Counting the entire arena would make
+// every grant appear used as soon as the library declared it.
+fn referenced_effects(in checked: Ast) -> Option[ChunkSeq[bool]] {
+    let mut rows = ChunkSeq::new[bool]();
+    rows.resize(checked.effects.len(), false);
+    let mut active = ChunkSeq::new[bool]();
+    active.resize(checked.effect_nodes.len(), false);
+    for i in 0..checked.fns.len() {
+        let f = lint_fn_node(in checked, wrapping_u32(i));
+        if !mark_row(inout rows, f.effects) {
+            return Option::None;
+        }
+    }
+    for i in 0..checked.exprs.len() {
+        let e = expr_at(in checked, wrapping_u32(i));
+        if e.kind == EX_CLOSURE && !mark_row(inout rows, e.d) {
+            return Option::None;
+        }
+        if e.kind == EX_HANDLE {
+            if widen_u64(e.a) >= active.len() {
+                return Option::None;
+            }
+            let _ = active.try_set(widen_u64(e.a), true);
+        }
+    }
+    for i in 0..checked.types.len() {
+        let t = type_at(in checked, wrapping_u32(i));
+        if (t.kind == TYPE_FUNCTION && !mark_row(inout rows, t.c))
+            || (t.kind == TYPE_ROW && !mark_row(inout rows, t.a))
+        {
+            return Option::None;
+        }
+    }
+    let mut at = 0u64;
+    while at < checked.generic_defaults.len() {
+        let row = checked.generic_defaults.try_get(at +% 1)?;
+        if !mark_row(inout rows, row) {
+            return Option::None;
+        }
+        at = at +% GENERIC_DEFAULT_WORDS;
+    }
+    for i in 0..rows.len() {
+        if !rows.try_get(i).unwrap_or(false) {
+            continue;
+        }
+        let instances = lint_effects_node(in checked, wrapping_u32(i)).instances;
+        for j in 0..list_len(in checked, instances) {
+            let effect = widen_u64(list_at(in checked, instances, j));
+            if effect >= active.len() {
+                return Option::None;
+            }
+            let _ = active.try_set(effect, true);
+        }
+    }
+    Option::Some(active)
+}
+
 // Every function is a root for package authority, including private callbacks.
 // The union over all roots of their transitive rows equals the union of the
 // local rows over this closed graph, including recursive components. Effect
@@ -377,6 +452,7 @@ fn resolve_bridge(
 // A plain type, variable or import named Fs is not a capability reference.
 fn authority_closure(in checked: Ast) -> Option[Used] {
     let mut used = no_use();
+    let active = referenced_effects(in checked)?;
     let mut variables = ChunkSeq::new[bool]();
     for i in 0..checked.generics.len() {
         let generic = checked.generics.get(idx_from_raw[GenericNode](wrapping_u32(i)))?;
@@ -391,6 +467,9 @@ fn authority_closure(in checked: Ast) -> Option[Used] {
     }
     let mut work: u64 = 0;
     for i in 0..checked.effect_nodes.len() {
+        if !active.try_get(i).unwrap_or(false) {
+            continue;
+        }
         let effect = lint_effect_node(in checked, wrapping_u32(i));
         if effect.name == none() {
             return Option::None;
@@ -425,7 +504,7 @@ fn authority_closure(in checked: Ast) -> Option[Used] {
             }
         }
         record_lowered_bridge(in name.as_slice(), inout used);
-        if code != NO_CAPABILITY {
+        if code != OTHER_CAPABILITY {
             let _ = used.codes.try_set(widen_u64(code), true);
         }
     }
@@ -479,11 +558,11 @@ fn grants_unused(in checked: Ast, in used: Used, in name: Slice[u8]) -> bool {
     let alias = alias_use(in checked, in used, in name);
     let code = host_capability(in name);
     if alias.used
-        || (code != NO_CAPABILITY && used.codes.try_get(widen_u64(code)).unwrap_or(true))
+        || (code != OTHER_CAPABILITY && used.codes.try_get(widen_u64(code)).unwrap_or(true))
     {
         return false;
     }
-    alias.declared || code != NO_CAPABILITY
+    alias.declared || code != OTHER_CAPABILITY
 }
 
 pub fn audit_authority(in manifest: Slice[u8], in checked: Ast) -> AuthorityAudit {
@@ -544,9 +623,9 @@ test {
 
     fn test_audit_qualified_authority() -> bool {
         effect_capability(in "test__storage__Fs".as_bytes()) == FS_CAPABILITY
-            && effect_capability(in "test__storage__NotFs".as_bytes()) == NO_CAPABILITY
-            && effect_capability(in "local__Fs".as_bytes()) == NO_CAPABILITY
-            && host_capability(in "test__storage__Fs".as_bytes()) == NO_CAPABILITY
+            && effect_capability(in "test__storage__NotFs".as_bytes()) == OTHER_CAPABILITY
+            && effect_capability(in "local__Fs".as_bytes()) == OTHER_CAPABILITY
+            && host_capability(in "test__storage__Fs".as_bytes()) == OTHER_CAPABILITY
     }
 
     fn test_audit_keeps_referenced_capabilities() -> bool {
@@ -623,6 +702,26 @@ test {
         let mut unused = ChunkSeq::new[u8]();
         collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
             && unused.as_slice().eq(in "Clock\n".as_bytes())
+    }
+
+    fn test_audit_distinguishes_alias_definitions_from_transitive_uses() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Disk','Clock','Fs','Net']\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "effect Ffi[L] {} pub capability Disk = Ffi[StdFs]; pub capability Clock = Ffi[time]; pub capability Logs = Disk; fn write() eff [Logs] {}"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.as_slice().eq(in "Clock\nNet\n".as_bytes())
+    }
+
+    fn test_callback_and_closure_retain_authority() -> bool {
+        let manifest = "[package]\ncapability_ceiling = ['Fs','Net','Env']\n";
+        let lowered = @vesper/ast::lower::lower_source(
+            in "fn call(f: fn() -> Unit eff [Net]) { let callback = || eff [Fs] {}; }"
+        );
+        let mut unused = ChunkSeq::new[u8]();
+        collect_authority(in manifest.as_bytes(), in lowered.ast, inout unused)
+            && unused.as_slice().eq(in "Env\n".as_bytes())
     }
 
     fn test_open_bridge_is_not_a_proof_of_absence() -> bool {

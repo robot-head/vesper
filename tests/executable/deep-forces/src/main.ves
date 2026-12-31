@@ -98,14 +98,127 @@ fn prefix_chain(links: u64) -> StreamList[u64] {
     }
 }
 
-// The first element. The rest of a left chain is another left chain, so reading
-// each element of it in turn takes time quadratic in its length.
+// Taking only the head also tests dropping the remaining suspended tail.
 fn first(sink stream: StreamList[u64]) -> u64 {
     match stream {
         StreamList::Nil => 0,
         // `rest` is named, not `_`: the native build does not free what `_`
         // discards.
         StreamList::Cons(head, rest) => head,
+    }
+}
+
+// The child on the last link must stay suspended. On the other links
+// the decision to descend depends on a local and a helper call.
+affine enum Count {
+    Done(u64),
+    lazy Step(index: u64, next: !Box[Count]) => {
+        let mut offset = index;
+        offset = next_index(offset);
+        if offset > 1 {
+            match next {
+                Box(Count::Done(n)) => Count::Done(n +% 1)
+            }
+        } else {
+            Count::Done(0)
+        }
+    },
+    lazy Through(next: !Box[Count]) => forward(sink next),
+    lazy Unpack(next: !Box[Count]) => {
+        let Box(head) = next;
+        match head {
+            Count::Done(n) => Count::Done(n +% 1),
+        }
+    },
+    lazy Select(index: u64, next: !Box[Count]) => {
+        let next_index = match index {
+            0 => false,
+            _ => true
+        };
+        maybe(next_index, sink next)
+    },
+    lazy Check(index: u64, keep: fn(u64) -> bool eff [], next: !Box[Count]) => if keep(index) {
+        match next {
+            Box(Count::Done(n)) => Count::Done(n +% 1),
+        }
+    } else {
+        Count::Done(0)
+    },
+    lazy Forever() => Count::Forever(),
+}
+
+fn forward(sink next: Box[Count]) -> Count eff [] {
+    increment(sink next)
+}
+
+fn increment(sink next: Box[Count]) -> Count eff [] {
+    match next {
+        Box(Count::Done(n)) => Count::Done(n +% 1),
+    }
+}
+
+// Passing the child to a helper need not force it. The helper calls
+// the function even though a local in Select shares its name.
+fn maybe(want: bool, sink next: Box[Count]) -> Count eff [] {
+    let step = if want { next_index(0) } else { 0 };
+    if step != 0 {
+        increment(sink next)
+    } else {
+        Count::Done(42)
+    }
+}
+
+fn next_index(index: u64) -> u64 eff [] {
+    index +% 1
+}
+
+fn count_chain(links: u64) -> u64 {
+    // Every Check owns its predicate. The first one stops before the
+    // divergent tail, and the others save one decision each.
+    let mut chain = Count::Check(0, |n: u64| n != 0, Box::new(Count::Forever()));
+    for i in 1..=links {
+        let previous = replace(inout chain, Count::Done(0));
+        let link = Box::new(sink previous);
+        let stop = i -% 1;
+        chain = match i % 5 {
+            0 => Count::Through(sink link),
+            1 => Count::Unpack(sink link),
+            2 => Count::Select(i, sink link),
+            3 => Count::Check(i, |n: u64| n > stop, sink link),
+            _ => Count::Step(i, sink link),
+        };
+    }
+    match chain {
+        Count::Done(n) => n
+    }
+}
+
+// The handler still has a concrete result when the body has type Never.
+// A bound continuation cannot resume Fail::raise. The generic call also
+// has to select its handler after substituting the narrow payload type.
+affine enum Answer {
+    Ready(u64),
+    lazy Direct(x: u64) => handle Fail[u64] in {
+        Fail::raise(x)
+    } with {
+        return y => y,
+        raise(e, k) => Answer::Ready(e),
+    },
+    lazy Indirect(x: u32) => handle Fail[u32] in {
+        signal(x, false)
+    } with {
+        return y => y,
+        raise(e, _) => Answer::Ready(widen_u64(e)),
+    },
+}
+
+fn signal[Z: mod copy, A: mod copy](x: Z, _tag: A) -> Answer eff [Fail[Z]] {
+    Fail::raise(x)
+}
+
+fn answer(sink a: Answer) -> u64 eff [] {
+    match a {
+        Answer::Ready(n) => n,
     }
 }
 
@@ -125,6 +238,23 @@ fn main() -> u64 {
     }
     if first(prefix_chain(LINKS)) != LINKS -% 1 {
         return 5;
+    }
+    // A full traversal revisits a quadratic number of links unless the
+    // force splits the left spine and leaves the suffix on the right.
+    if total(left_chain(LINKS)) != LINKS {
+        return 6;
+    }
+    if count_chain(LINKS) != LINKS {
+        return 7;
+    }
+    let Count::Done(skipped) = Count::Select(0, Box::new(Count::Forever())) else {
+        return 8;
+    };
+    if skipped != 42 {
+        return 9;
+    }
+    if answer(Answer::Direct(5)) +% answer(Answer::Indirect(37u32)) != 42 {
+        return 10;
     }
     0
 }

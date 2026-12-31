@@ -9,6 +9,16 @@ use @vesper/codegen-control-emit::{
 };
 use @vesper/codegen-numeric::atomic_ops::{AO_CAS, AtomicOperands, atomic_emit};
 use @vesper/codegen-numeric::boxes::define_box_runtime;
+use @vesper/codegen-numeric::region_ops::{
+    RegionFunction,
+    region_emit_call,
+    region_emit_owned,
+    region_emit_table,
+    region_function,
+    region_sequence_new,
+    region_sequence_reserve,
+};
+use @vesper/codegen-numeric::regions::{REGION_RECORD_BYTES, define_region_runtime};
 use @vesper/codegen-numeric::scalable::{scalable_lane_op, scalable_slice_io, scalable_supported};
 use @vesper/codegen-numeric::shapes::{E_U8, chunk_ty, elem_bits};
 use @vesper/codegen-numeric::tiled::define_tiled_runtime;
@@ -20,6 +30,7 @@ use @vesper/codegen-numeric::vector::{
 };
 use @vesper/codegen-numeric::x86::x86_supported;
 use @vesper/codegen-seq::{
+    CAPTURE_SHARED,
     RUNTIME_DROP_RANGE,
     SEQ_CHUNK_LAST,
     SEQ_CLEAR_DROP,
@@ -32,6 +43,10 @@ use @vesper/codegen-seq::{
     SHAPE_SEQ,
     SHAPE_SLICE,
     SHAPE_TEXT,
+    mem_code,
+    mem_width,
+    offset_bytes,
+    offset_width,
 };
 use @vesper/codegen-seq-emit::{RUNTIME_ARGS, define_seq_runtime};
 use @vesper/codegen-seq-emit::bytes::{
@@ -116,9 +131,9 @@ use @vesper/cranelift-native::api::{
     define_function,
     define_function_bytes,
     define_trampoline,
-    ext_none,
     ext_sext,
     ext_uext,
+    ext_unextended,
     fma_needs_libm,
     import_data,
     import_fork_mark,
@@ -255,7 +270,20 @@ use @vesper/ffi-emit::{
     pack_u32_wire,
     restore_u32_wire,
 };
-use @vesper/place-ir::tiled::tiled_runtime_name;
+use @vesper/place-ir::box_slots::{BOX_DESTINATION, INST_BOX_JOIN, RUNTIME_CALLER};
+use @vesper/place-ir::region_calls::{
+    INST_REGION_RUNTIME,
+    LANE_REGION_RECORD,
+    RegionCall,
+    RegionGrowth,
+    SEQ_REGION_GROW,
+};
+use @vesper/place-ir::tiled::{
+    NODE_TILED,
+    TILED_RT_REGION_CLOSE,
+    TILED_RT_REGION_OPEN,
+    tiled_runtime_name,
+};
 use self::memory::{MemoryAccess, emit_memory_access, memory_access, release_method};
 use super::{
     BODY_ERROR,
@@ -291,7 +319,7 @@ use super::wide::{
 // The `body` hook's emission (#2094, parts 6a-6c of #1509): a whole scalar
 // function's body on the lent builder, from @vesper/codegen-scalar's body
 // plan (`codegen_scalar_body_plan`), in the order `Codegen::ir_graph_at`
-// (src/native.rs) makes its builder calls, so the CLIF is the Rust walk's.
+// makes its builder calls.
 //
 // A request's arguments are `[optimize, status, locations, n, n parameter
 // variables, m, m callees, the function's plan words]`: the optimizer
@@ -349,8 +377,9 @@ const STORED_SLOT_PREFIX: Str = "__vesper_dyn_stored_";
 // The parameters every such slot starts with: the result's storage and the
 // value's address.
 const STORED_SLOT_PARAMS: u32 = 2;
-// The symbol prefix of a vtable's drop helper (`dyn_drop_helper`).
+// Per-type finalizers use separate hash namespaces for vtables and region slots.
 const DROP_HELPER_PREFIX: Str = "__vesper_dyn_drop_";
+const REGION_DROP_PREFIX: Str = "__vesper_region_drop_";
 const HASH_BITS: u64 = 64;
 const HEX_BITS: u64 = 4;
 const HEX_MASK: u64 = 15;
@@ -546,7 +575,7 @@ const INST_VALUE_CALL: u64 = 166;
 // An instruction that builds a struct that takes function values, whose
 // records it copies into the fields.
 const INST_FN_FIELDS: u64 = 168;
-// A struct field's record: `FN_FIELD_WORDS` of @vesper/check-layout words,
+// A field holds `FN_FIELD_WORDS` of @vesper/check-layout words,
 // the code's address and then the captured words.
 const FN_FIELD_BYTES: u64 = 32;
 const FN_FIELD_STRIDE: u64 = 8;
@@ -570,6 +599,11 @@ const FNV_PRIME: u64 = 1099511628211;
 // writes (§4.2): its record keeps the caller's own variable rather than a copy
 // (@vesper/codegen-scalar `CAPTURE_LENT`).
 const CAPTURE_LENT: u64 = 2305843009213693952;
+// (@vesper/codegen-scalar `CAPTURE_MOVED`): the local is below
+// `MOVED_SIZE_SHIFT`, its bytes of storage above it.
+const CAPTURE_MOVED: u64 = 4611686018427387904;
+const MOVED_SIZE_SHIFT: u64 = 32;
+const MOVED_LOCAL_MASK: u64 = 4294967295;
 // (@vesper/codegen-scalar `OWNED_ENV_ARGUMENT`).
 const OWNED_ENV_ARGUMENT: u64 = 4611686018427387904;
 // The bytes of one word of a record.
@@ -900,7 +934,7 @@ const TABLE_ALIGN: u64 = 8;
 const STRING_ALIGNMENT: u64 = 1;
 // A literal byte's position within its word.
 const LITERAL_WORD_MASK: u64 = 7;
-// The header words (src/strings/native.rs, src/seq/native.rs): a
+// The header words: a
 // string's `{len, cap, data}`, a slice view's `{handle, start, len}`, a
 // sequence header's data pointer.
 const STR_LEN: i32 = 0;
@@ -948,6 +982,10 @@ const VTABLE_WORDS_SHIFT: u64 = 48;
 // A raise a handler in scope takes: the handler's depth above this base
 // (@vesper/codegen-scalar's `handlers.ves`).
 const HANDLER_BASE: u64 = 4294967296;
+// Drop entries below this are local indices. A region entry encodes
+// the u32 builder variable of an open record, scoped by the same handler
+// bases as the other owned values.
+const REGION_DROP_BASE: u64 = 4294967296;
 // A local's kind word: its kind below `KIND_MASK`; a nested local the
 // optimize path keeps in a register; a function's local a handler names,
 // which keeps its slot on the optimize path too.
@@ -989,12 +1027,14 @@ const STRING_HEADER_WORDS: u64 = 3;
 const INST_READ_MOVED: u64 = 82;
 const INST_DROP_TEMP: u64 = 83;
 const RUNTIME_FREES: u64 = 4;
-// `emit_drop_glue`'s sequence free (src/seq/native.rs).
+// `emit_drop_glue`'s sequence free.
 const SEQ_FREE: Str = "vesper_seq_free";
 // `dispatch_trap`'s code at the end of a handler's return dispatch.
 const DISPATCH_TRAP: u32 = 4;
 // No slot.
 const NONE64: u64 = 18446744073709551615;
+const CALLER: u64 = NONE64 - 1;
+const FRESH: u64 = NONE64 - 2;
 
 // The size word of an `inout` call whose small enum result is kept in
 // registers (`scalar_call_words`): the planner's result words follow.
@@ -1252,6 +1292,8 @@ const WOP_FMUL: u64 = 13;
 const WOP_FDIV: u64 = 14;
 // A compound write whose own words follow (`compound_value`).
 const WOP_CHECKED: u64 = 15;
+// A float `%=`, the C library's remainder.
+const WOP_FREM: u64 = 16;
 // The planner's mark on a float sub-operation or write operation of
 // `eff [ConstDenorm]` code (../src/body.ves).
 const FLOAT_FLUSH: u64 = 4294967296;
@@ -1333,6 +1375,12 @@ const RANGE_EXCLUSIVE: u64 = 2;
 const RANGE_WIDE: u64 = 4;
 // A 128-bit literal (@vesper/codegen-scalar `PNODE_WIDE`).
 const PNODE_WIDE: u64 = 14;
+const PNODE_REUSE_BOX: u64 = 15;
+const PNODE_RECORD: u64 = 16;
+// Float and text literals below the top of an arm (@vesper/codegen-scalar
+// `PNODE_FLOAT` and `PNODE_STR`).
+const PNODE_FLOAT: u64 = 17;
+const PNODE_STR: u64 = 18;
 // Set in a field's or a box's lane word when its binding is a place: the
 // pattern hands over the address rather than the loaded value.
 const LANE_PLACE: u64 = 256;
@@ -1562,8 +1610,23 @@ const FOREIGN_PARAM_USERDATA: u64 = 20;
 const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
 const FOREIGN_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
 const FOREIGN_PARAM_DESTROY: u64 = 24;
-// The words of one entry of `record_codes`.
-const RECORD_CODE_WORDS: u64 = 2;
+// The words of one entry of `record_codes`: the argument position, the
+// record's code and, for a record C keeps whose captures own memory, the
+// function that releases it (`NO_RELEASE` else).
+const RECORD_CODE_WORDS: u64 = 3;
+const RECORD_CODE_POSITION: u64 = 0;
+const RECORD_CODE_FUNCTION: u64 = 1;
+const RECORD_CODE_RELEASE: u64 = 2;
+const NO_RELEASE: u64 = 18446744073709551615;
+// The name of that function, before a hash of its captures.
+const RECORD_RELEASE_PREFIX: Str = "__vesper_release_record_";
+// The words of one capture's release in `releases`: the bytes of its storage
+// (0 for a value that is one word), and where its drop tree starts in the
+// instruction's words and how many it takes.
+const RELEASE_WORDS: u64 = 3;
+const RELEASE_SIZE: u64 = 0;
+const RELEASE_TREE: u64 = 1;
+const RELEASE_TREE_LEN: u64 = 2;
 // Or-ed into a callback signature word of a float: the width is below it.
 const FOREIGN_CARRIER_FLOAT: u64 = 65536;
 // The width of a callback signature word's float bits.
@@ -1750,6 +1813,17 @@ const LAST_ERROR_SYMBOL: Str = "GetLastError";
 const FOREIGN_BITS_MASK: u64 = 255;
 const FOREIGN_SIGNED: u64 = 256;
 const WORD_BYTES_64: u64 = 8;
+// The fewest elements of an aggregate value stored by a loop, not one by one.
+const FILL_MIN_ELEMENTS: u64 = 32;
+// A data field's words: its offset, how it is read and how it is stored.
+const DATA_FIELD_WORDS: u64 = 3;
+const DATA_FIELD_READ: u64 = 1;
+const DATA_FIELD_STORE: u64 = 2;
+// `store_at`'s width of a value stored whole.
+const WHOLE_WORD: u64 = 0;
+// The words of a data value between its size and its fields, besides the
+// zeroed words: their count, the tag and the tag's bytes.
+const DATA_HEAD_WORDS: u64 = 3;
 const HALF_BITS: u64 = 16;
 const QUARTER_BITS: u64 = 32;
 
@@ -1824,7 +1898,8 @@ fn wire_write(
             let scalar = at64(in wires.as_slice(), i +% 2);
             let swap = at64(in wires.as_slice(), i +% 3);
             let native = at64(in wires.as_slice(), i +% 4);
-            let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+            let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+            let word = load_at(inout b, field, ty_i64(), offset_width(native));
             let narrowed = if foreign_bits(scalar) == WORD_BITS {
                 word
             } else {
@@ -1842,7 +1917,8 @@ fn wire_write(
             for j in 0..bytes {
                 let at = (i +% WIRE_BYTES_HEAD_WORDS) +% j;
                 let native = at64(in wires.as_slice(), at);
-                let word = ins_load(inout b, ty_i64(), PLAIN, native_ptr, wrapping_i32(native));
+                let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+                let word = load_at(inout b, field, ty_i64(), offset_width(native));
                 let byte = ins_ireduce(inout b, ty_i8(), word);
                 ins_store(inout b, PLAIN, byte, buffer, wrapping_i32(offset +% j));
             }
@@ -1896,7 +1972,8 @@ fn wire_read(
             } else {
                 ins_uextend(inout b, ty_i64(), swapped)
             };
-            ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+            let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+            store_at(inout b, field, widened, offset_width(native));
             i = i +% WIRE_INTEGER_WORDS;
         } else if kind == WIRE_BYTES {
             let bytes = at64(in wires.as_slice(), i +% 2);
@@ -1905,7 +1982,8 @@ fn wire_read(
                 let native = at64(in wires.as_slice(), at);
                 let byte = ins_load(inout b, ty_i8(), PLAIN, buffer, wrapping_i32(offset +% j));
                 let widened = ins_uextend(inout b, ty_i64(), byte);
-                ins_store(inout b, PLAIN, widened, native_ptr, wrapping_i32(native));
+                let field = ins_iadd_imm(inout b, native_ptr, wrapping_i64(offset_bytes(native)));
+                store_at(inout b, field, widened, offset_width(native));
             }
             i = (i +% WIRE_BYTES_HEAD_WORDS) +% bytes;
         } else {
@@ -1929,7 +2007,7 @@ fn float_carrier(bits: u64) -> Ty {
 // `abi_param`'s extension: none for a word, else by signedness.
 fn foreign_ext(scalar: u64) -> u32 {
     if foreign_bits(scalar) == WORD_BITS {
-        ext_none()
+        ext_unextended()
     } else if (scalar & FOREIGN_SIGNED) != 0 {
         ext_sext()
     } else {
@@ -2244,6 +2322,36 @@ fn load_elem(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Val
     }
 }
 
+// The value of lane word `word` at `ptr`: a packed narrow field zero-extended
+// from its width, else a value of the lane.
+fn load_field(inout b.{raw}: Builder, ptr: Value, word: u64) -> Value {
+    load_elem(inout b, ptr, mem_width(word), mem_code(word))
+}
+
+// The width an array element `stride` bytes apart is loaded and stored with:
+// its stride when packed below a word, else 0 for a whole value.
+fn packed_stride(stride: u64) -> u64 {
+    if stride < STRIDE_WORD { stride } else { 0 }
+}
+
+// `value` stored at `ptr` in `width` bytes, 0 for a whole value.
+fn store_at(inout b.{raw}: Builder, ptr: Value, value: Value, width: u64) {
+    if width == 0 {
+        ins_store(inout b, PLAIN, value, ptr, 0);
+    } else {
+        seq_store_narrow(inout b, ptr, value, wrapping_i64(width));
+    }
+}
+
+// The `ty` value at `ptr`, or its `width` packed bytes zero-extended.
+fn load_at(inout b.{raw}: Builder, ptr: Value, ty: Ty, width: u64) -> Value {
+    if width == 0 {
+        ins_load(inout b, ty, PLAIN, ptr, 0)
+    } else {
+        load_elem(inout b, ptr, width, LANE_I64)
+    }
+}
+
 // `seq_option`'s state between its `None` and `Some` edges (#2654).
 struct OptionEdges {
     r#out: Value,
@@ -2260,9 +2368,9 @@ struct OptionEdges {
 }
 
 // Full `Codegen::coerce` including `I64 <-> I128` widening/narrowing.
-// `v` as the word the tiled runtime takes: the bits of a float, or an
+// `v` as the word a runtime takes: the bits of a float, or an
 // integer extended to eight bytes.
-fn tiled_word(inout b.{raw}: Builder, v: Value) -> Value {
+fn runtime_word(inout b.{raw}: Builder, v: Value) -> Value {
     let code = value_type(inout b, v).code;
     if code == TyCode::I64 {
         v
@@ -2865,6 +2973,78 @@ fn copy_narrow_range(
     switch_to_block(inout b, done);
 }
 
+// Stores at `count` addresses from `first`, `stride` bytes apart: the low
+// `width` bytes of `value`, or when `bytes` is not 0 a copy of the `bytes` at
+// the address `value`.
+fn fill_range(
+    inout b.{raw}: Builder,
+    value: Value,
+    first: Value,
+    count: u64,
+    stride: u64,
+    width: u64,
+    bytes: u64,
+) {
+    let head = create_block(inout b);
+    let body = create_block(inout b);
+    let done = create_block(inout b);
+    let at = append_block_param(inout b, head, ty_i64());
+    let end = ins_iadd_imm(inout b, first, wrapping_i64(count *% stride));
+    let start = vals1(first);
+    ins_jump(inout b, head, in start.as_slice());
+    switch_to_block(inout b, head);
+    let more = ins_icmp(inout b, cc_ult(), at, end);
+    ins_brif0(inout b, more, body, done);
+    switch_to_block(inout b, body);
+    if bytes != 0 {
+        copy_bytes(inout b, value, at, bytes);
+    } else {
+        store_at(inout b, at, value, width);
+    }
+    let next = vals1(ins_iadd_imm(inout b, at, wrapping_i64(stride)));
+    ins_jump(inout b, head, in next.as_slice());
+    switch_to_block(inout b, done);
+}
+
+// The distance between `count` offsets, every `step` words of `words` from
+// `at`, that rise evenly: 0 when they do not, or are too few to fill by loop.
+fn even_stride(in words: Slice[u64], at: u64, step: u64, count: u64) -> u64 {
+    if count < FILL_MIN_ELEMENTS {
+        return 0;
+    }
+    let first = at64(in words, at);
+    let second = at64(in words, at +% step);
+    if second <= first {
+        return 0;
+    }
+    let stride = second -% first;
+    for k in 2..count {
+        if at64(in words, at +% k *% step) != first +% k *% stride {
+            return 0;
+        }
+    }
+    stride
+}
+
+// `even_stride` of `count` data fields at `at`, when they also store one
+// operand the same way, as `[x; N]` does.
+fn repeated_stride(in words: Slice[u64], at: u64, in ops: Slice[u64], count: u64) -> u64 {
+    let stride = even_stride(in words, at, DATA_FIELD_WORDS, count);
+    if stride == 0 {
+        return 0;
+    }
+    for k in 1..count {
+        let field = at +% k *% DATA_FIELD_WORDS;
+        if at64(in ops, k) != at64(in ops, 0)
+            || at64(in words, field +% DATA_FIELD_READ) != at64(in words, at +% DATA_FIELD_READ)
+            || at64(in words, field +% DATA_FIELD_STORE) != at64(in words, at +% DATA_FIELD_STORE)
+        {
+            return 0;
+        }
+    }
+    stride
+}
+
 // The function's emission state.
 // A mutable view of a fixed array's narrow elements: the view reads and
 // writes `buf_ptr`, a packed copy, and `lo..hi` of it goes back to the array.
@@ -2878,6 +3058,8 @@ copy struct PackedArraySlice {
 }
 
 pub struct Body {
+    caller_box: Value,
+    box_credits: ChunkSeq[u32],
     // Leaf calls and returns finish encoding before the next use.
     call_args: ChunkSeq[u32],
     vector_batch: ChunkSeq[u64],
@@ -2904,6 +3086,9 @@ pub struct Body {
     fn_addresses: ChunkSeq[u32],
     kinds: ChunkSeq[u64],
     addresses: ChunkSeq[u32],
+    // The packed width of the value at each home address variable, by
+    // variable; 0, and past the end, for a word.
+    home_widths: ChunkSeq[u64],
     // The narrow element views bound so far: `NARROW_WORDS` words each, the
     // local, its address variable and the element's stride (`narrow_homes`).
     narrow: ChunkSeq[u64],
@@ -3181,93 +3366,16 @@ impl Body {
         let var = at32(in self.locals.as_slice(), local);
         for k in 0..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
-            if at32(in self.fn_locals.as_slice(), slot) == var {
-                return slot;
-            }
-        }
-        NO_LOCAL
-    }
-
-    // Whether the struct slot at `at` is a sequence's: a tree headed by
-    // `NODE_SEQ`, over the handle itself with no storage of its own.
-    fn field_slot_is_seq(in self, at: u64) -> bool {
-        let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
-        at64(in self.field_trees.as_slice(), start) == NODE_SEQ
-    }
-
-    // Only a slot with its own storage copies a binding. The function's
-    // owned parameters and sequence handles take the incoming value directly.
-    fn binding_storage(in self, dropped: u64) -> u64 {
-        if dropped == NO_LOCAL {
-            return NO_LOCAL;
-        }
-        let at = self.field_slot(dropped);
-        if at == NO_LOCAL
-            || at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) == OWNED_SLOT_SIZE
-            || self.field_slot_is_seq(at)
-        {
-            return NO_LOCAL;
-        }
-        at
-    }
-
-    // Whether the struct slot at `at` is a string's: a tree of the one
-    // `NODE_STR` word.
-    fn field_slot_is_string(in self, at: u64) -> bool {
-        let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
-        at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE_LEN) == STRING_SLOT_TREE_WORDS
-            && at64(in self.field_trees.as_slice(), start) == NODE_STR
-    }
-
-    // `seq_drop_free` of sequence slot `local`: unless it is empty (0),
-    // `emit_drop_glue` of its handle, which tests it again and calls
-    // `vesper_seq_free`.
-    fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) {
-        let value = self.drop_value(inout b, local);
-        self.drop_free_value(inout b, inout m, local, value);
-    }
-
-    // What `drop_free` tests and frees for slot `local`, read here.
-    fn drop_value(inout self, inout b.{raw}: Builder, local: u64) -> Value {
-        let at = self.field_slot(local);
-        // A string slot frees its own storage and never reads the slot's
-        // variable: an unused `use_var` shifts value numbers. The storage is
-        // always there (`seq_drop_free`'s `SeqDrop::Str`). A `sink`
-        // parameter's slot has no storage of its own (`OWNED_SLOT_SIZE`):
-        // its variable is the header's pointer, read like an owned
-        // aggregate parameter's.
-        if at != NO_LOCAL
-            && self.field_slot_is_string(at)
-            && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE
-        {
-            return Value {
-                id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE)),
-            };
-        }
-        self.slot_value(inout b, local)
-    }
-
-    // `drop_free` of slot `local`, whose `drop_value` is `value`.
-    fn drop_free_value(inout self, inout b: Builder, inout m: Module, local: u64, value: Value) {
-        self.ensure_runtime(inout m);
-        let at = self.field_slot(local);
-        if at != NO_LOCAL {
-            // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
-            // is empty (0).
-            let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
-            let len = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE_LEN);
-            let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
-            let free = create_block(inout b);
-            let done = create_block(inout b);
-            ins_brif0(inout b, present, free, done);
-            switch_to_block(inout b, free);
-            let mut pos: u64 = 0;
-            emit_drop_tree_words(
-                in self.field_trees[start..(start +% len)],
-                inout pos,
-                inout b,
-                inout m,
-                value,
+            held.push(
+                if slot >= REGION_DROP_BASE {
+                    // A region's entry is its record variable.
+                    let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
+                    widen_u64(use_var(inout b, var).id)
+                } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
+                    widen_u64(self.drop_value(inout b, slot).id)
+                } else {
+                    NO_LOCAL
+                }
             );
             let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
             ins_jump(inout b, done, in no_args.as_slice());
@@ -3283,6 +3391,49 @@ impl Body {
         let no_args: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_jump(inout b, done, in no_args.as_slice());
         switch_to_block(inout b, done);
+    }
+
+    // A join defines the same variable on each predecessor. Cranelift
+    // inserts the corresponding block parameter when the slot is used.
+    fn save_box(inout self.{box_credits}, inout b.{raw}: Builder, slot: u64, ptr: Value) -> bool {
+        if is_invalid(ptr) {
+            return false;
+        }
+        while self.box_credits.len() <= slot {
+            self.box_credits.push(declare_var(inout b, ty_i64()).id);
+        }
+        def_var(inout b, var_at(in self.box_credits, slot), ptr);
+        true
+    }
+
+    // Only calls and box constructors carry a destination before their
+    // ordinary payload. FRESH buys the cell at the call site.
+    fn box_destination(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        inout w: Words,
+        kind_word: u64,
+    ) -> Value {
+        if (kind_word & BOX_DESTINATION) == 0 {
+            return Value { id: invalid() };
+        }
+        let slot = w.next();
+        if slot == FRESH {
+            self.box_alloc(inout b, inout m, w.next())
+        } else {
+            self.box_pointer(inout b, slot)
+        }
+    }
+
+    fn box_pointer(in self, inout b.{raw}: Builder, slot: u64) -> Value {
+        if slot == CALLER {
+            return self.caller_box;
+        }
+        if slot >= self.box_credits.len() {
+            return Value { id: invalid() };
+        }
+        use_var(inout b, var_at(in self.box_credits, slot))
     }
 
     // `emit_fip_box_free` (#3987): a call of `vesper_box_free` on `ptr`,
@@ -3319,7 +3470,15 @@ impl Body {
         in ops: ChunkSeq[u64],
     ) -> Value {
         let kind = module_kind(in m);
-        if kind == module_jit() || kind == module_freestanding() || !define_tiled_runtime(inout m) {
+        if kind == module_jit() || kind == module_freestanding() {
+            return Value { id: invalid() };
+        }
+        let defined = if function == TILED_RT_REGION_OPEN || function == TILED_RT_REGION_CLOSE {
+            define_region_runtime(inout m)
+        } else {
+            define_tiled_runtime(inout m)
+        };
+        if !defined {
             return Value { id: invalid() };
         }
         let reference = match m.get_function(in tiled_runtime_name(function).as_bytes()) {
@@ -3329,8 +3488,15 @@ impl Body {
         self.call_args.clear();
         for k in 0..ops.len() {
             let value = self.value(at64(in ops.as_slice(), k));
-            let word = tiled_word(inout b, value);
+            let word = runtime_word(inout b, value);
             self.call_args.push(word.id);
+        }
+        if function == TILED_RT_REGION_OPEN {
+            // Only the opening graph owns the record. Its address stays
+            // valid until every returning edge has closed the region.
+            let slot = create_stack_slot(inout b, REGION_RECORD_BYTES, SLOT_ALIGN_SHIFT);
+            let ptr = ins_stack_addr(inout b, module_pointer_type(in m), slot, 0);
+            self.call_args.push(ptr.id);
         }
         let _ = ins_call(inout b, reference, in self.call_args.as_slice());
         inst_result(inout b, 0)
@@ -3429,11 +3595,19 @@ impl Body {
             Some(id) => id,
             None => {
                 let words = VTABLE_HEADER_WORDS +% slots.len();
-                // `dyn_drop_helper` comes before the data and the slots.
+                // The drop helper comes before the data and the slots.
                 let drop = if tree.is_empty() {
                     FuncId { id: invalid() }
                 } else {
-                    self.dyn_drop_helper(inout m, drop_hash, in tree)
+                    let mut pos: u64 = 0;
+                    self.drop_helper(
+                        inout m,
+                        in DROP_HELPER_PREFIX,
+                        drop_hash,
+                        false,
+                        in tree,
+                        inout pos,
+                    )
                 };
                 if !tree.is_empty() && drop.id == invalid() {
                     return Value { id: invalid() };
@@ -3661,9 +3835,6 @@ impl Body {
         let mut args = checkout(inout self.free_ids);
         for k in 0..n {
             let read = w.next();
-            if read != 0 {
-                return Value { id: invalid() };
-            }
             let tv = Var { id: at32(in temps.as_slice(), k) };
             args.push(body_operand(inout b, tv, read, self.optimize).id);
         }
@@ -3954,18 +4125,25 @@ impl Body {
         result
     }
 
-    // `dyn_drop_helper` (#3987): `__vesper_dyn_drop_<hash>(data)`, which
-    // drops the self type stored at `data` through its drop tree (`tree`,
-    // the walk's `encode_drop_tree_world`), defined with the sequence
-    // runtime it calls at its first use. The invalid id when the module
-    // cannot build it.
-    fn dyn_drop_helper(inout self, inout m: Module, hash: u64, in tree: Slice[u64]) -> FuncId {
+    // A finalizer takes the address of the stored payload. A product
+    // lives inline there, a scalar handle must be loaded first. Consume
+    // one tree on both the first definition and each subsequent use.
+    fn drop_helper(
+        inout self,
+        inout m: Module,
+        in prefix: Str,
+        hash: u64,
+        handle: bool,
+        in tree: Slice[u64],
+        inout pos: u64,
+    ) -> FuncId {
         let mut sym = checkout(inout self.free_bytes);
-        sym.extend(in DROP_HELPER_PREFIX.as_bytes());
+        sym.extend(in prefix.as_bytes());
         hex16(inout sym, hash);
         match m.get_function(in sym.as_slice()) {
             Some(id) => {
                 recycle(inout self.free_bytes, sink sym);
+                skip_drop_tree_words(in tree, inout pos);
                 return id;
             },
             None => {},
@@ -3988,8 +4166,12 @@ impl Body {
         switch_to_block(inout h, entry);
         let data = block_param(inout h, entry, 0);
         self.ensure_runtime(inout m);
-        let mut pos: u64 = 0;
-        emit_drop_tree_words(in tree, inout pos, inout h, inout m, data);
+        let value = if handle {
+            ins_load(inout h, ty_i64(), PLAIN, data, 0)
+        } else {
+            data
+        };
+        emit_drop_tree_words(in tree, inout pos, inout h, inout m, value);
         let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
         ins_return(inout h, in empty.as_slice());
         seal_all_blocks(inout h);
@@ -4021,7 +4203,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        ins_load(inout b, ty, PLAIN, pointer, 0)
+        load_at(inout b, pointer, ty, self.home_width(address))
     }
 
     // `seq_drop_exit(0)`: a failure or `return` leaving the function frees
@@ -4075,7 +4257,20 @@ impl Body {
             }
             let value = Value { id: wrapping_u32(word) };
             let done = self.unless_resumed(inout b, FRAME_DROPS, k);
-            self.drop_free_value(inout b, inout m, at64(in self.drops.as_slice(), k), value);
+            let entry = at64(in self.drops.as_slice(), k);
+            if entry >= REGION_DROP_BASE {
+                // The runtime accepts zero on paths that skipped the open
+                // or reached the normal close before this exit.
+                let var = Var { id: wrapping_u32(entry -% REGION_DROP_BASE) };
+                let close = region_function(inout m, RegionFunction::Close);
+                let reference = m.import_function(inout b, close);
+                let args = vals1(value);
+                let _ = ins_call(inout b, reference, in args.as_slice());
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                def_var(inout b, var, zero);
+            } else {
+                self.drop_free_value(inout b, inout m, entry, value);
+            }
             self.close_unless(inout b, done);
         }
         recycle(inout self.free_words, sink held);
@@ -4294,10 +4489,10 @@ impl Body {
         let place = (word & LANE_PLACE) != 0;
         let lane = word & ~LANE_PLACE;
         let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
-        if lane == LANE_PRODUCT || place {
+        if mem_code(lane) == LANE_PRODUCT || place {
             ptr
         } else {
-            ins_load(inout b, lane_type(lane), PLAIN, ptr, 0)
+            load_field(inout b, ptr, lane)
         }
     }
 
@@ -4313,6 +4508,12 @@ impl Body {
             self.def_local(inout b, local, v);
             return true;
         }
+        if node == PNODE_RECORD {
+            let local = w.next();
+            let record = fresh_copy(inout b, in m, v, FN_FIELD_BYTES);
+            self.def_local(inout b, local, record);
+            return true;
+        }
         if node == PNODE_DROP {
             self.ensure_runtime(inout m);
             emit_drop_tree_words(in w.args.as_slice(), inout w.at, inout b, inout m, v);
@@ -4324,18 +4525,24 @@ impl Body {
             // home is the field itself, so a write reaches the scrutinee.
             let local = w.next();
             let lane = w.next();
-            let element = ins_load(inout b, lane_type(lane), PLAIN, v, 0);
+            let element = load_field(inout b, v, lane);
             def_var(inout b, var_at(in self.locals, local), element);
             let pointer_ty = value_type(inout b, v);
             let address = declare_var(inout b, pointer_ty);
             def_var(inout b, address, v);
             let _ok = self.addresses.try_set(local, address.id);
+            self.note_home(address.id, mem_width(lane));
             return true;
         }
-        if node == PNODE_BOX || node == PNODE_BORROWED_BOX {
+        if node == PNODE_BOX || node == PNODE_BORROWED_BOX || node == PNODE_REUSE_BOX {
             // `bind_ir` of `Box(x)`: the inner value loaded (an aggregate
             // is the box's own address), bound (an aggregate copied to
-            // fresh storage first), then an owned box freed.
+            // fresh storage first), then an owned box recycled or freed.
+            let credit = if node == PNODE_REUSE_BOX {
+                w.next()
+            } else {
+                NONE64
+            };
             let copy = w.next();
             let word = w.next();
             let place = (word & LANE_PLACE) != 0;
@@ -4354,6 +4561,9 @@ impl Body {
             };
             if !self.bind_node(inout b, inout m, inout w, bound) {
                 return false;
+            }
+            if credit != NONE64 {
+                return self.save_box(inout b, credit, v);
             }
             return node == PNODE_BORROWED_BOX || self.box_free(inout b, inout m, v);
         }
@@ -4389,7 +4599,13 @@ impl Body {
     // `Codegen::pattern_condition` of a product pattern's node over `v`:
     // `pattern_true`, a literal's comparison, or the conjunction of the
     // fields' conditions; an invalid value for words that do not read.
-    fn match_node(inout self, inout b: Builder, inout w: Words, v: Value) -> Value {
+    fn match_node(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        v: Value,
+    ) -> Value {
         let node = w.next();
         if node == PNODE_NONE {
             return ins_iconst(inout b, ty_i8(), 1);
@@ -4404,11 +4620,29 @@ impl Body {
             } else {
                 ins_load(inout b, lane_type(lane), PLAIN, v, 0)
             };
-            return self.match_node(inout b, inout w, inner);
+            return self.match_node(inout b, inout m, inout w, inner);
         }
         if node == PNODE_INT {
             let lit = w.next();
             return ins_icmp_imm(inout b, cc_eq(), v, wrapping_i64(lit));
+        }
+        if node == PNODE_FLOAT {
+            let lane = w.next();
+            let bits = w.next();
+            let lit = if lane == LANE_F32 {
+                ins_f32const(inout b, wrapping_u32(bits))
+            } else {
+                ins_f64const(inout b, bits)
+            };
+            return ins_fcmp(inout b, FloatCc::Eq, v, lit);
+        }
+        if node == PNODE_STR {
+            let lit = self.literal(inout b, inout m, inout w);
+            if is_invalid(lit) {
+                return lit;
+            }
+            let order = emit_str_order(inout b, v, lit);
+            return ins_icmp_imm(inout b, cc_eq(), order, 0);
         }
         if node == PNODE_WIDE {
             let lo = w.next();
@@ -4480,7 +4714,7 @@ impl Body {
             self.call_args.push(zero.id);
             ins_jump(inout b, done, in self.call_args.as_slice());
             switch_to_block(inout b, ok);
-            let result = self.match_fields(inout b, inout w, v, n);
+            let result = self.match_fields(inout b, inout m, inout w, v, n);
             if is_invalid(result) {
                 return result;
             }
@@ -4494,16 +4728,23 @@ impl Body {
             return Value { id: invalid() };
         }
         let n = w.next();
-        self.match_fields(inout b, inout w, v, n)
+        self.match_fields(inout b, inout m, inout w, v, n)
     }
 
     // The conjunction of `n` fields' conditions over `v`, from
     // `pattern_true`.
-    fn match_fields(inout self, inout b: Builder, inout w: Words, v: Value, n: u64) -> Value {
+    fn match_fields(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        v: Value,
+        n: u64,
+    ) -> Value {
         let mut result = ins_iconst(inout b, ty_i8(), 1);
         for k in 0..n {
             let field = self.pattern_field(inout b, inout w, v);
-            let c = self.match_node(inout b, inout w, field);
+            let c = self.match_node(inout b, inout m, inout w, field);
             if is_invalid(c) {
                 return c;
             }
@@ -4563,7 +4804,14 @@ impl Body {
         for _ in 0..w.next() {
             let leaf = self.leaf(w.next());
             let off = wrapping_i32(w.next());
-            let word = ins_load(inout b, lane_type(w.next()), mem_trusted(), from, off);
+            let lane = w.next();
+            let width = mem_width(lane);
+            let word = if width == 0 {
+                ins_load(inout b, lane_type(lane), mem_trusted(), from, off)
+            } else {
+                let at = ins_iadd_imm(inout b, from, widen_i64(off));
+                load_elem(inout b, at, width, LANE_I64)
+            };
             def_var(inout b, leaf, word);
         }
     }
@@ -4601,7 +4849,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        let loaded = ins_load(inout b, ty, PLAIN, pointer, 0);
+        let loaded = load_at(inout b, pointer, ty, self.home_width(address));
         // A tag read back from its home is still the closure it was (the
         // walk's `load` copies the info of the pointer).
         let known = self.tag_record(raw.id);
@@ -4628,8 +4876,25 @@ impl Body {
         let address = at32(in self.addresses.as_slice(), l);
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
-            ins_store(inout b, PLAIN, v, pointer, 0);
+            store_at(inout b, pointer, v, self.home_width(address));
         }
+    }
+
+    // The home address variable `address` holds `width` packed bytes.
+    fn note_home(inout self.{home_widths}, address: u32, width: u64) {
+        if width == 0 || address == invalid() {
+            return;
+        }
+        let at = widen_u64(address);
+        while self.home_widths.len() <= at {
+            self.home_widths.push(0);
+        }
+        let _ok = self.home_widths.try_set(at, width);
+    }
+
+    // The packed width of the home address variable `address` holds.
+    fn home_width(in self.{home_widths}, address: u32) -> u64 {
+        self.home_widths.try_get(widen_u64(address)).unwrap_or(0)
     }
 
     // `Codegen::store` of `v` into local `l`'s slot after an assignment:
@@ -4639,7 +4904,7 @@ impl Body {
         if address != invalid() {
             let pointer = use_var(inout b, Var { id: address });
             let value = body_coerce(inout b, v, at64(in self.kinds.as_slice(), l), self.optimize);
-            ins_store(inout b, PLAIN, value, pointer, 0);
+            store_at(inout b, pointer, value, self.home_width(address));
         }
     }
 
@@ -4730,10 +4995,11 @@ impl Body {
         let c_sig = self.callback_signature(inout m, inout w);
         let mut code = invalid();
         for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
-            if at64(in self.record_codes.as_slice(), k *% RECORD_CODE_WORDS) == position {
+            let entry = k *% RECORD_CODE_WORDS;
+            if at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_POSITION) == position {
                 code = wrapping_u32(at64(
                     in self.record_codes.as_slice(),
-                    (k *% RECORD_CODE_WORDS) +% 1,
+                    entry +% RECORD_CODE_FUNCTION,
                 ));
             }
         }
@@ -4741,9 +5007,12 @@ impl Body {
             return Value { id: invalid() };
         }
         let target = FuncId { id: code };
-        let release = if owned {
+        let held = self.record_release(position);
+        let release = if owned && held != NO_RELEASE {
+            Option::Some(FuncId { id: wrapping_u32(held) })
+        } else if owned {
             let sig = sig_new(inout m, call_conv_default());
-            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
             Option::Some(
                 declare_function(inout m, in FREE_SYMBOL.as_bytes(), linkage_import(), sig),
             )
@@ -4757,6 +5026,18 @@ impl Body {
             }
             Option::None => Value { id: invalid() },
         }
+    }
+
+    // The function that releases the record at argument `position`, or
+    // `NO_RELEASE` when freeing the block does.
+    fn record_release(in self, position: u64) -> u64 {
+        for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
+            let entry = k *% RECORD_CODE_WORDS;
+            if at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_POSITION) == position {
+                return at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_RELEASE);
+            }
+        }
+        NO_RELEASE
     }
 
     // `size` bytes for a record C keeps, zeroed up to its last whole word.
@@ -4789,7 +5070,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none(),
+                    ext_unextended(),
                 );
             } else {
                 sig_param_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -4803,7 +5084,7 @@ impl Body {
                     inout m,
                     c_sig,
                     float_carrier(word & FOREIGN_CARRIER_BITS_MASK),
-                    ext_none(),
+                    ext_unextended(),
                 );
             } else {
                 sig_return_ext(inout m, c_sig, foreign_carrier(word), foreign_ext(word));
@@ -4982,9 +5263,9 @@ impl Body {
                     return Value { id: invalid() };
                 }
                 let base = self.use_local(inout b, l);
-                let at = ins_iadd_imm(inout b, base, wrapping_i64(off));
+                let at = ins_iadd_imm(inout b, base, wrapping_i64(offset_bytes(off)));
                 if source == FOREIGN_SOURCE_FIELD {
-                    let raw = ins_load(inout b, ty_i64(), PLAIN, at, 0);
+                    let raw = load_at(inout b, at, ty_i64(), offset_width(off));
                     body_coerce(inout b, raw, read, self.optimize)
                 } else {
                     // A field's copy is zeroed on either path (`Codegen::alloc`).
@@ -5022,7 +5303,9 @@ impl Body {
                 let read = self.use_local(inout b, l);
                 let _coerced = body_coerce(inout b, read, read_kind, self.optimize);
                 let address = at32(in self.addresses.as_slice(), l);
-                let ptr = if address != invalid() {
+                // C takes a word's address, so a packed home is lent through
+                // a word of scratch and stored back after the call.
+                let ptr = if address != invalid() && self.home_width(address) == 0 {
                     use_var(inout b, Var { id: address })
                 } else {
                     let v = self.use_local(inout b, l);
@@ -5064,7 +5347,7 @@ impl Body {
                     pad_count = ARM64_INTEGER_ARGUMENT_REGISTERS -% pad_at;
                 }
                 for _ in 0..pad_count {
-                    sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                    sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 }
             }
             if form == FOREIGN_PARAM_SLICE
@@ -5099,20 +5382,20 @@ impl Body {
                     } else {
                         self.cstr(inout b, inout m, view, len, inout work.buffers, inout work.nuls);
                     }
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(at32(in work.buffers.as_slice(), work.buffers.len() -% 1));
                 } else if form == FOREIGN_PARAM_CSTR_LIST {
                     let (buffer, array) = foreign_cstr_list(inout b, inout m, view, len);
                     work.list_buffers.push(buffer.id);
                     work.list_buffers.push(array.id);
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(array.id);
                 } else if form == FOREIGN_PARAM_SLICE_DATA {
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                     work.args.push(view.id);
                 } else {
-                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                    sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                    sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                    sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                     work.args.push(view.id);
                     work.args.push(len.id);
                 }
@@ -5122,7 +5405,7 @@ impl Body {
                 if is_invalid(trampoline) {
                     return trampoline;
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_ENV_FUNCTION
                 || form == FOREIGN_PARAM_OWNED_ENV_FUNCTION
@@ -5141,14 +5424,21 @@ impl Body {
                 if is_invalid(trampoline) {
                     return trampoline;
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(trampoline.id);
             } else if form == FOREIGN_PARAM_DESTROY {
                 // A kept callback's record is one heap block, so the C
-                // library's `free` releases it.
-                let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+                // library's `free` releases it, unless its captures own
+                // memory: then the record's own release does. `scalar` is
+                // the argument of the function the record is of.
+                let held = self.record_release(scalar);
+                let free = if held != NO_RELEASE {
+                    m.import_function(inout b, FuncId { id: wrapping_u32(held) })
+                } else {
+                    self.libc(inout b, inout m, in FREE_SYMBOL, 1, false)
+                };
                 let address = ins_func_addr(inout b, module_pointer_type(in m), free);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(address.id);
             } else if form == FOREIGN_PARAM_USERDATA {
                 // The record of the function argument at `scalar`.
@@ -5156,7 +5446,7 @@ impl Body {
                     return Value { id: invalid() };
                 }
                 let record = use_var(inout b, Var { id: at32(in work.temps.as_slice(), scalar) });
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(record.id);
             } else if form == FOREIGN_PARAM_PINNED || form == FOREIGN_PARAM_MAPPING_SINK {
                 // `foreign_buffer` of the sequence header the `Pinned`
@@ -5164,8 +5454,8 @@ impl Body {
                 // length.
                 let data = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_DATA);
                 let len = ins_load(inout b, ty_i64(), PLAIN, value, HEADER_LEN);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 work.args.push(data.id);
                 work.args.push(len.id);
                 if form == FOREIGN_PARAM_MAPPING_SINK {
@@ -5203,7 +5493,7 @@ impl Body {
                         slice: 0,
                     });
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_OPTION_POINTER {
                 // `foreign_option` and `foreign_pointee` of a scalar: the
@@ -5244,7 +5534,7 @@ impl Body {
                 }
                 let null = ins_iconst(inout b, module_pointer_type(in m), 0);
                 let passed = ins_select(inout b, is_some, buffer, null);
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(passed.id);
             } else if form == FOREIGN_PARAM_STRUCT_POINTER {
                 // `foreign_pointee` of a wire struct: its fields written into
@@ -5265,7 +5555,7 @@ impl Body {
                         slice: 0,
                     });
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_TUPLE_SLICE {
                 // `foreign_option` and `foreign_slice` of a tuple: each
@@ -5311,13 +5601,9 @@ impl Body {
                         let native = w.arg(offsets +% i);
                         let at = i *% element_bytes;
                         if kind == SLICE_SCALAR {
-                            let word = ins_load(
-                                inout b,
-                                ty_i64(),
-                                PLAIN,
-                                payload,
-                                wrapping_i32(native),
-                            );
+                            let from = wrapping_i64(offset_bytes(native));
+                            let field = ins_iadd_imm(inout b, payload, from);
+                            let word = load_at(inout b, field, ty_i64(), offset_width(native));
                             let narrowed = if foreign_bits(element_scalar) == WORD_BITS {
                                 word
                             } else {
@@ -5370,23 +5656,23 @@ impl Body {
                 } else {
                     length_arg = ins_iconst(inout b, ty_i64(), wrapping_i64(count));
                 }
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
-                sig_param_ext(inout m, sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
+                sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
                 work.args.push(pointer_arg.id);
                 work.args.push(length_arg.id);
             } else if form == FOREIGN_PARAM_PACKED_U32 {
                 let buffer = pack_u32_wire(inout b, in m, value, scalar);
                 work.packed.push(PackedU32Argument { native: value, buffer, bytes: scalar });
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(buffer.id);
             } else if form == FOREIGN_PARAM_POINTER {
                 // `ParameterType::Pointer` of a struct in its C layout:
                 // its address.
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(value.id);
             } else if form == FOREIGN_PARAM_HANDLE {
                 // `ParameterType::Handle`: the word, as a C pointer.
-                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
                 work.args.push(value.id);
             } else if form == FOREIGN_PARAM_BOOL {
                 // `ValueType::Bool`: a `uint8_t` carrier.
@@ -5394,7 +5680,7 @@ impl Body {
                 work.args.push(ins_ireduce(inout b, ty_i8(), value).id);
             } else if form == FOREIGN_PARAM_FLOAT {
                 // `ValueType::Float`: the value itself, in a float register.
-                sig_param_ext(inout m, sig, float_carrier(scalar), ext_none());
+                sig_param_ext(inout m, sig, float_carrier(scalar), ext_unextended());
                 work.args.push(value.id);
             } else {
                 let value = if form == FOREIGN_PARAM_ENUM {
@@ -5457,7 +5743,7 @@ impl Body {
             if result == FOREIGN_RESULT_OPTION_HANDLE {
                 mapping = w.next();
             }
-            sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
+            sig_return_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
         } else {
             scalar = w.next();
             if result == FOREIGN_RESULT_SCALAR
@@ -5466,7 +5752,7 @@ impl Body {
             {
                 sig_return_ext(inout m, sig, foreign_carrier(scalar), foreign_ext(scalar));
             } else if result == FOREIGN_RESULT_FLOAT {
-                sig_return_ext(inout m, sig, float_carrier(scalar), ext_none());
+                sig_return_ext(inout m, sig, float_carrier(scalar), ext_unextended());
             } else if result == FOREIGN_RESULT_BOOL {
                 sig_return_ext(inout m, sig, ty_i8(), ext_uext());
             } else if result == FOREIGN_RESULT_NONNULL_HANDLE
@@ -5474,7 +5760,7 @@ impl Body {
                 || result == FOREIGN_RESULT_ADDRESS
                 || result == FOREIGN_RESULT_NULLABLE_ADDRESS
             {
-                sig_return_ext(inout m, sig, module_pointer_type(in m), ext_none());
+                sig_return_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
             }
         }
         // An `errno` import's `(value, code)` pair: its size, then the
@@ -5530,10 +5816,10 @@ impl Body {
             // through its address with the C signature.
             let word_sig = sig_new(inout m, call_conv_default());
             for _ in 0..shared_params {
-                sig_param_ext(inout m, word_sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, word_sig, ty_i64(), ext_unextended());
             }
             if shared_returns {
-                sig_return_ext(inout m, word_sig, ty_i64(), ext_none());
+                sig_return_ext(inout m, word_sig, ty_i64(), ext_unextended());
             }
             let id = declare_function(inout m, in work.name.as_slice(), linkage_import(), word_sig);
             let f = m.import_function(inout b, id);
@@ -5660,20 +5946,20 @@ impl Body {
                 return raw;
             }
         }
-        // The headers of the consumed mappings are Vesper's: freed after
-        // the call.
-        for mapping in work.released.as_slice() {
-            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
-            work.args.clear();
-            work.args.push(mapping.header.id);
-            let _ = ins_call(inout b, free, in work.args.as_slice());
-        }
         // The OS error code, read right after the call.
         let code = if errno != FOREIGN_ERRNO_NONE {
             self.os_error(inout b, inout m, errno)
         } else {
             Value { id: invalid() }
         };
+        // The headers of the consumed mappings are Vesper's: freed after
+        // the call, once the code is read: `free` may set `errno`.
+        for mapping in work.released.as_slice() {
+            let free = self.libc(inout b, inout m, in FREE_SYMBOL, 1, false);
+            work.args.clear();
+            work.args.push(mapping.header.id);
+            let _ = ins_call(inout b, free, in work.args.as_slice());
+        }
         for argument in work.packed.as_slice() {
             restore_u32_wire(inout b, argument.native, argument.buffer, argument.bytes);
         }
@@ -5717,7 +6003,9 @@ impl Body {
                         } else {
                             ins_uextend(inout b, ty_i64(), word)
                         };
-                        ins_store(inout b, PLAIN, widened, ptr, wrapping_i32(native));
+                        let into = wrapping_i64(offset_bytes(native));
+                        let field = ins_iadd_imm(inout b, ptr, into);
+                        store_at(inout b, field, widened, offset_width(native));
                     } else {
                         let inner = ins_iadd_imm(inout b, ptr, wrapping_i64(native));
                         let _ = wire_read(inout b, in work.wires, detail, buffer, from, inner);
@@ -5749,7 +6037,7 @@ impl Body {
             let address = at32(in self.addresses.as_slice(), l);
             if address != invalid() {
                 let destination = use_var(inout b, Var { id: address });
-                ins_store(inout b, PLAIN, restored, destination, 0);
+                store_at(inout b, destination, restored, self.home_width(address));
             }
         }
         let mut value = if option_pointer {
@@ -5816,7 +6104,7 @@ impl Body {
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET)),
+                wrapping_i64(offset_bytes(at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET))),
             );
             let kind = at64(in work.pair.as_slice(), PAIR_VALUE_KIND);
             if kind >= PAIR_AGGREGATE {
@@ -5825,12 +6113,13 @@ impl Body {
                 copy_bytes(inout b, value, at, bytes);
             } else {
                 let v = coerce(inout b, value, kind, self.optimize);
-                ins_store(inout b, PLAIN, v, at, 0);
+                let word = at64(in work.pair.as_slice(), PAIR_VALUE_OFFSET);
+                store_at(inout b, at, v, offset_width(word));
             }
             let at = ins_iadd_imm(
                 inout b,
                 ptr,
-                wrapping_i64(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET)),
+                wrapping_i64(offset_bytes(at64(in work.pair.as_slice(), PAIR_CODE_OFFSET))),
             );
             let c = coerce(
                 inout b,
@@ -5838,7 +6127,8 @@ impl Body {
                 at64(in work.pair.as_slice(), PAIR_CODE_KIND),
                 self.optimize,
             );
-            ins_store(inout b, PLAIN, c, at, 0);
+            let word = at64(in work.pair.as_slice(), PAIR_CODE_OFFSET);
+            store_at(inout b, at, c, offset_width(word));
             value = ptr;
         }
         if refusable {
@@ -6028,7 +6318,7 @@ impl Body {
     fn os_error(in self, inout b.{raw}: Builder, inout m: Module, errno: u64) -> Value {
         let location = errno == FOREIGN_ERRNO_LOCATION || errno == FOREIGN_ERRNO_ERROR;
         let sig = sig_new(inout m, call_conv_default());
-        sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_none());
+        sig_return_ext(inout m, sig, if location { ty_i64() } else { ty_i32() }, ext_unextended());
         let name = if errno == FOREIGN_ERRNO_LOCATION {
             ERRNO_LOCATION_SYMBOL
         } else if errno == FOREIGN_ERRNO_ERROR {
@@ -6061,10 +6351,10 @@ impl Body {
     ) -> FuncRef {
         let sig = sig_new(inout m, call_conv_default());
         for _ in 0..params {
-            sig_param_ext(inout m, sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
         }
         if returns {
-            sig_return_ext(inout m, sig, ty_i64(), ext_none());
+            sig_return_ext(inout m, sig, ty_i64(), ext_unextended());
         }
         let id = declare_function(inout m, in name.as_bytes(), linkage_import(), sig);
         m.import_function(inout b, id)
@@ -6082,8 +6372,8 @@ impl Body {
                 return Value { id: invalid() };
             }
             let strlen_sig = sig_new(inout m, call_conv_default());
-            sig_param_ext(inout m, strlen_sig, ty_i64(), ext_none());
-            sig_return_ext(inout m, strlen_sig, ty_i64(), ext_none());
+            sig_param_ext(inout m, strlen_sig, ty_i64(), ext_unextended());
+            sig_return_ext(inout m, strlen_sig, ty_i64(), ext_unextended());
             let _ = declare_function(
                 inout m,
                 in STRLEN_SYMBOL.as_bytes(),
@@ -6093,9 +6383,9 @@ impl Body {
             self.ensure_runtime(inout m);
             let memcpy_sig = sig_new(inout m, call_conv_default());
             for _ in 0..3 {
-                sig_param_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+                sig_param_ext(inout m, memcpy_sig, ty_i64(), ext_unextended());
             }
-            sig_return_ext(inout m, memcpy_sig, ty_i64(), ext_none());
+            sig_return_ext(inout m, memcpy_sig, ty_i64(), ext_unextended());
             let _ = declare_function(
                 inout m,
                 in MEMCPY_SYMBOL.as_bytes(),
@@ -6825,6 +7115,10 @@ impl Body {
     ) -> Value {
         if wop == WOP_CHECKED {
             self.compound_checked(inout b, inout m, inout w, old, rhs)
+        } else if unmarked(wop) == WOP_FREM {
+            // A call, so it needs the module. The float mark carries over.
+            let fb = FBIN_REM | (wop ^ WOP_FREM);
+            emit_float_binary(inout self.call_args, inout b, inout m, fb, old, rhs)
         } else {
             emit_write_op(inout b, wop, old, rhs)
         }
@@ -6994,7 +7288,7 @@ impl Body {
             }
             return fresh_copy(inout b, in m, address, stride);
         }
-        let element = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+        let element = load_at(inout b, address, lane_type(lane), packed_stride(stride));
         body_coerce(inout b, element, kind, self.optimize)
     }
 
@@ -7022,23 +7316,23 @@ impl Body {
         } else if write_op == AW_STORE {
             // `store` coerces to the element's kind.
             let stored = body_coerce(inout b, value, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         } else if write_op == AW_OP {
             let wop = w.next();
             let rhs = body_coerce(inout b, value, w.next(), self.optimize);
-            let old = ins_load(inout b, lane_type(lane), PLAIN, address, 0);
+            let old = load_at(inout b, address, lane_type(lane), packed_stride(stride));
             let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return raw;
             }
             let stored = body_coerce(inout b, raw, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         } else {
             // `+=`, `-=` or `*=` of a word: the element, `checked_arithmetic`'s
             // overflow test when the words name a raise, then `binary`.
             let ik = w.next();
             let overflow = w.next();
-            let old = ins_load(inout b, ty_i64(), PLAIN, address, 0);
+            let old = load_at(inout b, address, ty_i64(), packed_stride(stride));
             if overflow != NO_RAISE {
                 let size = w.next();
                 let tag = w.next();
@@ -7057,7 +7351,7 @@ impl Body {
             // `array_store` coerces the result, then `store` again.
             let result = body_coerce(inout b, next, kind, self.optimize);
             let stored = body_coerce(inout b, result, kind, self.optimize);
-            ins_store(inout b, PLAIN, stored, address, 0);
+            store_at(inout b, address, stored, packed_stride(stride));
         }
         ins_iconst(inout b, ty_i64(), 0)
     }
@@ -7199,6 +7493,9 @@ impl Body {
             let gv = import_data(inout b, in m, id);
             return ins_symbol_value(inout b, ty_i64(), gv);
         }
+        if form == SEQ_REGION_GROW {
+            return self.grow_region_sequence(inout b, inout m, inout w, x, y);
+        }
         if form == SEQ_PUSH {
             return self.seq_push(inout b, inout m, inout w, x, y);
         }
@@ -7255,8 +7552,8 @@ impl Body {
             let kind = w.next();
             let a = self.scalar_place(inout b, inout w);
             let other = self.scalar_place(inout b, inout w);
-            let old = self.load_scalar(inout b, a, ty);
-            let new = self.load_scalar(inout b, other, ty);
+            let old = self.load_scalar(inout b, a, ty, mem_width(kind));
+            let new = self.load_scalar(inout b, other, ty, mem_width(kind));
             self.store_scalar(inout b, a, new, kind);
             self.store_scalar(inout b, other, old, kind);
             return ins_iconst(inout b, ty_i64(), 0);
@@ -7265,7 +7562,7 @@ impl Body {
             let ty = lane_type(w.next());
             let kind = w.next();
             let place = self.scalar_place(inout b, inout w);
-            let old = self.load_scalar(inout b, place, ty);
+            let old = self.load_scalar(inout b, place, ty, mem_width(kind));
             self.store_scalar(inout b, place, y, kind);
             return old;
         }
@@ -7445,6 +7742,9 @@ impl Body {
             let stride = w.next();
             let flags = w.next();
             let ty = w.next();
+            if stride == 0 {
+                return ins_iconst(inout b, ty_i64(), 0);
+            }
             let (handle, start, len) = if chunk {
                 self.chunk_view(inout b, x)
             } else {
@@ -7488,6 +7788,9 @@ impl Body {
             if total {
                 // `try_fill`: the stores behind `lo <= hi <= len`, the test
                 // as the result.
+                if stride == 0 {
+                    return ins_uextend(inout b, ty_i64(), valid);
+                }
                 let yes = create_block(inout b);
                 let done = create_block(inout b);
                 ins_brif0(inout b, valid, yes, done);
@@ -7516,6 +7819,9 @@ impl Body {
             let tag = w.next();
             if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
                 return Value { id: invalid() };
+            }
+            if stride == 0 {
+                return ins_iconst(inout b, ty_i64(), 0);
             }
             let from = ins_iadd(inout b, start, y);
             let count = ins_isub(inout b, z, y);
@@ -7677,6 +7983,7 @@ impl Body {
         if form == SEQ_ARRAY_SUB_SLICE {
             let arr_len = w.next();
             let elem_stride = w.next();
+            let array_stride = w.next();
             let written = w.next() != 0;
             self.ensure_runtime(inout m);
             let ptr_ty = module_pointer_type(in m);
@@ -7684,7 +7991,8 @@ impl Body {
             let hdr = ins_stack_addr(inout b, ptr_ty, hdr_slot, 0);
             let arr_len_val = ins_iconst(inout b, ty_i64(), wrapping_i64(arr_len));
             let zero = ins_iconst(inout b, ty_i64(), 0);
-            let narrow = elem_stride < STRIDE_WORD;
+            // An array stored with the slice's own stride is lent as it is.
+            let narrow = elem_stride != array_stride;
             let data_ptr = if narrow {
                 let raw_bytes = arr_len *% elem_stride;
                 let buf_bytes = wrapping_u32(
@@ -8406,6 +8714,80 @@ impl Body {
         ins_uextend(inout b, ty_i64(), valid)
     }
 
+    // The descriptor address never changes. Reserve checks all budgets
+    // before publishing a new data pointer, then the normal push or extend
+    // tail writes the initialized prefix and publishes the length.
+    fn grow_region_sequence(
+        inout self,
+        inout b: Builder,
+        inout m: Module,
+        inout w: Words,
+        desc: Value,
+        argument: Value,
+    ) -> Value {
+        let operation = wrapping_u32(w.next());
+        let stride = w.next();
+        let kind = w.next();
+        let backend = module_kind(in m);
+        if backend == module_jit()
+            || backend == module_freestanding()
+            || !define_region_runtime(inout m)
+        {
+            return Value { id: invalid() };
+        }
+        let extend = operation == RegionGrowth::Extend;
+        let push = operation == RegionGrowth::Push;
+        let source = if extend {
+            if kind != 0 {
+                self.chunk_view(inout b, argument)
+            } else {
+                self.seq_view(inout b, argument)
+            }
+        } else {
+            (desc, desc, desc)
+        };
+        let additional = if push {
+            ins_iconst(inout b, ty_i64(), 1)
+        } else if extend {
+            let (_, _, len) = source;
+            len
+        } else {
+            argument
+        };
+        let fallible = operation == RegionGrowth::TryReserveExact;
+        let exact = fallible || operation == RegionGrowth::ReserveExact;
+        let ok = region_sequence_reserve(inout b, inout m, desc, additional, exact, fallible);
+        if fallible {
+            return ok;
+        }
+        if push || extend {
+            let len = self.seq_word(inout b, desc, HEADER_LEN);
+            let to = ins_iadd(inout b, len, additional);
+            if stride == 0 {
+                ins_store(inout b, PLAIN, to, desc, HEADER_LEN);
+            } else if push {
+                self.push_tail(inout b, desc, len, to, argument, stride, kind);
+            } else {
+                self.tail(
+                    inout b,
+                    in m,
+                    desc,
+                    Tail {
+                        form: TAIL_EXTEND,
+                        len,
+                        to,
+                        value: argument,
+                        stride,
+                        kind: 0,
+                        desc: ElemDesc { flags: 0, size_or_ty: 0, stride: 0 },
+                        source,
+                    },
+                );
+            }
+        }
+        ins_iconst(inout b, ty_i64(), 0)
+    }
+
     // A sequence's `push` of `y` (`seq_op`, `seq_reserve_then`): the
     // element stored at the end on the fast path; on the cold path the
     // handle grown (`vesper_seq_grow`), written back to the receiver's
@@ -8503,10 +8885,16 @@ impl Body {
         }
     }
 
-    fn load_scalar(inout self, inout b.{raw}: Builder, place: ScalarPlace, ty: Ty) -> Value {
+    fn load_scalar(
+        inout self,
+        inout b.{raw}: Builder,
+        place: ScalarPlace,
+        ty: Ty,
+        width: u64,
+    ) -> Value {
         match place {
             ScalarPlace::ScalarLocal(l) => self.use_local(inout b, l),
-            ScalarPlace::ScalarField(address) => ins_load(inout b, ty, PLAIN, address, 0),
+            ScalarPlace::ScalarField(address) => load_at(inout b, address, ty, width),
         }
     }
 
@@ -8517,13 +8905,13 @@ impl Body {
         value: Value,
         kind: u64,
     ) {
-        let value = body_coerce(inout b, value, kind, self.optimize);
+        let value = body_coerce(inout b, value, mem_code(kind), self.optimize);
         match place {
             ScalarPlace::ScalarLocal(l) => {
                 self.def_local(inout b, l, value);
                 self.store_local(inout b, l, value);
             },
-            ScalarPlace::ScalarField(address) => ins_store(inout b, PLAIN, value, address, 0),
+            ScalarPlace::ScalarField(address) => store_at(inout b, address, value, mem_width(kind)),
         }
     }
 
@@ -8905,6 +9293,9 @@ impl Body {
         n: Value,
         stride: u64,
     ) {
+        if stride == 0 {
+            return;
+        }
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let src = self.seq_elem_addr(inout b, h, start, lo, stride);
         let bytes = ins_imul_imm(inout b, n, wrapping_i64(stride));
@@ -8925,6 +9316,9 @@ impl Body {
         n: Value,
         stride: u64,
     ) {
+        if stride == 0 {
+            return;
+        }
         let dst = self.seq_elem_addr(inout b, h, start, at, stride);
         let z = ins_iconst(inout b, ty_i64(), 0);
         let src = self.seq_elem_addr(inout b, sh, sstart, z, stride);
@@ -8974,6 +9368,19 @@ impl Body {
         reversed: bool,
     ) -> Value {
         let stride = w.next();
+        if stride == 0 {
+            // Extending by Unit reads only the source length. A heap
+            // sequence still initializes its own slots, in either order.
+            let (_, _, count) = if w.next() != 0 {
+                self.chunk_view(inout b, y)
+            } else {
+                self.seq_view(inout b, y)
+            };
+            let len = self.seq_word(inout b, x, HEADER_LEN);
+            let needed = ins_iadd(inout b, len, count);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            return self.seq_resize(inout b, inout m, inout w, x, needed, zero);
+        }
         let desc = if reversed {
             let flags = w.next();
             let ty = w.next();
@@ -9089,6 +9496,9 @@ impl Body {
         let tag = w.next();
         if !self.raising(inout b, inout m, inout w, valid, false, index, size, tag) {
             return Value { id: invalid() };
+        }
+        if stride == 0 {
+            return ins_iconst(inout b, ty_i64(), 0);
         }
         let at_i = self.seq_elem_addr(inout b, h, start, i, stride);
         let at_j = self.seq_elem_addr(inout b, h, start, j, stride);
@@ -9366,6 +9776,15 @@ impl Body {
         i: Value,
         stride: u64,
     ) -> Value {
+        if stride == 0 {
+            // Even a fused element view can lend this value. Supply a
+            // local Unit word without loading a null region data pointer.
+            let slot = create_stack_slot(inout b, WORD_BYTES, SLOT_ALIGN_SHIFT);
+            let ptr = ins_stack_addr(inout b, ty_i64(), slot, 0);
+            let zero = ins_iconst(inout b, ty_i64(), 0);
+            ins_store(inout b, PLAIN, zero, ptr, 0);
+            return ptr;
+        }
         let data = self.seq_word(inout b, handle, HEADER_DATA);
         if self.is_invariant(handle) {
             let first = ins_imul_imm(inout b, start, wrapping_i64(stride));
@@ -9603,6 +10022,10 @@ impl Body {
         let post = head.post;
         let location = head.location;
         let n = operand_words(inout w, inout ops);
+        if kind == INST_BOX_JOIN {
+            let ptr = self.box_pointer(inout b, at64(in ops.as_slice(), 0));
+            return self.save_box(inout b, dest, ptr);
+        }
         if !self.packed_slices.is_empty() {
             for k in 0..ops.len() {
                 let ps = self.find_packed_slice(at64(in ops.as_slice(), k));
@@ -10039,13 +10462,13 @@ impl Body {
             let t = temp(inout b, x);
             let rhs = body_operand(inout b, t, temp_kind, self.optimize);
             let field = self.place(inout b, inout w, local);
-            let old = ins_load(inout b, lane_type(lane), PLAIN, field, 0);
+            let old = load_field(inout b, field, lane);
             let raw = self.compound(inout b, inout m, inout w, wop, old, rhs);
             if is_invalid(raw) {
                 return false;
             }
-            let updated = body_coerce(inout b, raw, store, self.optimize);
-            ins_store(inout b, PLAIN, updated, field, 0);
+            let updated = body_coerce(inout b, raw, mem_code(store), self.optimize);
+            store_at(inout b, field, updated, mem_width(store));
             let zero = ins_iconst(inout b, ty_i64(), 0);
             body_coerce(inout b, zero, stated, self.optimize)
         } else if kind == INST_WRITE_FIELD {
@@ -10142,8 +10565,8 @@ impl Body {
                 } else if store >= STORE_AGGREGATE {
                     copy_bytes(inout b, value, field, store -% STORE_AGGREGATE);
                 } else {
-                    let stored = body_coerce(inout b, value, store, self.optimize);
-                    ins_store(inout b, PLAIN, stored, field, 0);
+                    let stored = body_coerce(inout b, value, mem_code(store), self.optimize);
+                    store_at(inout b, field, stored, mem_width(store));
                 }
             }
             recycle(inout self.free_words, sink drop_tree);
@@ -10194,6 +10617,10 @@ impl Body {
             recycle(inout self.free_ids, sink results);
             zero
         } else if kind == INST_CALL || kind == INST_FAIL_CALL {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `ir_temp` of every argument, then each read back and coerced
             // in order, then `declare_func_in_func` and `call` (part 6b).
             // A `fail_only` callee (#2425) also takes a failure record,
@@ -10235,6 +10662,12 @@ impl Body {
                     let tv = Var { id: at32(in temps.as_slice(), k) };
                     args.push(body_operand(inout b, tv, read, self.optimize).id);
                 }
+            }
+            if !is_invalid(supplied_box) {
+                if dynamic || words_call || fails {
+                    return false;
+                }
+                args.push(supplied_box.id);
             }
             let emitted = if dynamic {
                 self.dyn_call(inout b, inout m, inout w, in temps, n, word, home)
@@ -10453,7 +10886,17 @@ impl Body {
             let mut infos = checkout(inout self.free_words);
             for k in 0..captured {
                 let raw = w.next();
-                if (raw & CAPTURE_LENT) != 0 {
+                if (raw & CAPTURE_MOVED) != 0 {
+                    // The closure's from here on: C keeps its record.
+                    let local = raw & MOVED_LOCAL_MASK;
+                    let bytes = (raw & ~CAPTURE_MOVED) >> MOVED_SIZE_SHIFT;
+                    let word = self.move_into_closure(inout b, in m, local, bytes);
+                    let ty = value_type(inout b, word);
+                    let var = declare_var(inout b, ty);
+                    def_var(inout b, var, word);
+                    self.closures.push(widen_u64(var.id));
+                    infos.push(0);
+                } else if (raw & CAPTURE_LENT) != 0 {
                     // A lent capture keeps the caller's variable itself, which
                     // the closure's calls write back to (and through its slot
                     // address when the local has one).
@@ -10591,6 +11034,10 @@ impl Body {
                 raised
             }
         } else if kind == INST_INOUT_CALL || kind == INST_VALUE_CALL {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `INST_VALUE_CALL` calls the code address the record `ops[0]`
             // starts with, with the record and then the arguments, and names
             // the result's lane where a direct call names its callee. The
@@ -10662,7 +11109,7 @@ impl Body {
                         scratch
                     };
                     let value = self.use_local(inout b, l);
-                    ins_store(inout b, PLAIN, value, ptr, 0);
+                    store_at(inout b, ptr, value, self.home_width(address));
                     lent.push(l);
                     lent_ptrs.push(ptr.id);
                     lent_lanes.push(lane);
@@ -10693,6 +11140,12 @@ impl Body {
             let size = w.next();
             let words_call = (word & WORDS_CALL) != 0;
             let sret_call = (word & SRET_CALL) != 0;
+            if !is_invalid(supplied_box) {
+                if through_record || words_call || sret_call || fails {
+                    return false;
+                }
+                args.push(supplied_box.id);
+            }
             if (size != 0) != (words_call || sret_call) || (words_call && fails) {
                 return false;
             }
@@ -10830,18 +11283,17 @@ impl Body {
             for k in 0..lent.len() {
                 let l = at64(in lent.as_slice(), k);
                 let ptr = Value { id: at32(in lent_ptrs.as_slice(), k) };
-                let value = ins_load(
+                let address = at32(in self.addresses.as_slice(), l);
+                let value = load_at(
                     inout b,
-                    lane_type(at64(in lent_lanes.as_slice(), k)),
-                    PLAIN,
                     ptr,
-                    0,
+                    lane_type(at64(in lent_lanes.as_slice(), k)),
+                    self.home_width(address),
                 );
                 self.def_local(inout b, l, value);
-                let address = at32(in self.addresses.as_slice(), l);
                 if address != invalid() {
                     let destination = use_var(inout b, Var { id: address });
-                    ins_store(inout b, PLAIN, value, destination, 0);
+                    store_at(inout b, destination, value, self.home_width(address));
                 }
             }
             if !kept_results.is_empty() {
@@ -11539,8 +11991,13 @@ impl Body {
             // zeroing of the words no field writes whole, and each field
             // read back, coerced and stored at its offset.
             let size = w.next();
+            // A value repeated at evenly spaced offsets is stored by a loop,
+            // so that a large array is not an instruction for each element.
+            let fields_at = w.at +% at64(in w.args.as_slice(), w.at) +% DATA_HEAD_WORDS;
+            let apart = repeated_stride(in w.args.as_slice(), fields_at, in ops.as_slice(), n);
+            let filled = apart != 0 && !self.is_placed(at64(in ops.as_slice(), 0));
             let mut temps = checkout(inout self.free_ids);
-            for k in 0..n {
+            for k in 0..(if filled { 1 } else { n }) {
                 temps.push(temp(inout b, self.value(at64(in ops.as_slice(), k))).id);
             }
             // A step's constructor is written at the cursor, whatever the
@@ -11556,11 +12013,26 @@ impl Body {
                 self.storage(inout b, in m, size)
             };
             let nz = w.next();
-            for k in 0..nz {
-                let offset = w.next();
+            let zeroed_apart = if filled {
+                even_stride(in w.args.as_slice(), w.at, 1, nz)
+            } else {
+                0
+            };
+            if zeroed_apart != 0 {
+                let from = w.next();
+                let _ = w.skip_shape(nz -% 1);
                 if self.optimize {
                     let zero = ins_iconst(inout b, ty_i64(), 0);
-                    ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
+                    let first = ins_iadd_imm(inout b, ptr, wrapping_i64(from));
+                    fill_range(inout b, zero, first, nz, zeroed_apart, WHOLE_WORD, 0);
+                }
+            } else {
+                for k in 0..nz {
+                    let offset = w.next();
+                    if self.optimize {
+                        let zero = ins_iconst(inout b, ty_i64(), 0);
+                        ins_store(inout b, PLAIN, zero, ptr, wrapping_i32(offset));
+                    }
                 }
             }
             // An enum's tag (#2654).
@@ -11570,7 +12042,7 @@ impl Body {
                 let word = ins_iconst(inout b, ty_i64(), wrapping_i64(tag));
                 store_tag(inout b, word, ptr, tag_bytes);
             }
-            for k in 0..n {
+            for k in 0..(if filled { 1 } else { n }) {
                 let offset = w.next();
                 let read = w.next();
                 let store = w.next();
@@ -11594,11 +12066,22 @@ impl Body {
                 let field = ins_iadd_imm(inout b, ptr, wrapping_i64(offset));
                 if store >= STORE_AGGREGATE {
                     let fsize = store -% STORE_AGGREGATE;
-                    copy_bytes(inout b, value, field, fsize);
+                    if filled {
+                        fill_range(inout b, value, field, n, apart, 0, fsize);
+                    } else {
+                        copy_bytes(inout b, value, field, fsize);
+                    }
                 } else {
-                    let stored = body_coerce(inout b, value, store, self.optimize);
-                    ins_store(inout b, PLAIN, stored, field, 0);
+                    let stored = body_coerce(inout b, value, mem_code(store), self.optimize);
+                    if filled {
+                        fill_range(inout b, stored, field, n, apart, mem_width(store), 0);
+                    } else {
+                        store_at(inout b, field, stored, mem_width(store));
+                    }
                 }
+            }
+            if filled {
+                let _ = w.skip_shape((n -% 1) *% DATA_FIELD_WORDS);
             }
             if kind == INST_PINNED_DATA {
                 // `data_into` registers the pinned buffer's range once the
@@ -11623,6 +12106,10 @@ impl Body {
             recycle(inout self.free_ids, sink temps);
             ptr
         } else if kind == INST_BOX_NEW {
+            let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
+            if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
+                return false;
+            }
             // `Codegen::fip_op` of `Box::new` (#3987): the value, the
             // block's address from `vesper_box_alloc`, then `store` of the
             // value in it (the words of a struct or enum kept in memory,
@@ -11635,7 +12122,11 @@ impl Body {
             } else {
                 self.value(at64(in ops.as_slice(), 0))
             };
-            let ptr = self.box_alloc(inout b, inout m, size);
+            let ptr = if is_invalid(supplied_box) {
+                self.box_alloc(inout b, inout m, size)
+            } else {
+                supplied_box
+            };
             if is_invalid(ptr) {
                 return false;
             }
@@ -11668,7 +12159,13 @@ impl Body {
             } else if code == HOLE_WRITE {
                 let address = self.value(at64(in ops.as_slice(), 0));
                 let value = self.value(at64(in ops.as_slice(), 1));
-                self.store_block(inout b, value, address, arg);
+                let width = w.next();
+                if width == 0 {
+                    self.store_block(inout b, value, address, arg);
+                } else {
+                    let stored = body_coerce(inout b, value, arg, self.optimize);
+                    store_at(inout b, address, stored, width);
+                }
                 ins_iconst(inout b, ty_i64(), 0)
             } else if code == HOLE_TAKE_PRODUCT {
                 let address = self.value(at64(in ops.as_slice(), 0));
@@ -11729,7 +12226,147 @@ impl Body {
             if is_invalid(result) {
                 return false;
             }
-            tiled_result(inout b, result, lane)
+            if function == TILED_RT_REGION_CLOSE {
+                let owner = at64(in ops.as_slice(), 0);
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                def_var(inout b, var_at(in self.registers, owner), zero);
+            }
+            if lane > READ_VECTOR_COPY {
+                // Snapshot the column before the next push can move it.
+                vector_copy(inout b, result, lane -% READ_VECTOR_COPY)
+            } else {
+                tiled_result(inout b, result, lane)
+            }
+        } else if kind == INST_REGION_RUNTIME {
+            let operation = wrapping_u32(w.next());
+            let backend = module_kind(in m);
+            if backend == module_jit()
+                || backend == module_freestanding()
+                || !define_region_runtime(inout m)
+            {
+                return false;
+            }
+            let record = self.value(at64(in ops.as_slice(), 0));
+            if operation == RegionCall::AllocateOwned {
+                let handle = w.next() != LANE_PRODUCT;
+                let width = w.next();
+                let call = wrapping_u32(w.next());
+                let aggregate = w.next() == LANE_PRODUCT;
+                let hash = w.next();
+                let id = self.drop_helper(
+                    inout m,
+                    in REGION_DROP_PREFIX,
+                    hash,
+                    handle,
+                    in w.args.as_slice(),
+                    inout w.at,
+                );
+                if id.id == invalid() {
+                    return false;
+                }
+                let f = m.import_function(inout b, id);
+                let callback = ins_func_addr(inout b, module_pointer_type(in m), f);
+                let mut values = ChunkSeq::new[Value]();
+                for i in 1..ops.len() {
+                    values.push(self.value(at64(in ops.as_slice(), i)));
+                }
+                region_emit_owned(
+                    inout b,
+                    inout m,
+                    call,
+                    record,
+                    in values.as_slice(),
+                    width,
+                    aggregate,
+                    callback,
+                )
+            } else if operation == RegionCall::Sequence {
+                let stride = wrapping_u32(w.next());
+                let alignment = wrapping_u32(w.next());
+                let size = wrapping_u32(w.next());
+                match region_sequence_new(inout b, in m, record, size, stride, alignment) {
+                    Option::Some(descriptor) => descriptor,
+                    Option::None => return false,
+                }
+            } else if operation == RegionCall::Table
+                || operation == RegionCall::TableAffine
+                || operation == RegionCall::TableLinear
+            {
+                let lane = w.next();
+                let width = w.next();
+                let _value_kind = w.next();
+                let mut values = ChunkSeq::new[Value]();
+                for i in 1..ops.len() {
+                    let v = self.value(at64(in ops.as_slice(), i));
+                    if lane == LANE_I128 || lane == LANE_PRODUCT {
+                        values.push(v);
+                    } else {
+                        values.push(runtime_word(inout b, v));
+                    }
+                }
+                region_emit_table(
+                    inout b,
+                    inout m,
+                    operation,
+                    record,
+                    in values.as_slice(),
+                    width,
+                    lane == LANE_PRODUCT,
+                    lane_type(lane).code,
+                )
+            } else {
+                let lane = w.next();
+                let size = w.next();
+                let value_kind = w.next();
+                let mut first = if ops.len() > 1 {
+                    self.value(at64(in ops.as_slice(), 1))
+                } else {
+                    record
+                };
+                let mut second = if ops.len() > 2 {
+                    self.value(at64(in ops.as_slice(), 2))
+                } else {
+                    record
+                };
+                let mut third = if ops.len() > 3 {
+                    self.value(at64(in ops.as_slice(), 3))
+                } else {
+                    record
+                };
+                if lane != LANE_I128 && lane != LANE_PRODUCT {
+                    if operation == RegionCall::Allocate {
+                        first = runtime_word(inout b, first);
+                    } else if operation == RegionCall::WriteSlot
+                        || operation == RegionCall::WriteFirst
+                    {
+                        second = runtime_word(inout b, second);
+                    } else if operation == RegionCall::Insert {
+                        third = runtime_word(inout b, third);
+                    }
+                }
+                let answer = region_emit_call(
+                    inout b,
+                    inout m,
+                    operation,
+                    record,
+                    first,
+                    second,
+                    third,
+                    size,
+                    lane == LANE_PRODUCT,
+                    lane_type(lane).code,
+                );
+                if operation == RegionCall::ReadSlot
+                    || operation == RegionCall::TakeSlot
+                    || operation == RegionCall::ReadFirst
+                    || operation == RegionCall::TakeTable
+                    || operation == RegionCall::Remove
+                {
+                    body_coerce(inout b, answer, value_kind, self.optimize)
+                } else {
+                    answer
+                }
+            }
         } else if kind == INST_REGION_BOX {
             let _lane = w.next();
             let value_kind = w.next();
@@ -11986,7 +12623,7 @@ impl Body {
             let base_var = temp(inout b, x);
             let base = use_var(inout b, base_var);
             let ptr = ins_iadd_imm(inout b, base, wrapping_i64(off));
-            let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
+            let loaded = load_field(inout b, ptr, flane);
             body_coerce(inout b, loaded, post, self.optimize)
         } else if kind == INST_PLACE {
             let k = w.next();
@@ -12013,10 +12650,10 @@ impl Body {
                 // is `Codegen::expr` of the field, which coerces the load
                 // to the field's type (a narrow one, #2829) before the
                 // instruction's own coercion.
-                let value = if flane == LANE_PRODUCT {
+                let value = if mem_code(flane) == LANE_PRODUCT {
                     ptr
                 } else {
-                    let loaded = ins_load(inout b, lane_type(flane), PLAIN, ptr, 0);
+                    let loaded = load_field(inout b, ptr, flane);
                     body_coerce(inout b, loaded, post, self.optimize)
                 };
                 if kind == INST_READ_FIELD_MOVED {
@@ -12051,8 +12688,9 @@ impl Body {
             for _ in 0..w.next() {
                 let v = use_var(inout b, self.leaf(w.next()));
                 let at = ins_iadd_imm(inout b, ptr, wrapping_i64(w.next()));
-                let stored = body_coerce(inout b, v, w.next(), self.optimize);
-                ins_store(inout b, PLAIN, stored, at, 0);
+                let store = w.next();
+                let stored = body_coerce(inout b, v, mem_code(store), self.optimize);
+                store_at(inout b, at, stored, mem_width(store));
             }
             ptr
         } else if kind == INST_SPLIT_COPY {
@@ -12313,6 +12951,18 @@ impl Body {
         (nv, lanes)
     }
 
+    // A region record's register is an owned drop entry of the graph that opens
+    // it. Inner records close before their enclosing records.
+    fn arm_region_records(inout self.{drops, registers}, in w: Words, nv: u64, lanes: u64) {
+        for i in 0..nv {
+            let k = nv -% i -% 1;
+            if w.arg(lanes +% k) == LANE_REGION_RECORD {
+                let var = var_at(in self.registers, k);
+                self.drops.push(REGION_DROP_BASE +% widen_u64(var.id));
+            }
+        }
+    }
+
     // A block's terminator, after its operands' reads.
     // The rest of a graph after its locals (`ir_graph_at`): each value's
     // register, the blocks' parameters, then each block in the lowering
@@ -12334,6 +12984,7 @@ impl Body {
                 let ok = self.params.try_set(i, p.id);
             }
         }
+        self.arm_region_records(in w, nv, lanes);
         // `seq_drop_slots`, after the block parameters: each struct slot's
         // own zeroed storage (`DROP_SLOTS_FIELDS`).
         let mut at: u64 = 0;
@@ -12753,7 +13404,7 @@ impl Body {
         }
         let pointer = use_var(inout b, Var { id: address });
         let ty = value_type(inout b, raw);
-        ins_load(inout b, ty, PLAIN, pointer, 0)
+        load_at(inout b, pointer, ty, self.home_width(address))
     }
 
     // `copy_bindings`: each slot's value in a fresh variable, with fresh
@@ -12769,8 +13420,13 @@ impl Body {
     ) {
         for k in 0..names.len() {
             let slot = at64(in slots.as_slice(), k);
-            let src = self.use_slot(inout b, slot);
             let size = at64(in self.scapture_size.as_slice(), slot);
+            if size >= CAPTURE_SHARED {
+                out_names.push(at64(in names.as_slice(), k));
+                out_slots.push(slot);
+                continue;
+            }
+            let src = self.use_slot(inout b, slot);
             let v = if size == 0 {
                 src
             } else {
@@ -13081,6 +13737,23 @@ impl Body {
                 let ncodes = w.next();
                 w.at = w.at +% ncodes;
             }
+            // Then, for a record C keeps, its captures' releases.
+            let mut releases = checkout(inout self.free_words);
+            // The bytes of the storage copied into the record after its cells.
+            let mut copied: u64 = 0;
+            let mut owning = false;
+            if owned && kind == RECORD_CLOSURE {
+                for _ in 0..captured {
+                    let size = w.next();
+                    releases.push(size);
+                    let len = w.next();
+                    releases.push(w.at);
+                    releases.push(len);
+                    w.at = w.at +% len;
+                    copied = copied +% size;
+                    owning = owning || len != 0;
+                }
+            }
             let tag = self.value(value);
             let stride = if held { FN_FIELD_STRIDE } else { RECORD_STRIDE };
             let size = if held {
@@ -13125,19 +13798,33 @@ impl Body {
                     codes_at,
                     stride,
                     owned,
+                    in releases.as_slice(),
                 )
             };
             if code.id == invalid() {
                 return false;
             }
+            let release = if owning {
+                let made = self.release_code(inout m, in w, in releases.as_slice(), stride);
+                if made.id == invalid() {
+                    return false;
+                }
+                widen_u64(made.id)
+            } else {
+                NO_RELEASE
+            };
             if !held {
                 self.record_codes.push(position);
                 self.record_codes.push(widen_u64(code.id));
+                self.record_codes.push(release);
             }
+            // Where the next copied storage goes in the record.
+            let mut spare = size +% (captured *% RECORD_STRIDE);
             let record = if owned {
                 // Each capture has a cell after the record's words, so a call
-                // writes where the next one reads.
-                let made = self.heap_record(inout b, inout m, size +% (captured *% RECORD_STRIDE));
+                // writes where the next one reads, and the storage of the
+                // captures kept by value follows the cells.
+                let made = self.heap_record(inout b, inout m, spare +% copied);
                 if is_invalid(made) {
                     return false;
                 }
@@ -13173,13 +13860,27 @@ impl Body {
                 // C runs after the call returns, so what it writes stays in
                 // the record.
                 if owned {
-                    let own = ins_iadd_imm(
-                        inout b,
-                        record,
-                        wrapping_i64(size +% (k *% RECORD_STRIDE)),
-                    );
-                    ins_store(inout b, PLAIN, word, own, 0);
-                    ins_store(inout b, PLAIN, own, record, at);
+                    let release_at = k *% RELEASE_WORDS;
+                    let bytes = if releases.is_empty() {
+                        0
+                    } else {
+                        at64(in releases.as_slice(), release_at +% RELEASE_SIZE)
+                    };
+                    if bytes != 0 {
+                        // A `String` moves whole: `word` is its storage.
+                        let block = ins_iadd_imm(inout b, record, wrapping_i64(spare));
+                        copy_bytes(inout b, word, block, bytes);
+                        ins_store(inout b, PLAIN, block, record, at);
+                        spare = spare +% bytes;
+                    } else {
+                        let own = ins_iadd_imm(
+                            inout b,
+                            record,
+                            wrapping_i64(size +% (k *% RECORD_STRIDE)),
+                        );
+                        ins_store(inout b, PLAIN, word, own, 0);
+                        ins_store(inout b, PLAIN, own, record, at);
+                    }
                 } else if lent {
                     let copy_slot = create_stack_slot(
                         inout b,
@@ -13196,6 +13897,7 @@ impl Body {
                     ins_store(inout b, PLAIN, word, record, at);
                 }
             }
+            recycle(inout self.free_words, sink releases);
             values.push(value);
             originals.push(tag.id);
             self.stand_for(inout b, value, record);
@@ -13229,7 +13931,7 @@ impl Body {
             let home = self.closure_home(creation, capture);
             if home != invalid() {
                 let address = use_var(inout b, Var { id: home });
-                ins_store(inout b, PLAIN, written, address, 0);
+                store_at(inout b, address, written, self.home_width(home));
             }
         }
         recycle(inout self.free_words, sink values);
@@ -13360,6 +14062,7 @@ impl Body {
         codes_at: u64,
         stride: u64,
         owned: bool,
+        releases: Slice[u64],
     ) -> FuncId {
         let sig = sig_new(inout m, call_conv_default());
         sig_param(inout m, sig, ty_i64());
@@ -13376,6 +14079,10 @@ impl Body {
         let mut hash = FNV_OFFSET;
         for k in names_at..((codes_at +% 1) +% ncodes) {
             hash = (hash ^ w.arg(k)) *% FNV_PRIME;
+        }
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let size = at64(in releases, (k *% RELEASE_WORDS) +% RELEASE_SIZE);
+            hash = (hash ^ size) *% FNV_PRIME;
         }
         // Another record's code may hash the same: each gets its own name.
         let mut sym = ChunkSeq::new[u8]();
@@ -13431,7 +14138,13 @@ impl Body {
             let name = w.arg(names_at +% k);
             let ty = lane_type(w.arg(lanes_at +% k));
             let at = wrapping_i32((k +% 1) *% stride);
-            if owned || (name & CAPTURE_LENT) != 0 {
+            let by_address = !releases.is_empty()
+                && at64(in releases, (k *% RELEASE_WORDS) +% RELEASE_SIZE) != 0;
+            if by_address {
+                // Its storage is in the record, lent from there to each call.
+                let storage = ins_load(inout h, ty_i64(), PLAIN, data, at);
+                s.bind_param(inout h, name & ~CAPTURE_LENT, storage);
+            } else if owned || (name & CAPTURE_LENT) != 0 {
                 // The variable is the caller's copy, or the record's own,
                 // written as a local whose address is taken is.
                 let copy = ins_load(inout h, ty_i64(), PLAIN, data, at);
@@ -13470,6 +14183,114 @@ impl Body {
             return FuncId { id: invalid() };
         }
         id
+    }
+
+    // The function that releases a record C keeps: each capture that owns
+    // memory through its drop tree, then the record. The invalid id when the
+    // module cannot build it.
+    fn release_code(
+        in self,
+        inout m: Module,
+        in w: Words,
+        releases: Slice[u64],
+        stride: u64,
+    ) -> FuncId {
+        let mut hash = (FNV_OFFSET ^ stride) *% FNV_PRIME;
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let release = k *% RELEASE_WORDS;
+            hash = (hash ^ at64(in releases, release +% RELEASE_SIZE)) *% FNV_PRIME;
+            let tree = at64(in releases, release +% RELEASE_TREE);
+            let len = at64(in releases, release +% RELEASE_TREE_LEN);
+            hash = (hash ^ len) *% FNV_PRIME;
+            for j in 0..len {
+                hash = (hash ^ w.arg(tree +% j)) *% FNV_PRIME;
+            }
+        }
+        let mut sym = ChunkSeq::new[u8]();
+        sym.extend(in RECORD_RELEASE_PREFIX.as_bytes());
+        hex16(inout sym, hash);
+        match m.get_function(in sym.as_slice()) {
+            Option::Some(id) => return id,
+            Option::None => (),
+        }
+        let sig = sig_new(inout m, call_conv_default());
+        sig_param(inout m, sig, ty_i64());
+        let linkage = if module_kind(in m) == module_jit() {
+            linkage_preemptible()
+        } else {
+            linkage_local()
+        };
+        let id = declare_function(inout m, in sym.as_slice(), linkage, sig);
+        let mut h = match builder_new(in m, sig) {
+            Some(h) => h,
+            None => return FuncId { id: invalid() },
+        };
+        let entry = create_block(inout h);
+        append_block_params_for_function_params(inout h, entry);
+        switch_to_block(inout h, entry);
+        let record = block_param(inout h, entry, 0);
+        self.ensure_runtime(inout m);
+        for k in 0..releases.len() / RELEASE_WORDS {
+            let release = k *% RELEASE_WORDS;
+            let tree = at64(in releases, release +% RELEASE_TREE);
+            let len = at64(in releases, release +% RELEASE_TREE_LEN);
+            if len == 0 {
+                continue;
+            }
+            let at = wrapping_i32((k +% 1) *% stride);
+            let held = ins_load(inout h, ty_i64(), PLAIN, record, at);
+            // A value of one word is read from its cell; storage copied into
+            // the record is released where it is.
+            let value = if at64(in releases, release +% RELEASE_SIZE) == 0 {
+                ins_load(inout h, ty_i64(), PLAIN, held, 0)
+            } else {
+                held
+            };
+            let mut words: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for j in 0..len {
+                words.push(w.arg(tree +% j));
+            }
+            let mut pos: u64 = 0;
+            emit_drop_tree_words(in words.as_slice(), inout pos, inout h, inout m, value);
+        }
+        let free = self.libc(inout h, inout m, in FREE_SYMBOL, 1, false);
+        let mut args = ChunkSeq::new[u32]();
+        args.push(record.id);
+        let _ = ins_call(inout h, free, in args.as_slice());
+        let empty: ChunkSeq[u32] = ChunkSeq::new[u32]();
+        ins_return(inout h, in empty.as_slice());
+        seal_all_blocks(inout h);
+        if !define_function(inout m, id, sink h) {
+            return FuncId { id: invalid() };
+        }
+        id
+    }
+
+    // What `local` holds, for a closure that C keeps: its one word or, with
+    // `bytes` of storage, the address of a copy. Its drop slot is left empty.
+    fn move_into_closure(
+        inout self,
+        inout b: Builder,
+        in m: Module,
+        local: u64,
+        bytes: u64,
+    ) -> Value {
+        let held = self.use_local(inout b, local);
+        let slot = self.drop_slot_of(local) != NO_LOCAL;
+        if bytes == 0 {
+            if slot {
+                let zero = ins_iconst(inout b, ty_i64(), 0);
+                self.def_local(inout b, local, zero);
+            }
+            return held;
+        }
+        let stack = create_stack_slot(inout b, wrapping_u32(bytes), RECORD_ALIGN_SHIFT);
+        let copy = ins_stack_addr(inout b, module_pointer_type(in m), stack, 0);
+        copy_bytes(inout b, held, copy, bytes);
+        if slot {
+            zero_bytes(inout b, held, 0, bytes);
+        }
+        copy
     }
 
     // `INST_DISPATCH`: each closure's call in a block entered when the callee
@@ -14680,8 +15501,9 @@ impl Body {
             let slot = at64(in slots.as_slice(), k);
             let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
             let kind = value_type(inout b, held);
-            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
-            let value = ins_load(inout b, kind, PLAIN, address, 0);
+            let home = at32(in self.saddr.as_slice(), slot);
+            let address = use_var(inout b, Var { id: home });
+            let value = load_at(inout b, address, kind, self.home_width(home));
             ins_store(inout b, PLAIN, value, frame, wrapping_i32(at));
             at = at +% RESUME_CELL_BYTES;
         }
@@ -14714,8 +15536,9 @@ impl Body {
             let held = use_var(inout b, Var { id: at32(in self.svar.as_slice(), slot) });
             let kind = value_type(inout b, held);
             let value = ins_load(inout b, kind, PLAIN, frame, wrapping_i32(at));
-            let address = use_var(inout b, Var { id: at32(in self.saddr.as_slice(), slot) });
-            ins_store(inout b, PLAIN, value, address, 0);
+            let home = at32(in self.saddr.as_slice(), slot);
+            let address = use_var(inout b, Var { id: home });
+            store_at(inout b, address, value, self.home_width(home));
             at = at +% RESUME_CELL_BYTES;
         }
         let under = ins_load(inout b, ty_i64(), PLAIN, frame, 0);
@@ -14804,8 +15627,8 @@ impl Body {
     }
 
     // A small enum's words read from its storage `from` by its shape
-    // (`Codegen::enum_words`: the tag, then each field word at its
-    // offset), returned.
+    // (`Codegen::enum_words`: the tag, then each field at its offset and
+    // packed width), returned.
     fn return_shape_words(
         inout self.{call_args},
         inout b.{raw}: Builder,
@@ -14817,8 +15640,9 @@ impl Body {
         let tag_bytes = wrapping_u32(w.arg(offsets));
         self.call_args.push(load_tag(inout b, mem_trusted(), from, tag_bytes).id);
         for k in (offsets +% 1)..w.at {
-            let at = ins_iadd_imm(inout b, from, wrapping_i64(w.arg(k)));
-            self.call_args.push(ins_load(inout b, ty_i64(), PLAIN, at, 0).id);
+            let field = w.arg(k);
+            let at = ins_iadd_imm(inout b, from, wrapping_i64(offset_bytes(field)));
+            self.call_args.push(load_at(inout b, at, ty_i64(), offset_width(field)).id);
         }
         ins_return(inout b, in self.call_args.as_slice());
     }
@@ -15017,7 +15841,7 @@ impl Body {
                         ins_iconst(inout b, ty_i8(), 1)
                     }
                 } else if akind == MATCH_FIELDS {
-                    let c = self.match_node(inout b, inout w, scr);
+                    let c = self.match_node(inout b, inout m, inout w, scr);
                     if is_invalid(c) {
                         return false;
                     }
@@ -15119,6 +15943,8 @@ fn new_body(
     session: SessionEmit,
 ) -> Body {
     Body {
+        caller_box: Value { id: invalid() },
+        box_credits: ChunkSeq::new[u32](),
         call_args: ChunkSeq::new[u32](),
         vector_batch: ChunkSeq::new[u64](),
         vector_mask: ChunkSeq::new[u8](),
@@ -15136,6 +15962,7 @@ fn new_body(
         fn_addresses: ChunkSeq::new[u32](),
         kinds: ChunkSeq::new[u64](),
         addresses: ChunkSeq::new[u32](),
+        home_widths: ChunkSeq::new[u64](),
         narrow: ChunkSeq::new[u64](),
         registers: ChunkSeq::new[u32](),
         params: ChunkSeq::new[u32](),
@@ -15499,7 +16326,7 @@ pub fn emit_session_body_words_why(
             return DECLINED;
         }
     }
-    let record = if nfail != 0 {
+    let record = if nfail != 0 && !session.active {
         let var = Var { id: wrapping_u32(w.arg(ARG_PARAMS +% np)) };
         use_var(inout b, var)
     } else {
@@ -15521,6 +16348,18 @@ pub fn emit_session_body_words_why(
         sink phomes,
         session,
     );
+    if (runtime & RUNTIME_CALLER) != 0 {
+        let index = if nfail != 0 && !session.active {
+            np -% 1
+        } else {
+            np
+        };
+        if index == 0 {
+            return BODY_ERROR;
+        }
+        let var = Var { id: wrapping_u32(w.arg(ARG_PARAMS +% index)) };
+        s.caller_box = use_var(inout b, var);
+    }
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
     // its words. Without them, or in a freestanding image, the walk frees.
@@ -15551,7 +16390,7 @@ pub fn emit_session_body_words_why(
     for k in 0..nl {
         let mut entry = w.next();
         let kind_word = w.next();
-        s.kinds.push(kind_word & KIND_MASK);
+        s.kinds.push(mem_code(kind_word & KIND_MASK));
         local_names.push(kind_word >> LOCAL_NAME_SHIFT);
         if (kind_word & DROP_SLOT) != 0 {
             s.drops.push(k);
@@ -15620,6 +16459,7 @@ pub fn emit_session_body_words_why(
             s.locals.push(zeroed(inout b, entry));
         }
         s.addresses.push(address);
+        s.note_home(address, mem_width(kind_word & KIND_MASK));
         // A parameter with an address has no slot or register of its own.
         if spilled && address == invalid() {
             s.spill(inout b, module_pointer_type(in m), k);
@@ -15999,7 +16839,9 @@ fn emit_equal_fields(
     let mut result = ins_iconst(inout b, ty_i8(), 1);
     for _ in 0..n {
         let offset = wrapping_i64(w.next());
-        let shape = w.next();
+        let word = w.next();
+        let shape = mem_code(word);
+        let width = mem_width(word);
         let ap = ins_iadd_imm(inout b, a, offset);
         let bp = ins_iadd_imm(inout b, bv, offset);
         let (x, y) = if shape == SHAPE_PRODUCT
@@ -16018,8 +16860,8 @@ fn emit_equal_fields(
             } else {
                 ty_i64()
             };
-            let x = ins_load(inout b, ty, PLAIN, ap, 0);
-            (x, ins_load(inout b, ty, PLAIN, bp, 0))
+            let x = load_at(inout b, ap, ty, width);
+            (x, load_at(inout b, bp, ty, width))
         };
         let eq = emit_equal(inout args, inout b, inout w, shape, x, y);
         result = ins_band(inout b, result, eq);

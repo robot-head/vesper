@@ -1,7 +1,7 @@
 // @vesper/cli-commands: the `vesper` commands that run in Vesper end to
 // end, shared by @vesper/cli and @vesper/driver-commands. Nothing here
 // calls a `HybridCommands` engine. This file holds what every command
-// prints and parses with: the standard streams and the panic of a
+// prints and parses with: the standard streams and the error of a
 // failed print, UTF-8 checks, `Path` helpers and JSON text.
 // The modules `fmt`, `graph` and `proof_audit` hold those
 // commands.
@@ -14,8 +14,8 @@ use @vesper-std/hash::blake3::{blake3, digest_hex};
 // command that builds it.
 pub const SINGLE_PACKAGE_MANIFEST: Str = "[package]\nname = \"@single/program\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 
-// The status of a Rust program whose `main` panicked.
-pub const PANIC_EXIT: i64 = 101;
+// The status of a command whose report could not be written.
+pub const PRINT_FAILED_EXIT: i64 = 1;
 
 // Set (non-empty), a command that declines an input says why.
 pub const DECLINE_WHY_VARIABLE: Str = "VESPER_DECLINE_WHY";
@@ -67,8 +67,8 @@ pub fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
     bytes.try_get(i).unwrap_or(0)
 }
 
-// A failed write to a standard stream, which ends the CLI with the panic
-// `failed printing to stdout: <e>` and status 101.
+// A failed write to a standard stream, which ends the CLI with an error that
+// names the stream and status 1.
 pub copy struct PrintFailed {
     pub stream: u32,
     pub error: IoError,
@@ -77,7 +77,7 @@ pub copy struct PrintFailed {
 // `text` on stdout or stderr, with ill-formed UTF-8 replaced (lossy): the
 // bytes go straight to the stream (every text printed here ends a line),
 // and a failed write raises `PrintFailed`, which `run` turns into the
-// print panic (`print_panic`).
+// error (`print_failed`).
 pub fn print(stream: u32, in text: Slice[u8]) eff [Ffi[StdFs], Fail[PrintFailed]] {
     if utf8(in text) {
         write_stream(stream, in text);
@@ -272,15 +272,7 @@ pub fn ascii_letter(byte: u8) -> bool {
 }
 
 pub fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if byte_at(in a, i) != byte_at(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // `Path::parent` of the executable's path: everything before its last
@@ -513,33 +505,27 @@ pub fn line(inout r#out: ChunkSeq[u8], in text: Slice[u8]) {
     r#out.push(Ascii::LineFeed);
 }
 
-// The panic for a failed print, in the form Rust's panic hook writes it,
-// and the status a panicking `main` exits with. A failed write of the
-// message itself is ignored, as the hook ignores it.
-pub fn print_panic(failure: PrintFailed) -> i64 eff [Ffi[StdFs]] {
+// The error for a failed print, and the status of the command whose report it
+// was. A failed write of the message itself is ignored: there is nowhere left
+// to report it.
+pub fn print_failed(failure: PrintFailed) -> i64 eff [Ffi[StdFs]] {
     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    message.extend(
-        in "thread 'vesper' panicked at library/std/src/io/stdio.rs:\nfailed printing to "
-            .as_bytes()
-    );
+    message.extend(in "vesper: cannot write to standard ".as_bytes());
     if failure.stream == stderr_stream() {
-        message.extend(in "stderr: ".as_bytes());
+        message.extend(in "error: ".as_bytes());
     } else {
-        message.extend(in "stdout: ".as_bytes());
+        message.extend(in "output: ".as_bytes());
     }
     let detail = error_text(failure.error);
     message.extend(in detail.as_slice());
-    message.extend(
-        in "\nnote: run with `RUST_BACKTRACE=1` environment variable to display a backtrace\n"
-            .as_bytes()
-    );
+    message.push(Ascii::LineFeed);
     handle Fail[IoError] in {
         write_stderr(in message.as_slice());
     } with {
         return v => v,
         raise(_, _) => (),
     }
-    PANIC_EXIT
+    PRINT_FAILED_EXIT
 }
 
 // The lowercase digest of the exact input bytes, for command provenance.

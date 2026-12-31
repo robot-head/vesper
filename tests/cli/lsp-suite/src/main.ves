@@ -1,6 +1,6 @@
 // Open a buffer with an error in a file of a package's `tests/` directory.
 // `vesper lsp` checks such a file as a consumer of its package, publishes the
-// error and stays up.
+// error and stays up. Full semantic tokens follow edits to the open buffer.
 //
 // Open a buffer outside the package's sources that is larger than the one-file
 // session analyzes, with an error its file on disk does not have. `vesper lsp`
@@ -15,6 +15,9 @@
 // Edit only the comments of a checked package buffer. `vesper lsp` answers with
 // the check's diagnostic, moved, without waiting for another check.
 //
+// Remove the earlier move behind a use-after-move diagnostic. The first
+// answer withdraws it even when the client does not ask for labels.
+//
 // Ask for code actions on a buffer with a misspelled name. `vesper lsp` offers
 // the declared name as a quick fix.
 //
@@ -23,9 +26,10 @@
 //
 // Open a file of a package that has an error in another file, then close it.
 // `vesper lsp` publishes the other file's error and withdraws it at the close.
+// Opening the other file with a fix also clears the disk error immediately.
 //
-// In a package, go to a type, a field and a method declared in another module
-// and in a path dependency.
+// In a package, hover a method declared in another module, and go to a type, a
+// field and a method declared there and in a path dependency.
 use @vesper-std/env::var;
 use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
 use @vesper-test/blackbox::{
@@ -39,6 +43,7 @@ use @vesper-test/blackbox::{
     prepare,
     read_frame_timeout,
     start_piped,
+    write_bytes,
     write_frame,
 };
 use @vesper-test/blackbox::scratch::{close, open, path};
@@ -52,10 +57,20 @@ const CAPTURE_BYTES: u64 = 2097152;
 const MANIFEST: Str = "[package]\nname = \"@test/suite\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const LIBRARY: Str = "pub fn number() -> i64 { 1 }\n";
 const SUITE: Str = "fn main() -> i64 { 0 }\n";
-const INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{}}}";
+const INIT: Str = r#"{"jsonrpc":"2.0","method":"initialize","id":"begin","params":{"capabilities":{"textDocument":{"semanticTokens":{"requests":{"full":true}}}}}}"#;
+const INITIALIZED: Str = r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#;
+const INIT_REPLY: Str = r#"{"jsonrpc":"2.0","id":"begin","result":"#;
+const PROVIDER: Str = r#""semanticTokensProvider":{"#;
 const OPEN_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"file://";
 // The buffer names a function that does not exist.
 const OPEN_TAIL: Str = "\",\"text\":\"fn main() -> i64 { missing_name() }\\n\"}}}";
+// A partially typed declaration replaces the old snapshot. Count the
+// emoji as two UTF-16 units and the CRLF as a single line break.
+const PARTIAL_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"version":2,"uri":"file://"#;
+const PARTIAL_TAIL: Str = r#""},"contentChanges":[{"text":"// 🦀\r\nfn"}]}}"#;
+const TOKENS_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/semanticTokens/full","id":-17,"params":{"textDocument":{"uri":"file://"#;
+const TOKENS_TAIL: Str = r#""}}}"#;
+const TOKENS_FRAME: Str = "Content-Length: 67\r\n\r\n{\"jsonrpc\":\"2.0\",\"id\":-17,\"result\":{\"data\":[0,0,5,16,0,1,0,2,0,0]}}";
 const STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":{}}";
 const EXIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"exit\",\"params\":{}}";
 // A comment line, repeated to make a document larger than the session analyzes.
@@ -74,13 +89,18 @@ const FIELD_LABEL: Str = "\"label\":\"metrics\"";
 const FIELD_KIND: Str = "\"kind\":5";
 // A buffer with a struct, a function that reads it and a `let` that builds it,
 // and requests at the `let` name, at the callee and at the literal's type.
-const NAV_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:nav\",\"text\":\"copy struct Point {\\n    x: i64,\\n}\\nfn area(p: Point) -> i64 {\\n    p.x\\n}\\nfn main() -> i64 {\\n    let origin = Point { x: 1 };\\n    area(origin)\\n}\\nimpl Point {\\n    fn norm(self) -> i64 {\\n        self.x\\n    }\\n}\\nfn twice(q: Point) -> i64 {\\n    q.norm()\\n}\\n\"}}}";
+const NAV_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:nav\",\"text\":\"copy struct Point {\\n    x: i64,\\n}\\nfn area(p: Point) -> i64 {\\n    p.x\\n}\\nfn main() -> i64 {\\n    let origin = Point { x: 1 };\\n    area(origin)\\n}\\nimpl Point {\\n    fn norm(self) -> i64 {\\n        self.x\\n    }\\n}\\nfn twice(q: Point) -> i64 {\\n    q.norm()\\n}\\nfn pick[Point](sink v: Point) -> Point {\\n    v\\n}\\nfn apply(f: fn([Point; 1]) -> i64, p: Point) -> i64 {\\n    1\\n}\\n\"}}}";
 const HOVER_BINDING: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":2,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":8}}}";
 const HOVER_CALLEE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"id\":3,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":8,\"character\":4}}}";
 const TYPE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":4,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":7,\"character\":17}}}";
 const FIELD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":5,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":4,\"character\":6}}}";
 const METHOD_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":6,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":16,\"character\":6}}}";
 const SELF_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":7,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":12,\"character\":13}}}";
+// A type parameter named like the struct, and where it is declared.
+const PARAMETER_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":8,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":18,\"character\":24}}}";
+const TYPE_PARAMETER_AT: Str = "\"start\":{\"character\":8,\"line\":18}";
+// The struct named after a function type that takes an array of it.
+const ARRAY_PARAMETER_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":9,\"params\":{\"textDocument\":{\"uri\":\"untitled:nav\"},\"position\":{\"line\":21,\"character\":39}}}";
 const BINDING_TYPE: Str = "\"value\":\"type: Point";
 const CALLEE_SIGNATURE: Str = "\"value\":\"fn area(";
 const DECLARED_AT: Str = "\"start\":{\"character\":12,\"line\":0}";
@@ -98,32 +118,65 @@ const METHOD_AT: Str = "\"start\":{\"character\":7,\"line\":11}";
 // for what the app's root module takes from them.
 const GEO_MANIFEST: Str = "[package]\nname = \"@test/geo\"\nversion = \"0.1.0\"\nedition = \"2026\"\n";
 const APP_MANIFEST: Str = "[package]\nname = \"@test/app\"\nversion = \"0.1.0\"\nedition = \"2026\"\n\n[dependencies]\n\"@test/geo\" = { version = \"0.1.0\", path = \"../geo\" }\n";
-const GEO_LIBRARY: Str = "pub copy struct Dot {\n    pub x: i64,\n}\n\nimpl Dot {\n    pub fn twice(self) -> i64 {\n        self.x +% self.x\n    }\n}\n";
-const SHAPES: Str = "pub copy struct Point {\n    pub x: i64,\n}\n\nimpl Point {\n    pub fn norm(self) -> i64 {\n        self.x\n    }\n}\n";
-const APP_LIBRARY: Str = "use self::shapes::Point;\nuse @test/geo::Dot;\n\npub fn run(p: Point, d: Dot) -> i64 {\n    p.x +% p.norm() +% d.x +% d.twice()\n}\n";
-const APP_OPEN_TAIL: Str = "\",\"text\":\"use self::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn run(p: Point, d: Dot) -> i64 {\\n    p.x +% p.norm() +% d.x +% d.twice()\\n}\\n\"}}}";
+const GEO_LIBRARY: Str = "pub copy struct Dot {\n    pub x: i64,\n}\n\nimpl Dot {\n    pub fn twice(self) -> i64 {\n        self.x +% self.x\n    }\n}\n\npub copy struct Point {\n    pub y: i64,\n}\n";
+const SHAPES: Str = "pub copy struct Point {\n    pub x: i64,\n}\n\nimpl Point {\n    pub fn norm(self) -> i64 {\n        self.x\n    }\n}\n\nimpl Point { pub fn two(self) -> i64 { 2 } }\nimpl Point { pub fn kept(self) -> { r: i64 | r == r } { 2 } }\nimpl Point {\n    pub fn wrapped(self) -> i64\n        eff []\n    {\n        3\n    }\n}\n";
+const APP_LIBRARY: Str = "use self::shapes::Point;\nuse @test/geo::Dot;\n\npub fn run(p: Point, d: Dot) -> i64 {\n    p.x +% p.norm() +% d.x +% d.twice()\n}\n\npub fn split(p: Point) -> i64 {\n    let Point { x } = p;\n    x\n}\n\npub fn raw(p: Point) -> i64 {\n    p.r#x +% p.two() +% p.kept() +% p.wrapped()\n}\n";
+const APP_OPEN_TAIL: Str = "\",\"text\":\"use self::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn run(p: Point, d: Dot) -> i64 {\\n    p.x +% p.norm() +% d.x +% d.twice()\\n}\\n\\npub fn split(p: Point) -> i64 {\\n    let Point { x } = p;\\n    x\\n}\\n\\npub fn raw(p: Point) -> i64 {\\n    p.r#x +% p.two() +% p.kept() +% p.wrapped()\\n}\\n\"}}}";
 const DEFINITION_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"params\":{\"textDocument\":{\"uri\":\"file://";
+const HOVER_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file://";
+// The header `vesper lsp` shows for the imported method.
+const IMPORTED_HEADER: Str = "\"value\":\"pub fn norm(self) -> i64\"}";
+const APP_SYMBOLS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/symbol\",\"id\":31,\"params\":{\"query\":\"run\"}}";
+const RUN_SYMBOL: Str = "\"name\":\"run\"";
+const OUTLINE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/documentSymbol\",\"id\":32,\"params\":{\"textDocument\":{\"uri\":\"file://";
+const OUTLINE_TAIL: Str = "\"}}}";
 const IMPORTED_AT: Str = "\"},\"position\":{\"line\":3,\"character\":14}},\"id\":2}";
 const IMPORTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":6}},\"id\":3}";
 const IMPORTED_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":13}},\"id\":4}";
 const DEPENDENCY_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":25}},\"id\":5}";
 const DEPENDENCY_METHOD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":32}},\"id\":6}";
+// The type a `let` pattern names.
+const PATTERN_TYPE_AT: Str = "\"},\"position\":{\"line\":8,\"character\":8}},\"id\":12}";
+// A field written as a raw identifier.
+// A method declared on the line of its `impl`.
+const INLINE_METHOD_AT: Str = "\"},\"position\":{\"line\":13,\"character\":15}},\"id\":17}";
+const INLINE_HEADER: Str = "\"value\":\"pub fn two(self) -> i64\"}";
+// A method whose result is a refinement type.
+const REFINED_METHOD_AT: Str = "\"},\"position\":{\"line\":13,\"character\":26}},\"id\":18}";
+const REFINED_HEADER: Str = "\"value\":\"pub fn kept(self) -> { r: i64 | r == r }\"}";
+// A method whose effects are written on the line after its signature.
+const WRAPPED_METHOD_AT: Str = "\"},\"position\":{\"line\":13,\"character\":38}},\"id\":19}";
+const WRAPPED_HEADER: Str = "\"value\":\"pub fn wrapped(self) -> i64\\n        eff []\"}";
+const RAW_FIELD_AT: Str = "\"},\"position\":{\"line\":13,\"character\":8}},\"id\":16}";
 const TYPE_IN_MODULE: Str = "\"start\":{\"character\":16,\"line\":0}},\"uri\":\"file://";
 const FIELD_IN_MODULE: Str = "\"start\":{\"character\":8,\"line\":1}},\"uri\":\"file://";
 const METHOD_IN_MODULE: Str = "\"start\":{\"character\":11,\"line\":5}},\"uri\":\"file://";
 const NESTED: Str = "use super::shapes::Point;\nuse @test/geo::Dot;\n\npub fn make[U](p: Point) -> Dot {\n    Dot { x: p.x }\n}\n\npub fn scoped(p: Point, x: i64) -> i64 {\n    let mut t = x;\n    for x in 0..3 {\n        t = t +% x;\n    }\n    t +% x +% make[u8](p).x\n}\n";
 const NESTED_OPEN_TAIL: Str = "\",\"text\":\"use super::shapes::Point;\\nuse @test/geo::Dot;\\n\\npub fn make[U](p: Point) -> Dot {\\n    Dot { x: p.x }\\n}\\n\\npub fn scoped(p: Point, x: i64) -> i64 {\\n    let mut t = x;\\n    for x in 0..3 {\\n        t = t +% x;\\n    }\\n    t +% x +% make[u8](p).x\\n}\\n\"}}}";
-const CALLER: Str = "use self::outer::make;\nuse self::shapes::Point;\n\npub fn call(p: Point) -> i64 {\n    make[u8](p).x\n}\n";
-const CALLER_OPEN_TAIL: Str = "\",\"text\":\"use self::outer::make;\\nuse self::shapes::Point;\\n\\npub fn call(p: Point) -> i64 {\\n    make[u8](p).x\\n}\\n\"}}}";
+const CALLER: Str = "use self::outer::make as r#type;\nuse self::shapes::Point;\n\npub fn call(p: Point) -> i64 {\n    r#type[u8](p).x\n}\n";
+const CALLER_OPEN_TAIL: Str = "\",\"text\":\"use self::outer::make as r#type;\\nuse self::shapes::Point;\\n\\npub fn call(p: Point) -> i64 {\\n    r#type[u8](p).x\\n}\\n\"}}}";
 // `super`, a name past a loop that rebinds it, and a call with type arguments.
 const SUPER_AT: Str = "\"},\"position\":{\"line\":7,\"character\":17}},\"id\":7}";
 const AFTER_LOOP_AT: Str = "\"},\"position\":{\"line\":12,\"character\":9}},\"id\":8}";
 const RESULT_FIELD_AT: Str = "\"},\"position\":{\"line\":12,\"character\":26}},\"id\":9}";
-// A function of a directory module, and a field of what it returns.
+// A function of a directory module under a raw identifier alias, and a field of
+// what it returns.
 const NESTED_FUNCTION_AT: Str = "\"},\"position\":{\"line\":4,\"character\":4}},\"id\":10}";
-const NESTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":16}},\"id\":11}";
+const NESTED_FIELD_AT: Str = "\"},\"position\":{\"line\":4,\"character\":18}},\"id\":11}";
 const PARAMETER_IN_MODULE: Str = "\"start\":{\"character\":24,\"line\":7}},\"uri\":\"file://";
 const FUNCTION_IN_MODULE: Str = "\"start\":{\"character\":7,\"line\":3}},\"uri\":\"file://";
+// A module that imports two types named `Point` under other names, shadows a
+// function with a parameter and calls a generator.
+const RENAMED: Str = "use self::shapes::Point as Remote;\nuse @test/geo::{Dot, Point as Other};\nimpl Other { fn span(self) -> i64 { self.y } }\ncopy struct Point {\n    z: i64,\n}\n\nimpl Point {\n    fn span(self) -> i64 {\n        self.z\n    }\n}\n\nimpl Remote {\n    fn span(self) -> i64 {\n        self.x\n    }\n}\n\nfn make() -> Dot {\n    Dot { x: 1 }\n}\n\ngen fn points() -> Point {\n    yield Point { z: 1 };\n}\n\npub fn run(p: Remote, make: fn() -> Remote) -> i64 {\n    let mut source = points();\n    source.span() +% make().x +% p.span()\n}\n";
+const RENAMED_OPEN_TAIL: Str = "\",\"text\":\"use self::shapes::Point as Remote;\\nuse @test/geo::{Dot, Point as Other};\\nimpl Other { fn span(self) -> i64 { self.y } }\\ncopy struct Point {\\n    z: i64,\\n}\\n\\nimpl Point {\\n    fn span(self) -> i64 {\\n        self.z\\n    }\\n}\\n\\nimpl Remote {\\n    fn span(self) -> i64 {\\n        self.x\\n    }\\n}\\n\\nfn make() -> Dot {\\n    Dot { x: 1 }\\n}\\n\\ngen fn points() -> Point {\\n    yield Point { z: 1 };\\n}\\n\\npub fn run(p: Remote, make: fn() -> Remote) -> i64 {\\n    let mut source = points();\\n    source.span() +% make().x +% p.span()\\n}\\n\"}}}";
+// The yielded value's method, the shadowed callee's field and the method of
+// the renamed type.
+const YIELDED_AT: Str = "\"},\"position\":{\"line\":29,\"character\":11}},\"id\":13}";
+const SHADOWED_AT: Str = "\"},\"position\":{\"line\":29,\"character\":28}},\"id\":14}";
+const RENAMED_AT: Str = "\"},\"position\":{\"line\":29,\"character\":35}},\"id\":15}";
+const YIELDED_UNKNOWN: Str = "\"id\":13,\"error\"";
+const SHADOWED_UNKNOWN: Str = "\"id\":14,\"error\"";
+const RENAMED_METHOD_IN_MODULE: Str = "\"start\":{\"character\":7,\"line\":14}},\"uri\":\"file://";
 const STOPPED: Str = "{\"jsonrpc\":\"2.0\",\"id\":9999,\"result\":null}";
 // The package buffer, then the same with a comment line above and one after the
 // unknown name, which a check reads alike.
@@ -132,12 +185,20 @@ const CHANGE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChan
 const CHANGE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"// about\\nfn main() -> i64 {\\n    missing_name() // why\\n}\\n\"}]}}";
 const CHANGED_VERSION: Str = "\"version\":2";
 const MOVED_START: Str = "\"start\":{\"character\":4,\"line\":2}";
+// A second move conflicts with the one on the line the edit removes.
+const INIT_RELATED: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":1,\"params\":{\"capabilities\":{\"textDocument\":{\"publishDiagnostics\":{\"relatedInformation\":true}}}}}";
+const TWICE_TAIL: Str = "\",\"text\":\"affine struct Cell { value: u64 }\\nfn take(sink x: Cell) {}\\nfn consume(sink cell: Cell) {\\n    take(sink cell); // earlier move\\n    take(sink cell);\\n}\\nfn main() -> i64 { 0 }\\n\"}}}";
+const ONCE_TAIL: Str = "\"},\"contentChanges\":[{\"text\":\"affine struct Cell { value: u64 }\\nfn take(sink x: Cell) {}\\nfn consume(sink cell: Cell) {\\n    take(sink cell);\\n}\\nfn main() -> i64 { 0 }\\n\"}]}}";
+const MOVED_PLACE: Str = "\"code\":\"E0303\"";
+const RELATED_FIELD: Str = "\"relatedInformation\":";
+const PENDING_STATUS: Str = "\"status\":\"analysis_unavailable\"";
 // A package whose root module uses a module that names an unknown function.
 const BROKEN_USER: Str = "use self::broken::number;\n\npub fn twice() -> i64 {\n    number()\n}\n";
 const BROKEN_USER_TAIL: Str = "\",\"text\":\"use self::broken::number;\\n\\npub fn twice() -> i64 {\\n    number()\\n}\\n\"}}}";
 const BROKEN_MODULE: Str = "pub fn number() -> i64 {\n    missing_name()\n}\n";
 const BROKEN_FILE: Str = "/src/broken.ves\"";
 const NO_DIAGNOSTICS: Str = "\"diagnostics\":[]";
+const FIXED_MODULE_TAIL: Str = "\",\"text\":\"pub fn number() -> i64 { 1 }\\n\"}}}";
 const CLOSE_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file://";
 const CLOSE_TAIL: Str = "\"}}}";
 const CEILED_MANIFEST: Str = "[package]\nname = \"@test/ceiled\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Alloc\"]\n";
@@ -174,13 +235,23 @@ fn put(in dir: Str, in relative: Str, in text: Str) eff [Ffi[StdFs], Fail[IoErro
     write(in file.as_str(), in text.as_bytes());
 }
 
+fn for_document(in head: Str, in file: Str, in tail: Str) -> String {
+    let mut body = String::new();
+    body.push_str(in head);
+    body.push_str(in file);
+    body.push_str(in tail);
+    body
+}
+
 fn requests(inout proc.{child}: BlackBoxProc, in file: Str) -> bool eff [Ffi[StdProcess]] {
-    let mut opened = String::new();
-    opened.push_str(in OPEN_HEAD);
-    opened.push_str(in file);
-    opened.push_str(in OPEN_TAIL);
+    let opened = for_document(in OPEN_HEAD, in file, in OPEN_TAIL);
+    let edited = for_document(in PARTIAL_HEAD, in file, in PARTIAL_TAIL);
+    let tokens = for_document(in TOKENS_HEAD, in file, in TOKENS_TAIL);
     write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in INITIALIZED.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in edited.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && write_frame(inout proc, in tokens.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
@@ -239,8 +310,12 @@ fn session(in cli: Str, in dir: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess], F
         Completion::Exited(status) => status.exited && status.code == 0,
         _ => false,
     };
-    let answered = contains(in output.stdout_bytes.as_slice(), in UNKNOWN_NAME)
-        && contains(in output.stdout_bytes.as_slice(), in STOPPED);
+    let data = output.stdout_bytes.as_slice();
+    let answered = contains(in data, in INIT_REPLY)
+        && contains(in data, in PROVIDER)
+        && contains(in data, in UNKNOWN_NAME)
+        && contains(in data, in TOKENS_FRAME)
+        && contains(in data, in STOPPED);
     if !sent || !normal || !answered {
         write_stderr(in output.stderr_bytes.as_slice());
         write_stderr(in output.stdout_bytes.as_slice());
@@ -362,21 +437,35 @@ fn field_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
-// Waits for the check of a package buffer, then edits only its comments: the
-// first answer to the edit still holds the diagnostic, where it moved.
-fn layout_requests(
+copy enum EditCase {
+    Comments,
+    RemoveMove,
+    RemoveMoveWithLabels,
+}
+
+// Check the first publication at version two, before any answer to
+// the new package check can replace the pending result.
+fn edit_requests(
     inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
     in file: Str,
+    edit: EditCase,
 ) -> bool eff [Ffi[StdProcess]] {
+    let (remove, labels) = match edit {
+        EditCase::Comments => (false, false),
+        EditCase::RemoveMove => (true, false),
+        EditCase::RemoveMoveWithLabels => (true, true),
+    };
+    let init = if labels { INIT_RELATED } else { INIT };
+    let original = if remove { MOVED_PLACE } else { UNKNOWN_NAME };
     let mut opened = String::new();
     opened.push_str(in OPEN_HEAD);
     opened.push_str(in file);
-    opened.push_str(in LAYOUT_TAIL);
+    opened.push_str(in if remove { TWICE_TAIL } else { LAYOUT_TAIL });
     let mut changed = String::new();
     changed.push_str(in CHANGE_HEAD);
     changed.push_str(in file);
-    changed.push_str(in CHANGE_TAIL);
-    if write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) != Result::Ok(())
+    changed.push_str(in if remove { ONCE_TAIL } else { CHANGE_TAIL });
+    if write_frame(inout proc, in init.as_bytes(), DEADLINE_MS) != Result::Ok(())
         || write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) != Result::Ok(())
     {
         return false;
@@ -385,7 +474,10 @@ fn layout_requests(
         let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
             return false;
         };
-        if contains(in frame.as_slice(), in UNKNOWN_NAME) {
+        if contains(in frame.as_slice(), in original) {
+            if remove && contains(in frame.as_slice(), in RELATED_FIELD) != labels {
+                return false;
+            }
             break;
         }
     }
@@ -397,7 +489,13 @@ fn layout_requests(
             return false;
         };
         if contains(in frame.as_slice(), in CHANGED_VERSION) {
-            if !contains(in frame.as_slice(), in UNKNOWN_NAME)
+            if remove {
+                if !contains(in frame.as_slice(), in NO_DIAGNOSTICS)
+                    || !contains(in frame.as_slice(), in PENDING_STATUS)
+                {
+                    return false;
+                }
+            } else if !contains(in frame.as_slice(), in UNKNOWN_NAME)
                 || !contains(in frame.as_slice(), in MOVED_START)
             {
                 return false;
@@ -409,7 +507,7 @@ fn layout_requests(
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
 
-fn layout_session(in cli: Str, in dir: Str) -> bool
+fn edit_session(in cli: Str, in dir: Str, edit: EditCase) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
     let package = under(in dir, in "layout");
     create_dir_all(in under(in package.as_str(), in "src").as_str());
@@ -419,9 +517,10 @@ fn layout_session(in cli: Str, in dir: Str) -> bool
         Option::Some(v) => v,
         Option::None => return false,
     };
-    let answered = layout_requests(
+    let answered = edit_requests(
         inout proc,
         in under(in package.as_str(), in "src/main.ves").as_str(),
+        edit,
     );
     end_input(inout proc);
     let output = match finish(sink proc) {
@@ -464,6 +563,8 @@ fn navigation_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxP
         && answers(inout proc, in FIELD_DEFINITION, in FIELD_AT)
         && answers(inout proc, in METHOD_DEFINITION, in METHOD_AT)
         && answers(inout proc, in SELF_DEFINITION, in FIELD_AT)
+        && answers(inout proc, in PARAMETER_DEFINITION, in TYPE_PARAMETER_AT)
+        && answers(inout proc, in ARRAY_PARAMETER_DEFINITION, in DECLARED_AT)
         && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
@@ -496,6 +597,20 @@ fn navigation_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
+const REJECTED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:rejected\",\"text\":\"fn main() -> i64 { true }\\n\"}}}";
+const REJECTED_ACTIONS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/codeAction\",\"id\":41,\"params\":{\"textDocument\":{\"uri\":\"untitled:rejected\"},\"range\":{\"start\":{\"line\":0,\"character\":3},\"end\":{\"line\":0,\"character\":3}},\"context\":{\"diagnostics\":[]}}}";
+const NO_FIXES: Str = "\"id\":41,\"result\":[]";
+// A call one byte short of a function whose name is too long to compare.
+const LONG_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:long\",\"text\":\"fn ";
+const LONG_CALLED: Str = "() -> i64 { 3 }\\nfn main() -> i64 { ";
+const LONG_TAIL: Str = "() }\\n\"}}}";
+const LONG_ACTIONS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/codeAction\",\"id\":42,\"params\":{\"textDocument\":{\"uri\":\"untitled:long\"},\"range\":{\"start\":{\"line\":1,\"character\":19},\"end\":{\"line\":1,\"character\":19}},\"context\":{\"diagnostics\":[]}}}";
+const NO_LONG_FIXES: Str = "\"id\":42,\"result\":[]";
+// Sixteen bytes of a name, and how many of them make one past the longest that
+// gets a suggestion.
+const NAME_PIECE: Str = "abcdefghijklmnop";
+const NAME_PIECES: u64 = 9;
+
 // Sends the buffer and the request and reads frames until one offers the fix.
 fn fix_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
     eff [Ffi[StdProcess]] {
@@ -516,7 +631,22 @@ fn fix_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) ->
             break;
         }
     }
-    write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
+    let mut long = String::new();
+    long.push_str(in LONG_HEAD);
+    for _ in 0..NAME_PIECES {
+        long.push_str(in NAME_PIECE);
+    }
+    long.push_str(in "q");
+    long.push_str(in LONG_CALLED);
+    for _ in 0..NAME_PIECES {
+        long.push_str(in NAME_PIECE);
+    }
+    long.push_str(in LONG_TAIL);
+    write_frame(inout proc, in REJECTED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in REJECTED_ACTIONS, in NO_FIXES)
+        && write_frame(inout proc, in long.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in LONG_ACTIONS, in NO_LONG_FIXES)
+        && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
 
@@ -621,13 +751,66 @@ fn workspace_requests(
     calls.push_str(in OPEN_HEAD);
     calls.push_str(in caller.as_str());
     calls.push_str(in CALLER_OPEN_TAIL);
+    let mut hover = String::new();
+    hover.push_str(in HOVER_HEAD);
+    hover.push_str(in app.as_str());
+    hover.push_str(in IMPORTED_METHOD_AT);
+    let mut outline = String::new();
+    outline.push_str(in OUTLINE_HEAD);
+    outline.push_str(in app.as_str());
+    outline.push_str(in OUTLINE_TAIL);
+    let mut inline = String::new();
+    inline.push_str(in HOVER_HEAD);
+    inline.push_str(in app.as_str());
+    inline.push_str(in INLINE_METHOD_AT);
+    let mut refined = String::new();
+    refined.push_str(in HOVER_HEAD);
+    refined.push_str(in app.as_str());
+    refined.push_str(in REFINED_METHOD_AT);
+    let mut wrapped = String::new();
+    wrapped.push_str(in HOVER_HEAD);
+    wrapped.push_str(in app.as_str());
+    wrapped.push_str(in WRAPPED_METHOD_AT);
+    let renamed = under(in dir, in "app/src/renamed.ves");
+    let mut aliased = String::new();
+    aliased.push_str(in OPEN_HEAD);
+    aliased.push_str(in renamed.as_str());
+    aliased.push_str(in RENAMED_OPEN_TAIL);
+    let mut yielded = String::new();
+    yielded.push_str(in DEFINITION_HEAD);
+    yielded.push_str(in renamed.as_str());
+    yielded.push_str(in YIELDED_AT);
+    let mut shadowed = String::new();
+    shadowed.push_str(in DEFINITION_HEAD);
+    shadowed.push_str(in renamed.as_str());
+    shadowed.push_str(in SHADOWED_AT);
     write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in opened.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in hover.as_str(), in IMPORTED_HEADER)
+        && answers(inout proc, in inline.as_str(), in INLINE_HEADER)
+        && answers(inout proc, in refined.as_str(), in REFINED_HEADER)
+        && answers(inout proc, in wrapped.as_str(), in WRAPPED_HEADER)
+        && answers(inout proc, in outline.as_str(), in RUN_SYMBOL)
+        && answers(inout proc, in APP_SYMBOLS, in RUN_SYMBOL)
         && declares(
             inout proc,
             in app.as_str(),
             in IMPORTED_AT,
             in TYPE_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in PATTERN_TYPE_AT,
+            in TYPE_IN_MODULE,
+            in shapes.as_str(),
+        )
+        && declares(
+            inout proc,
+            in app.as_str(),
+            in RAW_FIELD_AT,
+            in FIELD_IN_MODULE,
             in shapes.as_str(),
         )
         && declares(
@@ -695,6 +878,16 @@ fn workspace_requests(
             in FIELD_IN_MODULE,
             in geo.as_str(),
         )
+        && write_frame(inout proc, in aliased.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in yielded.as_str(), in YIELDED_UNKNOWN)
+        && answers(inout proc, in shadowed.as_str(), in SHADOWED_UNKNOWN)
+        && declares(
+            inout proc,
+            in renamed.as_str(),
+            in RENAMED_AT,
+            in RENAMED_METHOD_IN_MODULE,
+            in renamed.as_str(),
+        )
         && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
 }
@@ -705,6 +898,7 @@ fn tells_of_broken(
     inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
     in request: Str,
     in wanted: Str,
+    cleared: bool,
 ) -> bool eff [Ffi[StdProcess]] {
     if write_frame(inout proc, in request.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
         return false;
@@ -715,17 +909,19 @@ fn tells_of_broken(
         };
         if contains(in frame.as_slice(), in BROKEN_FILE)
             && contains(in frame.as_slice(), in wanted)
+            && (!cleared || contains(in frame.as_slice(), in NO_DIAGNOSTICS))
         {
             return true;
         }
     }
 }
 
-// The errors a check reported for a file that is not open go when the last
-// open document of its package closes.
-fn close_session(in cli: Str, in dir: Str) -> bool
+// A disk report goes when the last open document closes, or when the
+// client opens the reported file with a fix. In the latter case require
+// the pending status: the next successful check would also clear the error.
+fn disk_report_session(in cli: Str, in dir: Str, open_fixed: bool) -> bool
     eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
-    let package = under(in dir, in "closing");
+    let package = under(in dir, in if open_fixed { "opening" } else { "closing" });
     create_dir_all(in under(in package.as_str(), in "src").as_str());
     put(in package.as_str(), in "Loom.toml", in MANIFEST);
     put(in package.as_str(), in "src/lib.ves", in BROKEN_USER);
@@ -735,17 +931,29 @@ fn close_session(in cli: Str, in dir: Str) -> bool
     opened.push_str(in OPEN_HEAD);
     opened.push_str(in file.as_str());
     opened.push_str(in BROKEN_USER_TAIL);
-    let mut closed = String::new();
-    closed.push_str(in CLOSE_HEAD);
-    closed.push_str(in file.as_str());
-    closed.push_str(in CLOSE_TAIL);
+    let mut request = String::new();
+    if open_fixed {
+        let other = under(in package.as_str(), in "src/broken.ves");
+        request.push_str(in OPEN_HEAD);
+        request.push_str(in other.as_str());
+        request.push_str(in FIXED_MODULE_TAIL);
+    } else {
+        request.push_str(in CLOSE_HEAD);
+        request.push_str(in file.as_str());
+        request.push_str(in CLOSE_TAIL);
+    }
+    let wanted = if open_fixed {
+        PENDING_STATUS
+    } else {
+        NO_DIAGNOSTICS
+    };
     let mut proc = match server(in cli, in package.as_str()) {
         Option::Some(v) => v,
         Option::None => return false,
     };
     let answered = write_frame(inout proc, in INIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
-        && tells_of_broken(inout proc, in opened.as_str(), in UNKNOWN_NAME)
-        && tells_of_broken(inout proc, in closed.as_str(), in NO_DIAGNOSTICS)
+        && tells_of_broken(inout proc, in opened.as_str(), in UNKNOWN_NAME, false)
+        && tells_of_broken(inout proc, in request.as_str(), in wanted, true)
         && write_frame(inout proc, in STOP.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(());
     end_input(inout proc);
@@ -772,6 +980,7 @@ fn workspace_session(in cli: Str, in dir: Str) -> bool
     create_dir_all(in under(in root.as_str(), in "app/src/outer").as_str());
     put(in root.as_str(), in "app/src/outer/mod.ves", in NESTED);
     put(in root.as_str(), in "app/src/caller.ves", in CALLER);
+    put(in root.as_str(), in "app/src/renamed.ves", in RENAMED);
     put(in root.as_str(), in "geo/Loom.toml", in GEO_MANIFEST);
     put(in root.as_str(), in "geo/src/lib.ves", in GEO_LIBRARY);
     let limits = Limits { timeout_ms: DEADLINE_MS, capture_bytes_per_stream: CAPTURE_BYTES };
@@ -800,6 +1009,113 @@ fn workspace_session(in cli: Str, in dir: Str) -> bool
     answered
 }
 
+// A string id, a negative id and a `params` that is null; an edit that runs
+// past the end of its line, and one that splits a surrogate pair.
+const NAMED_INIT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"initialize\",\"id\":\"a\",\"params\":{\"capabilities\":{}}}";
+const IDS_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:ids\",\"text\":\"fn main() -> i64 { 0 }\\n\"}}}";
+const NAMED_SYMBOLS: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/documentSymbol\",\"id\":\"b\",\"params\":{\"textDocument\":{\"uri\":\"untitled:ids\"}}}";
+const NEGATIVE_DEFINITION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/definition\",\"id\":-3,\"params\":{\"textDocument\":{\"uri\":\"untitled:ids\"},\"position\":{\"line\":0,\"character\":3}}}";
+const NULL_STOP: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"shutdown\",\"id\":9999,\"params\":null}";
+const NAMED_ID: Str = "\"id\":\"a\",\"result\":";
+const SYMBOLS_ID: Str = "\"id\":\"b\",\"result\":";
+const NEGATIVE_ID: Str = "\"id\":-3,\"result\":";
+const PAST_END_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":2,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":0,\"character\":19},\"end\":{\"line\":0,\"character\":999}},\"text\":\"missing_name() }\"}]}}";
+const PAIR_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":3,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"text\":\"// \\ud83d\\ude00\\n\"}]}}";
+const SPLIT_PAIR_CHANGE: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"version\":4,\"uri\":\"untitled:ids\"},\"contentChanges\":[{\"range\":{\"start\":{\"line\":1,\"character\":4},\"end\":{\"line\":1,\"character\":4}},\"text\":\"x\"}]}}";
+// A message past the server's limit of 2 MiB: this many large paddings.
+const OVERSIZED_PADDINGS: u64 = 40;
+const OVERSIZED_HEAD: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":\"";
+const OVERSIZED_TAIL: Str = "\"}}";
+const IGNORED: Str = "Vesper ignored a message";
+const DROPPED: Str = "\"method\":\"window/showMessage\"";
+
+// A one-line struct to format, and a method an `in` parameter refuses.
+const SQUEEZED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:squeezed\",\"text\":\"struct P { a: u64, b: u64 }\\n\\nfn main() -> u64 {\\n    1\\n}\\n\"}}}";
+const RANGE_FORMAT: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/rangeFormatting\",\"id\":21,\"params\":{\"textDocument\":{\"uri\":\"untitled:squeezed\"},\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":1,\"character\":0}},\"options\":{\"tabSize\":4,\"insertSpaces\":true}}}";
+const SPLIT_STRUCT: Str = "\"newText\":\"struct P {\\n";
+const SHARED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"version\":1,\"languageId\":\"vesper\",\"uri\":\"untitled:shared\",\"text\":\"struct P { x: u64 }\\nimpl P { fn bump(inout self) { self.x = 1; } }\\nfn f(in p: P) -> u64 { p. }\\n\"}}}";
+const SHARED_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":22,\"params\":{\"textDocument\":{\"uri\":\"untitled:shared\"},\"position\":{\"line\":2,\"character\":25}}}";
+const REFUSED_METHOD: Str = "blocked: the receiver is an `in` parameter";
+
+const DIGITS: Str = "0123456789";
+const DECIMAL: u64 = 10;
+
+fn push_number(inout text: String, n: u64) {
+    if n >= DECIMAL {
+        push_number(inout text, n / DECIMAL);
+    }
+    let digit = n % DECIMAL;
+    text.push_str(in DIGITS[digit..(digit +% 1)]);
+}
+
+// Sends a message over the limit, which `write_frame` will not write, and
+// reads on to the warning about it.
+fn oversized(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    let mut message = String::new();
+    message.push_str(in OVERSIZED_HEAD);
+    let padding = repeated(in PADDING_TEXT);
+    for _ in 0..OVERSIZED_PADDINGS {
+        message.push_str(in padding.as_str());
+    }
+    message.push_str(in OVERSIZED_TAIL);
+    let mut frame = String::new();
+    frame.push_str(in "Content-Length: ");
+    push_number(inout frame, message.len());
+    frame.push_str(in "\r\n\r\n");
+    frame.push_str(in message.as_str());
+    if write_bytes(inout proc, in frame.as_bytes(), DEADLINE_MS) != Result::Ok(()) {
+        return false;
+    }
+    loop {
+        let Result::Ok(reply) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in reply.as_slice(), in IGNORED) {
+            return true;
+        }
+    }
+}
+
+fn protocol_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    answers(inout proc, in NAMED_INIT, in NAMED_ID)
+        && write_frame(inout proc, in IDS_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in NAMED_SYMBOLS, in SYMBOLS_ID)
+        && answers(inout proc, in NEGATIVE_DEFINITION, in NEGATIVE_ID)
+        && write_frame(inout proc, in SQUEEZED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in RANGE_FORMAT, in SPLIT_STRUCT)
+        && write_frame(inout proc, in SHARED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in SHARED_COMPLETION, in REFUSED_METHOD)
+        && answers(inout proc, in PAST_END_CHANGE, in UNKNOWN_NAME)
+        && write_frame(inout proc, in PAIR_CHANGE.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && answers(inout proc, in SPLIT_PAIR_CHANGE, in DROPPED)
+        && oversized(inout proc)
+        && answers(inout proc, in NULL_STOP, in STOPPED)
+        && write_frame(inout proc, in EXIT.as_bytes(), DEADLINE_MS) == Result::Ok(())
+}
+
+// Request ids of both kinds are echoed, null `params` are accepted, and a
+// document the server cannot keep up with is dropped aloud.
+fn protocol_session(in cli: Str, in dir: Str) -> bool
+    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let mut proc = match server(in cli, in dir) {
+        Option::Some(v) => v,
+        Option::None => return false,
+    };
+    let answered = protocol_requests(inout proc);
+    end_input(inout proc);
+    let output = match finish(sink proc) {
+        Result::Ok(v) => v,
+        Result::Err(_) => return false,
+    };
+    if !answered {
+        write_stderr(in output.stderr_bytes.as_slice());
+        write_stderr(in output.stdout_bytes.as_slice());
+    }
+    answered
+}
+
 pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     let Option::Some(default_cli) = var(in COMPILER) else {
         return 1;
@@ -814,12 +1130,16 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         session(in cli.as_str(), in dir.as_str())
             && large_session(in cli.as_str(), in dir.as_str())
             && field_session(in cli.as_str(), in dir.as_str())
-            && layout_session(in cli.as_str(), in dir.as_str())
-            && close_session(in cli.as_str(), in dir.as_str())
+            && disk_report_session(in cli.as_str(), in dir.as_str(), true)
+            && disk_report_session(in cli.as_str(), in dir.as_str(), false)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::Comments)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMove)
+            && edit_session(in cli.as_str(), in dir.as_str(), EditCase::RemoveMoveWithLabels)
             && navigation_session(in cli.as_str(), in dir.as_str())
             && fix_session(in cli.as_str(), in dir.as_str())
             && ceiling_session(in cli.as_str(), in dir.as_str())
             && workspace_session(in cli.as_str(), in dir.as_str())
+            && protocol_session(in cli.as_str(), in dir.as_str())
     } with {
         return ok => ok,
         raise(_, _) => false,

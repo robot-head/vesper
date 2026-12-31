@@ -152,6 +152,7 @@ const PAIR_BITS: u64 = 1;
 // `u64::MAX` and `u32::MAX`: the largest values of the unsigned slots.
 const U64_MAX_VALUE: u64 = 18446744073709551615;
 const U32_MAX: u64 = 4294967295;
+@allow(adhoc_sentinel_protocol, reason = "the name interner's answer for a name it does not hold")
 // The symbol of a name the program does not have.
 const NONE_SYMBOL: u32 = 4294967295;
 // The evaluator's default step limit (`Runtime::new`).
@@ -197,8 +198,8 @@ const SPACE: u8 = 32;
 const TAB: u8 = 9;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
-// The words that open a diagnostic's fields: its code and message lengths.
-const NO_RELATED: u64 = 0;
+// The word before a diagnostic's help text, when it has one.
+const HELP_FOLLOWS: u64 = 1;
 
 // What a line asks of the host's caller.
 pub enum SimStep {
@@ -643,7 +644,7 @@ fn put_rejected(inout r#out: ChunkSeq[u8], in fields: Slice[u8]) {
             let label_len = read_word(in fields, inout pos);
             pos = pos +% label_len;
         }
-        if read_word(in fields, inout pos) != NO_RELATED {
+        if read_word(in fields, inout pos) == HELP_FOLLOWS {
             let help_len = read_word(in fields, inout pos);
             pos = pos +% help_len;
         }
@@ -784,7 +785,9 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
         }
         return Option::Some(make_tuple(inout machine, in values));
     }
-    // `d`: the constructor and its named fields.
+    // `d`: the type, the constructor and its named fields.
+    let type_name = string_of(in doc, item(in doc, body, DATA_TYPE))?;
+    let named_type = name_of(in machine, in type_name.as_slice());
     let constructor = string_of(in doc, item(in doc, body, DATA_CONSTRUCTOR))?;
     let ctor = name_of(in machine, in constructor.as_slice());
     if ctor == NONE_SYMBOL {
@@ -803,7 +806,7 @@ fn wire_val(inout machine: M, in doc: Doc, node: u64) -> Option[Val] {
             wire_val(inout machine, in doc, named.try_get((i *% PAIR_ITEMS) +% 1).unwrap_or(NONE))?
         );
     }
-    make_data(inout machine, ctor, in fields.names, in fields.values)
+    make_data(inout machine, named_type, ctor, in fields.names, in fields.values)
 }
 
 // ---------------------------------------------------------- task machines
@@ -923,15 +926,7 @@ fn cached_input(in host: SimHost, in key: Slice[u8]) -> Option[ChunkSeq[u8]] {
 }
 
 fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if byte_at(in a, i) != byte_at(in b, i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 // `Host::begin`: the members and the arguments are checked, then
@@ -1262,6 +1257,18 @@ test {
         let node = root(in doc);
         let expected = "{\"error\":\"malformed sim-host value {\\\"a\\\":\\\"new\\\",\\\"z\\\":0}\"}"; // json-literal-allow: check exact key order and escaping in the error reply
         match wire_step(in doc, wire_value(in doc, node)) {
+            SimStep::SimReply(reply) => reply.as_slice().eq(in expected.as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn test_a_variant_name_two_enums_share_keeps_its_type() -> bool {
+        let load = "{\"load\":{\"source\":\"copy enum Phase { Dot, Line } copy enum Shape { Dot(u64), Square } linear effect Net { fn send(s: Shape) -> u64; } fn worker() -> u64 eff [Net] { Net::send(Shape::Dot(3)) }\"}}"; // json-literal-allow: a load request
+        let begin = "{\"begin\":{\"machine\":1,\"entry\":\"worker\",\"arguments\":[]}}"; // json-literal-allow: a begin request
+        let expected = "{\"suspended\":{\"arguments\":[{\"d\":[\"Shape\",\"Dot\",{\"0\":{\"u\":[3,64]}},false]}],\"effect\":\"Net\",\"operation\":\"send\"}}"; // json-literal-allow: the argument names its own type
+        let mut host = sim_host_new();
+        let _loaded = handle_line(inout host, in load.as_bytes());
+        match handle_line(inout host, in begin.as_bytes()) {
             SimStep::SimReply(reply) => reply.as_slice().eq(in expected.as_bytes()),
             _ => false,
         }

@@ -10,17 +10,7 @@ use self::d3d12::{
     access_is_write,
     no_access,
 };
-use self::graph::{
-    Edge2,
-    Graph,
-    PassInfo,
-    Resource,
-    SubresourceRange,
-    Use,
-    get_use,
-    none32,
-    uses_overlap,
-};
+use self::graph::{Edge2, Graph, PassInfo, Resource, SubresourceRange, Use, get_use, uses_overlap};
 
 fn less[T: mod copy](a: T, b: T) -> bool where T: Ord {
     match a.cmp(b) {
@@ -93,7 +83,7 @@ pub fn sort_seq[T: mod copy](inout s: ChunkSeq[T]) where T: Ord {
     let _copied = s.try_copy_from(0, in src.as_slice());
 }
 
-// Sorts and removes adjacent duplicates (a `BTreeSet` in the Rust code).
+// Sorts and removes adjacent duplicates.
 pub fn sort_dedup[T: mod copy](inout s: ChunkSeq[T]) where T: Ord {
     sort_seq(inout s);
     let n = s.len();
@@ -120,10 +110,7 @@ pub fn sort_dedup[T: mod copy](inout s: ChunkSeq[T]) where T: Ord {
 }
 
 pub fn get32(in s: Slice[u32], i: u64) -> u32 {
-    match s.try_get(i) {
-        Option::Some(v) => v,
-        Option::None => none32(),
-    }
+    s.try_get(i).unwrap_or(0)
 }
 
 pub fn get64(in s: Slice[u64], i: u64) -> u64 {
@@ -199,9 +186,9 @@ pub fn layout_of(o: u32) -> Layout {
 }
 
 // ---------------------------------------------------------------------------
-// Hazard planner (src/plan.rs)
+// Hazard planner
 
-// `DependencyKind`, in the Rust enum's order.
+// Why one pass waits for another; the order here is the sort order of edges.
 pub copy enum DependencyKind {
     ReadAfterWrite,
     WriteAfterRead,
@@ -230,8 +217,8 @@ pub fn dep_kind_of(o: u32) -> DependencyKind {
     }
 }
 
-// An ordering edge, ordered as the Rust `(before, after, kind, resource)`
-// tuple (`has_resource` 0 sorts first, as `None` does).
+// An ordering edge, ordered by `(before, after, kind, resource)`
+// (`has_resource` 0 sorts first, as `None` does).
 copy struct Edge {
     before: u32,
     after: u32,
@@ -539,16 +526,30 @@ fn sort_dedup_short(inout s: ChunkSeq[Edge]) {
     s.truncate(w);
 }
 
-// The pass of the use at `list[k]`, or `none32()` past the list.
-fn pass_at(in list: Slice[u64], in use_pass: ChunkSeq[u32], k: u64) -> u32 {
+// The pass of the use at `list[k]`; none past the list.
+fn pass_at(in list: Slice[u64], in use_pass: ChunkSeq[u32], k: u64) -> Option[u32] {
     match list.try_get(k) {
-        Option::Some(u) => get32(in use_pass.as_slice(), u),
-        Option::None => none32(),
+        Option::Some(u) => use_pass.as_slice().try_get(u),
+        Option::None => Option::None,
     }
 }
 
-// Pairwise hazards plus explicit edges, sorted and distinct (a `BTreeSet`
-// in the Rust code). Each pass `i` walks, for each of its uses, the later
+// Whether the pass at `list[k]` is at or before `pass`.
+fn pass_at_most(in list: Slice[u64], in use_pass: ChunkSeq[u32], k: u64, pass: u32) -> bool {
+    match pass_at(in list, in use_pass, k) {
+        Option::Some(q) => q <= pass,
+        Option::None => false,
+    }
+}
+
+fn pass_at_is(in list: Slice[u64], in use_pass: ChunkSeq[u32], k: u64, pass: u32) -> bool {
+    match pass_at(in list, in use_pass, k) {
+        Option::Some(q) => q == pass,
+        Option::None => false,
+    }
+}
+
+// Pairwise hazards plus explicit edges, sorted and distinct. Each pass `i` walks, for each of its uses, the later
 // uses of the same resource (a per-resource index in pass order) and merges
 // those walks by pass, so the edges come out in `(before, after)` order and
 // only one pass pair's hazards need sorting.
@@ -637,7 +638,7 @@ pub fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
             let stop = get64(in start.as_slice(), r +% 1);
             let mut k = get64(in slot.as_slice(), u) +% 1;
             loop {
-                if k >= stop || pass_at(in list.as_slice(), in use_pass, k) > mine {
+                if k >= stop || !pass_at_most(in list.as_slice(), in use_pass, k, mine) {
                     break;
                 }
                 k = k +% 1;
@@ -651,26 +652,31 @@ pub fn hazard_edges(in g: Graph) -> ChunkSeq[Edge] {
             jump.try_set(x, skip_reads);
         }
         loop {
-            let mut j = none32();
+            let mut first: Option[u32] = Option::None;
             for x in 0..pi.use_count {
                 let k = get64(in cur.as_slice(), x);
                 if k < get64(in end.as_slice(), x) {
-                    let q = pass_at(in list.as_slice(), in use_pass, k);
-                    if q < j {
-                        j = q;
+                    if let Option::Some(q) = pass_at(in list.as_slice(), in use_pass, k) {
+                        first = match first {
+                            Option::Some(f) => Option::Some(if q < f { q } else { f }),
+                            Option::None => Option::Some(q),
+                        };
                     }
                 }
             }
-            if j == none32() {
-                break;
-            }
+            let j = match first {
+                Option::Some(j) => j,
+                Option::None => {
+                    break;
+                },
+            };
             group.clear();
             for x in 0..pi.use_count {
                 let a = get_use(in g.uses.as_slice(), pi.first_use +% x);
                 let stop = get64(in end.as_slice(), x);
                 let mut k = get64(in cur.as_slice(), x);
                 loop {
-                    if k >= stop || pass_at(in list.as_slice(), in use_pass, k) != j {
+                    if k >= stop || !pass_at_is(in list.as_slice(), in use_pass, k, j) {
                         break;
                     }
                     let b = match list.try_get(k) {
@@ -976,13 +982,13 @@ pub copy enum Covered {
 
 pub copy struct RecNode {
     access_rec: Rec,
-    next: u32,
+    next: Option[u32],
 }
 
 pub copy struct CovNode {
     queue: u32,
     cov: Covered,
-    next: u32,
+    next: Option[u32],
 }
 
 // A subresource or segment state. Reads and coverage are linked lists in
@@ -992,16 +998,16 @@ pub copy struct SubState {
     layout: Layout,
     has_write: bool,
     write: Rec,
-    reads_head: u32,
-    reads_tail: u32,
-    cov_head: u32,
+    reads_head: Option[u32],
+    reads_tail: Option[u32],
+    cov_head: Option[u32],
 }
 
 pub copy struct Seg {
     start: u64,
     end: u64,
     sid: u32,
-    next: u32,
+    next: Option[u32],
 }
 
 // A pending texture barrier for one subresource, ordered by its key
@@ -1087,7 +1093,7 @@ pub struct Planner {
     gpos: ChunkSeq[u32],
     has_writer: ChunkSeq[bool],
     writer: ChunkSeq[Rec],
-    last_touch: ChunkSeq[u32],
+    last_touch: ChunkSeq[Option[u32]],
     tex: ChunkSeq[TexEntry],
     buf: ChunkSeq[BufEntry],
     cross: ChunkSeq[Pair],
@@ -1099,8 +1105,10 @@ pub struct Planner {
     base: ChunkSeq[u32],
 }
 
+// The record of a state without a write: read only behind `has_write`,
+// `has_writer` or `has_other`.
 pub fn empty_rec() -> Rec {
-    Rec { pass: none32(), queue: none32(), sync: 0, access: no_access() }
+    Rec { pass: 0, queue: 0, sync: 0, access: no_access() }
 }
 
 pub fn new_state(has_layout: bool, layout: Layout) -> SubState {
@@ -1109,9 +1117,9 @@ pub fn new_state(has_layout: bool, layout: Layout) -> SubState {
         layout,
         has_write: false,
         write: empty_rec(),
-        reads_head: none32(),
-        reads_tail: none32(),
-        cov_head: none32(),
+        reads_head: Option::None,
+        reads_tail: Option::None,
+        cov_head: Option::None,
     }
 }
 
@@ -1125,6 +1133,8 @@ pub fn state_at(in pl: Planner, s: u32) -> SubState {
 pub fn seg_at(in pl: Planner, s: u32) -> Seg {
     match pl.segs.try_get(widen_u64(s)) {
         Option::Some(x) => x,
-        Option::None => Seg { start: 0, end: 0, sid: none32(), next: none32() },
+        // No such segment: an empty one whose state is the default.
+        Option::None =>
+            Seg { start: 0, end: 0, sid: wrapping_u32(pl.states.len()), next: Option::None },
     }
 }

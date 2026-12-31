@@ -148,6 +148,20 @@ pub sugar sum: tag emits eff [Fail] {
         }
     }
 
+    // Check the predicate once per element, before the projection and the
+    // checked addition. A failing addition stops the loop at that element.
+    rule (sum{ $projection:block | $element:pat in $source:expr if $predicate:block }) => {
+        {
+            let mut total = 0;
+            for $element in $source {
+                if $predicate {
+                    total += $projection;
+                }
+            }
+            total
+        }
+    }
+
     // A tagged source avoids shadowing an ordinary function named zip.
     // Restrict sources to names and fields: lengths and views must not
     // re-evaluate an effectful index.
@@ -207,6 +221,14 @@ pub sugar sum: tag emits eff [Fail] {
     // Normalize to the earlier block rules before introducing the loop. An
     // expression captured directly in a repeating template would be memoized
     // across iterations; a block runs with each iteration's bindings.
+    rule (sum{ $projection:expr | $element:pat in $source:expr if $predicate:expr }) => {
+        sum{ {
+            $projection
+        } | $element in $source if {
+            $predicate
+        } }
+    }
+
     rule (sum{ $projection:expr | $element:pat in $lo:expr.. $hi:expr }) => {
         sum{ { $projection } | $element in $lo.. $hi }
     }
@@ -361,6 +383,9 @@ pub sugar collect: tag {
         }
     }
 
+    // An unconditional push must stay unconditional. Routing it through
+    // a synthetic `if true` adds a branch to the checked loop and prevents
+    // an exact replay when lint recovers this tag.
     rule (collect{ $projection:block: $t:ty | $element:pat in sink $source:place }) => {
         {
             let mut items: ChunkSeq[$t] = ChunkSeq::new();
@@ -372,34 +397,42 @@ pub sugar collect: tag {
     }
 
     rule (collect{ $projection:block: $t:ty | $element:pat in inout $source:place }) => {
-        collect{
-            $projection: $t | $element in inout $source if {
-                true
+        {
+            let mut items: ChunkSeq[$t] = ChunkSeq::new();
+            for $element in inout $source {
+                items.push($projection);
             }
+            items
         }
     }
 
     rule (collect{ $projection:block: $t:ty | $element:pat in $lo:expr..= $hi:expr }) => {
-        collect{
-            $projection: $t | $element in $lo..= $hi if {
-                true
+        {
+            let mut items: ChunkSeq[$t] = ChunkSeq::new();
+            for $element in $lo..= $hi {
+                items.push($projection);
             }
+            items
         }
     }
 
     rule (collect{ $projection:block: $t:ty | $element:pat in $lo:expr.. $hi:expr }) => {
-        collect{
-            $projection: $t | $element in $lo.. $hi if {
-                true
+        {
+            let mut items: ChunkSeq[$t] = ChunkSeq::new();
+            for $element in $lo.. $hi {
+                items.push($projection);
             }
+            items
         }
     }
 
     rule (collect{ $projection:block: $t:ty | $element:pat in $source:expr }) => {
-        collect{
-            $projection: $t | $element in $source if {
-                true
+        {
+            let mut items: ChunkSeq[$t] = ChunkSeq::new();
+            for $element in $source {
+                items.push($projection);
             }
+            items
         }
     }
 }
@@ -563,6 +596,63 @@ test {
 
     fn sum_sourced(inout log: u64) -> u64 eff [Fail[ArithOverflow]] {
         sum{ { sum_mark(inout log, n) } | n in sum_numbers(inout log) }
+    }
+
+    // @case collect_order_and_bounds()
+    fn collect_runs_once_per_item_in_source_order() -> bool {
+        let mut log: u64 = 0;
+        let values = collect{ { sum_mark(inout log, n) }: u64 | n in sum_numbers(inout log) };
+        let range = collect{ { sum_mark(inout log, n) }: u64 | n in 4..=5 };
+        let empty = collect{ { sum_mark(inout log, n) }: u64 | n in 6..6 };
+        log == 12345
+            && values.len() == 2
+            && values.try_get(0) == Option::Some(2)
+            && range.len() == 2
+            && range.try_get(1) == Option::Some(5)
+            && empty.is_empty()
+    }
+
+    fn filtered_sum(inout log: u64) -> u64 eff [Fail[ArithOverflow]] {
+        sum{ sum_mark(inout log, n) | n in sum_numbers(inout log) if sum_mark(inout log, n) > 2 }
+    }
+
+    // @case checked_filter_order()
+    fn checked_sum_filters_before_projection() -> bool {
+        let mut log: u64 = 0;
+        let ok = handle Fail[ArithOverflow] in {
+            filtered_sum(inout log) == 3
+        } with {
+            return value => value,
+            raise(_, _) => false,
+        };
+        ok && log == 1233
+    }
+
+    fn filtered_overflow(inout log: u64, first: u64) -> u64 eff [Fail[ArithOverflow]] {
+        let mut xs = ChunkSeq::new[u64]();
+        xs.push(first);
+        xs.push(0);
+        xs.push(1);
+        xs.push(2);
+        sum{ {
+            log = wrapping_add(log, 1);
+            n
+        } | n in xs.as_slice() if {
+            n != 0
+        } }
+    }
+
+    // @case checked_filter_stops(18446744073709551615)
+    fn checked_sum_stops_on_overflow(first: u64) -> bool {
+        let mut log: u64 = 0;
+        let failed = handle Fail[ArithOverflow] in {
+            let _ = filtered_overflow(inout log, first);
+            false
+        } with {
+            return value => value,
+            raise(_, _) => true,
+        };
+        failed && log == 2
     }
 
     fn sum_with_overflow(inout visits: u64, first: u64) -> u64 eff [Fail[ArithOverflow]] {

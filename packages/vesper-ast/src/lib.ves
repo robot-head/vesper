@@ -8,7 +8,14 @@
 
 use @vesper-std/arena::{Arena, Idx, arena_new, arena_with_capacity, idx_from_raw};
 use @vesper-std/intern::{Interner, interner_with_capacity, symbol_from_id};
-use @vesper/check-data::util::{WorkVectors, copy_seq, return_vector, take_vector, work_vectors};
+use @vesper/check-data::util::{
+    WorkVectors,
+    copy_seq,
+    return_vector,
+    stage2_heap_mark,
+    take_vector,
+    work_vectors,
+};
 use self::dump::dump_ast;
 use self::lower::{
     L,
@@ -151,6 +158,9 @@ pub const ARRAY_LITERAL: u32 = 1;
 // A repeat [x; n] reuses one expression. It has the same array storage
 // restriction as a list literal, with no extra element types to unify.
 pub const ARRAY_REPEAT: u32 = 2;
+// A repeat [x; N] whose length is a name (`ExprNode.c`): the list holds `x`
+// once until the constant is known, and then this becomes `ARRAY_REPEAT`.
+pub const ARRAY_REPEAT_NAMED: u32 = 3;
 pub const EX_BLOCK: u8 = 5;
 pub const EX_CALL: u8 = 6;
 pub const EX_FIELD: u8 = 7;
@@ -457,6 +467,11 @@ pub const ALIAS_UNPACKABLE: u8 = 2;
 
 pub const ITEM_CONSTANT: u8 = 7;
 
+// Among a program's public names, the mark of a method of an inherent `impl`
+// declared without `pub`: the mark, then `Type::method`. No name starts with
+// it. A package interface leaves such a method out.
+pub const PRIVATE_METHOD_MARK: Str = "-";
+
 // A first-class module constant declaration (`const NAME: T = expr;` or value enum member).
 pub copy struct ConstantDecl {
     name: u32,
@@ -529,6 +544,11 @@ pub struct Ast {
     // whose span starts in `start..end` belongs to the declaring package and
     // may name every variant without a wildcard arm.
     open_enums: ChunkSeq[u32],
+    // The functions that are methods of an inherent `impl` declared without
+    // `pub`, private to their package, in ascending order. The package loader
+    // keeps them for dependencies only: nothing outside the root package can
+    // name its types.
+    private_methods: ChunkSeq[u32],
 }
 
 // The words of one `Ast::open_enums` triple.
@@ -590,6 +610,7 @@ pub fn ast_with_name_capacity(count: u64) -> Ast {
         generic_defaults: ChunkSeq::new[u32](),
         generic_type_defaults: ChunkSeq::new[u32](),
         open_enums: ChunkSeq::new[u32](),
+        private_methods: ChunkSeq::new[u32](),
     }
 }
 
@@ -660,10 +681,77 @@ pub fn ast_with_parse_capacity(name_count: u64, sig_count: u64) -> Ast {
         generic_defaults: ChunkSeq::new[u32](),
         generic_type_defaults: ChunkSeq::new[u32](),
         open_enums: ChunkSeq::new[u32](),
+        private_methods: ChunkSeq::new[u32](),
+    }
+}
+
+// A native heap has no position to reset.
+const NO_HEAP_MARK: u64 = 0;
+
+// Native sequences store these copy rows by value. Copying each arena
+// as one slice preserves its indices and gives the clone its own storage.
+// With a marked heap aggregate slots can point into the old heap, so
+// rebuild each row there before the caller can rewind it.
+fn copy_arena[T: mod copy](in source: Arena[T]) -> Arena[T] {
+    let mut copied = arena_with_capacity[T](source.len());
+    copied.items.extend(in source.items.as_slice());
+    copied
+}
+
+fn native_ast_copy(in a: Ast) -> Ast {
+    Ast {
+        names: a.names.deep_clone_in_heap(),
+        lits: copy_arena[Lit](in a.lits),
+        exprs: copy_arena[ExprNode](in a.exprs),
+        pats: copy_arena[PatNode](in a.pats),
+        types: copy_arena[TypeNode](in a.types),
+        type_aliases: copy_arena[TypeAliasNode](in a.type_aliases),
+        constants: copy_seq[ConstantDecl](in a.constants),
+        stmts: copy_arena[StmtNode](in a.stmts),
+        args: copy_arena[ArgNode](in a.args),
+        clauses: copy_arena[ClauseNode](in a.clauses),
+        params: copy_arena[ParamNode](in a.params),
+        effects: copy_arena[EffectsNode](in a.effects),
+        effect_nodes: copy_arena[EffectNode](in a.effect_nodes),
+        generics: copy_arena[GenericNode](in a.generics),
+        fields: copy_arena[FieldNode](in a.fields),
+        variants: copy_arena[VariantNode](in a.variants),
+        adts: copy_arena[AdtNode](in a.adts),
+        fns: copy_arena[FnNode](in a.fns),
+        effect_decls: copy_arena[EffectDeclNode](in a.effect_decls),
+        impls: copy_arena[ImplNode](in a.impls),
+        traits: copy_arena[TraitNode](in a.traits),
+        assoc_decls: copy_arena[AssocDeclNode](in a.assoc_decls),
+        trait_refs: copy_arena[TraitRefNode](in a.trait_refs),
+        wheres: copy_arena[WhereNode](in a.wheres),
+        assoc_binds: copy_arena[AssocBindNode](in a.assoc_binds),
+        confs: copy_arena[ConfNode](in a.confs),
+        items: copy_arena[ItemNode](in a.items),
+        model_uses: copy_arena[ModelUseNode](in a.model_uses),
+        bounds: copy_arena[BoundNode](in a.bounds),
+        uses: copy_arena[UseNode](in a.uses),
+        use_names: copy_arena[UseNameNode](in a.use_names),
+        lists: copy_arena[ListRef](in a.lists),
+        pool: copy_seq[u32](in a.pool),
+        brand_work: work_vectors(),
+        list_spare: ChunkSeq::new[u32](),
+        m_items: copy_seq[u32](in a.m_items),
+        m_model_uses: copy_seq[u32](in a.m_model_uses),
+        m_bounds: copy_seq[u32](in a.m_bounds),
+        m_uses: copy_seq[u32](in a.m_uses),
+        m_public: copy_seq[u32](in a.m_public),
+        shadowed: copy_seq[u32](in a.shadowed),
+        generic_defaults: copy_seq[u32](in a.generic_defaults),
+        generic_type_defaults: copy_seq[u32](in a.generic_type_defaults),
+        open_enums: copy_seq[u32](in a.open_enums),
+        private_methods: copy_seq[u32](in a.private_methods),
     }
 }
 
 pub fn ast_clone_in_heap(in a: Ast) -> Ast {
+    if stage2_heap_mark() == NO_HEAP_MARK {
+        return native_ast_copy(in a);
+    }
     let mut lits = if a.lits.len() == 0 {
         arena_new[Lit]()
     } else {
@@ -1222,6 +1310,7 @@ pub fn ast_clone_in_heap(in a: Ast) -> Ast {
         generic_defaults: copy_seq[u32](in a.generic_defaults),
         generic_type_defaults: copy_seq[u32](in a.generic_type_defaults),
         open_enums: copy_seq[u32](in a.open_enums),
+        private_methods: copy_seq[u32](in a.private_methods),
     }
 }
 
@@ -1277,6 +1366,61 @@ pub fn set_generic_default_effects(
 ) {
     a.generic_defaults.push(generic_id);
     a.generic_defaults.push(effects_id);
+}
+
+pub fn drop_private_methods(inout a.{private_methods}: Ast) {
+    a.private_methods.clear();
+}
+
+// Stops holding private the methods added to types whose name does not start
+// with `package`. A method is known by its type's name, so its own package
+// cannot be told apart from the type's.
+pub fn drop_private_foreign_methods(inout a: Ast, in package: Slice[u8]) {
+    let mut name = String::new();
+    for i in 0..a.impls.len() {
+        let Option::Some(block) = a.impls.at(i) else {
+            continue;
+        };
+        let ty = type_at(in a, block.ty);
+        if ty.kind != TYPE_NAMED {
+            continue;
+        }
+        name.clear();
+        a.names.resolve_into(symbol_from_id(ty.a), inout name);
+        if name.len() >= package.len() && name.as_bytes()[0..package.len()].eq(in package) {
+            continue;
+        }
+        for m in 0..list_len(in a, block.methods) {
+            let method = list_at(in a, block.methods, m);
+            let mut kept = ChunkSeq::new[u32]();
+            for k in 0..a.private_methods.len() {
+                let held = a.private_methods.try_get(k).unwrap_or(none());
+                if held != method {
+                    kept.push(held);
+                }
+            }
+            a.private_methods = kept;
+        }
+    }
+}
+
+// Whether the function `f` is a method private to its package.
+pub fn is_private_method(in a: Ast, f: u32) -> bool {
+    let mut low: u64 = 0;
+    let mut high = a.private_methods.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        let found = a.private_methods.try_get(middle).unwrap_or(none());
+        if found == f {
+            return true;
+        }
+        if found < f {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    false
 }
 
 pub fn generic_default_type(in a: Ast, generic_id: u32) -> u32 {
@@ -2572,10 +2716,10 @@ pub fn expr_at(in a: Ast, i: u32) -> ExprNode {
 }
 
 pub fn read_expr(in exprs: Arena[ExprNode], i: u32) -> ExprNode {
-    exprs.get_or(
-        idx_from_raw[ExprNode](i),
-        ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 },
-    )
+    match exprs.at(widen_u64(i)) {
+        Option::Some(node) => node,
+        Option::None => ExprNode { kind: 0, start: 0, end: 0, a: 0, b: 0, c: 0, d: 0, e: 0 },
+    }
 }
 
 pub fn pat_at(in a: Ast, i: u32) -> PatNode {
@@ -2942,6 +3086,41 @@ test {
             && list_at(in cloned, second, 1) == 11
             && list_at(in cloned, third, 0) == 17
             && ast.pool.len() == 3
+    }
+
+    fn test_expression_row_keeps_the_empty_node_for_missing_ids() -> bool {
+        let mut a = ast_new();
+        let mut node = expr_at(in a, none());
+        node.kind = EX_NAME;
+        node.a = 7;
+        node.end = 12;
+        let id = a.exprs.alloc(node).raw();
+        let found = expr_at(in a, id);
+        found.kind == EX_NAME
+            && found.a == 7
+            && found.end == 12
+            && expr_at(in a, id +% 1).kind == 0
+            && expr_at(in a, none()).end == 0
+    }
+
+    fn test_cloned_arenas_keep_indices_and_own_their_rows() -> bool {
+        let a = lower_source(in "struct A { value: u64 } fn f(x: u64) -> u64 { x +% 1 }").ast;
+        let mut b = ast_clone_in_heap(in a);
+        if a.exprs.is_empty()
+            || a.exprs.len() != b.exprs.len()
+            || a.lists.len() != b.lists.len()
+            || a.fields.len() != b.fields.len()
+        {
+            return false;
+        }
+        let original = expr_at(in a, 0);
+        let mut changed = expr_at(in b, 0);
+        if changed.start != original.start || changed.kind != original.kind {
+            return false;
+        }
+        changed.start = original.start +% 1;
+        let _ = b.exprs.set(idx_from_raw[ExprNode](0), changed);
+        expr_at(in a, 0).start == original.start && expr_at(in b, 0).start == changed.start
     }
 
     fn test_missing_literal_uses_zero_value() -> bool {

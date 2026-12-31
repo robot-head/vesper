@@ -1,6 +1,6 @@
 //! Function instances and handler specializations referenced by a native object.
 use @vesper-std/sugar::guard;
-use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::types::{EffNode, TyKind, TyPass};
 use @vesper/check-data::util::{add, inc, n32, u32_at, w};
 use @vesper/check-data::world::{profile_bits, scalable_profile};
 use @vesper/native-backend::scalar::{MAX_ARGUMENTS, NO_VALUE};
@@ -76,6 +76,22 @@ pub fn body_uses_only_local_ops(in low: L, name: u32, in graph: CallGraph) -> bo
 // runtime evidence.
 const ISA_EFFECT: Str = "Isa";
 
+// An ISA witness has no call-frame payload. This emitter decomposes
+// wider fixed operations into baseline register chunks.
+pub fn isa_witness(in low: L, effect: EffNode) -> bool {
+    if effect.label != 0
+        || effect.n != 1
+        || !low.ctx.names.spells(effect.name, in ISA_EFFECT.as_bytes())
+    {
+        return false;
+    }
+    let p = low.ctx.types.node(u32_at(in low.ctx.types.items, w(effect.a)));
+    p.kind == TyKind::Named
+        && p.n == 0
+        && (profile_bits(in low.ctx.names, p.name) != 0
+            || scalable_profile(in low.ctx.names, p.name))
+}
+
 pub fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperation]) -> bool {
     if operation.is_none() && (realtime_row(in low, effects) || denorm_row(in low, effects)) {
         return true;
@@ -97,20 +113,8 @@ pub fn direct_call_effects(in low: L, effects: u32, operation: Option[TailOperat
         if is_detfloat(in low, effect) || is_consttime(in low, effect) {
             continue;
         }
-        // An ISA witness has no call-frame payload. This emitter decomposes
-        // wider fixed operations into baseline register chunks.
-        if effect.label == 0
-            && effect.n == 1
-            && low.ctx.names.spells(effect.name, in ISA_EFFECT.as_bytes())
-        {
-            let p = low.ctx.types.node(u32_at(in low.ctx.types.items, w(effect.a)));
-            if p.kind == TyKind::Named
-                && p.n == 0
-                && (profile_bits(in low.ctx.names, p.name) != 0
-                    || scalable_profile(in low.ctx.names, p.name))
-            {
-                continue;
-            }
+        if isa_witness(in low, effect) {
+            continue;
         }
         match operation {
             Option::Some(op) => if effect.name != op.effect || effect.label != 0 || effect.n != 0 {
@@ -179,7 +183,16 @@ pub enum NativeImport: _ {
     Scalable = 24,
     RegionMessage = 25,
     RegionWrite = 26,
-    Count = 27,
+    TileGrow = 27,
+    Memset = 28,
+    Mmap = 29,
+    Mprotect = 30,
+    Munmap = 31,
+    VirtualAlloc = 32,
+    VirtualFree = 33,
+    RegionDrain = 34,
+    RegionDrainText = 35,
+    Count = 36,
 }
 
 pub fn import_symbol(imported: u64) -> Str {
@@ -201,6 +214,12 @@ pub fn import_symbol(imported: u64) -> Str {
         NativeImport::Free => "free",
         NativeImport::Exit => "exit",
         NativeImport::Memcpy => "memcpy",
+        NativeImport::Memset => "memset",
+        NativeImport::Mmap => "mmap",
+        NativeImport::Mprotect => "mprotect",
+        NativeImport::Munmap => "munmap",
+        NativeImport::VirtualAlloc => "VirtualAlloc",
+        NativeImport::VirtualFree => "VirtualFree",
         NativeImport::SeqMake => "vesper_seq_make",
         NativeImport::SeqFree => "vesper_seq_free",
         NativeImport::SeqGrow => "vesper_seq_grow",
@@ -381,6 +400,7 @@ pub struct CallGraph {
     scan_state: ChunkSeq[u8],
     worker: Option[WorkerBinding],
     rows: ChunkSeq[u32],
+    box_callers: ChunkSeq[u32],
     indices: ChunkSeq[u64],
     imports: ChunkSeq[u64],
     pending: ChunkSeq[CallTarget],
@@ -469,7 +489,10 @@ impl CallGraph {
             guard let Option::Some(other) = self.region_bindings.try_get(add(route.start, i)) else {
                 return false;
             };
-            if binding.label != other.label || binding.brand != other.brand {
+            if binding.label != other.label
+                || binding.brand != other.brand
+                || binding.capacity != other.capacity
+            {
                 return false;
             }
         }

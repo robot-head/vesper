@@ -40,8 +40,6 @@ const LENGTH_BYTES: u64 = 4;
 const BYTE_BITS: u32 = 8;
 const BYTE_MASK: u64 = 255;
 const NUL: u8 = 0;
-const NO_PROCESS: i32 = 0;
-const NO_SOCKET: i32 = -1;
 
 // How a replica starts: on empty directories, after a WAL write cut short,
 // or after one whose prefix reused old bytes.
@@ -51,21 +49,32 @@ pub copy enum Startup {
     Overwrite,
 }
 
-// A replica: its process, its connection and whether either is still
-// open. A worker that exited has `live` false and nothing to release.
-pub copy struct Worker {
-    pub id: u32,
+// The process and the connection of a running replica.
+pub copy struct Process {
     pub pid: i32,
     pub fd: i32,
-    pub live: bool,
+}
+
+// A replica. A worker that is not running has nothing to release.
+pub copy struct Worker {
+    pub id: u32,
+    pub process: Option[Process],
 }
 
 // A worker that is not running (the placeholder of a slot).
 pub fn stopped(id: u32) -> Worker {
-    Worker { id, pid: NO_PROCESS, fd: NO_SOCKET, live: false }
+    Worker { id, process: Option::None }
+}
+
+fn running(w: Worker) -> Result[Process, SwarmError] {
+    match w.process {
+        Option::Some(process) => Result::Ok(process),
+        Option::None => Result::Err(error(in "a node is not running")),
+    }
 }
 
 pub fn send(w: Worker, in request: Slice[u8]) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
+    let process = running(w)?;
     if request.len() > MAX_MESSAGE {
         return Result::Err(error(in "oversized swarm message"));
     }
@@ -76,11 +85,12 @@ pub fn send(w: Worker, in request: Slice[u8]) -> Result[bool, SwarmError] eff [F
         frame.push(wrapping_u8(wrapping_shr_u64(size, shift) & BYTE_MASK));
     }
     frame.extend(in request);
-    write_all(w.fd, in frame.as_slice())
+    write_all(process.fd, in frame.as_slice())
 }
 
 pub fn recv(w: Worker) -> Result[Cursor, SwarmError] eff [Ffi[tempest_os]] {
-    let header = read_exact(w.fd, LENGTH_BYTES)?;
+    let process = running(w)?;
+    let header = read_exact(process.fd, LENGTH_BYTES)?;
     let mut size: u64 = 0;
     for i in 0..LENGTH_BYTES {
         size = wrapping_shl_u64(size, BYTE_BITS) | widen_u64(header.try_get(i).unwrap_or(0));
@@ -88,7 +98,7 @@ pub fn recv(w: Worker) -> Result[Cursor, SwarmError] eff [Ffi[tempest_os]] {
     if size > MAX_MESSAGE {
         return Result::Err(error(in "oversized swarm message"));
     }
-    let body = read_exact(w.fd, size)?;
+    let body = read_exact(process.fd, size)?;
     Result::Ok(cursor(sink body))
 }
 
@@ -101,9 +111,9 @@ pub fn call(w: Worker, in request: ChunkSeq[u8]) -> Result[Cursor, SwarmError]
 
 // Release the process and the connection (the `Drop` of `Process`).
 pub fn release(w: Worker) eff [Ffi[tempest_os]] {
-    if w.live {
-        close_fd(w.fd);
-        reap(w.pid);
+    if let Option::Some(process) = w.process {
+        close_fd(process.fd);
+        reap(process.pid);
     }
 }
 
@@ -162,7 +172,7 @@ pub fn start(
             return Result::Err(e);
         },
     };
-    let w = Worker { id, pid, fd, live: true };
+    let w = Worker { id, process: Option::Some(Process { pid, fd }) };
     let hello = match first_reply(w) {
         Result::Ok(hello) => hello,
         Result::Err(e) => {
@@ -189,9 +199,10 @@ fn first_reply(w: Worker) -> Result[Hello, SwarmError] eff [Ffi[tempest_os]] {
 pub fn cut(inout w: Worker, bytes: u32) -> Result[Startup, SwarmError] eff [Ffi[tempest_os]] {
     let request = cut_wal(bytes);
     send(w, in request.as_slice())?;
-    let code = wait_for_exit(w.pid)?;
-    close_fd(w.fd);
-    w.live = false;
+    let process = running(w)?;
+    let code = wait_for_exit(process.pid)?;
+    close_fd(process.fd);
+    w.process = Option::None;
     if code == CUT_EXIT {
         return Result::Ok(Startup::ShortWrite);
     }
@@ -207,9 +218,10 @@ pub fn stop(inout w: Worker) -> Result[bool, SwarmError] eff [Ffi[tempest_os]] {
     let mut reply = call(w, in request)?;
     read_unit(inout reply)?;
     finish(in reply)?;
-    let code = wait_for_exit(w.pid)?;
-    close_fd(w.fd);
-    w.live = false;
+    let process = running(w)?;
+    let code = wait_for_exit(process.pid)?;
+    close_fd(process.fd);
+    w.process = Option::None;
     if code != 0 {
         return Result::Err(error(in "shutdown failed on a node"));
     }

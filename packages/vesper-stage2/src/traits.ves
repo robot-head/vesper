@@ -987,6 +987,100 @@ pub fn bound_stream_signature(
     target
 }
 
+// The row a trait argument spells where the parameter is an effect row: a
+// declared effect, or an effect with arguments, is that effect, as `[Log]` is.
+// Any other bare name is a row variable and stays for saturation to read.
+fn effect_argument(in effects: Slice[u32], inout types: Types, argument: u32) -> u32 {
+    if types.kind(argument) != TyKind::Named {
+        return argument;
+    }
+    let name = types.name(argument);
+    let n = types.arity(argument);
+    if n == 0 && effects.try_get(w(name)).unwrap_or(0) == 0 {
+        return argument;
+    }
+    let mut es = ChunkSeq::new[EffNode]();
+    let mut args = take_vector[u32](inout types.work.ids);
+    for j in 0..n {
+        args.push(types.arg(argument, j));
+    }
+    es.push(EffNode { label: 0, name, a: 0, n: n32(n) });
+    let row = types.mk_row(in es, in args, 0);
+    return_vector[u32](inout types.work.ids, sink args);
+    types.row_type(row)
+}
+
+fn effect_application(
+    in tr: TraitInfo,
+    in effects: Slice[u32],
+    inout types: Types,
+    trait_name: u32,
+    application: u32,
+) -> u32 {
+    if application == NONE32 {
+        return application;
+    }
+    let ti = trait_index(in tr, trait_name);
+    if ti == NONE64 {
+        return application;
+    }
+    let decl = trait_at(in tr, ti);
+    let mut args = take_vector[u32](inout types.work.ids);
+    let mut changed = false;
+    for i in 0..types.arity(application) {
+        let written = types.arg(application, i);
+        let mut argument = written;
+        if i < w(decl.gn) {
+            if let Option::Some(parameter) = tr.trait_generics.try_get(w(decl.g0) +% i) {
+                if parameter.row {
+                    argument = effect_argument(in effects, inout types, written);
+                }
+            }
+        }
+        changed = changed || argument != written;
+        args.push(argument);
+    }
+    let result = if changed {
+        types.named(types.name(application), in args)
+    } else {
+        application
+    };
+    return_vector[u32](inout types.work.ids, sink args);
+    result
+}
+
+// Rewrites the effects written bare in every conformance's and bound's trait
+// application, so that `Trait[Log]` and `Trait[[Log]]` are one application.
+// `effects` is the declared effects by name.
+pub fn apply_trait_effects(in effects: Slice[u32], inout types: Types, inout tr: TraitInfo) {
+    for i in 0..tr.confs.len() {
+        if let Option::Some(conf) = tr.confs.try_get(i) {
+            let mut rowed = conf;
+            rowed.trait_type = effect_application(
+                in tr,
+                in effects,
+                inout types,
+                conf.trait_name,
+                conf.trait_type,
+            );
+            let _ = tr.confs.try_set(i, rowed);
+        }
+    }
+    for i in 0..tr.bounds.len() {
+        if let Option::Some(bound) = tr.bounds.try_get(i) {
+            let mut rowed = bound;
+            rowed.trait_type = effect_application(
+                in tr,
+                in effects,
+                inout types,
+                bound.trait_name,
+                bound.trait_type,
+            );
+            let _ = tr.bounds.try_set(i, rowed);
+        }
+    }
+}
+
 // The generated function of conformance `ci` for `method`, or NONE32.
 pub fn conf_fn(in tr: TraitInfo, ci: u64, method: u32) -> u32 {
     let c = conf_at(in tr, ci);
@@ -1098,13 +1192,15 @@ fn conf_covers(
 
 // The conformance whose generated function implements `method` for
 // receiver type `recv` (of trait `trait_name`, or of any trait when it is
-// NONE32): (the function, the conformance index), or (NONE32, NONE64).
+// NONE32, applied as `trait_type` unless that is NONE32): (the function, the
+// conformance index), or (NONE32, NONE64).
 // The canonical conformance wins; a named model counts only for typing
 // (`select_conf` picks one where a `use model` is in scope).
 pub fn resolve_conf(
     in tr: TraitInfo,
     inout types: Types,
     trait_name: u32,
+    trait_type: u32,
     method: u32,
     recv: u32,
 ) -> (u32, u64) {
@@ -1115,7 +1211,7 @@ pub fn resolve_conf(
             if canonical != (pass == 0) {
                 continue;
             }
-            if conf_covers(in tr, inout types, ci, trait_name, NONE32, method, recv) {
+            if conf_covers(in tr, inout types, ci, trait_name, trait_type, method, recv) {
                 return (conf_fn(in tr, ci, method), ci);
             }
         }
@@ -3154,7 +3250,19 @@ fn visit_stream_pact(
     );
 }
 
-fn carried_stream_evidence(
+// The trait application of the bound that `call` goes through, under `vars`;
+// NONE32 when it names no bound.
+fn bound_application(inout types: Types, call: TraitCall, in vars: Vars) -> u32 {
+    if call.stream_bound == NONE32 {
+        return NONE32;
+    }
+    substitute(inout types, call.stream_bound, in vars)
+}
+
+// The evidence instance `ctx` carries for the bound the call `call` in a
+// generic function names: its receiver's type parameter and the trait
+// application of that parameter's bound.
+fn bound_evidence(
     in p: Planner,
     in tr: TraitInfo,
     inout types: Types,
@@ -3164,11 +3272,7 @@ fn carried_stream_evidence(
     in vars: Vars,
 ) -> Evidence {
     let param = types.name(call.recv);
-    let application = if call.stream_bound == NONE32 {
-        NONE32
-    } else {
-        substitute(inout types, call.stream_bound, in vars)
-    };
+    let application = bound_application(inout types, call, in vars);
     instance_evidence(in p, in tr, inout types, ctx, call.trait_name, application, param, receiver)
 }
 
@@ -3241,15 +3345,7 @@ fn visit(
                 continue;
             }
             if names.spells(c.method, in STREAM_NEXT.as_bytes()) {
-                let carried = carried_stream_evidence(
-                    in p,
-                    in tr,
-                    inout types,
-                    ctx,
-                    c,
-                    recv,
-                    in vars,
-                );
+                let carried = bound_evidence(in p, in tr, inout types, ctx, c, recv, in vars);
                 if carried.poll != NONE32 {
                     let origin = conf_fn(in tr, carried.conf, c.method);
                     push_rename(
@@ -3265,27 +3361,28 @@ fn visit(
                     continue;
                 }
             }
-            // The bound the call goes through may name trait arguments.
-            let mut application = NONE32;
-            if c.stream_bound != NONE32 {
-                let applied = substitute(inout types, c.stream_bound, in vars);
-                if !mentions_generic(in a, in types, in f, applied) {
-                    application = applied;
-                }
-            }
-            let selected = if application == NONE32 {
-                evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0)
+            // Two parameters can be bounded by one trait and take one type,
+            // so the parameter and its bound's application pick the evidence.
+            // A type can also implement one trait at several arguments.
+            let own = bound_evidence(in p, in tr, inout types, ctx, c, recv, in vars);
+            let selected = if own.conf != NONE64 {
+                own
             } else {
-                applied_evidence(
-                    in p,
-                    in tr,
-                    inout types,
-                    ctx,
-                    c.trait_name,
-                    application,
-                    recv,
-                    c.s0,
-                )
+                let application = bound_application(inout types, c, in vars);
+                if application == NONE32 || mentions_generic(in a, in types, in f, application) {
+                    evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0)
+                } else {
+                    applied_evidence(
+                        in p,
+                        in tr,
+                        inout types,
+                        ctx,
+                        c.trait_name,
+                        application,
+                        recv,
+                        c.s0,
+                    )
+                }
             };
             let conf = selected.conf;
             let target = conf_fn(in tr, conf, c.method);
@@ -3295,7 +3392,8 @@ fn visit(
             let cr = conf_at(in tr, conf);
             if cr.gn > 0 && needs_instance(in tr, target) {
                 let mut hv = vars_new();
-                let _ok = bind_conf_vars(in tr, inout types, conf, application, recv, inout hv);
+                let application = bound_application(inout types, c, in vars);
+                let _ = bind_conf_vars(in tr, inout types, conf, application, recv, inout hv);
                 let evs = match callee_evidence(
                     in p,
                     in tr,
@@ -3471,11 +3569,17 @@ fn dyn_vtable(
     let t0 = p.plan.thunks.len();
     for k in 0..w(t.mn) {
         let m = u32_at(in tr.methods, w(t.m0) +% k);
+        // A type can implement a trait once per argument list.
+        let application = if types.arity(inner) == 0 {
+            NONE32
+        } else {
+            inner
+        };
         let (generated, conf) = if is_stream_trait(in names, trait_name) {
             let conf = select_conf_application(in tr, inout types, trait_name, inner, m, ty, site);
             (conf_fn(in tr, conf, m), conf)
         } else {
-            resolve_conf(in tr, inout types, trait_name, m, ty)
+            resolve_conf(in tr, inout types, trait_name, application, m, ty)
         };
         if generated == NONE32 {
             return Result::Ok(());
@@ -3483,15 +3587,7 @@ fn dyn_vtable(
         let cr = conf_at(in tr, conf);
         let target = if cr.gn > 0 && needs_instance(in tr, generated) {
             let mut hv = vars_new();
-            let _ok = bind_type_parameters(
-                inout types,
-                cr.self_ty,
-                ty,
-                in tr.conf_gens,
-                w(cr.g0),
-                w(cr.gn),
-                inout hv,
-            );
+            let _ = bind_conf_vars(in tr, inout types, conf, application, ty, inout hv);
             let evs = match callee_evidence(
                 in p,
                 in tr,
@@ -4470,6 +4566,8 @@ copy enum OrphanCover {
     UncoveredParam,
 }
 
+// What `ty` says for the orphan rule. The type `ty` applies covers its
+// arguments, so only the elements of a tuple are looked into.
 fn orphan_cover_type(
     in tr: TraitInfo,
     in types: Types,
@@ -4490,14 +4588,6 @@ fn orphan_cover_type(
         let owner_pkg = adt_pkg_of(in tr, in mod_pkgs, node.name);
         if owner_pkg == impl_pkg {
             return OrphanCover::LocalFound;
-        }
-        for i in 0..w(node.n) {
-            let arg = types.arg(ty, i);
-            match orphan_cover_type(in tr, in types, in mod_pkgs, impl_pkg, arg, g0, gn) {
-                OrphanCover::LocalFound => return OrphanCover::LocalFound,
-                OrphanCover::UncoveredParam => return OrphanCover::UncoveredParam,
-                OrphanCover::ForeignOnly => {},
-            }
         }
         return OrphanCover::ForeignOnly;
     }

@@ -14,8 +14,8 @@ tiled(8) copy struct Batch {
 
 fn fill_bytes(inout s: TiledSeq[ByteBatch], i: u8) {
     if widen_u64(i) < 16 {
-        s.push(ByteBatch { bytes: wrapping_add(i, 1), note: widen_u64(i) });
-        fill_bytes(inout s, wrapping_add(i, 1));
+        s.push(ByteBatch { bytes: i +% 1, note: widen_u64(i) });
+        fill_bytes(inout s, i +% 1);
     } else {
         ()
     }
@@ -23,12 +23,8 @@ fn fill_bytes(inout s: TiledSeq[ByteBatch], i: u8) {
 
 fn fill(inout s: TiledSeq[Batch], i: u32) {
     if widen_u64(i) < 8 {
-        s.push(Batch {
-            vals: wrapping_add(i, 1),
-            weights: 1.5,
-            tag: wrapping_mul(widen_u64(i), 10),
-        });
-        fill(inout s, wrapping_add(i, 1));
+        s.push(Batch { vals: i +% 1, weights: 1.5, tag: widen_u64(i) *% 10 });
+        fill(inout s, i +% 1);
     } else {
         ()
     }
@@ -39,6 +35,19 @@ fn sum_bytes(in s.{bytes}: TiledSeq[ByteBatch], tile: u64) -> u64 eff [Isa[Basel
     widen_u64(Vec::reduce_add(v))
 }
 
+// A real zero and all the padded lanes compare equal. Only initialized
+// lanes participate, even as a partial tile grows.
+fn valid_tail(in s.{bytes}: TiledSeq[ByteBatch]) -> bool eff [Isa[Baseline128]] {
+    let full: Mask[u8, 16] = s.tile_active_mask[Baseline128, @bytes](0);
+    let valid: Mask[u8, 16] = s.tile_active_mask[@bytes](1);
+    let bytes = s.load_tile_vec[Baseline128, @bytes](1);
+    let zeros = Vec::eq(bytes, Vec::splat[u8, 16](0));
+    Mask::all(full)
+        && Mask::bitmask(valid) == 7
+        && Mask::count(zeros) == 15
+        && Mask::count(Mask::and(zeros, valid)) == 2
+}
+
 fn sum_tile(in s.{vals}: TiledSeq[Batch], tile: u64) -> u64 eff [Isa[Avx2]] {
     let v: Vec[u32, 8] = s.load_tile_vec[Avx2, vals](tile);
     widen_u64(Vec::reduce_add(v))
@@ -46,14 +55,22 @@ fn sum_tile(in s.{vals}: TiledSeq[Batch], tile: u64) -> u64 eff [Isa[Avx2]] {
 
 fn sum_weights(in s.{weights}: TiledSeq[Batch], tile: u64) -> bool eff [Isa[Avx512]] {
     let vf: Vec[f64, 8] = s.load_tile_vec[Avx512, weights](tile);
-    Vec::reduce_add(vf) == 12.0
+    // The eight lanes of 1.5 sum exactly in binary.
+    to_bits_f64(Vec::reduce_add(vf)) == to_bits_f64(12.0)
 }
 
 fn main() -> u64 {
     let mut bs: TiledSeq[ByteBatch] = TiledSeq::new[ByteBatch]();
     fill_bytes(inout bs, 0);
+    bs.push(ByteBatch { bytes: 0, note: 5 });
+    bs.push(ByteBatch { bytes: 1, note: 6 });
+    bs.push(ByteBatch { bytes: 0, note: 7 });
     let base = if Isa::supported[Baseline128]() {
-        sum_bytes(in bs, 0)
+        if valid_tail(in bs) {
+            sum_bytes(in bs, 0)
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -69,7 +86,7 @@ fn main() -> u64 {
     } else {
         true
     };
-    if ok_w { wrapping_add(base, sum_i) } else { 0 }
+    if ok_w { base +% sum_i } else { 0 }
 }
 
 test {

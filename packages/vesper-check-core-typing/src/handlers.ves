@@ -18,15 +18,18 @@ use self::exprs::{
     BARRIER_REGION,
     Bind,
     Ck,
+    E_FIELD,
+    E_INT,
+    E_NAME,
     EffDecl,
     Ex,
     FLOOR_BODY,
     FLOOR_CLAUSE,
+    FLOOR_REGION,
     HANDLER_CONTINUATION,
     HANDLER_ROW_CARRIER,
     HandlerObs,
     Inst,
-    P_TUPLE,
     bind_mode,
     binding,
     cap_label,
@@ -39,21 +42,25 @@ use self::exprs::{
     expr_expected,
     handler_label,
     handler_observing,
-    handler_state,
+    hint_of,
     holds_wide,
     inc32w,
+    int_kind,
+    integer,
+    integer_named,
     is_capability_effect,
     is_named,
     join,
     mode,
     note,
     observe_handled,
+    open_literal_bindings,
     projects_continuation,
     put,
     put_u64,
     region_block,
-    resumes_open_state,
     same_inst_args,
+    settle_literals,
     unknown_callee,
 };
 use self::methods::is_qualified;
@@ -72,15 +79,15 @@ const REGION_EFFECT: Str = "Region";
 const HANDLER_ROW_SHIFT: u64 = 32;
 // Each byte of the path separator `::`.
 const PATH_COLON: u8 = 58;
-// Expression kinds.
-const E_NAME: u8 = 5;
 // Pattern kinds.
 const P_WILD: u8 = 0;
 const P_BIND: u8 = 1;
-// `return (value, state)`.
-const RETURN_STATE_PARTS: u64 = 2;
-// The state and the continuation, which end a clause's patterns.
-const CLAUSE_STATE_PARTS: u64 = 2;
+const P_TUPLE: u8 = 5;
+// A stateful handler's return clause binds the result and the state.
+const RETURN_PARTS: u64 = 2;
+// How far the state's pattern sits from the end of an operation clause's
+// patterns, whose last is the continuation.
+const STATE_FROM_END: u64 = 2;
 // Argument passing.
 const P_SINK: u8 = 2;
 const P_IN: u8 = 0;
@@ -438,64 +445,6 @@ fn drop_observed_cap(inout ck.{handler_observed, handler_obs}: Ck, cap_label: u3
     }
 }
 
-// Whether the handler's return clause is `return v => v` without state, so
-// that the handled body has the handler's own type.
-fn returns_body(in ck: Ck, ex: Ex) -> bool {
-    let ret = clause_at(in ck, w(ex.a));
-    if ex.z != NONE32 || ret.pat_count == 0 {
-        return false;
-    }
-    let pat = u32_at(in ck.clause_pats, w(ret.pat_start));
-    let body = ck.ex(ret.body);
-    ck.pats.pat(pat).kind == P_BIND
-        && body.kind == E_NAME
-        && body.y == 0
-        && body.x == ck.patx(pat).name
-}
-
-// The pattern each clause of the handler `ex` gives its state, the return
-// clause's first. That is the second half of `return (value, state)`, or the
-// whole pattern where the clause names the pair.
-fn clause_state_patterns(in ck: Ck, ex: Ex, inout r#out: ChunkSeq[u32]) {
-    let ret = clause_at(in ck, w(ex.a));
-    if ret.pat_count != 0 {
-        let whole = u32_at(in ck.clause_pats, w(ret.pat_start));
-        let row = ck.pats.pat(whole);
-        if row.kind == P_TUPLE && w(row.kid_count) == RETURN_STATE_PARTS {
-            r#out.push(ck.pats.kid(inc(w(row.kid_start))));
-        }
-    }
-    for c in 1..w(ex.n) {
-        let clause = clause_at(in ck, add(w(ex.a), c));
-        // The state comes before the continuation, the last pattern.
-        if w(clause.pat_count) >= CLAUSE_STATE_PARTS {
-            let at = add(w(clause.pat_start), w(clause.pat_count) -% CLAUSE_STATE_PARTS);
-            r#out.push(u32_at(in ck.clause_pats, at));
-        }
-    }
-}
-
-// The state pattern whose uses a clause's continuation, its pattern `last`,
-// adds to: the clause's own, or another clause's where it names none.
-fn clause_state_pattern(
-    in ck: Ck,
-    pat_start: u32,
-    last: u64,
-    in state_pats: ChunkSeq[u32],
-) -> u32 {
-    let own = u32_at(in ck.clause_pats, add(w(pat_start), last -% 1));
-    if ck.pats.pat(own).kind != P_WILD {
-        return own;
-    }
-    for i in 0..state_pats.len() {
-        let pat = u32_at(in state_pats, i);
-        if ck.pats.pat(pat).kind != P_WILD {
-            return pat;
-        }
-    }
-    own
-}
-
 fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let hole = ck.ctx.types.infer;
     let known = ck.ctx.world.k;
@@ -559,14 +508,24 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     for i in 0..w(ex.m) {
         note(inout ck, u32_at(in ck.targs, add(w(ex.b), i)));
     }
-    // Each clause's state pattern, the return clause's first.
-    let mut state_pats = take_vector[u32](inout ck.work.ids);
-    let state_ty = if ex.z != NONE32 {
-        clause_state_patterns(in ck, ex, inout state_pats);
-        handler_state(inout ck, ex.z, in state_pats)
+    // A state that starts as a literal takes the integer kind its uses in the
+    // clauses have.
+    let literal_state = ex.z != NONE32 && ck.ex(ex.z).kind == E_INT;
+    let used = if literal_state {
+        state_hint(in ck, ex)
     } else {
-        ck.ctx.types.unit
+        NONE32
     };
+    let state_ty = if ex.z == NONE32 {
+        ck.ctx.types.unit
+    } else if used != NONE32 {
+        expr_expected(inout ck, ex.z, used)
+    } else {
+        expr(inout ck, ex.z)
+    };
+    if literal_state {
+        ck.handler_literal = true;
+    }
     if ck.skip {
         return hole;
     }
@@ -574,7 +533,7 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let floor = ck.loop_floor;
     let floor_kind = ck.floor_kind;
     ck.loop_floor = ck.loops.len();
-    ck.floor_kind = FLOOR_BODY;
+    ck.floor_kind = if region { FLOOR_REGION } else { FLOOR_BODY };
     ck.handlers = inc(ck.handlers);
     let arg_start = n32(ck.inst_args.len());
     for i in 0..w(ex.m) {
@@ -607,13 +566,21 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     if region {
         ck.barriers.push(BARRIER_REGION);
     }
-    // A region's references would escape through a goal that names it.
-    let body_goal = if returns_body(in ck, ex) && !region_block(in ck, ex) {
+    // A body that the return clause passes on has the handle's own type, so a
+    // literal there takes the expected kind, or the one its binding is used at.
+    let passed = passed_on(in ck, ex);
+    let passed_kind = if passed == NONE32 {
+        NONE32
+    } else if integer_named(in ck, expected) {
         expected
     } else {
-        hole
+        hint_of(in ck, passed)
     };
-    let body_ty = expr_expected(inout ck, ex.x, body_goal);
+    let body_ty = if passed_kind != NONE32 {
+        expr_expected(inout ck, ex.x, passed_kind)
+    } else {
+        expr(inout ck, ex.x)
+    };
     if region {
         ck.barriers.truncate(ck.barriers.len() -% 1);
     }
@@ -653,6 +620,12 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
         error(inout ck, "E0210 handler return pattern must be irrefutable", extra.start, extra.end);
     }
     bind_mode(inout ck, ret_pat, return_ty, P_SINK);
+    if literal_state {
+        open_literal_bindings(inout ck, ret_pat, return_ty);
+    } else if passed != NONE32 && ck.ctx.types.kind(body_ty) == TyKind::Lit {
+        ck.handler_literal = true;
+        open_literal_bindings(inout ck, ret_pat, return_ty);
+    }
     ck.no_return = inc(ck.no_return);
     ck.floor_kind = FLOOR_CLAUSE;
     ck.barriers.push(BARRIER_CLAUSE);
@@ -673,6 +646,8 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     } else {
         returned
     };
+    // An operation clause has settled the integer type a literal left open.
+    let mut settled = false;
     let mut vars = vars_new();
     let mut zip_len = w(decl.generic_count);
     if w(ex.m) < zip_len {
@@ -818,10 +793,6 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                     extra.end,
                 );
             }
-            if ex.z != NONE32 && inc(i) == ts.len() {
-                let state = clause_state_pattern(in ck, clause.pat_start, i, in state_pats);
-                resumes_open_state(inout ck, ck.patx(pat).start, state);
-            }
             if ck.ctx.types.kind(ty) == TyKind::Fn && resume_effects == NONE32 {
                 bind_continuation(inout ck, pat, ty);
             } else {
@@ -834,25 +805,56 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
                 if pass == P_IN {
                     note_clause_loans(inout ck, first);
                 }
+                // The state comes just before the continuation.
+                if literal_state && i +% STATE_FROM_END == ts.len() {
+                    open_literal_bindings(inout ck, pat, ty);
+                }
             }
         }
-        let actual = expr_expected(inout ck, clause.body, r#out);
+        // A literal result takes the integer kind of the first clause that has
+        // one, as the arms of a `match` do. Until then a clause sees only what
+        // the handler's own context expects.
+        let open = ck.ctx.types.kind(r#out) == TyKind::Lit;
+        let goal = if open { expected } else { r#out };
+        let actual = expr_expected(inout ck, clause.body, goal);
         ck.env.truncate(env_mark);
         if ck.skip {
             return hole;
         }
-        expect_type(inout ck, r#out, actual, body_ex.start, body_ex.end);
-        let open_literal = default_type(inout ck.ctx.types, r#out) != r#out;
-        if open_literal || unresolved(in ck.ctx.types, r#out) {
-            r#out = join(inout ck, r#out, actual, body_ex.start, body_ex.end);
+        // A `return` clause that gives a literal leaves the type open: an
+        // operation clause with an integer type of its own settles it. The
+        // literals typed before it are fitted to that type after the clauses,
+        // where one outside its range is reported on the literal.
+        if settles_literal(in ck, r#out, actual, clause.body) {
+            r#out = actual;
+            settled = true;
+        } else {
+            expect_type(inout ck, r#out, actual, body_ex.start, body_ex.end);
+            if open || unresolved(in ck.ctx.types, r#out) {
+                r#out = join(inout ck, r#out, actual, body_ex.start, body_ex.end);
+            }
         }
         if holds_wide(in ck, r#out) {
             constrain_literals(inout ck, clause.body, r#out);
+            if open {
+                constrain_literals(inout ck, clause_at(in ck, w(ex.a)).body, r#out);
+            }
         }
         return_vector[u32](inout ck.work.ids, sink ts);
         return_vector[u8](inout ck.work.bytes, sink passes);
     }
-    return_vector[u32](inout ck.work.ids, sink state_pats);
+    // The clauses may have settled a type the `return` clause left open. The
+    // literals of every clause then have to fit it, those typed before the
+    // settling clause too.
+    if holds_wide(in ck, r#out) {
+        constrain_literals(inout ck, ret.body, r#out);
+    }
+    if settled {
+        settle_literals(inout ck, ret.body, r#out);
+        for c in 1..w(ex.n) {
+            settle_literals(inout ck, clause_at(in ck, add(w(ex.a), c)).body, r#out);
+        }
+    }
     for i in 0..w(decl.op_count) {
         if region {
             break;
@@ -887,6 +889,70 @@ fn handle_checked(inout ck: Ck, ex: Ex, expected: u32) -> u32 {
     let checked_result = r#out;
     return_vector[u32](inout ck.work.ids, sink seen);
     checked_result
+}
+
+// The return clause's binding, when the handler has no state and the clause
+// is that name, so it passes the body's value on; otherwise NONE32.
+fn passed_on(in ck: Ck, ex: Ex) -> u32 {
+    let ret = clause_at(in ck, w(ex.a));
+    if ex.z != NONE32 || ret.pat_count == 0 || ck.ex(ret.body).kind != E_NAME {
+        return NONE32;
+    }
+    let pat = u32_at(in ck.clause_pats, w(ret.pat_start));
+    if ck.pats.pat(pat).kind == P_BIND && ck.patx(pat).name == ck.ex(ret.body).x {
+        pat
+    } else {
+        NONE32
+    }
+}
+
+// The kind a probe run found for a clause's state binding: the `c` of the
+// return clause's `(v, c)`, or the pattern before an operation clause's
+// continuation.
+fn state_hint(in ck: Ck, ex: Ex) -> u32 {
+    for c in 0..w(ex.n) {
+        let clause = clause_at(in ck, add(w(ex.a), c));
+        let count = w(clause.pat_count);
+        let pat = if c != 0 {
+            if count < STATE_FROM_END {
+                continue;
+            }
+            u32_at(in ck.clause_pats, add(w(clause.pat_start), count -% STATE_FROM_END))
+        } else {
+            let tuple = ck.pats.pat(u32_at(in ck.clause_pats, w(clause.pat_start)));
+            if tuple.kind != P_TUPLE || w(tuple.kid_count) != RETURN_PARTS {
+                continue;
+            }
+            ck.pats.kid(add(w(tuple.kid_start), 1))
+        };
+        let kind = hint_of(in ck, pat);
+        if kind != NONE32 {
+            return kind;
+        }
+    }
+    NONE32
+}
+
+// Whether a clause of type `actual` settles the integer type that `open`, a
+// literal, leaves to it. A literal clause takes `open`'s default type, which
+// settles nothing: an integer type other than that default is the clause's
+// own, and so is the type of a name or a field.
+fn settles_literal(in ck: Ck, open: u32, actual: u32, body: u32) -> bool {
+    let node = ck.ctx.types.node(actual);
+    if ck.ctx.types.kind(open) != TyKind::Lit
+        || node.kind != TyKind::Named
+        || !integer(in ck, actual)
+    {
+        return false;
+    }
+    let kind = ck.ex(body).kind;
+    if kind == E_NAME || kind == E_FIELD {
+        return true;
+    }
+    match int_kind(in ck, open) {
+        Option::Some(fallback) => fallback != node.name,
+        Option::None => false,
+    }
 }
 
 // Whether a clause pattern is irrefutable for `ty`.

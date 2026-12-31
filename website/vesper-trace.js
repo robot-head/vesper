@@ -3,17 +3,17 @@
 import { parseVesper } from './vesper-parse.js';
 import {
   INT_SPECS, wrapInt, coerceValue, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
-  EffectSignal, RUNTIME_ERROR, evalIntBinOp, evalFloatBinOp, evalCast,
+  EffectSignal, RUNTIME_ERROR, INDEX_OUT_OF_BOUNDS, evalIntBinOp, evalFloatBinOp, evalCast,
   someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, formatOutput, compilerDisplay,
 } from './vesper-runtime.js';
 import {
   indexProgram, inferOwnershipMode, consumeBox, captureSnapshot, formatMacroVarName,
 } from './vesper-heap.js';
-import { tryCallBuiltinPath, tryCallBuiltinMethod } from './vesper-builtins.js';
+import { tryCallBuiltinPath, tryCallBuiltinMethod, elementLoan } from './vesper-builtins.js';
 
 export function extractDeclarations(ast) {
   const decls = {
-    structs: [], enums: [], quotients: [], traits: [], effects: [],
+    structs: [], enums: [], aliases: [], quotients: [], traits: [], effects: [],
     functions: [], sugars: ast.sugarDecls || [], verifyNotes: ast.verifyNotes || [],
   };
   for (const it of ast.items) {
@@ -23,6 +23,8 @@ export function extractDeclarations(ast) {
         fields: it.fields.map(f => ({ name: f.name, ty: f.ty, isGhost: f.isGhost, lane: f.lane })),
         line: it.line,
       });
+    } else if (it.kind === 'type_alias') {
+      decls.aliases.push({ name: it.name, generics: it.generics, target: it.target, line: it.line });
     } else if (it.kind === 'enum') {
       decls.enums.push({
         name: it.name, generics: it.generics, mode: it.mode, reprType: it.reprType, isRepr: it.isRepr,
@@ -319,7 +321,7 @@ export class Tracer {
         set: v => {
           const cur = base.get();
           if (cur?.tag === 'seq') this.heap.get(cur.heapId).items[idx] = v;
-          else if (cur?.tag === 'slice') cur.setItem?.(idx, v);
+          else if (cur?.tag === 'slice') cur.setItem?.(cur.start + idx, v);
           else if (cur?.tag === 'array') {
             const items = [...cur.items];
             items[idx] = v;
@@ -525,6 +527,11 @@ export class Tracer {
     return false;
   }
 
+  elementLoanOf(scrut, frame) {
+    if (scrut.kind !== 'method_call' || scrut.method !== 'try_get_mut') return null;
+    return elementLoan(this, this.resolvePlace(scrut.receiver, frame), scrut.args[0], frame);
+  }
+
   execBlock(block, parentFrame, label = null) {
     const scopeFrame = parentFrame;
     // Assignment writes into a binding; only a new `let` replaces one.
@@ -695,11 +702,12 @@ export class Tracer {
       }
 
       case 'match': {
-        const isScrutBorrow = expr.isInout || (
+        const loan = this.elementLoanOf(expr.scrut, frame);
+        const isScrutBorrow = loan !== null || expr.isInout || (
           expr.scrut.kind === 'path' && expr.scrut.segs.length === 1 &&
           ['in', 'inout'].includes(this.findBinding(frame, expr.scrut.segs[0])?.binding.passMode)
         );
-        const place = isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null;
+        const place = loan ?? (isScrutBorrow ? this.resolvePlace(expr.scrut, frame) : null);
         const scrut = place ? place.get() : this.evalArgValue(expr.scrut, frame, 'sink');
         for (const arm of expr.arms) {
           const matched = new Map();
@@ -786,6 +794,79 @@ export class Tracer {
       }
 
       case 'for': {
+        if (expr.iter?.kind === 'mode' && expr.iter.mode === 'inout') {
+          const basePlace = this.resolvePlace(expr.iter.expr, frame);
+          const cur = basePlace.get();
+          const len = cur?.tag === 'seq' ? this.heap.get(cur.heapId).items.length
+            : cur?.tag === 'slice' ? (cur.end - cur.start)
+              : cur?.tag === 'array' ? cur.items.length
+                : null;
+          if (len !== null) {
+            const lockKey = basePlace.path?.length ? basePlace.path.join('.') : '(self)';
+            if (basePlace.rootBinding) {
+              basePlace.rootBinding.locks = basePlace.rootBinding.locks || {};
+              basePlace.rootBinding.locks[lockKey] = 'inout';
+            }
+            try {
+              for (let idx = 0; idx < len; idx++) {
+                this.tick();
+                const elemPlace = {
+                  rootBinding: basePlace.rootBinding,
+                  path: [...(basePlace.path || []), `[${idx}]`],
+                  mode: 'inout',
+                  get: () => {
+                    const v = basePlace.get();
+                    if (v?.tag === 'seq') return this.heap.get(v.heapId).items[idx];
+                    if (v?.tag === 'slice') return (v.getItems ? v.getItems() : v.items)[v.start + idx];
+                    if (v?.tag === 'array') return v.items[idx];
+                    return undefined;
+                  },
+                  set: nv => {
+                    const v = basePlace.get();
+                    if (v?.tag === 'seq') this.heap.get(v.heapId).items[idx] = nv;
+                    else if (v?.tag === 'slice') v.setItem?.(v.start + idx, nv);
+                    else if (v?.tag === 'array') {
+                      const items = [...v.items];
+                      items[idx] = nv;
+                      basePlace.set({ ...v, items });
+                    }
+                  },
+                  markMoved: () => {},
+                };
+                const matched = new Map();
+                this.matchPattern(expr.pat, elemPlace.get(), matched, { isBorrow: true, place: elemPlace });
+                const saved = new Set(frame.bindings.keys());
+                const shadowed = new Map();
+                for (const [k, info] of matched) {
+                  if (frame.bindings.has(k)) shadowed.set(k, frame.bindings.get(k));
+                  this.defineBinding(frame, k, info.value, {
+                    isMut: true,
+                    placeRef: info.placeRef,
+                    passMode: 'inout',
+                  });
+                }
+                try {
+                  this.execBlock(expr.body, frame);
+                } catch (sig) {
+                  if (sig instanceof ContinueSignal) continue;
+                  if (sig instanceof BreakSignal) return sig.value;
+                  throw sig;
+                } finally {
+                  for (const k of [...frame.bindings.keys()]) {
+                    if (shadowed.has(k)) frame.bindings.set(k, shadowed.get(k));
+                    else if (!saved.has(k)) frame.bindings.delete(k);
+                  }
+                }
+              }
+              return mkUnit();
+            } finally {
+              if (basePlace.rootBinding?.locks) {
+                delete basePlace.rootBinding.locks[lockKey];
+                if (!Object.keys(basePlace.rootBinding.locks).length) basePlace.rootBinding.locks = null;
+              }
+            }
+          }
+        }
         const iterVal = this.evalExpr(expr.iter, frame);
         let elements = [];
         if (iterVal.tag === 'range') {
@@ -1033,7 +1114,7 @@ export class Tracer {
           return (idx >= 0 && idx < items.length) ? someVal(deepCloneValue(items[idx])) : noneVal();
         }
         if (idx < 0 || idx >= items.length) {
-          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: 'BoundsCheck', shape: 'unit', fields: {} }], null, expr.line);
+          return this.performEffect('Fail', 'raise', [{ tag: 'enum', enumName: RUNTIME_ERROR, variant: INDEX_OUT_OF_BOUNDS, shape: 'unit', fields: {} }], null, expr.line);
         }
         return deepCloneValue(items[idx]);
       }

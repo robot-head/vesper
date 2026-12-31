@@ -1,0 +1,205 @@
+// A server whose handler works in its request's region, and a client of it in
+// the same thread: neither side blocks, so the client turns the server while it
+// waits.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-region::{RequestHandler, answer_in_region};
+use @vesper/prism::server::{
+    Server,
+    server_close,
+    server_config,
+    server_listen,
+    server_port,
+    server_step,
+};
+use @vesper/tcp::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long the client waits for a reply.
+const PATIENCE_MS: u64 = 10000;
+const READ_BYTES: u64 = 65536;
+// What each request takes from its region besides its body. Two of these are
+// more than one region holds, so a region that outlived its request would run
+// out on the second.
+const SCRATCH_BYTES: u64 = 40000;
+const SCRATCH_FILL: u8 = 120;
+
+struct App {
+    requests: u64,
+    answered_ms: u64,
+}
+
+// The reply is the request's body backwards, put together in the region. The
+// handler has an effect of its own, reading the clock.
+impl RequestHandler[[Ffi[TcpNet]]] for App {
+    fn handle(
+        inout self,
+        in request: ParsedRequest,
+        sink response: Responder[HeadersPending],
+    ) -> ResponseSent eff [req: Region, Ffi[TcpNet]] {
+        self.requests = self.requests +% 1;
+        self.answered_ms = socket_now_ms();
+        let mut scratch = req.seq[u8]();
+        scratch.reserve_exact(SCRATCH_BYTES);
+        for _ in 0..SCRATCH_BYTES {
+            scratch.push(SCRATCH_FILL);
+        }
+        let body = request.request.body.as_slice();
+        let count = body.len();
+        let mut reply = req.seq[u8]();
+        reply.reserve_exact(count);
+        for i in 0..count {
+            reply.push(body.try_get(count -% 1 -% i).unwrap_or(0));
+        }
+        response.send(200, in "", in reply.as_slice())
+    }
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink response: Responder[HeadersPending],
+) -> ResponseSent eff [Ffi[TcpNet]] {
+    answer_in_region(inout app, in request, sink response)
+}
+
+// Send `request` and read until `reply` is in what has come back.
+fn exchange(
+    inout server: Server,
+    inout app: App,
+    fd: i32,
+    in request: Slice[u8],
+    in reply: Slice[u8],
+) -> bool eff [Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    let mut got = ChunkSeq::new[u8]();
+    while socket_now_ms() -% start <= PATIENCE_MS {
+        if sent < request.len() {
+            match socket_transmit(fd, in request, inout sent) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+        }
+        let _ = server_step(inout server, inout app, answer, STEP_MS);
+        match socket_receive(fd, inout got, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        if contains(in got.as_slice(), in reply) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains(in bytes: Slice[u8], in part: Slice[u8]) -> bool {
+    let count = part.len();
+    let mut at: u64 = 0;
+    while at +% count <= bytes.len() {
+        if bytes[at..at +% count].eq(in part) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+fn connect(port: u16) -> Option[i32] eff [Ffi[TcpNet]] {
+    match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => Option::Some(fd),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Three requests on one HTTP/1.1 connection.
+fn http1(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let fd = match connect(server_port(in server)) {
+        Option::Some(fd) => fd,
+        Option::None => return 1,
+    };
+    let first = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 3\r\n\r\nabc";
+    let second = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\ndefg";
+    let third = "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2\r\n\r\nhi";
+    let code = if !exchange(
+        inout server,
+        inout app,
+        fd,
+        in first.as_bytes(),
+        in "\r\n\r\ncba".as_bytes(),
+    ) {
+        1
+    } else if !exchange(
+        inout server,
+        inout app,
+        fd,
+        in second.as_bytes(),
+        in "\r\n\r\ngfed".as_bytes(),
+    ) {
+        2
+    } else if !exchange(
+        inout server,
+        inout app,
+        fd,
+        in third.as_bytes(),
+        in "\r\n\r\nih".as_bytes(),
+    ) {
+        3
+    } else {
+        0
+    };
+    socket_close_fd(fd);
+    code
+}
+
+// The same handler for a request over HTTP/2 with prior knowledge: the preface,
+// an empty SETTINGS frame, then `POST /` with the body `abc` on stream 1.
+fn http2(inout server: Server, inout app: App) -> i32 eff [Ffi[TcpNet]] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes());
+    let settings: [u8; 9] = [0, 0, 0, 4, 0, 0, 0, 0, 0];
+    let headers: [u8; 15] = [0, 0, 6, 1, 4, 0, 0, 0, 1, 131, 134, 132, 65, 1, 97];
+    let data: [u8; 12] = [0, 0, 3, 0, 1, 0, 0, 0, 1, 97, 98, 99];
+    request.extend(in settings[..]);
+    request.extend(in headers[..]);
+    request.extend(in data[..]);
+    let fd = match connect(server_port(in server)) {
+        Option::Some(fd) => fd,
+        Option::None => return 4,
+    };
+    let answered = exchange(
+        inout server,
+        inout app,
+        fd,
+        in request.as_slice(),
+        in "cba".as_bytes(),
+    );
+    socket_close_fd(fd);
+    if answered { 0 } else { 4 }
+}
+
+pub fn main() -> i32 eff [Ffi[TcpNet]] {
+    let mut server = match server_listen(in loopback(ANY_PORT), server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 5,
+    };
+    let mut app = App { requests: 0, answered_ms: 0 };
+    let mut code = http1(inout server, inout app);
+    if code == 0 {
+        code = http2(inout server, inout app);
+    }
+    server_close(inout server);
+    if code == 0 && (app.requests != 4 || app.answered_ms == 0) {
+        code = 6;
+    }
+    code
+}

@@ -1,0 +1,95 @@
+// Mount the exact direct dependencies selected during assembly, whether
+// local or pinned in the workspace's offline Loom store. Only checked
+// package names contribute to output paths.
+use @vesper-std/sugar::guard;
+use @vesper/cli-commands::join;
+use @vesper/loom-calculus::package_name_valid;
+use @vesper/loom-calculus::loader::parse_manifest;
+use @vesper/proof-audit::strs::{Strs, count, get, push, same, strs_new};
+use self::{DocRun, Request, failed_text, request_of};
+use self::bundle::{INDEX, collect, success};
+use self::cache::Tree;
+use self::context::job_new;
+use self::emit::{JSON_COMMA, put, put_json_string};
+
+pub const DEPS: Str = "deps";
+const BAD_DEP: Str = "documentation dependency changed during assembly";
+
+pub struct Scope {
+    project: ChunkSeq[u8],
+    registry: bool,
+    directories: Strs,
+    manifests: Strs,
+    registries: ChunkSeq[u8],
+}
+
+pub fn scope() -> Scope {
+    Scope {
+        project: ChunkSeq::new[u8](),
+        registry: false,
+        directories: strs_new(),
+        manifests: strs_new(),
+        registries: ChunkSeq::new[u8](),
+    }
+}
+
+pub fn pages(
+    in req: Request,
+    in scope: Scope,
+    in prefix: Slice[u8],
+    in target: Slice[u8],
+    inout dependencies: ChunkSeq[u8],
+    inout files: Tree,
+    depth: u64,
+) -> DocRun eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    for i in 0..count(in scope.directories) {
+        let directory = get(in scope.directories, i);
+        let manifest = get(in scope.manifests, i);
+        let m = parse_manifest(in manifest.as_slice());
+        let name = m.pool[m.name_start..m.name_end];
+        guard let Option::Some(package) = String::from_utf8(in name) else {
+            return failed_text(in BAD_DEP, false);
+        };
+        if !package_name_valid(in package.as_str()) {
+            return failed_text(in BAD_DEP, false);
+        }
+        let mount = join(in DEPS.as_bytes(), in name, false);
+        let mut child = job_new();
+        child.scope.project.extend(in scope.project.as_slice());
+        child.scope.registry = scope.registries.try_get(i).unwrap_or(0) != 0;
+        child.prefix = join(in prefix, in mount.as_slice(), false);
+        let mut flags = request_of(in "".as_bytes());
+        flags.default_bundle = true;
+        flags.bundle.extend(in req.bundle.as_slice());
+        flags.doc_store.extend(in req.doc_store.as_slice());
+        flags.store.extend(in req.store.as_slice());
+        flags.wcsd = req.wcsd;
+        child.target.extend(in target);
+        child.bundle = true;
+        let status = collect(
+            in directory.as_slice(),
+            in flags,
+            inout child,
+            inout files,
+            depth +% 1,
+        );
+        if status.declined || !status.error.is_empty() {
+            return status;
+        }
+        if !same(in child.manifest.as_slice(), in manifest.as_slice()) {
+            return failed_text(in BAD_DEP, false);
+        }
+        let href = join(in mount.as_slice(), in INDEX.as_bytes(), false);
+        if !dependencies.is_empty() {
+            dependencies.push(JSON_COMMA);
+        }
+        put(inout dependencies, in "{\"name\":");
+        put_json_string(inout dependencies, in name);
+        put(inout dependencies, in ",\"version\":");
+        put_json_string(inout dependencies, in child.version.as_slice());
+        put(inout dependencies, in ",\"href\":");
+        put_json_string(inout dependencies, in href.as_slice());
+        put(inout dependencies, in "}");
+    }
+    success(false, ChunkSeq::new[u8]())
+}

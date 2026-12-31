@@ -11,6 +11,7 @@ use @vesper/cranelift-native::api::{
     module_free,
     module_new,
 };
+use @vesper/doc::capabilities::{HARD_REALTIME, OVER_BUDGET, REALTIME};
 use @vesper/export-build::target_os;
 use @vesper/export-build::calls_input::{
     CALLS_OK,
@@ -67,15 +68,14 @@ struct StackGraph {
     calls: ChunkSeq[Edge],
 }
 
-const END: u64 = 18446744073709551615;
 copy struct Path {
     complete: bool,
     bytes: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 fn pending() -> Path {
-    Path { complete: false, bytes: 0, next: END }
+    Path { complete: false, bytes: 0, next: Option::None }
 }
 
 // Bottom up over the reachable call graph. An unresolved root after
@@ -91,9 +91,11 @@ fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
             if paths.try_get(i).unwrap_or(pending()).complete {
                 continue;
             }
-            let mut path = Path { complete: true, bytes: 0, next: END };
+            let mut path = Path { complete: true, bytes: 0, next: Option::None };
             for j in 0..g.calls.len() {
-                let edge = g.calls.try_get(j).unwrap_or(Edge { caller: END, callee: END });
+                guard let Option::Some(edge) = g.calls.try_get(j) else {
+                    continue;
+                };
                 if edge.caller != i {
                     continue;
                 }
@@ -102,9 +104,9 @@ fn longest(in g: StackGraph, root: u64) -> ChunkSeq[Path] {
                     path.complete = false;
                     break;
                 }
-                if path.next == END || child.bytes > path.bytes {
+                if path.next == Option::None || child.bytes > path.bytes {
                     path.bytes = child.bytes;
-                    path.next = edge.callee;
+                    path.next = Option::Some(edge.callee);
                 }
             }
             if path.complete {
@@ -198,12 +200,12 @@ fn build_graph(
     x86: bool,
     inout g: StackGraph,
 ) -> Option[u64] {
-    let mut root = END;
+    let mut root: Option[u64] = Option::None;
     for i in 0..emitted.bodies.len() {
         let body = emitted.bodies.try_get(i)?;
         let name = emitted.names[body.name_start..body.name_end];
         if bytes_equal(in name, in entry) {
-            root = i;
+            root = Option::Some(i);
         }
         let code = emitted.code[body.start..body.end];
         let words = pack(in code);
@@ -234,10 +236,7 @@ fn build_graph(
             return Option::None;
         }
     }
-    if root == END {
-        return Option::None;
-    }
-    Option::Some(root)
+    root
 }
 
 fn unavailable(
@@ -257,6 +256,7 @@ fn unavailable(
 fn bound(
     inout evidence: ChunkSeq[u8],
     inout stack: ChunkSeq[u8],
+    inout measured: Option[u64],
     in a: Ast,
     in source: Slice[u8],
     in entry: Slice[u8],
@@ -332,6 +332,7 @@ fn bound(
         return;
     }
     let bytes = worst.bytes;
+    measured = Option::Some(bytes);
     put(inout evidence, in "worst-case stack depth ");
     put_number(inout evidence, bytes);
     put(inout evidence, in " bytes on ");
@@ -339,8 +340,8 @@ fn bound(
     put(inout stack, in ",\"worst_case_bytes\":");
     put_number(inout stack, bytes);
     put(inout stack, in ",\"worst_path\":[");
-    let mut i = root;
-    while i != END {
+    let mut at = Option::Some(root);
+    while let Option::Some(i) = at {
         let body = match emitted.bodies.try_get(i) {
             Option::Some(b) => b,
             Option::None => break,
@@ -354,7 +355,7 @@ fn bound(
         }
         evidence.extend(in name);
         put_json_string(inout stack, in name);
-        i = paths.try_get(i).unwrap_or(pending()).next;
+        at = paths.try_get(i).unwrap_or(pending()).next;
     }
     put(inout stack, in "]");
 }
@@ -363,6 +364,7 @@ fn bound(
 // the Stage 2 arena. Retain only the two strings between entries, using
 // the same disjoint copy and rewind as native-lib's keep_declared.
 fn bound_text(
+    inout measured: Option[u64],
     in a: Ast,
     in source: Slice[u8],
     in entry: Slice[u8],
@@ -372,7 +374,7 @@ fn bound_text(
     let start = stage2_heap_mark();
     let mut text = ChunkSeq::new[u8]();
     let mut stack = ChunkSeq::new[u8]();
-    bound(inout text, inout stack, in a, in source, in entry, generic, in target);
+    bound(inout text, inout stack, inout measured, in a, in source, in entry, generic, in target);
     if start == 0 {
         return (text, stack);
     }
@@ -394,25 +396,53 @@ fn bound_text(
 }
 
 pub fn measure(
-    inout o: ChunkSeq[u8],
+    inout evidence: ChunkSeq[u8],
     inout stack: ChunkSeq[u8],
     in a: Ast,
     in source: Slice[u8],
     in entry: Slice[u8],
     generic: bool,
     in target: Slice[u8],
-) eff [Ffi[CodegenProgress]] {
-    let mut evidence = ChunkSeq::new[u8]();
+    budget: Option[u64],
+) -> Str eff [Ffi[CodegenProgress]] {
     put(inout evidence, in PREFIX);
+    // The effect row alone does not bound the target's stack use.
+    let mut badge = REALTIME;
+    let mut measured: Option[u64] = Option::None;
+    if let Option::Some(limit) = budget {
+        put(inout stack, in ",\"stack_budget_bytes\":");
+        put_number(inout stack, limit);
+        put(inout evidence, in "declared stack budget ");
+        put_number(inout evidence, limit);
+        put(inout evidence, in " bytes, ");
+    }
     if target.is_empty() {
         put(inout evidence, in "no WCSD stack byte bound is computed");
     } else {
         put(inout stack, in ",\"wcsd_stack\":{\"target\":");
         put_json_string(inout stack, in target);
-        let (text, fields) = bound_text(in a, in source, in entry, generic, in target);
+        let (text, fields) = bound_text(
+            inout measured,
+            in a,
+            in source,
+            in entry,
+            generic,
+            in target,
+        );
         evidence.extend(in text.as_slice());
         stack.extend(in fields.as_slice());
+        if let Option::Some(actual) = measured {
+            badge = HARD_REALTIME;
+            if let Option::Some(limit) = budget {
+                if actual <= limit {
+                    put(inout stack, in ",\"within_budget\":true");
+                } else {
+                    badge = OVER_BUDGET;
+                    put(inout stack, in ",\"within_budget\":false");
+                }
+            }
+        }
         put(inout stack, in "}");
     }
-    put_json_string(inout o, in evidence.as_slice());
+    badge
 }

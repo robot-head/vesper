@@ -15,14 +15,12 @@ use self::classify::{Effects, declared_effects, empty_effects, source_effects};
 use self::expand::{
     F_CLOSE_PAREN,
     F_IDENT,
-    F_NONE,
     F_OPEN_PAREN,
+    F_OTHER,
     F_SLOT,
     Frag,
-    NONE,
     N_BLOCK,
     Rows,
-    SYNTHETIC,
     Toks,
     class_of,
     field,
@@ -30,6 +28,7 @@ use self::expand::{
     frag_push,
     is_dollar,
     parse_all,
+    raw_kind,
     rows_of,
     sig_range,
     toks_of,
@@ -101,7 +100,8 @@ pub struct Expanded {
     pub m_os: ChunkSeq[u64],
     pub m_oe: ChunkSeq[u64],
     pub m_kind: ChunkSeq[u64],
-    pub m_inv: ChunkSeq[u64],
+    // The invocation that generated the segment, absent for source text.
+    pub m_inv: ChunkSeq[Option[u64]],
     // The invocations' definition rows and name ranges, in row order (the
     // macro each map segment names).
     pub inv_name_s: ChunkSeq[u64],
@@ -137,9 +137,9 @@ pub struct Expanded {
     pub ex_def: ChunkSeq[u64],
     pub ex_fn: ChunkSeq[u64],
     // Why the expansion failed, when the macros are wrong rather than out
-    // of reach: `ERR_NONE` for a plain decline, else the hygiene error. For
-    // `ERR_UNBOUND` the first token of the name in its body and the name.
-    pub err: u64,
+    // of reach: the hygiene error, absent for a plain decline. For
+    // `HygieneUnbound` the first token of the name in its body and the name.
+    pub err: Option[HygieneError],
     pub err_token: u64,
     pub err_name: ChunkSeq[u8],
     // The authority violations of the generated calls, sorted: the token,
@@ -162,11 +162,13 @@ pub struct Expanded {
     pub mig_diags: ChunkSeq[u32],
 }
 
-pub const ERR_NONE: u64 = 0;
-pub const ERR_CATEGORY: u64 = 1;
-pub const ERR_UNBOUND: u64 = 2;
-pub const ERR_OUTPUT_LIMIT: u64 = 3;
-pub const ERR_METADATA: u64 = 4;
+pub copy enum HygieneError {
+    HygieneCategory,
+    HygieneUnbound,
+    HygieneOutputLimit,
+    HygieneMetadata,
+}
+
 const TOKEN_METADATA: u64 = 32;
 const QUOTE_ITEM_METADATA: u64 = 256;
 const QUOTE_TOKEN_VECTORS: u64 = 2;
@@ -183,7 +185,7 @@ fn failed() -> Expanded {
         m_os: ChunkSeq::new[u64](),
         m_oe: ChunkSeq::new[u64](),
         m_kind: ChunkSeq::new[u64](),
-        m_inv: ChunkSeq::new[u64](),
+        m_inv: ChunkSeq::new[Option[u64]](),
         inv_name_s: ChunkSeq::new[u64](),
         inv_name_e: ChunkSeq::new[u64](),
         fn_name_s: ChunkSeq::new[u64](),
@@ -207,7 +209,7 @@ fn failed() -> Expanded {
         op_exps: ChunkSeq::new[u64](),
         ex_def: ChunkSeq::new[u64](),
         ex_fn: ChunkSeq::new[u64](),
-        err: ERR_NONE,
+        err: Option::None,
         err_token: 0,
         err_name: ChunkSeq::new[u8](),
         viol_token: ChunkSeq::new[u64](),
@@ -226,7 +228,7 @@ fn failed() -> Expanded {
 }
 
 fn word(in w: Slice[u64], i: u64) -> u64 {
-    w.try_get(i).unwrap_or(NONE)
+    w.try_get(i).unwrap_or(0)
 }
 
 fn same_text(in src: Slice[u8], as_: u64, ae: u64, bs: u64, be: u64) -> bool {
@@ -246,7 +248,7 @@ fn push_source_token(inout f: Frag, in t: Toks, token: u64) {
     let kind = field(t.kind, token);
     let s = field(t.start, token);
     let e = field(t.end, token);
-    frag_push(inout f, class_of(kind), s, e, 0, kind);
+    frag_push(inout f, class_of(kind), s, e, 0, Option::Some(kind));
 }
 
 // The name of the function whose span is `[from, to)`: the significant token
@@ -366,7 +368,7 @@ fn read_template(
             {
                 return TPL_DECLINE;
             }
-            let mut found = NONE;
+            let mut found: Option[u64] = Option::None;
             for p in 0..param_count {
                 let prow = params_at +% ((first_param +% p) *% PARAM_WORDS);
                 if same_text(
@@ -376,13 +378,13 @@ fn read_template(
                     field(t.start, next),
                     field(t.end, next),
                 ) {
-                    found = p;
+                    found = Option::Some(p);
                 }
             }
-            if found == NONE {
+            let Option::Some(slot) = found else {
                 return TPL_DECLINE;
-            }
-            frag_push(inout tpl.frag, F_SLOT, found, found, 0, kind);
+            };
+            frag_push(inout tpl.frag, F_SLOT, slot, slot, 0, Option::Some(kind));
             k = k +% 2;
         } else {
             push_source_token(inout tpl.frag, in t, token);
@@ -400,18 +402,18 @@ fn read_template(
             field(tpl.frag.s, at),
             field(tpl.frag.e, at),
             0,
-            field(tpl.frag.raw, at),
+            raw_kind(in tpl.frag, at),
         );
     }
     let mut tree = tree_new();
-    let root = parse_all(in part, in src, inout tree, true);
-    if root == NONE {
+    let parsed_root = parse_all(in part, in src, inout tree, true);
+    let Option::Some(root) = parsed_root else {
         return TPL_DECLINE;
-    }
+    };
     // The names of the quotation against its own binders and the globals.
     let mut wk = walk_new();
     walk_node(inout wk, in part, in src, in defs, inout tree, root);
-    if wk.failed && wk.unbound_first != NONE {
+    if wk.failed && wk.unbound_first.is_some() {
         return TPL_CATEGORY;
     }
     TPL_OK
@@ -457,7 +459,7 @@ fn copy_gap(
     if from < to {
         let offset = x.text.len();
         x.text.extend(in src[from..to]);
-        push_map(inout x, offset, x.text.len(), from, to, MAP_SOURCE, NONE);
+        push_map(inout x, offset, x.text.len(), from, to, MAP_SOURCE, Option::None);
     }
     true
 }
@@ -535,7 +537,7 @@ pub fn expand_macros(
         let ns = word(in w, row +% DEF_NAME);
         let ne = word(in w, row +% (DEF_NAME +% 1));
         let name = src[ns..ne];
-        if reserved_name(in name) || def_find(in defs, in name) != NONE {
+        if reserved_name(in name) || def_find(in defs, in name).is_some() {
             return failed();
         }
         // Two macros of one name.
@@ -585,7 +587,7 @@ pub fn expand_macros(
         );
         if status == TPL_METADATA {
             let mut error = failed();
-            error.err = ERR_METADATA;
+            error.err = Option::Some(HygieneError::HygieneMetadata);
             return error;
         }
         if status == TPL_DECLINE {
@@ -598,7 +600,7 @@ pub fn expand_macros(
     }
     if category {
         let mut error = failed();
-        error.err = ERR_CATEGORY;
+        error.err = Option::Some(HygieneError::HygieneCategory);
         error.text = stand_in(in src, in w, in r);
         return error;
     }
@@ -606,7 +608,7 @@ pub fn expand_macros(
     let mut rendered = out_new();
     // The first name no binder or global gives: once found, the remaining
     // bodies are only read for the graph.
-    let mut unbound_at = NONE;
+    let mut unbound_at: Option[u64] = Option::None;
     let mut unbound_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for fi in 0..r.funs {
         let row = r.funs_at +% (fi *% FUN_WORDS);
@@ -652,7 +654,7 @@ pub fn expand_macros(
                         let class = field(tpl.frag.class, at);
                         if class == F_SLOT {
                             let ordinal = field(tpl.frag.s, at);
-                            frag_push(inout bf, F_OPEN_PAREN, SYNTHETIC, SYNTHETIC, origin, NONE);
+                            frag_push(inout bf, F_OPEN_PAREN, 0, 0, origin, Option::None);
                             let arow = r.args_at +% ((first_arg +% ordinal) *% ARG_WORDS);
                             let arg_range = sig_range(
                                 in t,
@@ -666,7 +668,7 @@ pub fn expand_macros(
                                     field(t.sig, arg_range.first +% a),
                                 );
                             }
-                            frag_push(inout bf, F_CLOSE_PAREN, SYNTHETIC, SYNTHETIC, origin, NONE);
+                            frag_push(inout bf, F_CLOSE_PAREN, 0, 0, origin, Option::None);
                         } else {
                             frag_push(
                                 inout bf,
@@ -674,7 +676,7 @@ pub fn expand_macros(
                                 field(tpl.frag.s, at),
                                 field(tpl.frag.e, at),
                                 origin,
-                                field(tpl.frag.raw, at),
+                                raw_kind(in tpl.frag, at),
                             );
                         }
                     }
@@ -700,11 +702,14 @@ pub fn expand_macros(
             return failed();
         }
         let mut tree = tree_new();
-        let root = parse_all(in bf, in src, inout tree, false);
-        if root == NONE || field(tree.kind, root) != N_BLOCK {
+        let parsed_root = parse_all(in bf, in src, inout tree, false);
+        let Option::Some(root) = parsed_root else {
+            return failed();
+        };
+        if field(tree.kind, root) != N_BLOCK {
             return failed();
         }
-        if unbound_at != NONE {
+        if unbound_at.is_some() {
             continue;
         }
         // The parameters are the first binders.
@@ -720,7 +725,7 @@ pub fn expand_macros(
                 word(in w, nrow),
                 word(in w, nrow +% 1),
                 0,
-                widen_u64(k_lower()),
+                Option::Some(widen_u64(k_lower())),
             );
             if !binder_ok(in bf, in src, token) {
                 return failed();
@@ -732,11 +737,11 @@ pub fn expand_macros(
         }
         walk_node(inout wk, in bf, in src, in defs, inout tree, root);
         if wk.failed {
-            if wk.unbound_first == NONE {
+            let Option::Some(first) = wk.unbound_first else {
                 return failed();
-            }
-            unbound_at = wk.unbound_first;
-            unbound_name = path_key(in bf, in src, wk.unbound_first, wk.unbound_count);
+            };
+            unbound_at = Option::Some(first);
+            unbound_name = path_key(in bf, in src, first, wk.unbound_count);
             continue;
         }
         let ops = wk.ops.len() / OP_WORDS;
@@ -771,7 +776,7 @@ pub fn expand_macros(
             let offset = x.text.len();
             let name = local_name(field(rendered.nums, p));
             x.text.extend(in name.as_slice());
-            push_map(inout x, offset, x.text.len(), start, end, MAP_SOURCE, NONE);
+            push_map(inout x, offset, x.text.len(), start, end, MAP_SOURCE, Option::None);
             layout.cursor = end;
         }
         if !copy_until(inout x, inout layout, in src, in w, in r, body_s) {
@@ -794,7 +799,15 @@ pub fn expand_macros(
             let end = field(rendered.seg_e, q);
             let origin = field(bf.origin, tok);
             if origin == 0 {
-                push_map(inout x, start, end, field(bf.s, tok), field(bf.e, tok), MAP_SOURCE, NONE);
+                push_map(
+                    inout x,
+                    start,
+                    end,
+                    field(bf.s, tok),
+                    field(bf.e, tok),
+                    MAP_SOURCE,
+                    Option::None,
+                );
             } else {
                 let inv = origin -% 1;
                 let irow = r.invs_at +% (inv *% INV_WORDS);
@@ -805,16 +818,16 @@ pub fn expand_macros(
                     word(in w, irow +% INV_SPAN),
                     word(in w, irow +% (INV_SPAN +% 1)),
                     MAP_GENERATED,
-                    inv,
+                    Option::Some(inv),
                 );
             }
         }
         layout.cursor = body_e;
     }
-    if unbound_at != NONE {
+    if let Option::Some(token) = unbound_at {
         let mut error = failed();
-        error.err = ERR_UNBOUND;
-        error.err_token = unbound_at;
+        error.err = Option::Some(HygieneError::HygieneUnbound);
+        error.err_token = token;
         error.err_name = unbound_name;
         error.text = stand_in(in src, in w, in r);
         return error;
@@ -876,7 +889,7 @@ pub fn expand_macros(
     }
     if x.text.len() > MAX_EXPANDED_BYTES {
         x.ok = false;
-        x.err = ERR_OUTPUT_LIMIT;
+        x.err = Option::Some(HygieneError::HygieneOutputLimit);
     }
     x
 }
@@ -1130,7 +1143,7 @@ pub fn push_map(
     os: u64,
     oe: u64,
     kind: u64,
-    inv: u64,
+    inv: Option[u64],
 ) {
     x.m_es.push(es);
     x.m_ee.push(ee);
@@ -1138,4 +1151,15 @@ pub fn push_map(
     x.m_oe.push(oe);
     x.m_kind.push(kind);
     x.m_inv.push(inv);
+}
+
+pub fn invocation_at(in x: Expanded, i: u64) -> Option[u64] {
+    x.m_inv.try_get(i).unwrap_or(Option::None)
+}
+
+pub fn invoked_by(in x: Expanded, i: u64, invocation: u64) -> bool {
+    match invocation_at(in x, i) {
+        Option::Some(found) => found == invocation,
+        Option::None => false,
+    }
 }

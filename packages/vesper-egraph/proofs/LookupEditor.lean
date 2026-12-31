@@ -137,124 +137,144 @@ abbrev TestHead := UInt64 → UInt64 → UInt8 → UInt64 → UInt64 → UInt8 �
 abbrev TestState := UInt64 → UInt64 → UInt8 → UInt64 → UInt8 → UInt64 → Bool → Bool → P → Bool → Unit × P
 abbrev DeclHead := UInt64 → UInt64 → UInt8 → UInt64 → UInt8 → UInt64 → Bool → Bool → P → Unit × P
 abbrev DeclState := UInt64 → UInt64 → UInt64 → UInt8 → UInt64 → Bool → Bool → P → Bool → Unit × P
-abbrev WordState := UInt64 → UInt64 → UInt64 → UInt8 → UInt64 → Bool → UInt8 → Bool → P → Bool → Unit × P
+abbrev WordState := UInt64 → UInt64 → UInt8 → UInt64 → UInt8 → UInt64 → Bool → Bool → P → Bool → Unit × P
 
 /-- Each short-circuit test and its branch take two edges to reach the join. -/
 def namesTest := 2
 
+/-- A test at the top level is decided at once; inside a block two more
+    branches ask whether it is a test block. -/
+def freeCost (depth : UInt64) := if depth == 0 then 2 else 4
+
+def visibleCost (free : Bool) := if free then 4 else 2
+
 section NameGuards
 
 variable (j z : UInt64) (prev : UInt8) (row i : UInt64) (k : UInt8)
-    (depth : UInt64) (skip : Bool) (word : UInt8) (tests : Bool) (p : P) (flag : Bool)
+    (depth : UInt64) (inTest : Bool) (word : UInt8) (tests : Bool) (p : P) (flag : Bool)
 
 theorem names_top (next : TestHead) (n : Nat) :
-    openi2 next j z prev depth skip tests p =
-      next j z prev j (w32 p.sig j) (tk p (w32 p.sig j)) depth skip tests p (!tests && depth == 0) ∧
-    «$block_item_names_2$fuel» (m := Option) (n+namesTest) j z prev depth skip tests p =
-      «$block_item_names_6$fuel» n j z prev j (w32 p.sig j) (tk p (w32 p.sig j)) depth skip tests p (!tests && depth == 0) := by
-  cases tests <;>
+    openi2 next j z prev depth inTest tests p =
+      next j z prev j (w32 p.sig j) (tk p (w32 p.sig j)) depth inTest tests p
+        (depth == 0 && tk p (w32 p.sig j) == k_lower) ∧
+    «$block_item_names_2$fuel» (m := Option) (n+namesTest) j z prev depth inTest tests p =
+      «$block_item_names_6$fuel» n j z prev j (w32 p.sig j) (tk p (w32 p.sig j)) depth inTest tests p
+        (depth == 0 && tk p (w32 p.sig j) == k_lower) := by
+  cases top : (depth == 0) <;>
     simp only [namesTest, openi2, «$block_item_names_2$fuel»,
-      «$block_item_names_4$fuel», «$block_item_names_5$fuel»] <;>
+      «$block_item_names_4$fuel», «$block_item_names_5$fuel», top] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_lower (next : TestHead) (n : Nat) :
-    openi6 next j z prev row i k depth skip tests p flag =
-      next j z prev row i k depth skip tests p (flag && k == k_lower) ∧
-    «$block_item_names_6$fuel» (m := Option) (n+namesTest) j z prev row i k depth skip tests p flag =
-      «$block_item_names_9$fuel» n j z prev row i k depth skip tests p (flag && k == k_lower) := by
+theorem names_test (next : TestHead) (n : Nat) :
+    openi6 next j z prev row i k depth inTest tests p flag =
+      next j z prev row i k depth inTest tests p (flag && tword p i == w_test) ∧
+    «$block_item_names_6$fuel» (m := Option) (n+namesTest) j z prev row i k depth inTest tests p flag =
+      «$block_item_names_9$fuel» n j z prev row i k depth inTest tests p (flag && tword p i == w_test) := by
   cases flag <;>
     simp only [namesTest, openi6, «$block_item_names_6$fuel»,
       «$block_item_names_7$fuel», «$block_item_names_8$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_test (next : TestHead) (n : Nat) :
-    openi9 next j z prev row i k depth skip tests p flag =
-      next j z prev row i k depth skip tests p (flag && tword p i == w_test) ∧
-    «$block_item_names_9$fuel» (m := Option) (n+namesTest) j z prev row i k depth skip tests p flag =
-      «$block_item_names_12$fuel» n j z prev row i k depth skip tests p (flag && tword p i == w_test) := by
+theorem names_next (next : TestHead) (n : Nat) :
+    openi9 next j z prev row i k depth inTest tests p flag =
+      next j z prev row i k depth inTest tests p (flag && decide (inc row < p.sig.size.toUInt64)) ∧
+    «$block_item_names_9$fuel» (m := Option) (n+namesTest) j z prev row i k depth inTest tests p flag =
+      «$block_item_names_12$fuel» n j z prev row i k depth inTest tests p (flag && decide (inc row < p.sig.size.toUInt64)) := by
   cases flag <;>
     simp only [namesTest, openi9, «$block_item_names_9$fuel»,
       «$block_item_names_10$fuel», «$block_item_names_11$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_next (next : TestHead) (n : Nat) :
-    openi12 next j z prev row i k depth skip tests p flag =
-      next j z prev row i k depth skip tests p (flag && decide (inc row < p.sig.size.toUInt64)) ∧
-    «$block_item_names_12$fuel» (m := Option) (n+namesTest) j z prev row i k depth skip tests p flag =
-      «$block_item_names_15$fuel» n j z prev row i k depth skip tests p (flag && decide (inc row < p.sig.size.toUInt64)) := by
+theorem names_brace (next : TestState) (n : Nat) :
+    openi12 next j z prev row i k depth inTest tests p flag =
+      next j z prev i k depth inTest tests p (flag && tk p (w32 p.sig (inc row)) == k_l_brace) ∧
+    «$block_item_names_12$fuel» (m := Option) (n+namesTest) j z prev row i k depth inTest tests p flag =
+      «$block_item_names_15$fuel» n j z prev i k depth inTest tests p (flag && tk p (w32 p.sig (inc row)) == k_l_brace) := by
   cases flag <;>
     simp only [namesTest, openi12, «$block_item_names_12$fuel»,
       «$block_item_names_13$fuel», «$block_item_names_14$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_brace (next : TestState) (n : Nat) :
-    openi15 next j z prev row i k depth skip tests p flag =
-      next j z prev i k depth skip tests p (flag && tk p (w32 p.sig (inc row)) == k_l_brace) ∧
-    «$block_item_names_15$fuel» (m := Option) (n+namesTest) j z prev row i k depth skip tests p flag =
-      «$block_item_names_18$fuel» n j z prev i k depth skip tests p (flag && tk p (w32 p.sig (inc row)) == k_l_brace) := by
+theorem names_enter (next : DeclHead) (n : Nat) :
+    openi15 next j z prev i k depth inTest tests p flag =
+      next j z prev i k depth (flag || inTest) tests p ∧
+    «$block_item_names_15$fuel» (m := Option) (n+namesTest) j z prev i k depth inTest tests p flag =
+      «$block_item_names_18$fuel» n j z prev i k depth (flag || inTest) tests p := by
   cases flag <;>
     simp only [namesTest, openi15, «$block_item_names_15$fuel»,
       «$block_item_names_16$fuel», «$block_item_names_17$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_skip (next : DeclHead) (n : Nat) :
-    openi18 next j z prev i k depth skip tests p flag =
-      next j z prev i k depth (flag || skip) tests p ∧
-    «$block_item_names_18$fuel» (m := Option) (n+namesTest) j z prev i k depth skip tests p flag =
-      «$block_item_names_21$fuel» n j z prev i k depth (flag || skip) tests p := by
-  cases flag <;>
-    simp only [namesTest, openi18, «$block_item_names_18$fuel»,
-      «$block_item_names_19$fuel», «$block_item_names_20$fuel»] <;>
+theorem names_free (next : TestState) (n : Nat) :
+    openi18 next j z prev i k depth inTest tests p =
+      next j z prev i k depth inTest tests p (depth == 0 || inTest && depth == 1) ∧
+    «$block_item_names_18$fuel» (m := Option) (n+freeCost depth) j z prev i k depth inTest tests p =
+      «$block_item_names_21$fuel» n j z prev i k depth inTest tests p (depth == 0 || inTest && depth == 1) := by
+  cases top : (depth == 0) <;> cases inTest <;>
+    simp only [freeCost, openi18, «$block_item_names_18$fuel», «$block_item_names_19$fuel»,
+      «$block_item_names_20$fuel», «$block_item_names_22$fuel», «$block_item_names_23$fuel»,
+      «$block_item_names_24$fuel», top, Bool.false_eq_true, ite_false, ite_true] <;>
+    exact ⟨rfl,rfl⟩
+
+theorem names_visible (next : TestState) (n : Nat) :
+    openi21 next j z prev i k depth inTest tests p flag =
+      next j z prev i k depth inTest tests p (flag && (tests || !inTest)) ∧
+    «$block_item_names_21$fuel» (m := Option) (n+visibleCost flag) j z prev i k depth inTest tests p flag =
+      «$block_item_names_27$fuel» n j z prev i k depth inTest tests p (flag && (tests || !inTest)) := by
+  cases flag <;> cases tests <;>
+    simp only [visibleCost, openi21, «$block_item_names_21$fuel», «$block_item_names_25$fuel»,
+      «$block_item_names_26$fuel», «$block_item_names_28$fuel», «$block_item_names_29$fuel»,
+      «$block_item_names_30$fuel», Bool.false_eq_true, ite_false, ite_true] <;>
     exact ⟨rfl,rfl⟩
 
 theorem names_function (next : DeclState) (n : Nat) :
-    openi21 next j z prev i k depth skip tests p =
-      next j z i k depth skip tests p (!skip && prev == k_fn) ∧
-    «$block_item_names_21$fuel» (m := Option) (n+namesTest) j z prev i k depth skip tests p =
-      «$block_item_names_24$fuel» n j z i k depth skip tests p (!skip && prev == k_fn) := by
-  cases skip <;>
-    simp only [namesTest, openi21, «$block_item_names_21$fuel»,
-      «$block_item_names_22$fuel», «$block_item_names_23$fuel»] <;>
+    openi27 next j z prev i k depth inTest tests p flag =
+      next j z i k depth inTest tests p (flag && prev == k_fn) ∧
+    «$block_item_names_27$fuel» (m := Option) (n+namesTest) j z prev i k depth inTest tests p flag =
+      «$block_item_names_33$fuel» n j z i k depth inTest tests p (flag && prev == k_fn) := by
+  cases flag <;>
+    simp only [namesTest, openi27, «$block_item_names_27$fuel»,
+      «$block_item_names_31$fuel», «$block_item_names_32$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
 theorem names_name (next : DeclState) (n : Nat) :
-    openi24 next j z i k depth skip tests p flag =
-      next j z i k depth skip tests p (flag && k == k_lower) ∧
-    «$block_item_names_24$fuel» (m := Option) (n+namesTest) j z i k depth skip tests p flag =
-      «$block_item_names_27$fuel» n j z i k depth skip tests p (flag && k == k_lower) := by
-  cases flag <;>
-    simp only [namesTest, openi24, «$block_item_names_24$fuel»,
-      «$block_item_names_25$fuel», «$block_item_names_26$fuel»] <;>
-    exact ⟨rfl,rfl⟩
-
-theorem names_control (next : WordState) (n : Nat) :
-    openi28 next j z i k depth skip tests p =
-      next j z i k depth skip (tword p i) tests p (tword p i == w_break || tword p i == w_continue) ∧
-    «$block_item_names_28$fuel» (m := Option) (n+namesTest) j z i k depth skip tests p =
-      «$block_item_names_33$fuel» n j z i k depth skip (tword p i) tests p (tword p i == w_break || tword p i == w_continue) := by
-  cases tag : (tword p i == w_break) <;>
-    simp only [namesTest, openi28, «$block_item_names_28$fuel»,
-      «$block_item_names_31$fuel», «$block_item_names_32$fuel», tag] <;>
-    exact ⟨rfl,rfl⟩
-
-theorem names_for (next : WordState) (n : Nat) :
-    openi33 next j z i k depth skip word tests p flag =
-      next j z i k depth skip word tests p (flag || word == w_for) ∧
-    «$block_item_names_33$fuel» (m := Option) (n+namesTest) j z i k depth skip word tests p flag =
-      «$block_item_names_36$fuel» n j z i k depth skip word tests p (flag || word == w_for) := by
+    openi33 next j z i k depth inTest tests p flag =
+      next j z i k depth inTest tests p (flag && k == k_lower) ∧
+    «$block_item_names_33$fuel» (m := Option) (n+namesTest) j z i k depth inTest tests p flag =
+      «$block_item_names_36$fuel» n j z i k depth inTest tests p (flag && k == k_lower) := by
   cases flag <;>
     simp only [namesTest, openi33, «$block_item_names_33$fuel»,
       «$block_item_names_34$fuel», «$block_item_names_35$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
-theorem names_loop (next : DeclState) (n : Nat) :
-    openi36 next j z i k depth skip word tests p flag =
-      next j z i k depth skip tests p (flag || word == w_loop) ∧
-    «$block_item_names_36$fuel» (m := Option) (n+namesTest) j z i k depth skip word tests p flag =
-      «$block_item_names_39$fuel» n j z i k depth skip tests p (flag || word == w_loop) := by
+theorem names_control (next : WordState) (n : Nat) :
+    openi37 next j z i k depth inTest tests p =
+      next j z (tword p i) i k depth inTest tests p (tword p i == w_break || tword p i == w_continue) ∧
+    «$block_item_names_37$fuel» (m := Option) (n+namesTest) j z i k depth inTest tests p =
+      «$block_item_names_42$fuel» n j z (tword p i) i k depth inTest tests p (tword p i == w_break || tword p i == w_continue) := by
+  cases tag : (tword p i == w_break) <;>
+    simp only [namesTest, openi37, «$block_item_names_37$fuel»,
+      «$block_item_names_40$fuel», «$block_item_names_41$fuel», tag] <;>
+    exact ⟨rfl,rfl⟩
+
+theorem names_for (next : WordState) (n : Nat) :
+    openi42 next j z word i k depth inTest tests p flag =
+      next j z word i k depth inTest tests p (flag || word == w_for) ∧
+    «$block_item_names_42$fuel» (m := Option) (n+namesTest) j z word i k depth inTest tests p flag =
+      «$block_item_names_45$fuel» n j z word i k depth inTest tests p (flag || word == w_for) := by
   cases flag <;>
-    simp only [namesTest, openi36, «$block_item_names_36$fuel»,
-      «$block_item_names_37$fuel», «$block_item_names_38$fuel»] <;>
+    simp only [namesTest, openi42, «$block_item_names_42$fuel»,
+      «$block_item_names_43$fuel», «$block_item_names_44$fuel»] <;>
+    exact ⟨rfl,rfl⟩
+
+theorem names_loop (next : DeclState) (n : Nat) :
+    openi45 next j z word i k depth inTest tests p flag =
+      next j z i k depth inTest tests p (flag || word == w_loop) ∧
+    «$block_item_names_45$fuel» (m := Option) (n+namesTest) j z word i k depth inTest tests p flag =
+      «$block_item_names_48$fuel» n j z i k depth inTest tests p (flag || word == w_loop) := by
+  cases flag <;>
+    simp only [namesTest, openi45, «$block_item_names_45$fuel»,
+      «$block_item_names_46$fuel», «$block_item_names_47$fuel»] <;>
     exact ⟨rfl,rfl⟩
 
 end NameGuards
@@ -271,29 +291,29 @@ theorem relay_names (cost : Nat) {a b : Unit × P} {f g : Nat → Option (Unit �
   rw [(step m).2]
   exact fuel _ (by omega)
 
-def testBlock (p : P) (j i : UInt64) (k : UInt8) (depth : UInt64) (tests : Bool) :=
-  !tests && depth == 0 && k == k_lower && tword p i == w_test &&
+/-- A top-level `test` followed by a brace opens a test block. -/
+def testBlock (p : P) (j i : UInt64) (k : UInt8) (depth : UInt64) :=
+  depth == 0 && k == k_lower && tword p i == w_test &&
     decide (inc j < p.sig.size.toUInt64) && tk p (w32 p.sig (inc j)) == k_l_brace
 
 def headBlock (next : DeclState) : Names :=
-  openi2 (openi6 (openi9 (openi12 (openi15 (openi18 (openi21 (openi24 next)))))))
+  openi2 (openi6 (openi9 (openi12 (openi15 (openi18 (openi21 (openi27 (openi33 next))))))))
 
 theorem names_head (next : DeclState) (j z : UInt64) (prev : UInt8)
-    (depth : UInt64) (skip tests : Bool) (p q : P) :
+    (depth : UInt64) (inTest tests : Bool) (p q : P) :
     let i := w32 p.sig j
     let k := tk p i
-    let keep := testBlock p j i k depth tests || skip
-    let accept := !keep && prev == k_fn && k == k_lower
+    let keep := testBlock p j i k depth || inTest
+    let accept := (depth == 0 || keep && depth == 1) && (tests || !keep) && prev == k_fn &&
+      k == k_lower
     ReachesNames (next j z i k depth keep tests p accept)
-      (fun n => «$block_item_names_27$fuel» n j z i k depth keep tests p accept) q →
-    ReachesNames (headBlock next j z prev depth skip tests p)
-      (fun n => «$block_item_names_2$fuel» n j z prev depth skip tests p) q := by
+      (fun n => «$block_item_names_36$fuel» n j z i k depth keep tests p accept) q →
+    ReachesNames (headBlock next j z prev depth inTest tests p)
+      (fun n => «$block_item_names_2$fuel» n j z prev depth inTest tests p) q := by
   intro i k keep accept after
   unfold headBlock
   apply relay_names namesTest
   · intro n; apply names_top
-  apply relay_names namesTest
-  · intro n; apply names_lower
   apply relay_names namesTest
   · intro n; apply names_test
   apply relay_names namesTest
@@ -301,7 +321,11 @@ theorem names_head (next : DeclState) (j z : UInt64) (prev : UInt8)
   apply relay_names namesTest
   · intro n; apply names_brace
   apply relay_names namesTest
-  · intro n; apply names_skip
+  · intro n; apply names_enter
+  apply relay_names (freeCost depth)
+  · intro n; apply names_free
+  apply relay_names (visibleCost (depth == 0 || keep && depth == 1))
+  · intro n; apply names_visible
   apply relay_names namesTest
   · intro n; apply names_function
   apply relay_names namesTest
@@ -315,7 +339,7 @@ def declareControl (p : P) (i : UInt64) (useName : Bool) :=
   if useName && !bound p (tsym p i) then (val_insert p (tsym p i)).2 else p
 
 def controlBlock (next : Names) : DeclState :=
-  openi27 (openi28 (openi33 (openi36 (openi39 next)))) next
+  openi36 (openi37 (openi42 (openi45 (openi48 next)))) next
 
 /-- Branch costs include the final join. -/
 def skipDecl := 2
@@ -323,49 +347,49 @@ def skipWord := 3
 def checkBound := 5
 
 theorem names_insert (next : Names) (j z i : UInt64) (k : UInt8)
-    (depth : UInt64) (skip tests : Bool) (p q : P) (flag : Bool) :
+    (depth : UInt64) (inTest tests : Bool) (p q : P) (flag : Bool) :
     let v := declareControl p i flag
-    ReachesNames (next j z k depth skip tests v)
-      (fun n => «$block_item_names_30$fuel» n j z k depth skip tests v) q →
-    ReachesNames (openi39 next j z i k depth skip tests p flag)
-      (fun n => «$block_item_names_39$fuel» n j z i k depth skip tests p flag) q := by
+    ReachesNames (next j z k depth inTest tests v)
+      (fun n => «$block_item_names_39$fuel» n j z k depth inTest tests v) q →
+    ReachesNames (openi48 next j z i k depth inTest tests p flag)
+      (fun n => «$block_item_names_48$fuel» n j z i k depth inTest tests p flag) q := by
   intro v after
   cases flag with
   | false =>
     refine relay_names skipWord ?_ after
     intro n
-    simp only [openi39, skipWord, «$block_item_names_39$fuel», «$block_item_names_41$fuel»,
-      «$block_item_names_42$fuel»]
+    simp only [openi48, skipWord, «$block_item_names_48$fuel», «$block_item_names_50$fuel»,
+      «$block_item_names_51$fuel»]
     exact ⟨rfl,rfl⟩
   | true =>
     refine relay_names checkBound ?_ after
     intro n
     cases tag : bound p (tsym p i) <;> cases symbol : tsym p i != 0 <;>
-      simp only [v, declareControl, openi39, val_insert, «$block_val_insert_0», symbol, checkBound, «$block_item_names_39$fuel»,
-        «$block_item_names_40$fuel», «$block_item_names_43$fuel», «$block_item_names_44$fuel»,
-        «$block_item_names_45$fuel», «$block_item_names_42$fuel», tag] <;>
+      simp only [v, declareControl, openi48, val_insert, «$block_val_insert_0», symbol, checkBound, «$block_item_names_48$fuel»,
+        «$block_item_names_49$fuel», «$block_item_names_52$fuel», «$block_item_names_53$fuel»,
+        «$block_item_names_54$fuel», «$block_item_names_51$fuel», tag] <;>
       exact ⟨rfl,rfl⟩
 
 theorem names_control_word (next : Names) (j z i : UInt64) (k : UInt8)
-    (depth : UInt64) (skip tests : Bool) (p q : P) (flag : Bool) :
+    (depth : UInt64) (inTest tests : Bool) (p q : P) (flag : Bool) :
     let v := declareControl p i (flag && isControlWord (tword p i))
-    ReachesNames (next j z k depth skip tests v)
-      (fun n => «$block_item_names_30$fuel» n j z k depth skip tests v) q →
-    ReachesNames (controlBlock next j z i k depth skip tests p flag)
-      (fun n => «$block_item_names_27$fuel» n j z i k depth skip tests p flag) q := by
+    ReachesNames (next j z k depth inTest tests v)
+      (fun n => «$block_item_names_39$fuel» n j z k depth inTest tests v) q →
+    ReachesNames (controlBlock next j z i k depth inTest tests p flag)
+      (fun n => «$block_item_names_36$fuel» n j z i k depth inTest tests p flag) q := by
   intro v after
   unfold controlBlock
   cases flag with
   | false =>
     refine relay_names skipDecl ?_ after
     intro n
-    simp only [openi27, skipDecl, «$block_item_names_27$fuel», «$block_item_names_29$fuel»]
+    simp only [openi36, skipDecl, «$block_item_names_36$fuel», «$block_item_names_38$fuel»]
     exact ⟨rfl,rfl⟩
   | true =>
-    refine relay_names 1 (b := openi28 (openi33 (openi36 (openi39 next))) j z i k depth skip tests p)
-      (g := fun n => «$block_item_names_28$fuel» n j z i k depth skip tests p) ?_ ?_
+    refine relay_names 1 (b := openi37 (openi42 (openi45 (openi48 next))) j z i k depth inTest tests p)
+      (g := fun n => «$block_item_names_37$fuel» n j z i k depth inTest tests p) ?_ ?_
     · intro n
-      simp only [openi27, «$block_item_names_27$fuel»]
+      simp only [openi36, «$block_item_names_36$fuel»]
       exact ⟨rfl,rfl⟩
     apply relay_names namesTest
     · intro n; apply names_control
@@ -381,13 +405,13 @@ def leaveDepth (depth : UInt64) := if depth > 0 then depth-1 else depth
 def braceDepth (k : UInt8) (depth : UInt64) :=
   if k == k_l_brace then inc depth else if k == k_r_brace then leaveDepth depth else depth
 
-def braceSkip (k : UInt8) (depth : UInt64) (skip : Bool) :=
-  if k == k_l_brace then skip
-  else if k == k_r_brace && leaveDepth depth == 0 then false else skip
+def braceTest (k : UInt8) (depth : UInt64) (inTest : Bool) :=
+  if k == k_l_brace then inTest
+  else if k == k_r_brace && leaveDepth depth == 0 then false else inTest
 
 def braceBlock (next : Names) : Names :=
-  let advanceRow := openi48 next
-  openi30 advanceRow (openi47 advanceRow)
+  let advanceRow := openi57 next
+  openi39 advanceRow (openi56 advanceRow)
 
 def namesBody (next : Names) : Names :=
   openi1 (headBlock (controlBlock (braceBlock next)))
@@ -400,25 +424,25 @@ def closeBraceCost := 8
 def namesAdvance := 2
 
 theorem names_braces (next : Names) (j z : UInt64) (k : UInt8)
-    (depth : UInt64) (skip tests : Bool) (p q : P) :
+    (depth : UInt64) (inTest tests : Bool) (p q : P) :
     let d := braceDepth k depth
-    let s := braceSkip k depth skip
+    let s := braceTest k depth inTest
     ReachesNames (next (j+1) z k d s tests p)
       (fun n => «$block_item_names_1$fuel» n (j+1) z k d s tests p) q →
-    ReachesNames (braceBlock next j z k depth skip tests p)
-      (fun n => «$block_item_names_30$fuel» n j z k depth skip tests p) q := by
+    ReachesNames (braceBlock next j z k depth inTest tests p)
+      (fun n => «$block_item_names_39$fuel» n j z k depth inTest tests p) q := by
   intro d s after
-  have join : ReachesNames (openi48 next j z k d s tests p)
-      (fun n => «$block_item_names_48$fuel» n j z k d s tests p) q := by
+  have join : ReachesNames (openi57 next j z k d s tests p)
+      (fun n => «$block_item_names_57$fuel» n j z k d s tests p) q := by
     refine relay_names namesAdvance ?_ after
     intro n
-    simp only [openi48, namesAdvance, «$block_item_names_48$fuel», «$block_item_names_58$fuel»]
+    simp only [openi57, namesAdvance, «$block_item_names_57$fuel», «$block_item_names_67$fuel»]
     exact ⟨rfl,True.intro⟩
   by_cases left : (k == k_l_brace) = true
   · refine relay_names openBraceCost ?_ join
     intro n
-    simp only [braceBlock, openi30, openBraceCost, «$block_item_names_30$fuel»,
-      «$block_item_names_46$fuel», d, s, braceDepth, braceSkip, left]
+    simp only [braceBlock, openi39, openBraceCost, «$block_item_names_39$fuel»,
+      «$block_item_names_55$fuel», d, s, braceDepth, braceTest, left]
     exact ⟨rfl,rfl⟩
   have notOpen : (k == k_l_brace) = false := by
     cases h : k == k_l_brace
@@ -428,20 +452,20 @@ theorem names_braces (next : Names) (j z : UInt64) (k : UInt8)
   | false =>
     refine relay_names otherKindCost ?_ join
     intro n
-    simp only [braceBlock, openi30, openi47, otherKindCost, «$block_item_names_30$fuel»,
-      «$block_item_names_47$fuel», «$block_item_names_50$fuel», «$block_item_names_51$fuel»,
-      d, s, braceDepth, braceSkip, notOpen, right]
+    simp only [braceBlock, openi39, openi56, otherKindCost, «$block_item_names_39$fuel»,
+      «$block_item_names_56$fuel», «$block_item_names_59$fuel», «$block_item_names_60$fuel»,
+      d, s, braceDepth, braceTest, notOpen, right]
     exact ⟨rfl,rfl⟩
   | true =>
     refine relay_names closeBraceCost ?_ join
     intro n
     by_cases pos : depth > 0
     all_goals
-      simp only [braceBlock, openi30, openi47, closeBraceCost, «$block_item_names_30$fuel»,
-        «$block_item_names_47$fuel», «$block_item_names_49$fuel», «$block_item_names_52$fuel»,
-        «$block_item_names_53$fuel», «$block_item_names_54$fuel», «$block_item_names_55$fuel»,
-        «$block_item_names_56$fuel», «$block_item_names_57$fuel», «$block_item_names_51$fuel»,
-        d, s, braceDepth, braceSkip, leaveDepth, notOpen, right, pos, decide_true, decide_false,
+      simp only [braceBlock, openi39, openi56, closeBraceCost, «$block_item_names_39$fuel»,
+        «$block_item_names_56$fuel», «$block_item_names_58$fuel», «$block_item_names_61$fuel»,
+        «$block_item_names_62$fuel», «$block_item_names_63$fuel», «$block_item_names_64$fuel»,
+        «$block_item_names_65$fuel», «$block_item_names_66$fuel», «$block_item_names_60$fuel»,
+        d, s, braceDepth, braceTest, leaveDepth, notOpen, right, pos, decide_true, decide_false,
         Bool.true_and, ite_true, Bool.false_eq_true, ite_false]
     · cases eq : (depth-1 == 0) <;> exact ⟨rfl,rfl⟩
     · cases eq : (depth == 0) <;> exact ⟨rfl,rfl⟩
@@ -449,16 +473,17 @@ theorem names_braces (next : Names) (j z : UInt64) (k : UInt8)
 structure NamesState where
   prev : UInt8
   depth : UInt64
-  skip : Bool
+  inTest : Bool
   parser : P
 
 def scanName (j : UInt64) (tests : Bool) (s : NamesState) : NamesState :=
   let p := s.parser
   let i := w32 p.sig j
   let k := tk p i
-  let skip := testBlock p j i k s.depth tests || s.skip
-  let named := !skip && s.prev == k_fn && k == k_lower
-  ⟨k, braceDepth k s.depth, braceSkip k s.depth skip,
+  let inTest := testBlock p j i k s.depth || s.inTest
+  let named := (s.depth == 0 || inTest && s.depth == 1) && (tests || !inTest) &&
+    s.prev == k_fn && k == k_lower
+  ⟨k, braceDepth k s.depth, braceTest k s.depth inTest,
     declareControl p i (named && isControlWord (tword p i))⟩
 
 def scanNames : Nat → UInt64 → Bool → NamesState → P
@@ -470,10 +495,10 @@ def nameLoop (base : Names) : Nat → Names
   | n+1 => namesBody (nameLoop base n)
 
 def namesAt (body : Names) (j z : UInt64) (tests : Bool) (s : NamesState) :=
-  body j z s.prev s.depth s.skip tests s.parser
+  body j z s.prev s.depth s.inTest tests s.parser
 
 noncomputable def namesFuel (j z : UInt64) (tests : Bool) (s : NamesState) (n : Nat) :
-    Option (Unit × P) := «$block_item_names_1$fuel» n j z s.prev s.depth s.skip tests s.parser
+    Option (Unit × P) := «$block_item_names_1$fuel» n j z s.prev s.depth s.inTest tests s.parser
 
 theorem names_step (next : Names) (j z : UInt64) (tests : Bool) (s : NamesState) (q : P)
     (lt : j < z) :
@@ -482,8 +507,8 @@ theorem names_step (next : Names) (j z : UInt64) (tests : Bool) (s : NamesState)
     ReachesNames (namesAt (namesBody next) j z tests s) (namesFuel j z tests s) q := by
   intro t after
   refine relay_names 1
-    (b := headBlock (controlBlock (braceBlock next)) j z s.prev s.depth s.skip tests s.parser)
-    (g := fun n => «$block_item_names_2$fuel» n j z s.prev s.depth s.skip tests s.parser) ?_ ?_
+    (b := headBlock (controlBlock (braceBlock next)) j z s.prev s.depth s.inTest tests s.parser)
+    (g := fun n => «$block_item_names_2$fuel» n j z s.prev s.depth s.inTest tests s.parser) ?_ ?_
   · intro n
     simp only [namesAt, namesBody, openi1, namesFuel, «$block_item_names_1$fuel», lt, decide_true]
     exact ⟨rfl,rfl⟩

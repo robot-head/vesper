@@ -118,6 +118,7 @@ test {
 
     copy enum CertSample {
         Vcek,
+        TurinVcek,
         FromPem(PemSample),
         Pck(PckSample),
     }
@@ -178,8 +179,8 @@ test {
     // How many values each sample enum has, for `modulo` of a drawn byte.
     const PEM_SAMPLES: u64 = 3;
     const PCK_SAMPLES: u64 = 2;
-    // The VCEK, the PCK certificates and the certificates of each PEM.
-    const CERT_SAMPLES: u64 = 6;
+    // The VCEKs, the PCK certificates and the certificates of each PEM.
+    const CERT_SAMPLES: u64 = 7;
     const CERT_READERS: u64 = 4;
     const REPORT_SAMPLES: u64 = 4;
     const COLLATERALS: u64 = 3;
@@ -194,7 +195,8 @@ test {
     const DRAW_VCEK: u64 = 0;
     const DRAW_PROCESSOR_CERT: u64 = 1;
     const DRAW_PLATFORM_CERT: u64 = 2;
-    const FIRST_PEM_DRAW: u8 = 3;
+    const DRAW_TURIN_CERT: u64 = 3;
+    const FIRST_PEM_DRAW: u8 = 4;
     const DRAW_PCK_READER: u64 = 0;
     const DRAW_MILAN_READER: u64 = 1;
     const DRAW_TURIN_READER: u64 = 2;
@@ -400,6 +402,8 @@ test {
             CertSample::Pck(PckSample::Processor)
         } else if pick == DRAW_PLATFORM_CERT {
             CertSample::Pck(PckSample::Platform)
+        } else if pick == DRAW_TURIN_CERT {
+            CertSample::TurinVcek
         } else {
             CertSample::FromPem(pem_sample(wrapping_u8(pick) -% FIRST_PEM_DRAW))
         }
@@ -491,6 +495,7 @@ test {
     fn certificate(sample: CertSample) -> ChunkSeq[u8] {
         match sample {
             CertSample::Vcek => decode_hex(include_str("data/snp/oak_milan_vcek.hex")),
+            CertSample::TurinVcek => decode_hex(include_str("data/snp/oak_turin_vcek.hex")),
             CertSample::FromPem(pem) => first_certificate(pem),
             CertSample::Pck(pck) => pck_certificate(pck),
         }
@@ -559,10 +564,12 @@ test {
     ) -> bool {
         let edits = drawn_edits(count, in drawn_words(a, b, c, d));
         let reading = cert_reader(reader);
-        // Only a PCK certificate has the extensions the PCK reader looks for.
+        // A reader of extensions reads the certificates that have them.
         let picked = match reading {
             CertReader::Pck => CertSample::Pck(pck_sample(sample)),
-            _ => cert_sample(sample),
+            CertReader::AmdMilan => CertSample::Vcek,
+            CertReader::AmdTurin => CertSample::TurinVcek,
+            CertReader::Crl => cert_sample(sample),
         };
         let mut der = certificate(picked);
         damage(inout der, in edits);
@@ -594,6 +601,28 @@ test {
         }
     }
 
+    @fuzz_prop
+    fn prop_whole_amd_certificates_are_accepted(turin: bool) -> bool {
+        let picked = if turin {
+            CertSample::TurinVcek
+        } else {
+            CertSample::Vcek
+        };
+        let product = if turin {
+            AmdProduct::ProductTurin
+        } else {
+            AmdProduct::ProductMilan
+        };
+        let der = certificate(picked);
+        handle Fail[AttestError] in {
+            let _ = parse_amd_cert_extensions(in der.as_slice(), product);
+            true
+        } with {
+            return value => value,
+            raise(_error, _) => false,
+        }
+    }
+
     // The SubjectPublicKeyInfo of a sample certificate, which is what the
     // key parsers read; empty when the certificate is refused.
     fn public_key(sample: CertSample) -> ChunkSeq[u8] {
@@ -612,6 +641,7 @@ test {
     fn elliptic(sample: CertSample) -> bool {
         match sample {
             CertSample::Vcek => true,
+            CertSample::TurinVcek => true,
             CertSample::FromPem(pem) => match pem {
                 PemSample::IntelRoot => true,
                 PemSample::MilanChain => false,

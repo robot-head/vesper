@@ -83,7 +83,6 @@ use self::protocol::{
     STREAM_STEP,
     TE_NAME,
     TRAILERS,
-    UNSET,
     ZERO,
     mime_capacity,
     octet,
@@ -342,7 +341,7 @@ fn request_headers(inout c.{response, route}: Call, in h: HpackHeaderBlock) -> u
 fn headers(inout c.{reason, response, status}: Call, in h: HpackHeaderBlock, last: bool) -> u64 {
     let mut http = false;
     let mut grpc = false;
-    let mut status = UNSET;
+    let mut status: Option[u64] = Option::None;
     let mut seen_reason = false;
     let mut reason = ChunkSeq::new[u8]();
     let mut decoded = true;
@@ -379,20 +378,21 @@ fn headers(inout c.{reason, response, status}: Call, in h: HpackHeaderBlock, las
                 seen_reason = true;
             }
         } else if same(in h.bytes[a..b], in GRPC_STATUS.as_bytes()) {
-            if !last || status != UNSET || end == b || end -% b > STATUS_DIGITS {
+            if !last || status.is_some() || end == b || end -% b > STATUS_DIGITS {
                 return BAD_HEADERS;
             }
-            status = 0;
+            let mut value: u64 = 0;
             for j in b..end {
                 let digit = octet(in h.bytes.as_slice(), j);
                 if digit < ZERO || digit > NINE {
                     return BAD_HEADERS;
                 }
-                status = status *% BASE +% widen_u64(digit -% ZERO);
+                value = value *% BASE +% widen_u64(digit -% ZERO);
             }
-            if status > MAX_STATUS {
+            if value > MAX_STATUS {
                 return BAD_HEADERS;
             }
+            status = Option::Some(value);
         }
     }
     if !c.response && (!http || !grpc) {
@@ -401,12 +401,16 @@ fn headers(inout c.{reason, response, status}: Call, in h: HpackHeaderBlock, las
     if c.response && !last {
         return BAD_HEADERS;
     }
-    if last && status == UNSET {
+    if last && status.is_none() {
         return BAD_HEADERS;
     }
     c.response = true;
     c.reason = reason;
-    c.status = if decoded { status } else { UNKNOWN_STATUS };
+    c.status = if decoded {
+        status
+    } else {
+        Option::Some(UNKNOWN_STATUS)
+    };
     OK
 }
 
@@ -543,7 +547,7 @@ fn stream_frame(
         c.consumed = c.consumed +% charged;
         c.stream_consumed = c.stream_consumed +% charged;
         // The stream is answered already.
-        if c.server && c.status != UNSET {
+        if c.server && c.status.is_some() {
             return OK;
         }
         let limit = c.max_message +% FRAME_HEADER_BYTES +% MAX_READ;
@@ -594,7 +598,7 @@ fn stream_frame(
         };
         c.block.clear();
         // Decoded all the same, to keep the header table in step.
-        if c.server && c.status != UNSET {
+        if c.server && c.status.is_some() {
             return OK;
         }
         let trailers = c.response;
@@ -726,10 +730,10 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
         }
         let last = http2_number(in bytes[start..start +% HTTP2_STREAM_ID_BYTES])
             & widen_u64(HTTP2_STREAM_ID_MASK);
-        if last > c.last_stream {
+        if last > c.last_stream.unwrap_or(last) {
             return BAD_FRAME;
         }
-        c.last_stream = last;
+        c.last_stream = Option::Some(last);
         // A covered stream can finish. A later stream was never processed.
         if c.started && widen_u64(c.reader.stream_id) > last {
             if c.reader.seen_headers {
@@ -765,7 +769,7 @@ fn process(inout c: Call, f: Http2Frame, in bytes: Slice[u8], in tokens: Slice[u
         || f.kind == HTTP2_HEADERS_FRAME
         || f.kind == HTTP2_CONTINUATION_FRAME
     {
-        if c.server && !c.started && f.kind == HTTP2_HEADERS_FRAME && c.last_stream == UNSET {
+        if c.server && !c.started && f.kind == HTTP2_HEADERS_FRAME && c.last_stream.is_none() {
             // The next available ID is a lower bound. Clients may skip odd IDs.
             if f.stream_id < c.reader.stream_id || f.stream_id % STREAM_STEP != FIRST_STREAM {
                 return BAD_FRAME;

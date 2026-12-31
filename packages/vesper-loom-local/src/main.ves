@@ -45,7 +45,7 @@ use @vesper/tool-kit::{
     same,
 };
 use self::api::new_service;
-use self::disk::{initialize, load, public_url, root_request, write_public};
+use self::disk::{initialize, kept_current, public_url, root_request, unloaded, write_public};
 use self::keys::{IDENTITY_ISSUER, identity_seed, token_seed};
 use self::lock::{lock_directory, unlock_directory};
 use self::release::{Outcome, Tools, find_tools, release, retract};
@@ -139,11 +139,13 @@ fn publishes(
         return false;
     }
     let mut report = ChunkSeq::new[u8]();
+    let mut loaded = unloaded();
     let outcome = release(
         in directory,
         in archive.as_slice(),
         in "".as_bytes(),
         in tools,
+        inout loaded,
         inout message,
         inout report,
     );
@@ -215,12 +217,11 @@ fn serves(
         );
         return false;
     }
-    let mut held = ChunkSeq::new[TestRegistry]();
-    let mut count: u64 = 0;
-    if !load(in directory, inout held, inout count, inout message) {
+    let mut loaded = unloaded();
+    if !kept_current(in directory, inout loaded, inout message) {
         return false;
     }
-    guard let Option::Some(registry) = held.pop() else {
+    guard let Option::Some(registry) = loaded.held.pop() else {
         return false;
     };
     let mut place = ChunkSeq::new[u8]();
@@ -243,11 +244,13 @@ fn serves(
         say(inout message, in "cannot make a token key");
         return false;
     }
-    let listener = listen_local(port);
-    if listener < 0 {
-        say(inout message, in "cannot listen on the port");
-        return false;
-    }
+    let listener = match listen_local(port) {
+        Option::Some(listener) => listener,
+        Option::None => {
+            say(inout message, in "cannot listen on the port");
+            return false;
+        },
+    };
     let mut local = ChunkSeq::new[u8]();
     local.extend(in LOCAL_PREFIX.as_bytes());
     push_decimal(inout local, port);
@@ -267,6 +270,7 @@ fn serves(
     }
     let text = configuration(in registry, in base.as_slice());
     banner.extend(in text.as_slice());
+    loaded.held.push(sink registry);
     // Without the compiler or its confinement the registry is still read.
     let mut tools = Tools { compiler: ChunkSeq::new[u8](), confine: ChunkSeq::new[u8]() };
     let mut unavailable = ChunkSeq::new[u8]();
@@ -283,6 +287,7 @@ fn serves(
         sink unavailable,
         sink keys,
         sink seed,
+        sink loaded,
     );
     serve(listener, in directory, inout service);
     true
@@ -421,18 +426,18 @@ pub fn main() -> u64
         if count == 4 && !unconfined {
             refused_usage(inout message)
         } else {
-            let held = lock_directory(in directory.as_slice());
-            if held < 0 {
-                locked_out(inout message)
-            } else {
-                let published = publishes(
-                    in directory.as_slice(),
-                    in package.as_slice(),
-                    !unconfined,
-                    inout message,
-                );
-                unlock_directory(held);
-                published
+            match lock_directory(in directory.as_slice()) {
+                Option::None => locked_out(inout message),
+                Option::Some(held) => {
+                    let published = publishes(
+                        in directory.as_slice(),
+                        in package.as_slice(),
+                        !unconfined,
+                        inout message,
+                    );
+                    unlock_directory(held);
+                    published
+                },
             }
         }
     } else if same(in command.as_slice(), in COMMAND_UPLOAD.as_bytes()) && count == 3 {
@@ -441,37 +446,39 @@ pub fn main() -> u64
     } else if same(in command.as_slice(), in COMMAND_GRANT.as_bytes()) && count == 4 {
         let account = argument(in args, 2);
         let name = argument(in args, 3);
-        let held = lock_directory(in directory.as_slice());
-        if held < 0 {
-            locked_out(inout message)
-        } else {
-            let granted = grant(
-                in directory.as_slice(),
-                in account.as_slice(),
-                in name.as_slice(),
-                inout message,
-            );
-            unlock_directory(held);
-            granted
+        match lock_directory(in directory.as_slice()) {
+            Option::None => locked_out(inout message),
+            Option::Some(held) => {
+                let granted = grant(
+                    in directory.as_slice(),
+                    in account.as_slice(),
+                    in name.as_slice(),
+                    inout message,
+                );
+                unlock_directory(held);
+                granted
+            },
         }
     } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 4 {
         let name = argument(in args, 2);
         let version = argument(in args, 3);
         let none = "".as_bytes();
-        let held = lock_directory(in directory.as_slice());
-        if held < 0 {
-            locked_out(inout message)
-        } else {
-            let outcome = retract(
-                in directory.as_slice(),
-                in name.as_slice(),
-                in version.as_slice(),
-                in none,
-                in none,
-                inout message,
-            );
-            unlock_directory(held);
-            outcome == Outcome::ChangeDone
+        match lock_directory(in directory.as_slice()) {
+            Option::None => locked_out(inout message),
+            Option::Some(held) => {
+                let mut loaded = unloaded();
+                let outcome = retract(
+                    in directory.as_slice(),
+                    in name.as_slice(),
+                    in version.as_slice(),
+                    in none,
+                    in none,
+                    inout loaded,
+                    inout message,
+                );
+                unlock_directory(held);
+                outcome == Outcome::ChangeDone
+            },
         }
     } else if same(in command.as_slice(), in COMMAND_YANK.as_bytes()) && count == 5 {
         let name = argument(in args, 2);

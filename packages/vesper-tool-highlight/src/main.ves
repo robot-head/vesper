@@ -1,15 +1,14 @@
-// `vesper-highlight`: Chroma semantic highlighting (design §43) of a Vesper
-// source as HTML, ANSI, JSON or the CSS sheet. Tier 0 classifies the lossless CST of any snippet (the
-// classes @vesper/highlight computes). Tier 1, the default, decorates them
-// with the checker's facts, which the shipped compiler answers
-// (`vesper tool-facts chroma`); a snippet that does not parse or check
-// falls back to Tier 0 and says why.
+// Chroma (manuscript §21) emits HTML, ANSI, JSON or a CSS theme sheet.
+// Tier 0 classifies the lossless CST. Tier 1, the default, adds facts from
+// `vesper tool-facts chroma`. If parsing or checking fails, the command
+// explains why it fell back to Tier 0. The interactive HTML variant links
+// uses of each live binding to the same hover row.
 //
 // A source that the classifier's lexer ceiling refuses is an error.
 use @vesper/chroma-kit::compiler::{path_error, read_whole, size_of, write_text, write_to_stdout};
 use @vesper-std/fs::{IoError, error_text, metadata_path, write_stderr, write_stdout};
 use @vesper/chroma-kit::ansi::render_ansi;
-use @vesper/chroma-kit::model::{FALLBACK_NONE, FALLBACK_NOT_REQUESTED, Highlight, no_fallback};
+use @vesper/chroma-kit::model::{FALLBACK_NOT_REQUESTED, Highlight, fallback_is, no_fallback};
 use @vesper/chroma-kit::palette::{
     PALETTE_NAME_DAWN,
     PALETTE_NAME_DUSK,
@@ -17,6 +16,7 @@ use @vesper/chroma-kit::palette::{
     THEME_DUSK,
     THEME_NAME_DAWN,
     THEME_NAME_DUSK,
+    theme_valid,
 };
 use @vesper/chroma-kit::tier1::{MAX_BYTES, Outcome, describe, facts_of, highlight_with};
 use @vesper/tool-kit::{
@@ -32,12 +32,13 @@ use @vesper/tool-kit::{
     source_refusal,
     starts_with_byte,
 };
-use self::render::{render_html, render_json, stylesheet};
+use self::render::{render_fragment, render_json, stylesheet};
 
 const HELP: Str = "Usage: vesper highlight [--html|--ansi|--json] [--theme dusk|dawn] [--tier 0|1] [--no-line-numbers] [-o PATH] FILE\n       vesper highlight --css [-o PATH]\n\nChroma semantic highlighting (design §43). Tier 0 classifies the lossless CST of any snippet,\ncomplete or not. Tier 1 (the default) also marks live linear bindings, mutated versus read-only\nFieldTree leaves and linear versus abortable effects when the snippet checks; otherwise it falls\nback to Tier 0 and reports why (in --json, and on stderr).\n\n  --html   Semantic HTML styled by vesper-chroma.css custom properties (copy-exact text)\n  --ansi   24-bit terminal colours (default)\n  --json   The 16-byte ChromaTokenSpanWire records (schema vesper.chroma.spans/1)\n  --css    The vesper-chroma.css sheet with both themes\n";
 
+const INTERACTIVE_HELP: Str = "  --interactive   Emit HTML with live binding hover links and modal colours\n                  Combine with --css for the website sheet with --vc-fg and --vc-eff\n";
+
 // The output formats (`Format`).
-const FORMAT_NONE: u64 = 0;
 const FORMAT_HTML: u64 = 1;
 const FORMAT_ANSI: u64 = 2;
 const FORMAT_JSON: u64 = 3;
@@ -51,10 +52,11 @@ const OPTION_START: u8 = 45;
 
 // What the arguments ask for.
 struct Options {
-    format: u64,
+    format: Option[u64],
     theme: u64,
     tier: u64,
     line_numbers: bool,
+    interactive: bool,
     has_output: bool,
     output: ChunkSeq[u8],
     has_input: bool,
@@ -89,22 +91,27 @@ fn parse(
             helped = true;
             return false;
         }
-        let mut chosen: u64 = FORMAT_NONE;
-        if is_arg(in text, in "--html") {
-            chosen = FORMAT_HTML;
+        let chosen: Option[u64] = if is_arg(in text, in "--html") {
+            Option::Some(FORMAT_HTML)
         } else if is_arg(in text, in "--ansi") {
-            chosen = FORMAT_ANSI;
+            Option::Some(FORMAT_ANSI)
         } else if is_arg(in text, in "--json") {
-            chosen = FORMAT_JSON;
+            Option::Some(FORMAT_JSON)
         } else if is_arg(in text, in "--css") {
-            chosen = FORMAT_CSS;
-        }
-        if chosen != FORMAT_NONE {
-            if options.format != FORMAT_NONE && options.format != chosen {
-                failure.extend(in "choose one of --html, --ansi, --json, --css".as_bytes());
-                return false;
+            Option::Some(FORMAT_CSS)
+        } else {
+            Option::None
+        };
+        if let Option::Some(format) = chosen {
+            if let Option::Some(earlier) = options.format {
+                if earlier != format {
+                    failure.extend(in "choose one of --html, --ansi, --json, --css".as_bytes());
+                    return false;
+                }
             }
-            options.format = chosen;
+            options.format = Option::Some(format);
+        } else if is_arg(in text, in "--interactive") {
+            options.interactive = true;
         } else if is_arg(in text, in "--no-line-numbers") {
             options.line_numbers = false;
         } else if is_arg(in text, in "--theme") {
@@ -216,7 +223,7 @@ fn highlight_source(in source: Str, tier: u64, inout failure: ChunkSeq[u8]) -> O
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     if tier == TIER_SYNTAX_ONLY {
         let mut reason = no_fallback();
-        reason.kind = FALLBACK_NOT_REQUESTED;
+        reason.kind = Option::Some(FALLBACK_NOT_REQUESTED);
         return highlight_with(in source, Outcome::Unavailable(reason), inout failure);
     }
     highlight_with(in source, facts_of(in source.as_bytes()), inout failure)
@@ -225,10 +232,11 @@ fn highlight_source(in source: Str, tier: u64, inout failure: ChunkSeq[u8]) -> O
 // `run`: the message of the error it ends with, or None.
 fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut options = Options {
-        format: FORMAT_NONE,
+        format: Option::None,
         theme: THEME_DUSK,
         tier: TIER_WITH_FACTS,
         line_numbers: true,
+        interactive: false,
         has_output: false,
         output: ChunkSeq::new[u8](),
         has_input: false,
@@ -239,23 +247,43 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
     if !parse(in args, inout options, inout failure, inout helped) {
         if helped {
             let mut ignored: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            if !write_out(false, in "".as_bytes(), in HELP.as_bytes(), inout ignored) {
+            let mut help = copy_of(in HELP);
+            if options.interactive {
+                help.extend(in INTERACTIVE_HELP.as_bytes());
+            }
+            if !write_out(false, in "".as_bytes(), in help.as_slice(), inout ignored) {
                 return Option::Some(ignored);
             }
             return Option::None;
         }
         return Option::Some(failure);
     }
-    let format = if options.format == FORMAT_NONE {
-        FORMAT_ANSI
-    } else {
-        options.format
-    };
+    if options.interactive {
+        match options.format {
+            Option::Some(format) => {
+                if format != FORMAT_CSS && format != FORMAT_HTML {
+                    return Option::Some(copy_of(in "--interactive requires HTML or CSS output"));
+                }
+            },
+            Option::None => options.format = Option::Some(FORMAT_HTML),
+        }
+    }
+    let format = options.format.unwrap_or(FORMAT_ANSI);
+    if !theme_valid(options.theme)
+        || (format == FORMAT_CSS && (!theme_valid(THEME_DAWN) || !theme_valid(THEME_DUSK)))
+    {
+        return Option::Some(copy_of(
+            in "Chroma palette failed its contrast or sRGB fallback check"
+        ));
+    }
     if format == FORMAT_CSS {
         if options.has_input {
             return Option::Some(copy_of(in "--css takes no FILE"));
         }
-        let sheet = stylesheet();
+        let sheet = stylesheet(options.interactive);
+        if sheet.is_empty() {
+            return Option::Some(copy_of(in "Chroma stylesheet exceeds its size budget"));
+        }
         if !write_out(
             options.has_output,
             in options.output.as_slice(),
@@ -308,10 +336,11 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
         },
     };
     // A `.vsys` file has no Tier 1 to ask for, so it falls back without a note.
-    if highlighted.fallback.kind != FALLBACK_NONE
-        && highlighted.fallback.kind != FALLBACK_NOT_REQUESTED
-        && options.tier == TIER_WITH_FACTS
-    {
+    let noted = match highlighted.fallback.kind {
+        Option::Some(kind) => kind != FALLBACK_NOT_REQUESTED,
+        Option::None => false,
+    };
+    if noted && options.tier == TIER_WITH_FACTS {
         let mut note: ChunkSeq[u8] = ChunkSeq::new[u8]();
         note.extend(in "vesper highlight: Tier 1 unavailable (".as_bytes());
         let piece3 = describe(in highlighted.fallback);
@@ -328,11 +357,12 @@ fn run(in args: Arguments) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv],
         } else {
             THEME_NAME_DAWN
         };
-        rendered = render_html(
+        rendered = render_fragment(
             in text,
             in highlighted,
             in theme_name.as_bytes(),
             options.line_numbers,
+            options.interactive,
         );
     } else if format == FORMAT_ANSI {
         rendered = render_ansi(in text, in highlighted, options.theme);

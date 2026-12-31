@@ -40,6 +40,7 @@ use @vesper/ast::{
     none,
     type_at,
 };
+use @vesper/ast::generators::{EX_CLOSURE, EX_FOR, EX_MATCH, EX_RANGE, binding_matches};
 use @vesper/check-collect::name_text;
 use @vesper/check-data::diag::Diags as DataDiags;
 use self::pact_ast::{AstCloner, clone_function, cloner_new, fn_at, push_u64_str};
@@ -52,6 +53,8 @@ const LIT_STRING: u8 = 4;
 const TYPE_FN: u8 = 3;
 // A function type lists a pass mode and a type per parameter.
 const FN_PARAM_WORDS: u64 = 2;
+// A match arm is its pattern and its body.
+const MATCH_ARM_WORDS: u64 = 2;
 // The most copies one module takes; a generic recursion at growing types
 // stops here.
 const MAX_INSTANCES: u64 = 64;
@@ -442,7 +445,7 @@ fn infer_arguments(
         let value = argument_expr(in a, list_at(in a, call.c, i));
         let mut actual = literal_type(inout a, value);
         if actual == none() {
-            actual = written_type(in a, value, caller, stmt_low, stmt_high);
+            actual = written_type(inout a, value, caller);
         }
         if actual != none() {
             let formal = param_at(in a, list_at(in a, f.params, i)).ty;
@@ -605,24 +608,10 @@ pub fn visible_let(in a: Ast, node: ExprNode, stmt_low: u64, stmt_high: u64) -> 
 // The type written for the value of `id`: a parameter's or an annotated
 // binding's type for a name, the result for a call of a plain function.
 // NONE when the source does not say.
-fn written_type(in a: Ast, id: u32, caller: u32, stmt_low: u64, stmt_high: u64) -> u32 {
+fn written_type(inout a: Ast, id: u32, caller: u32) -> u32 {
     let node = expr_at(in a, id);
     if node.kind == EX_NAME && caller != none() {
-        let f = fn_at(in a, caller);
-        if let Option::Some(stmt) = visible_let(in a, node, stmt_low, stmt_high) {
-            return if type_at(in a, stmt.ty).kind == TYPE_INFER {
-                none()
-            } else {
-                stmt.ty
-            };
-        }
-        for i in 0..list_len(in a, f.params) {
-            let param = param_at(in a, list_at(in a, f.params, i));
-            if param.name == node.a {
-                return param.ty;
-            }
-        }
-        return none();
+        return name_type(inout a, node, caller);
     }
     if node.kind == EX_CALL {
         let callee = expr_at(in a, node.a);
@@ -638,6 +627,111 @@ fn written_type(in a: Ast, id: u32, caller: u32, stmt_low: u64, stmt_high: u64) 
             if f.name == callee.a && list_len(in a, f.generics) == 0 {
                 return f.result;
             }
+        }
+    }
+    none()
+}
+
+// The latest binding of a name whose scope holds its use.
+struct Binder {
+    found: bool,
+    start: u32,
+    ty: u32,
+}
+
+fn later(inout best: Binder, start: u32, ty: u32) {
+    if !best.found || start >= best.start {
+        best = Binder { found: true, start, ty };
+    }
+}
+
+// The type written for the binding of the name `node` reads in `caller`, or
+// NONE when that binding writes none. A binding that hides an outer one of the
+// same name never takes the outer type.
+fn name_type(inout a: Ast, node: ExprNode, caller: u32) -> u32 {
+    let f = fn_at(in a, caller);
+    let name = node.a;
+    let mut best = Binder { found: false, start: 0, ty: none() };
+    // A loop over the name's own range: its bounds are read after the walk.
+    let mut range = none();
+    let mut range_start: u32 = 0;
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.start < f.start || f.end < e.end || node.start < e.start || e.end < node.end {
+            continue;
+        }
+        if e.kind == EX_BLOCK {
+            for j in 0..list_len(in a, e.a) {
+                let stmt = stmt_at(in a, list_at(in a, e.a, j));
+                if stmt.kind == STMT_LET
+                    && expr_at(in a, stmt.value).end <= node.start
+                    && binding_matches(in a, stmt.pat, name, true)
+                {
+                    let pat = pat_at(in a, stmt.pat);
+                    let written = pat.kind == PAT_BIND && type_at(in a, stmt.ty).kind != TYPE_INFER;
+                    later(inout best, pat.start, if written { stmt.ty } else { none() });
+                }
+            }
+        } else if e.kind == EX_FOR {
+            let body = expr_at(in a, e.c);
+            if body.start <= node.start
+                && node.end <= body.end
+                && binding_matches(in a, e.a, name, true)
+            {
+                let pat = pat_at(in a, e.a);
+                later(inout best, pat.start, none());
+                // An outer loop is visited after the ones it holds, so only the
+                // binding in scope records its range.
+                if best.start == pat.start
+                    && pat.kind == PAT_BIND
+                    && expr_at(in a, e.b).kind == EX_RANGE
+                {
+                    range = e.b;
+                    range_start = pat.start;
+                }
+            }
+        } else if e.kind == EX_CLOSURE {
+            for j in 0..list_len(in a, e.a) {
+                let param = param_at(in a, list_at(in a, e.a, j));
+                if param.name == name {
+                    later(inout best, e.start, param.ty);
+                }
+            }
+        } else if e.kind == EX_MATCH {
+            for j in 0..(list_len(in a, e.b) / MATCH_ARM_WORDS) {
+                let at = j *% MATCH_ARM_WORDS;
+                let body = expr_at(in a, list_at(in a, e.b, at +% 1));
+                let pat = list_at(in a, e.b, at);
+                if body.start <= node.start
+                    && node.end <= body.end
+                    && binding_matches(in a, pat, name, true)
+                {
+                    later(inout best, pat_at(in a, pat).start, none());
+                }
+            }
+        }
+    }
+    if best.found {
+        if range != none() && best.start == range_start {
+            // The loop variable has the type of the range's bounds.
+            let bounds = expr_at(in a, range);
+            let low = literal_type(inout a, bounds.a);
+            return if low != none() {
+                low
+            } else {
+                literal_type(inout a, bounds.b)
+            };
+        }
+        return if best.ty != none() && type_at(in a, best.ty).kind == TYPE_INFER {
+            none()
+        } else {
+            best.ty
+        };
+    }
+    for i in 0..list_len(in a, f.params) {
+        let param = param_at(in a, list_at(in a, f.params, i));
+        if param.name == name {
+            return param.ty;
         }
     }
     none()

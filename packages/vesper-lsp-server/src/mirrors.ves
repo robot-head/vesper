@@ -5,8 +5,6 @@
 // length and bytes (the length a little-endian word), and appends them to
 // the packed documents the session reads (`pack_documents`).
 const WORD_BYTES: u64 = 8;
-const BYTE_MASK: u64 = 255;
-const BYTE_BITS: u64 = 8;
 // The record tag of a document whose syntax could not follow its text
 // (recovery_mirror.ves `Mirror::MirrorUnavailable`).
 const TAG_UNAVAILABLE: u8 = 5;
@@ -26,22 +24,31 @@ fn word(in b: Slice[u8], at: u64) -> u64 {
 }
 
 fn same(in a: Slice[u8], in b: Slice[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    for i in 0..a.len() {
-        if a.try_get(i) != b.try_get(i) {
-            return false;
-        }
-    }
-    true
+    a.eq(in b)
 }
 
 pub fn put_word_le(inout dst: ChunkSeq[u8], value: u64) {
-    let mut w = value;
-    for _ in 0..WORD_BYTES {
-        dst.push(wrapping_u8(w & BYTE_MASK));
-        w = w >> BYTE_BITS;
+    let at = dst.len();
+    dst.resize(at +% WORD_BYTES, 0);
+    let _ = dst.try_write_u64_le(at, value);
+}
+
+test {
+    fn test_put_word_keeps_little_endian_bytes_after_an_odd_prefix() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.push(42);
+        put_word_le(inout bytes, 0x0807060504030201);
+        put_word_le(inout bytes, 0xffffffffffffffff);
+        if bytes.try_get(0) != Option::Some(42) {
+            return false;
+        }
+        for i in 1..(WORD_BYTES +% 1) {
+            if bytes.try_get(i) != Option::Some(wrapping_u8(i)) {
+                return false;
+            }
+        }
+        bytes.len() == 1 +% WORD_BYTES +% WORD_BYTES
+            && word(in bytes.as_slice(), 1 +% WORD_BYTES) == 0xffffffffffffffff
     }
 }
 
@@ -68,13 +75,62 @@ pub fn mirror_ready(in book: Slice[u8], in uri: Slice[u8]) -> bool {
     e.found && e.len != 0 && book.try_get(e.start) != Option::Some(TAG_UNAVAILABLE)
 }
 
+// Replace the record of `uri`. The caller appends exactly `len` bytes.
+fn replacement(inout book: ChunkSeq[u8], in uri: Slice[u8], len: u64) {
+    mirror_forget(inout book, in uri);
+    put_word_le(inout book, uri.len());
+    book.extend(in uri);
+    put_word_le(inout book, len);
+}
+
 // Replaces the record of `uri`.
 pub fn mirror_set(inout book: ChunkSeq[u8], in uri: Slice[u8], in record: Slice[u8]) {
-    mirror_forget(inout book, in uri);
+    replacement(inout book, in uri, record.len());
+    book.extend(in record);
+}
+
+// The one-byte tag and the input are a single record. Write them straight
+// into the book to avoid staging a copy of the input.
+pub fn mirror_set_tagged(
+    inout book: ChunkSeq[u8],
+    in uri: Slice[u8],
+    tag: u8,
+    in input: Slice[u8],
+) {
+    replacement(inout book, in uri, 1 +% input.len());
+    book.push(tag);
+    book.extend(in input);
+}
+
+// Append a record when the caller knows that its URI is new.
+pub fn mirror_append(inout book: ChunkSeq[u8], in uri: Slice[u8], in record: Slice[u8]) {
     put_word_le(inout book, uri.len());
     book.extend(in uri);
     put_word_le(inout book, record.len());
     book.extend(in record);
+}
+
+test {
+    fn test_appending_unique_uris_matches_replacement() -> bool {
+        let mut appended = ChunkSeq::new[u8]();
+        let mut set = ChunkSeq::new[u8]();
+        let a = "file:///project/a".as_bytes();
+        let b = "file:///project/ab".as_bytes();
+        let first = "contents".as_bytes();
+        let empty = "".as_bytes();
+        mirror_append(inout appended, in a, in first);
+        mirror_append(inout appended, in b, in empty);
+        mirror_set(inout set, in a, in first);
+        mirror_set(inout set, in b, in empty);
+        if !appended.as_slice().eq(in set.as_slice()) {
+            return false;
+        }
+        mirror_set(inout appended, in a, in empty);
+        let mut expected = ChunkSeq::new[u8]();
+        mirror_append(inout expected, in b, in empty);
+        mirror_append(inout expected, in a, in empty);
+        appended.as_slice().eq(in expected.as_slice())
+    }
 }
 
 pub fn mirror_forget(inout book: ChunkSeq[u8], in uri: Slice[u8]) {
@@ -82,13 +138,42 @@ pub fn mirror_forget(inout book: ChunkSeq[u8], in uri: Slice[u8]) {
     if !e.found {
         return;
     }
-    let mut dst = e.begin;
-    for src in e.end..book.len() {
-        let byte = book.try_get(src).unwrap_or(0);
-        let _ = book.try_set(dst, byte);
-        dst = dst +% 1;
+    let end = book.len();
+    if e.end >= end {
+        book.truncate(e.begin);
+        return;
     }
-    book.truncate(dst);
+    // The suffix can be longer than the removed record and overlap
+    // its destination. Keep all later records in their original order.
+    let _ = book.try_copy_within(e.end, end, e.begin);
+    book.truncate(e.begin +% (end -% e.end));
+}
+
+test {
+    fn test_forget_moves_overlapping_records_without_changing_their_order() -> bool {
+        let mut book = ChunkSeq::new[u8]();
+        let mut kept = ChunkSeq::new[u8]();
+        let empty = "".as_bytes();
+        let body = "a longer report including the checked text".as_bytes();
+        mirror_set(inout book, in "first".as_bytes(), in body);
+        mirror_set(inout book, in "x".as_bytes(), in empty);
+        mirror_set(inout book, in "xy".as_bytes(), in body);
+        mirror_set(inout kept, in "first".as_bytes(), in body);
+        mirror_set(inout kept, in "xy".as_bytes(), in body);
+        mirror_forget(inout book, in "x".as_bytes());
+        mirror_forget(inout book, in "missing".as_bytes());
+        if !book.as_slice().eq(in kept.as_slice()) {
+            return false;
+        }
+        mirror_forget(inout book, in "first".as_bytes());
+        kept.clear();
+        mirror_set(inout kept, in "xy".as_bytes(), in body);
+        if !book.as_slice().eq(in kept.as_slice()) {
+            return false;
+        }
+        mirror_forget(inout book, in "xy".as_bytes());
+        book.is_empty()
+    }
 }
 
 // The length-prefixed record of `uri` (an empty one when it has none),
@@ -106,6 +191,58 @@ pub fn mirror_pack(in book: Slice[u8], in uri: Slice[u8], inout dst: ChunkSeq[u8
 // Whether `book` has a record under `key`.
 pub fn book_has(in book: Slice[u8], in key: Slice[u8]) -> bool {
     find(in book, in key).found
+}
+
+// The value's byte range. Callers can compare a saved buffer without
+// copying it or any of the records that precede it.
+pub fn book_span(in book: Slice[u8], in key: Slice[u8]) -> Option[(u64, u64)] {
+    let entry = find(in book, in key);
+    if entry.found {
+        Option::Some((entry.start, entry.end))
+    } else {
+        Option::None
+    }
+}
+
+test {
+    fn test_book_span_after_replacement_and_empty_value() -> bool {
+        let mut book = ChunkSeq::new[u8]();
+        mirror_set(inout book, in "a".as_bytes(), in "first".as_bytes());
+        mirror_set(inout book, in "b".as_bytes(), in "".as_bytes());
+        mirror_set(inout book, in "a".as_bytes(), in "last".as_bytes());
+        let bytes = book.as_slice();
+        let Option::Some((start, end)) = book_span(in bytes, in "a".as_bytes()) else {
+            return false;
+        };
+        let Option::Some((left, right)) = book_span(in bytes, in "b".as_bytes()) else {
+            return false;
+        };
+        bytes[start..end].eq(in "last".as_bytes())
+            && left == right
+            && book_span(in bytes, in "other".as_bytes()).is_none()
+    }
+}
+
+test {
+    fn test_book_part_requires_the_whole_key_and_value() -> bool {
+        let mut book = ChunkSeq::new[u8]();
+        mirror_set(inout book, in "name".as_bytes(), in "".as_bytes());
+        let mut at: u64 = 0;
+        let Option::Some((first, end)) = book_part(in book.as_slice(), inout at) else {
+            return false;
+        };
+        let short = book.len() -% 1;
+        let mut truncated = at;
+        let Option::Some((left, right)) = book_part(in book.as_slice(), inout at) else {
+            return false;
+        };
+        book[first..end].eq(in "name".as_bytes())
+            && left == right
+            && at == book.len()
+            && book_part(in book[0..short], inout truncated).is_none()
+            && truncated == end
+            && book_part(in book.as_slice(), inout at).is_none()
+    }
 }
 
 // The record of `book` that starts at `at`, moving `at` past it; false at the
@@ -130,4 +267,62 @@ pub fn book_next(
     value.truncate(0);
     value.extend(in book[start..at]);
     true
+}
+
+// Each key and value is a length-prefixed part. Advance to its end only
+// when the whole part is available, including a possibly empty payload.
+pub fn book_part(in book: Slice[u8], inout at: u64) -> Option[(u64, u64)] {
+    let size = book.try_read_u64_le(at)?;
+    let first = at +% WORD_BYTES;
+    if size > book.len() -% first {
+        return Option::None;
+    }
+    at = first +% size;
+    Option::Some((first, at))
+}
+
+// The document store and its input snapshot each have unique keys.
+// While they agree, advance through the snapshot in store order. On
+// the first mismatch a close and reopen may have reordered the rows.
+// Look up that key and every remaining key independently.
+pub fn next_input(in book: Slice[u8], in key: Slice[u8], inout at: u64) -> Option[(u64, u64)] {
+    if at < book.len() {
+        let (first, past) = book_part(in book, inout at)?;
+        if book[first..past].eq(in key) {
+            return book_part(in book, inout at);
+        }
+        at = book.len();
+    }
+    let entry = find(in book, in key);
+    if entry.found {
+        Option::Some((entry.start, entry.end))
+    } else {
+        Option::None
+    }
+}
+
+test {
+    fn test_input_order_falls_back_to_lookup_after_a_reopen() -> bool {
+        let mut input = ChunkSeq::new[u8]();
+        mirror_set(inout input, in "a".as_bytes(), in "one".as_bytes());
+        mirror_set(inout input, in "b".as_bytes(), in "two".as_bytes());
+        mirror_set(inout input, in "c".as_bytes(), in "".as_bytes());
+        let bytes = input.as_slice();
+        let mut at: u64 = 0;
+        let Option::Some((a, end_a)) = next_input(in bytes, in "a".as_bytes(), inout at) else {
+            return false;
+        };
+        if at != end_a || !bytes[a..end_a].eq(in "one".as_bytes()) {
+            return false;
+        }
+        let Option::Some((c, end_c)) = next_input(in bytes, in "c".as_bytes(), inout at) else {
+            return false;
+        };
+        let Option::Some((b, end_b)) = next_input(in bytes, in "b".as_bytes(), inout at) else {
+            return false;
+        };
+        c == end_c
+            && bytes[b..end_b].eq(in "two".as_bytes())
+            && next_input(in bytes, in "absent".as_bytes(), inout at).is_none()
+    }
 }

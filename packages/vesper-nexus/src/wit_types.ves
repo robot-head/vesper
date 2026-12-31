@@ -20,7 +20,6 @@ use self::wit::{
     LOWER_Z,
     LPAREN,
     Member,
-    NONE,
     OPEN,
     PARSE,
     RECORD,
@@ -46,6 +45,7 @@ use self::wit::{
     item,
     member_count,
     scope,
+    target_of,
     token,
     type_name,
     type_reference,
@@ -58,9 +58,6 @@ pub const AFFINE: u8 = 1;
 pub const LINEAR: u8 = 2;
 pub const BORROW: u8 = 3;
 pub const UNDEFINED: u8 = 4;
-pub const TYPE_SPACE: u64 = NONE;
-pub const EXPORT_SPACE: u64 = NONE -% 1;
-const MODULE_SPACE: u64 = EXPORT_SPACE -% 1;
 const CASE_OFFSET: u8 = LOWER_A -% UPPER_A;
 const KEYWORDS: Str = "as async await box break const continue crate do dyn else enum extern false final fn for gen if impl in let loop macro match mod move mut override priv pub ref return self static struct super trait true try type typeof unsafe unsized use virtual where while yield";
 const VESPER_KEYWORDS: Str = "copy eff effect handle inout linear model out resume sink state with";
@@ -71,7 +68,19 @@ const RESULT_ARITY: u64 = 2;
 // Acyclic aliases can duplicate a subtree exponentially. Bound the
 // traversal of one expanded type independently of the surrounding file.
 const MAX_TYPE_STEPS: u64 = 8388608;
+// Type names a Vesper declaration cannot take: the checker reserves them or a
+// prelude declares them.
+const VESPER_TYPES: Str = "ArithOverflow Never Option Ordering Result Slice Str String Trace Unit";
 const SCALARS: Str = "bool u8 u16 u32 u64 f32 f64 char";
+
+// Where a name has to be unique.
+pub copy enum Space {
+    // Among the operations of one resource or interface.
+    OwnerSpace(u64),
+    TypeSpace,
+    ExportSpace,
+    ModuleSpace,
+}
 
 // Keep the source declaration with each generated name. Diagnostics
 // render the two origins only if a namespace actually conflicts.
@@ -88,7 +97,7 @@ pub copy enum Origin {
 }
 
 pub copy struct Claim {
-    space: u64,
+    space: Space,
     name: Cursor,
     origin: Origin,
 }
@@ -114,7 +123,7 @@ pub fn names() -> Names {
 pub fn spelling_claim(
     inout names.{text}: Names,
     origin: Origin,
-    space: u64,
+    space: Space,
     in text: Slice[u8],
 ) -> Claim {
     let pos = names.text.len();
@@ -143,7 +152,7 @@ fn try_claim(
     true
 }
 
-pub fn claim(inout names: Names, space: u64, in text: Slice[u8]) eff [Fail[u64]] {
+pub fn claim(inout names: Names, space: Space, in text: Slice[u8]) eff [Fail[u64]] {
     let origin = names.current;
     let candidate = spelling_claim(inout names, origin, space, in text);
     if !try_claim(inout names, candidate) {
@@ -157,7 +166,7 @@ pub fn claim_module(in b: Slice[u8], inout names: Names, id: u64, source: Cursor
     let pos = names.text.len();
     rust_ident(in b, source, inout names.text);
     let name = Cursor { pos, end: names.text.len() };
-    let candidate = Claim { space: MODULE_SPACE, name, origin: Origin::Module(id) };
+    let candidate = Claim { space: Space::ModuleSpace, name, origin: Origin::Module(id) };
     if !try_claim(inout names, candidate) {
         Fail::raise(COLLISION);
     }
@@ -180,7 +189,7 @@ pub fn claim_parameter(
     in spelling: Slice[u8],
 ) eff [Fail[u64]] {
     let origin = Origin::Parameter(source);
-    let candidate = spelling_claim(inout local, origin, TYPE_SPACE, in spelling);
+    let candidate = spelling_claim(inout local, origin, Space::TypeSpace, in spelling);
     if !try_claim(inout local, candidate) {
         swap(inout local, inout global);
         Fail::raise(COLLISION);
@@ -220,7 +229,7 @@ pub fn comments(
     inout dst: ChunkSeq[u8],
 ) eff [Fail[u64]] {
     let mut i = range.pos;
-    let mut margin = NONE;
+    let mut margin = u64::MAX;
     let mut last = range.pos;
     while i < range.end {
         let line = trimmed(in b, comment(in b, inout i));
@@ -285,6 +294,15 @@ pub fn camel(in b: Slice[u8], range: Cursor, inout dst: ChunkSeq[u8]) {
     }
 }
 
+// `camel` for a Vesper type name, kept clear of the built-in ones.
+pub fn vesper_type(in b: Slice[u8], range: Cursor, inout dst: ChunkSeq[u8]) {
+    let start = dst.len();
+    camel(in b, range, inout dst);
+    if contains(in VESPER_TYPES, in dst[start..dst.len()]) {
+        dst.push(UNDERSCORE);
+    }
+}
+
 pub fn snake(in b: Slice[u8], range: Cursor, escape: bool, inout dst: ChunkSeq[u8]) {
     for i in range.pos..range.end {
         let x = b.try_get(i).unwrap_or(0);
@@ -332,7 +350,11 @@ fn path(
             text(inout dst, in "::");
         }
     }
-    camel(in b, m.name, inout dst);
+    if target == VESPER {
+        vesper_type(in b, m.name, inout dst);
+    } else {
+        camel(in b, m.name, inout dst);
+    }
     if m.kind == RESOURCE && target != VESPER {
         dst.push(CLOSE);
     }
@@ -369,7 +391,7 @@ fn find_type(in b: Slice[u8], in doc: Document, owner: u64, name: Cursor) -> Opt
         if m.kind != USE {
             return Option::Some(id);
         }
-        current = m.target;
+        current = target_of(m);
         wanted = m.body;
     }
     Fail::raise(PARSE)
@@ -1033,7 +1055,7 @@ pub fn definition(
         } else {
             camel(in b, field, inout body);
         }
-        claim(inout fields, TYPE_SPACE, in body[pos..body.len()]);
+        claim(inout fields, Space::TypeSpace, in body[pos..body.len()]);
         if m.kind == RECORD || (m.kind == VARIANT && eat(in doc, inout c, LPAREN)) {
             if m.kind == RECORD {
                 expect(in doc, inout c, COLON);
@@ -1064,8 +1086,8 @@ pub fn definition(
     }
     text(inout dst, in if m.kind == RECORD { "struct " } else { "enum " });
     let pos = dst.len();
-    camel(in b, m.name, inout dst);
-    claim(inout claims, TYPE_SPACE, in dst[pos..dst.len()]);
+    vesper_type(in b, m.name, inout dst);
+    claim(inout claims, Space::TypeSpace, in dst[pos..dst.len()]);
     text(inout dst, in " {");
     if body.len() > 0 {
         append_output(inout dst, in body.as_slice());

@@ -58,9 +58,6 @@ use self::store::{
 };
 
 const MAX_KEY_WORD: u64 = 18446744073709551615;
-// `walk_range` visits every version in range; a read that stops at the first
-// version a snapshot sees passes the snapshot instead.
-const VISIT_ALL: u64 = 18446744073709551615;
 const BAD_LEVEL: Str = "B+Tree: child level";
 const BAD_KIND: Str = "B+Tree: unexpected page kind";
 const NO_END: Str = "B+Tree: walk does not terminate";
@@ -119,7 +116,7 @@ fn read_page(inout s: Store, page: u64) -> Result[ChunkSeq[u8], StoreError] eff 
 }
 
 // The entries of the tree at `root` with `lo <= key <= hi` in key order,
-// ending with the first one at or below `stop` (`VISIT_ALL`: none). Pages
+// ending with the first one at or below `stop`, if there is one. Pages
 // are read in latch order: down to the leaf of `lo`,
 // then along the sibling chain. The page read before is the most recently
 // used one, so loading the next cannot evict it: a pool has at least four
@@ -130,7 +127,7 @@ fn walk_range(
     ncols: u64,
     lo: Key,
     hi: Key,
-    stop: u64,
+    stop: Option[u64],
 ) -> Result[Entries, StoreError] eff [Ffi[QuarryOs]] {
     let mut found = entries_new(ncols);
     let mut bytes = read_page(inout s, root)?;
@@ -171,8 +168,10 @@ fn walk_range(
                     return Result::Ok(found);
                 }
                 push_entry(inout found, in entries, i);
-                if stop != VISIT_ALL && ~k.inv_ts <= stop {
-                    return Result::Ok(found);
+                if let Option::Some(at) = stop {
+                    if ~k.inv_ts <= at {
+                        return Result::Ok(found);
+                    }
                 }
             }
             next = sibling(in bytes.as_slice());
@@ -254,7 +253,7 @@ fn row_versions(inout s: Store, t: u64, rowid: u64, snapshot: u64) -> Result[Ent
     let ncols = meta_column_count(in s.meta, t);
     let lo = Key { rowid, inv_ts: 0 };
     let hi = Key { rowid, inv_ts: MAX_KEY_WORD };
-    walk_range(inout s, root, ncols, lo, hi, snapshot)
+    walk_range(inout s, root, ncols, lo, hi, Option::Some(snapshot))
 }
 
 // The row's values at `snapshot`, if it may be written.
@@ -496,7 +495,7 @@ pub fn scan_index(inout s: Store, in txn: Txn, t: u64) -> Result[Rows, StoreErro
     let width = meta_column_count(in s.meta, t);
     let lo = Key { rowid: 0, inv_ts: 0 };
     let hi = Key { rowid: MAX_KEY_WORD, inv_ts: MAX_KEY_WORD };
-    let all = walk_range(inout s, root, width, lo, hi, VISIT_ALL)?;
+    let all = walk_range(inout s, root, width, lo, hi, Option::None)?;
     let mut seen = rows_new(width);
     let mut newer = ChunkSeq::new[u64]();
     let mut any = false;
@@ -555,7 +554,7 @@ fn cell_compare(in a: Cell, in a_bytes: ChunkSeq[u8], in b: Cell, in b_bytes: Ch
     )
 }
 
-const ORDER_NONE: u64 = 0;
+const ORDER_UNORDERED: u64 = 0;
 const ORDER_GREATER: u64 = 3;
 
 // Whether column `column` of the row at `at` lies in `lo..=hi`.
@@ -564,11 +563,11 @@ fn within(in rows: Rows, at: u64, column: u64, in lo: Bound, in hi: Bound) -> bo
         .try_get((at *% rows.width) +% column)
         .unwrap_or(Cell { tag: TAG_NULL, word: 0, off: 0, len: 0 });
     let below = cell_compare(in lo.cell, in lo.bytes, in cell, in rows.bytes);
-    if below == ORDER_NONE || below == ORDER_GREATER {
+    if below == ORDER_UNORDERED || below == ORDER_GREATER {
         return false;
     }
     let above = cell_compare(in cell, in rows.bytes, in hi.cell, in hi.bytes);
-    above != ORDER_NONE && above != ORDER_GREATER
+    above != ORDER_UNORDERED && above != ORDER_GREATER
 }
 
 // Appends row `at` of `from` (id `id`) to `rows`.
@@ -742,7 +741,7 @@ pub fn store_lookup_range(
         let from = Key { rowid: plo, inv_ts: 0 };
         let to = Key { rowid: phi, inv_ts: MAX_KEY_WORD };
         let root = meta_index_root(in s.meta, i);
-        let found = walk_range(inout s, root, 1, from, to, VISIT_ALL)?;
+        let found = walk_range(inout s, root, 1, from, to, Option::None)?;
         for e in 0..entries_len(in found) {
             let _ = set_insert(inout candidates, key_at(in found, e).inv_ts);
         }

@@ -11,6 +11,7 @@ use @vesper/check-data::names::{
     GENERATOR_STATE_FIELD,
     Names,
     SEQUENCE_IS_EMPTY,
+    TILE_ACTIVE_MASK,
     sequence_empty_name,
 };
 use @vesper/check-data::types::{
@@ -45,6 +46,7 @@ use @vesper/check-data::world::{
     vector_lanes,
 };
 use @vesper/place-ir::codes::Lit;
+use @vesper/place-ir::region_calls::{RESERVE_EXACT_OP, TRY_RESERVE_EXACT_OP};
 use self::ast::{Ast, Ex, FnR, X_CALL};
 
 const NONE32: u32 = 4294967295;
@@ -59,13 +61,14 @@ const X_STRUCT: u8 = 4;
 const X_FIELD: u8 = 5;
 const X_BINARY: u8 = 8;
 
-const E_NONE: u8 = VectorElem::Invalid;
 const E_U8: u8 = VectorElem::U8;
 
-// Intrinsic constant position modes.
-const C_NONE: u8 = 0;
-const C_SECOND: u8 = 1;
-const C_TAIL: u8 = 2;
+// Which arguments of an intrinsic are constants.
+copy enum ConstPosition {
+    NoConstant,
+    SecondConstant,
+    TailConstants,
+}
 
 pub copy struct SeqRes {
     matched: bool,
@@ -611,8 +614,8 @@ pub fn stream_effects_available(
 // lowered after the module was read can have a constructor body that covers
 // later functions, so the narrowest body decides.
 fn enclosing_bounds(in a: Ast, loop_: Ex) -> Bounds {
-    let mut found = NONE64;
-    let mut width = NONE64;
+    let mut found: Option[u64] = Option::None;
+    let mut width = u64::MAX;
     for i in 0..a.fns.len() {
         let function = a.function(i);
         if function.generic_count == 0 || !function.has_body {
@@ -620,15 +623,15 @@ fn enclosing_bounds(in a: Ast, loop_: Ex) -> Bounds {
         }
         let body = a.ex(function.body);
         if body.s0 <= loop_.s0 && loop_.s1 <= body.s1 && body.s1 -% body.s0 < width {
-            found = i;
+            found = Option::Some(i);
             width = body.s1 -% body.s0;
         }
     }
     let mut bounds = bounds_new();
-    if found == NONE64 {
-        return bounds;
-    }
-    let function = a.function(found);
+    let function = match found {
+        Option::Some(at) => a.function(at),
+        Option::None => return bounds,
+    };
     for k in 0..function.generic_count {
         let generic = a.generic(add(function.generic_start, k));
         if !generic.is_row {
@@ -958,11 +961,11 @@ const SVE_TAG: u64 = 65534;
 const RVV_TAG: u64 = 65533;
 const LANE_FIELD_BITS: u32 = 16;
 
-// The label of `Vec::from` with `lanes` lanes of the element type `elem`
+// The label of `Mask::active` with `lanes` lanes of the element type `elem`
 // (`elem_from_type`).
-pub fn vector_from_label(inout names: Names, elem: u8, lanes: u64) -> u32 {
+pub fn active_mask_label(inout names: Names, elem: u8, lanes: u64) -> u32 {
     let mut text = ChunkSeq::new[u8]();
-    put_str(inout text, "Lanes { intrinsic: From, shape: ");
+    put_str(inout text, "Lanes { intrinsic: Active, shape: ");
     put_shape(inout text, elem, lanes);
     put_str(inout text, ", constants: [] }");
     names.intern(in text.as_slice())
@@ -988,35 +991,35 @@ fn put_shape(inout r#out: ChunkSeq[u8], elem: u8, lanes: u64) {
     put_str(inout r#out, " }");
 }
 
-pub fn parse_u16_sym(in names: Names, sym: u32) -> u64 {
+pub fn parse_u16_sym(in names: Names, sym: u32) -> Option[u64] {
     let size = names.size(sym);
     if size == 0 {
-        return NONE64;
+        return Option::None;
     }
     let mut value: u64 = 0;
     for i in 0..size {
         let digit = names.byte(sym, i);
         if digit < 48 || digit > 57 {
-            return NONE64;
+            return Option::None;
         }
         value = add(value *% 10, widen_u64(digit -% 48));
         if value > 65535 {
-            return NONE64;
+            return Option::None;
         }
     }
-    value
+    Option::Some(value)
 }
 
-// Packs `(elem as u64) << 16 | lanes` when valid (128, 256, 512 bits), else NONE64.
-fn pack_shape(elem: u8, lanes: u64) -> u64 {
-    if elem == E_NONE || lanes > 65535 {
-        return NONE64;
+// Packs `(elem as u64) << 16 | lanes` when valid (128, 256, 512 bits).
+fn pack_shape(elem: u8, lanes: u64) -> Option[u64] {
+    if elem == VectorElem::Invalid || lanes > 65535 {
+        return Option::None;
     }
     let bits = elem_bits(elem) *% lanes;
     if bits == 128 || bits == 256 || bits == 512 {
-        wrapping_shl_u64(widen_u64(elem), 16) | lanes
+        Option::Some(wrapping_shl_u64(widen_u64(elem), 16) | lanes)
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -1025,29 +1028,32 @@ pub fn elem_from_type(in ctx: Ctx, ty: u32) -> u8 {
     if node.kind == TyKind::Named && node.n == 0 {
         elem_of_name(in ctx, node.name)
     } else {
-        E_NONE
+        VectorElem::Invalid
     }
 }
 
-fn packed_vector(in names: Names, elem: u8, count: u32) -> u64 {
-    if elem != E_NONE {
+fn packed_vector(in names: Names, elem: u8, count: u32) -> Option[u64] {
+    if elem != VectorElem::Invalid {
         if names.spells(count, in SVE_SLOT.as_bytes()) {
-            return wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | SVE_TAG;
+            return Option::Some(wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | SVE_TAG);
         }
         if names.spells(count, in RVV_SLOT.as_bytes()) {
-            return wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | RVV_TAG;
+            return Option::Some(wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | RVV_TAG);
         }
     }
-    pack_shape(elem, parse_u16_sym(in names, count))
+    match parse_u16_sym(in names, count) {
+        Option::Some(lanes) => pack_shape(elem, lanes),
+        Option::None => Option::None,
+    }
 }
 
 // The checked front end retains VVec[P, T] and VMask[P, T]. The native
 // front end has already lowered them to Vec[T, N] and Mask[T, N]. Both
 // produce the same shape, including the scalable profile identity.
-fn profile_shape(in ctx: Ctx, profile: u32, lane: u32) -> u64 {
+fn profile_shape(in ctx: Ctx, profile: u32, lane: u32) -> Option[u64] {
     let elem = elem_from_type(in ctx, lane);
-    if elem == E_NONE {
-        return NONE64;
+    if elem == VectorElem::Invalid {
+        return Option::None;
     }
     let tag = if eq(in ctx, profile, in SVE_PROFILE) {
         SVE_TAG
@@ -1057,12 +1063,12 @@ fn profile_shape(in ctx: Ctx, profile: u32, lane: u32) -> u64 {
         let bits = profile_bits(in ctx.names, profile);
         return pack_shape(elem, vector_lanes(w(bits), elem_bits(elem)));
     };
-    wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | tag
+    Option::Some(wrapping_shl_u64(widen_u64(elem), LANE_FIELD_BITS) | tag)
 }
 
-fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
+fn shape_of(in ctx: Ctx, ty: u32) -> Option[u64] {
     if ty == NONE32 {
-        return NONE64;
+        return Option::None;
     }
     let node = ctx.types.node(ty);
     let known = ctx.world.k;
@@ -1077,22 +1083,22 @@ fn shape_of(in ctx: Ctx, ty: u32) -> u64 {
         || (node.name != known.vec && node.name != known.mask)
         || node.n != 2
     {
-        return NONE64;
+        return Option::None;
     }
     let elem = elem_from_type(in ctx, ctx.types.arg(ty, 0));
-    if elem == E_NONE {
-        return NONE64;
+    if elem == VectorElem::Invalid {
+        return Option::None;
     }
     let lanes_node = ctx.types.node(ctx.types.arg(ty, 1));
     if lanes_node.kind != TyKind::Named || lanes_node.n != 0 {
-        return NONE64;
+        return Option::None;
     }
     packed_vector(in ctx.names, elem, lanes_node.name)
 }
 
-fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> u64 {
+fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> Option[u64] {
     if ex.m != 2 {
-        return NONE64;
+        return Option::None;
     }
     let first = n32(ast.x(ex.c));
     let profile = ctx.types.name(first);
@@ -1100,20 +1106,20 @@ fn explicit_shape(in ctx: Ctx, in ast: Ast, ex: Ex) -> u64 {
         return profile_shape(in ctx, profile, n32(ast.x(inc(ex.c))));
     }
     let elem = elem_from_type(in ctx, first);
-    if elem == E_NONE {
-        return NONE64;
+    if elem == VectorElem::Invalid {
+        return Option::None;
     }
     let lanes_node = ctx.types.node(n32(ast.x(inc(ex.c))));
     if lanes_node.kind != TyKind::Named {
-        return NONE64;
+        return Option::None;
     }
     packed_vector(in ctx.names, elem, lanes_node.name)
 }
 
 // ----- SliceIo & SeqOp -------------------------------------------------------
 
-// Splits `name` at the first `::`; returns index of `:` or NONE64.
-fn split_colons(in names: Names, sym: u32) -> u64 {
+// Splits `name` at the first `::`; returns the index of its `:`.
+fn split_colons(in names: Names, sym: u32) -> Option[u64] {
     let size = names.size(sym);
     let mut i: u64 = 0;
     loop {
@@ -1121,11 +1127,11 @@ fn split_colons(in names: Names, sym: u32) -> u64 {
             break;
         }
         if names.byte(sym, i) == 58 && names.byte(sym, inc(i)) == 58 {
-            return i;
+            return Option::Some(i);
         }
         i = inc(i);
     }
-    NONE64
+    Option::None
 }
 
 fn slice_suffix(in names: Names, sym: u32, start: u64, in target: Str) -> bool {
@@ -1204,16 +1210,15 @@ fn resolve_slice_io(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> SeqRes {
         let third_arg = ast.ex(ast.x(add(ex.b, 5)));
         shape_of(in ctx, span_type(in ctx, third_arg.s0, third_arg.s1))
     } else {
-        let result_shape = shape_of(in ctx, span_type(in ctx, ex.s0, ex.s1));
-        if result_shape != NONE64 {
-            result_shape
-        } else {
-            explicit_shape(in ctx, in ast, ex)
+        match shape_of(in ctx, span_type(in ctx, ex.s0, ex.s1)) {
+            Option::Some(result_shape) => Option::Some(result_shape),
+            Option::None => explicit_shape(in ctx, in ast, ex),
         }
     };
-    if shape == NONE64 {
-        return no_seq();
-    }
+    let shape = match shape {
+        Option::Some(shape) => shape,
+        Option::None => return no_seq(),
+    };
     let elem = wrapping_u8(wrapping_shr_u64(shape, 16));
     let lanes = shape & 65535;
     let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1244,62 +1249,62 @@ fn resolve_slice_io(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> SeqRes {
     }
 }
 
-fn wide_parse(in ctx: Ctx, method: u32) -> u64 {
-    // Returns packed (bytes << 3) | (big << 2) | (write << 1) | total, or NONE64.
+fn wide_parse(in ctx: Ctx, method: u32) -> Option[u64] {
+    // Returns packed (bytes << 3) | (big << 2) | (write << 1) | total, if it is one.
     let method_len = ctx.names.size(method);
     if method_len < 11 {
-        return NONE64;
+        return Option::None;
     }
     if eq(in ctx, method, "read_u16_le") {
-        16
+        Option::Some(16)
     } else if eq(in ctx, method, "read_u16_be") {
-        20
+        Option::Some(20)
     } else if eq(in ctx, method, "read_u32_le") {
-        32
+        Option::Some(32)
     } else if eq(in ctx, method, "read_u32_be") {
-        36
+        Option::Some(36)
     } else if eq(in ctx, method, "read_u64_le") {
-        64
+        Option::Some(64)
     } else if eq(in ctx, method, "read_u64_be") {
-        68
+        Option::Some(68)
     } else if eq(in ctx, method, "write_u16_le") {
-        18
+        Option::Some(18)
     } else if eq(in ctx, method, "write_u16_be") {
-        22
+        Option::Some(22)
     } else if eq(in ctx, method, "write_u32_le") {
-        34
+        Option::Some(34)
     } else if eq(in ctx, method, "write_u32_be") {
-        38
+        Option::Some(38)
     } else if eq(in ctx, method, "write_u64_le") {
-        66
+        Option::Some(66)
     } else if eq(in ctx, method, "write_u64_be") {
-        70
+        Option::Some(70)
     } else if eq(in ctx, method, "try_read_u16_le") {
-        17
+        Option::Some(17)
     } else if eq(in ctx, method, "try_read_u16_be") {
-        21
+        Option::Some(21)
     } else if eq(in ctx, method, "try_read_u32_le") {
-        33
+        Option::Some(33)
     } else if eq(in ctx, method, "try_read_u32_be") {
-        37
+        Option::Some(37)
     } else if eq(in ctx, method, "try_read_u64_le") {
-        65
+        Option::Some(65)
     } else if eq(in ctx, method, "try_read_u64_be") {
-        69
+        Option::Some(69)
     } else if eq(in ctx, method, "try_write_u16_le") {
-        19
+        Option::Some(19)
     } else if eq(in ctx, method, "try_write_u16_be") {
-        23
+        Option::Some(23)
     } else if eq(in ctx, method, "try_write_u32_le") {
-        35
+        Option::Some(35)
     } else if eq(in ctx, method, "try_write_u32_be") {
-        39
+        Option::Some(39)
     } else if eq(in ctx, method, "try_write_u64_le") {
-        67
+        Option::Some(67)
     } else if eq(in ctx, method, "try_write_u64_be") {
-        71
+        Option::Some(71)
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -1512,10 +1517,10 @@ fn resolve_shared_method(inout ctx: Ctx, method: u32, arity: u64) -> SeqRes {
             arg_mode: 0,
         };
     }
-    let wide_code = wide_parse(in ctx, method);
-    if wide_code == NONE64 {
-        return no_seq();
-    }
+    let wide_code = match wide_parse(in ctx, method) {
+        Option::Some(code) => code,
+        Option::None => return no_seq(),
+    };
     let bytes = wrapping_shr_u64(wide_code, 3);
     let big = (wide_code & 4) != 0;
     let write = (wide_code & 2) != 0;
@@ -1819,9 +1824,9 @@ pub fn resolve_seq_call_with_receiver(
             return SeqRes {
                 matched: true,
                 label: if fallible {
-                    sym_str(inout ctx, "TryReserveExact")
+                    sym_str(inout ctx, TRY_RESERVE_EXACT_OP)
                 } else {
-                    sym_str(inout ctx, "ReserveExact")
+                    sym_str(inout ctx, RESERVE_EXACT_OP)
                 },
                 has_receiver: true,
                 receiver_pass: TyPass::Inout,
@@ -2336,7 +2341,8 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
             is_receiver_first: true,
         };
     }
-    if slice_suffix(in ctx.names, name, op_start, "load_tile_vec") {
+    let mask = slice_suffix(in ctx.names, name, op_start, TILE_ACTIVE_MASK);
+    if mask || slice_suffix(in ctx.names, name, op_start, "load_tile_vec") {
         let field = load_vec_col_name(in ctx.types, in ast, ex, receiver == NONE64);
         if field == NONE32 || adt_row.vn == 0 {
             return no_tiled();
@@ -2347,12 +2353,16 @@ pub fn resolve_tiled(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32, receiver: u
             return no_tiled();
         }
         let elem = elem_from_type(in ctx, ctx.world.field(w(field_index)).ty);
-        let shape = pack_shape(elem, w(width));
-        if shape == NONE64 {
-            return no_tiled();
-        }
+        let shape = match pack_shape(elem, w(width)) {
+            Option::Some(shape) => shape,
+            Option::None => return no_tiled(),
+        };
         let mut label_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        put_str(inout label_text, "LoadTileVec { adt: ");
+        if mask {
+            put_str(inout label_text, "TileActiveMask { adt: ");
+        } else {
+            put_str(inout label_text, "LoadTileVec { adt: ");
+        }
         put_quoted(inout label_text, in ctx.names, adt_row.name);
         put_str(inout label_text, ", field: ");
         put_quoted(inout label_text, in ctx.names, field);
@@ -2392,12 +2402,12 @@ fn lookup_vec_intrinsic(
     sep_at: u64,
     inout intrinsic_text: ChunkSeq[u8],
     inout is_convert: bool,
-    inout const_mode: u8,
+    inout const_mode: ConstPosition,
     inout is_load_masked: bool,
 ) -> bool {
     let method_at = add(sep_at, PATH_SEPARATOR_BYTES);
     is_convert = false;
-    const_mode = C_NONE;
+    const_mode = ConstPosition::NoConstant;
     is_load_masked = false;
     if slice_prefix(in ctx.names, name, sep_at, "Vec") {
         if slice_suffix(in ctx.names, name, method_at, "splat") {
@@ -2491,15 +2501,15 @@ fn lookup_vec_intrinsic(
             put_str(inout intrinsic_text, "Reduce(Max)");
         } else if slice_suffix(in ctx.names, name, method_at, "extract") {
             put_str(inout intrinsic_text, "Extract");
-            const_mode = C_SECOND;
+            const_mode = ConstPosition::SecondConstant;
         } else if slice_suffix(in ctx.names, name, method_at, "replace") {
             put_str(inout intrinsic_text, "Replace");
-            const_mode = C_SECOND;
+            const_mode = ConstPosition::SecondConstant;
         } else if slice_suffix(in ctx.names, name, method_at, "shuffle")
             || slice_suffix(in ctx.names, name, method_at, "swizzle")
         {
             put_str(inout intrinsic_text, "Shuffle");
-            const_mode = C_TAIL;
+            const_mode = ConstPosition::TailConstants;
         } else if slice_suffix(in ctx.names, name, method_at, "load_masked") {
             put_str(inout intrinsic_text, "LoadMasked");
             is_load_masked = true;
@@ -2588,6 +2598,25 @@ fn canonical_vector_path(inout ctx: Ctx, name: u32, sep: u64) -> u32 {
     ctx.names.intern(in text.as_slice())
 }
 
+// The checked evaluator retains profile paths and types. Stage 2
+// specializes them before building Place IR. Share the operation name
+// in both paths so a tile comparison uses the same lane instructions.
+pub fn profile_operation(inout names: Names, sym: u32, mask: bool, method: u32) -> u32 {
+    let path = vector_method(in names, mask, method);
+    if !path.as_bytes().is_empty() {
+        return names.intern(in path.as_bytes());
+    }
+    if names.spells(sym, in "VVec::lanes".as_bytes()) {
+        return names.intern(in "Mask::count".as_bytes());
+    }
+    // The remaining operations differ by the leading V alone.
+    let mut buf = ChunkSeq::new[u8]();
+    for i in 1..names.size(sym) {
+        buf.push(names.byte(sym, i));
+    }
+    names.intern(in buf.as_slice())
+}
+
 pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes {
     if eq(in ctx, name, "Isa::supported") {
         if ex.m != 1 {
@@ -2612,15 +2641,19 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
             const_hi: 0,
         };
     }
-    let sep_at = split_colons(in ctx.names, name);
-    if sep_at == NONE64 {
-        return no_vec();
-    }
+    let sep_at = match split_colons(in ctx.names, name) {
+        Option::Some(sep_at) => sep_at,
+        Option::None => return no_vec(),
+    };
     let name = canonical_vector_path(inout ctx, name, sep_at);
-    let sep_at = split_colons(in ctx.names, name);
+    // A canonical vector path is qualified too.
+    let sep_at = match split_colons(in ctx.names, name) {
+        Option::Some(sep_at) => sep_at,
+        Option::None => return no_vec(),
+    };
     let mut intrinsic_text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut is_convert = false;
-    let mut const_mode = C_NONE;
+    let mut const_mode = ConstPosition::NoConstant;
     let mut is_load_masked = false;
     if !lookup_vec_intrinsic(
         in ctx,
@@ -2646,32 +2679,36 @@ pub fn resolve_vector(inout ctx: Ctx, in ast: Ast, ex: Ex, name: u32) -> VecRes 
     let shape = if is_convert {
         op_shape
     } else {
-        let result_shape = shape_of(in ctx, span_type(in ctx, ex.s0, ex.s1));
-        if result_shape != NONE64 {
-            result_shape
-        } else if op_shape != NONE64 {
-            op_shape
-        } else {
-            explicit_shape(in ctx, in ast, ex)
+        match shape_of(in ctx, span_type(in ctx, ex.s0, ex.s1)) {
+            Option::Some(result_shape) => Option::Some(result_shape),
+            Option::None => match op_shape {
+                Option::Some(shape) => Option::Some(shape),
+                Option::None => explicit_shape(in ctx, in ast, ex),
+            },
         }
     };
-    if shape == NONE64 {
-        return no_vec();
-    }
+    let shape = match shape {
+        Option::Some(shape) => shape,
+        Option::None => return no_vec(),
+    };
     let mut const_lo: u64 = 0;
     let mut const_hi: u64 = 0;
-    if const_mode == C_SECOND {
-        if ex.n < 2 {
-            return no_vec();
-        }
-        const_lo = 1;
-        const_hi = 2;
-    } else if const_mode == C_TAIL {
-        if ex.n == 0 {
-            return no_vec();
-        }
-        const_lo = 1;
-        const_hi = ex.n;
+    match const_mode {
+        ConstPosition::NoConstant => {},
+        ConstPosition::SecondConstant => {
+            if ex.n < 2 {
+                return no_vec();
+            }
+            const_lo = 1;
+            const_hi = 2;
+        },
+        ConstPosition::TailConstants => {
+            if ex.n == 0 {
+                return no_vec();
+            }
+            const_lo = 1;
+            const_hi = ex.n;
+        },
     }
     for i in const_lo..const_hi {
         let const_ex = ast.ex(ast.x(add(ex.b, inc(i *% 2))));

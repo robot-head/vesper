@@ -77,7 +77,6 @@ use self::nav::{
 };
 
 const NONE: u32 = 4294967295;
-const NOWHERE: u64 = 18446744073709551615;
 // The kinds of @vesper/ast `nav.ves` does not name.
 const E_CONTINUE: u8 = 22;
 const E_LITERAL: u8 = 1;
@@ -163,6 +162,12 @@ fn present(in t: Text) -> bool {
     t.end > t.start
 }
 
+// The block and statement of a `let`.
+copy struct LetSite {
+    block: u32,
+    statement: u32,
+}
+
 // A name the selection shares with the function around it.
 pub copy struct Binding {
     name: u32,
@@ -170,9 +175,8 @@ pub copy struct Binding {
     mutable: bool,
     // The type as the source writes it.
     written: Text,
-    // The block and statement that declare a `let`, else NONE.
-    block: u32,
-    statement: u32,
+    // The `let` that declares it, when one does.
+    site: Option[LetSite],
     used: u32,
     // A use of the whole name inside the selection, and one after it.
     inside: Text,
@@ -195,8 +199,8 @@ pub struct Plan {
     // The spans whose checker types `extract_render` needs, in the order of
     // `types`.
     wants: ChunkSeq[Text],
-    // For each binding, its index in `wants`, or NOWHERE.
-    binding_want: ChunkSeq[u64],
+    // For each binding, its index in `wants`, when it needs one.
+    binding_want: ChunkSeq[Option[u64]],
     // Parameters, then results, as binding indexes.
     params: ChunkSeq[u64],
     results: ChunkSeq[u64],
@@ -204,7 +208,7 @@ pub struct Plan {
     // its index in `wants`.
     has_value: bool,
     value_written: Text,
-    value_want: u64,
+    value_want: Option[u64],
     // The bytes the call replaces, the moved bytes and where the function
     // goes.
     replace: Text,
@@ -243,12 +247,12 @@ fn plan_new() -> Plan {
         fields: ChunkSeq::new[FieldUse](),
         pool: ChunkSeq::new[u8](),
         wants: ChunkSeq::new[Text](),
-        binding_want: ChunkSeq::new[u64](),
+        binding_want: ChunkSeq::new[Option[u64]](),
         params: ChunkSeq::new[u64](),
         results: ChunkSeq::new[u64](),
         has_value: false,
         value_written: absent(),
-        value_want: NOWHERE,
+        value_want: Option::None,
         replace: absent(),
         insert_at: 0,
         outer_indent: 0,
@@ -280,18 +284,18 @@ struct Walk {
     // The names in scope, innermost last: symbol and binding index.
     env_name: ChunkSeq[u32],
     env_binding: ChunkSeq[u64],
-    // The start of the innermost loop and closure, or NOWHERE.
-    loop_start: u64,
-    closure_start: u64,
+    // The start of the innermost loop and closure.
+    loop_start: Option[u64],
+    closure_start: Option[u64],
     // The matched statement run: its block expression and first and last
     // statement (the tail counts as the statement after the last).
-    block: u32,
+    block: Option[u32],
     from: u64,
     to: u64,
     run: Text,
     ends_block: bool,
     // The matched expression, when no statement run matches.
-    expression: u32,
+    expression: Option[u32],
     // The effect entries of the handlers around the selection.
     handled: ChunkSeq[Text],
     // The selection returns, breaks out or propagates with `?`.
@@ -343,16 +347,16 @@ fn next_token(in t: Tokens, at: u64) -> u64 {
     }
 }
 
-// The last non-trivia token before token `i`, or NOWHERE.
-fn prev_token(in t: Tokens, i: u64) -> u64 {
+// The last non-trivia token before token `i`.
+fn prev_token(in t: Tokens, i: u64) -> Option[u64] {
     let mut j = i;
     loop {
         if j == 0 {
-            return NOWHERE;
+            return Option::None;
         }
         j = j -% 1;
         if !trivia_kind(kind_of(in t, j)) {
-            return j;
+            return Option::Some(j);
         }
     }
 }
@@ -392,10 +396,13 @@ fn balanced(in t: Tokens, span: Text) -> Text {
         if open_missing <= 0 {
             break;
         }
-        back = prev_token(in t, back);
-        if back == NOWHERE || !opens(kind_of(in t, back)) {
+        let Option::Some(before) = prev_token(in t, back) else {
+            return span;
+        };
+        if !opens(kind_of(in t, before)) {
             return span;
         }
+        back = before;
         r#out.start = start_of(in t, back);
         open_missing = open_missing -% 1;
     }
@@ -434,10 +441,10 @@ fn statement_extent(in ast: Ast, in t: Tokens, id: u32) -> Text {
         let pat = pat_at(in ast, stmt.pat);
         let mut i = next_token(in t, widen_u64(pat.start));
         loop {
-            i = prev_token(in t, i);
-            if i == NOWHERE {
+            let Option::Some(before) = prev_token(in t, i) else {
                 break;
-            }
+            };
+            i = before;
             if kind_of(in t, i) == k_let() {
                 span.start = start_of(in t, i);
                 break;
@@ -453,15 +460,15 @@ fn inside(in w: Walk, start: u64, end: u64) -> bool {
     start >= w.first && end <= w.last
 }
 
-fn lookup(in w: Walk, name: u32) -> u64 {
+fn lookup(in w: Walk, name: u32) -> Option[u64] {
     let mut i = w.env_name.len();
     loop {
         if i == 0 {
-            return NOWHERE;
+            return Option::None;
         }
         i = i -% 1;
-        if w.env_name.try_get(i).unwrap_or(NONE) == name {
-            return w.env_binding.try_get(i).unwrap_or(NOWHERE);
+        if w.env_name.try_get(i) == Option::Some(name) {
+            return w.env_binding.try_get(i);
         }
     }
 }
@@ -483,13 +490,17 @@ fn plain_binding(name: u32, kind: u8, mutable: bool, declared: u64) -> Binding {
         kind,
         mutable,
         written: absent(),
-        block: NONE,
-        statement: NONE,
+        site: Option::None,
         used: 0,
         inside: absent(),
         after: absent(),
         declared,
     }
+}
+
+// The binding a pattern starts from: `pattern` gives it each name it binds.
+fn pattern_binding(kind: u8, mutable: bool) -> Binding {
+    plain_binding(0, kind, mutable, 0)
 }
 
 // Declares the names a pattern binds.
@@ -541,10 +552,9 @@ fn used(
     ctx: u8,
     in path: Slice[u8],
 ) {
-    let id = lookup(in w, name_node.a);
-    if id == NOWHERE {
+    let Option::Some(id) = lookup(in w, name_node.a) else {
         return;
-    }
+    };
     let Option::Some(found) = plan.bindings.try_get(id) else {
         return;
     };
@@ -606,30 +616,27 @@ fn symbol_is(in ast: Ast, sym: u32, in want: Str) -> bool {
 }
 
 // The name a field chain `a.b.c` starts at, with its path `b.c` in `path`,
-// or NONE when the chain starts at another expression.
-fn place_root(in ast: Ast, id: u32, inout path: ChunkSeq[u8], depth: u64) -> u32 {
+// or nothing when the chain starts at another expression.
+fn place_root(in ast: Ast, id: u32, inout path: ChunkSeq[u8], depth: u64) -> Option[u32] {
     let node = expr_at(in ast, id);
     if node.kind == E_NAME {
-        return id;
+        return Option::Some(id);
     }
     if node.kind != E_FIELD || depth > MAX_WALK_DEPTH {
-        return NONE;
+        return Option::None;
     }
-    let root = place_root(in ast, node.a, inout path, depth +% 1);
-    if root == NONE {
-        return NONE;
-    }
+    let root = place_root(in ast, node.a, inout path, depth +% 1)?;
     if !path.is_empty() {
         path.push(DOT);
     }
     put_symbol(inout path, in ast, node.b);
-    root
+    Option::Some(root)
 }
 
 // The methods of every `impl` and conformance named `name`: the passing
-// mode of `self`, or NONE when there is none or they differ.
-fn receiver_pass(in ast: Ast, name: u32) -> u32 {
-    let mut found = NONE;
+// mode of `self`, when there is one and they agree.
+fn receiver_pass(in ast: Ast, name: u32) -> Option[u8] {
+    let mut found: Option[u8] = Option::None;
     for i in 0..ast.m_items.len() {
         let item = item_at(in ast, ast.m_items.try_get(i).unwrap_or(NONE));
         let methods = if item.kind == ITEM_IMPL_KIND {
@@ -648,11 +655,12 @@ fn receiver_pass(in ast: Ast, name: u32) -> u32 {
             if !symbol_is(in ast, receiver.name, in SELF_WORD) {
                 continue;
             }
-            let pass = widen_u32(receiver.pass);
-            if found != NONE && found != pass {
-                return NONE;
+            if let Option::Some(other) = found {
+                if other != receiver.pass {
+                    return Option::None;
+                }
             }
-            found = pass;
+            found = Option::Some(receiver.pass);
         }
     }
     found
@@ -704,7 +712,7 @@ fn run_of(in w: Walk, id: u32) -> Option[Run] {
     let node = expr_at(in w.ast, id);
     let count = list_len(in w.ast, node.a);
     let total = if node.b == NONE { count } else { count +% 1 };
-    let mut from = NOWHERE;
+    let mut from: Option[u64] = Option::None;
     for i in 0..total {
         let extent = if i < count {
             statement_extent(in w.ast, in w.tokens, list_at(in w.ast, node.a, i))
@@ -713,16 +721,18 @@ fn run_of(in w: Walk, id: u32) -> Option[Run] {
             balanced(in w.tokens, Text { start: widen_u64(tail.start), end: widen_u64(tail.end) })
         };
         if extent.start == w.first {
-            from = i;
+            from = Option::Some(i);
         }
         let whole = with_semi(in w.tokens, extent);
-        if from != NOWHERE && (extent.end == w.last || whole.end == w.last) {
-            return Option::Some(Run {
-                from,
-                to: i,
-                span: Text { start: w.first, end: whole.end },
-                ends_block: i >= count,
-            });
+        if let Option::Some(from) = from {
+            if extent.end == w.last || whole.end == w.last {
+                return Option::Some(Run {
+                    from,
+                    to: i,
+                    span: Text { start: w.first, end: whole.end },
+                    ends_block: i >= count,
+                });
+            }
         }
     }
     Option::None
@@ -732,7 +742,7 @@ fn block(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
     let node = expr_at(in w.ast, id);
     if widen_u64(node.start) <= w.first && widen_u64(node.end) >= w.last {
         if let Option::Some(found) = run_of(in w, id) {
-            w.block = id;
+            w.block = Option::Some(id);
             w.from = found.from;
             w.to = found.to;
             w.run = found.span;
@@ -745,9 +755,8 @@ fn block(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
         if stmt.kind == S_LET {
             expr(inout w, inout plan, stmt.value, CTX_VALUE, depth);
             let pat = pat_at(in w.ast, stmt.pat);
-            let mut template = plain_binding(NONE, BIND_LOCAL, stmt.mutable, 0);
-            template.block = id;
-            template.statement = wrapping_u32(i);
+            let mut template = pattern_binding(BIND_LOCAL, stmt.mutable);
+            template.site = Option::Some(LetSite { block: id, statement: wrapping_u32(i) });
             if pat.kind == P_BIND && stmt.ty != NONE {
                 template.written = written_after(
                     in w.tokens,
@@ -840,9 +849,8 @@ fn call(inout w: Walk, inout plan: Plan, id: u32, depth: u64) {
         if callee.c != NONE {
             ctx = pass_context(wrapping_u8(callee.c));
         } else {
-            let pass = receiver_pass(in w.ast, callee.b);
-            if pass != NONE {
-                ctx = pass_context(wrapping_u8(pass));
+            if let Option::Some(pass) = receiver_pass(in w.ast, callee.b) {
+                ctx = pass_context(pass);
             } else if reads_receiver(in w.ast, callee.b) {
                 ctx = CTX_READ;
             }
@@ -868,11 +876,10 @@ fn call(inout w: Walk, inout plan: Plan, id: u32, depth: u64) {
             let pass = list_at(in w.ast, arg.projections, branch +% branch);
             let names = list_at(in w.ast, arg.projections, (branch +% branch) +% 1);
             let mut path = ChunkSeq::new[u8]();
-            let root = place_root(in w.ast, arg.expr, inout path, 0);
-            if root == NONE {
+            let Option::Some(root) = place_root(in w.ast, arg.expr, inout path, 0) else {
                 expr(inout w, inout plan, arg.expr, ctx, depth);
                 break;
-            }
+            };
             for n in 0..list_len(in w.ast, names) {
                 if !path.is_empty() {
                     path.push(DOT);
@@ -901,8 +908,7 @@ fn place(inout w: Walk, inout plan: Plan, id: u32, start: u64, ctx: u8, depth: u
     let node = expr_at(in w.ast, id);
     if node.kind == E_FIELD {
         let mut path = ChunkSeq::new[u8]();
-        let root = place_root(in w.ast, id, inout path, 0);
-        if root != NONE {
+        if let Option::Some(root) = place_root(in w.ast, id, inout path, 0) {
             used(
                 in w,
                 inout plan,
@@ -974,7 +980,7 @@ fn handler(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
     let mark = w.env_name.len();
     if node.b != NONE {
         expr(inout w, inout plan, node.c, CTX_VALUE, depth);
-        pattern(inout w, inout plan, node.b, plain_binding(NONE, BIND_CAPABILITY, true, 0), 0);
+        pattern(inout w, inout plan, node.b, pattern_binding(BIND_CAPABILITY, true), 0);
     }
     expr(inout w, inout plan, node.d, ctx, depth);
     for i in 0..list_len(in w.ast, node.e) {
@@ -982,12 +988,21 @@ fn handler(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
         let clause_mark = w.env_name.len();
         for p in 0..list_len(in w.ast, clause.pats) {
             let pat = list_at(in w.ast, clause.pats, p);
-            pattern(inout w, inout plan, pat, plain_binding(NONE, BIND_LOCAL, false, 0), 0);
+            pattern(inout w, inout plan, pat, pattern_binding(BIND_LOCAL, false), 0);
         }
         expr(inout w, inout plan, clause.body, ctx, depth);
         pop_to(inout w, clause_mark);
     }
     pop_to(inout w, mark);
+}
+
+// Whether the loop or closure that starts at `start`, if there is one,
+// starts before `first`.
+fn begins_outside(start: Option[u64], first: u64) -> bool {
+    match start {
+        Option::Some(at) => at < first,
+        Option::None => true,
+    }
 }
 
 fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
@@ -1002,14 +1017,14 @@ fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
     let selected = inside(in w, start, end);
     if start == w.first
         && end == w.last
-        && w.expression == NONE
+        && w.expression == Option::None
         && (ctx == CTX_READ || ctx == CTX_VALUE || ctx == CTX_IN)
     {
-        w.expression = id;
+        w.expression = Option::Some(id);
     }
     if selected {
-        let outside_loop = w.loop_start == NOWHERE || w.loop_start < w.first;
-        let outside_closure = w.closure_start == NOWHERE || w.closure_start < w.first;
+        let outside_loop = begins_outside(w.loop_start, w.first);
+        let outside_closure = begins_outside(w.closure_start, w.first);
         if outside_closure
             && (node.kind == E_RETURN
                 || node.kind == E_TRY
@@ -1066,7 +1081,7 @@ fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
         for i in 0..(list_len(in w.ast, node.b) >> 1) {
             let mark = w.env_name.len();
             let pat = list_at(in w.ast, node.b, i +% i);
-            pattern(inout w, inout plan, pat, plain_binding(NONE, BIND_LOCAL, writes, 0), 0);
+            pattern(inout w, inout plan, pat, pattern_binding(BIND_LOCAL, writes), 0);
             let arm = list_at(in w.ast, node.b, (i +% i) +% 1);
             expr(inout w, inout plan, arm, ctx, next);
             pop_to(inout w, mark);
@@ -1076,15 +1091,15 @@ fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
         let iter = expr_at(in w.ast, node.b);
         place(inout w, inout plan, node.b, widen_u64(iter.start), CTX_RECEIVER, next);
         let mark = w.env_name.len();
-        pattern(inout w, inout plan, node.a, plain_binding(NONE, BIND_LOCAL, false, 0), 0);
+        pattern(inout w, inout plan, node.a, pattern_binding(BIND_LOCAL, false), 0);
         let outer = w.loop_start;
-        w.loop_start = start;
+        w.loop_start = Option::Some(start);
         expr(inout w, inout plan, node.c, CTX_READ, next);
         w.loop_start = outer;
         pop_to(inout w, mark);
     } else if kind == E_LOOP {
         let outer = w.loop_start;
-        w.loop_start = start;
+        w.loop_start = Option::Some(start);
         expr(inout w, inout plan, node.a, CTX_READ, next);
         w.loop_start = outer;
     } else if kind == E_RANGE {
@@ -1100,7 +1115,7 @@ fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
             declare(inout w, inout plan, binding);
         }
         let outer = w.closure_start;
-        w.closure_start = start;
+        w.closure_start = Option::Some(start);
         expr(inout w, inout plan, node.e, CTX_VALUE, next);
         w.closure_start = outer;
         pop_to(inout w, mark);
@@ -1114,8 +1129,8 @@ fn expr(inout w: Walk, inout plan: Plan, id: u32, ctx: u8, depth: u64) {
 // The function whose body holds the selection, and the item around it.
 copy struct Frame {
     function: u32,
-    // The `impl` or conformance item, or NONE for a free function.
-    owner: u32,
+    // The `impl` or conformance item, when the function is a method.
+    owner: Option[u32],
 }
 
 fn holds(in ast: Ast, f: u32, first: u64, last: u64) -> bool {
@@ -1133,7 +1148,7 @@ fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
         let item = item_at(in ast, id);
         if item.kind == ITEM_FUNCTION {
             if holds(in ast, item.node, first, last) {
-                return Option::Some(Frame { function: item.node, owner: NONE });
+                return Option::Some(Frame { function: item.node, owner: Option::None });
             }
             continue;
         }
@@ -1147,7 +1162,7 @@ fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
         for m in 0..list_len(in ast, methods) {
             let f = list_at(in ast, methods, m);
             if holds(in ast, f, first, last) {
-                return Option::Some(Frame { function: f, owner: id });
+                return Option::Some(Frame { function: f, owner: Option::Some(id) });
             }
         }
     }
@@ -1155,22 +1170,21 @@ fn frame_of(in ast: Ast, first: u64, last: u64) -> Option[Frame] {
 }
 
 // The start of the token that opens the parenthesis closed by token `i`.
-fn matching_open(in t: Tokens, i: u64) -> u64 {
+fn matching_open(in t: Tokens, i: u64) -> Option[u64] {
     let mut depth: u64 = 0;
     let mut at = i;
-    while at != NOWHERE {
+    loop {
         let kind = kind_of(in t, at);
         if closes(kind) {
             depth = depth +% 1;
         } else if opens(kind) {
             depth = depth -| 1;
             if depth == 0 {
-                return at;
+                return Option::Some(at);
             }
         }
-        at = prev_token(in t, at);
+        at = prev_token(in t, at)?;
     }
-    NOWHERE
 }
 
 fn token_is(in src: Slice[u8], in t: Tokens, i: u64, in want: Str) -> bool {
@@ -1194,28 +1208,36 @@ fn scoped(in src: Slice[u8], in t: Tokens, start: u64, end: u64) -> bool {
         i = next_token(in t, token_end(in t, i));
     }
     // The attributes before `pub` and `fn`.
-    let mut at = prev_token(in t, next_token(in t, start));
-    while at != NOWHERE {
-        if token_is(in src, in t, at, in "pub") {
-            at = prev_token(in t, at);
+    let mut before = prev_token(in t, next_token(in t, start));
+    loop {
+        let Option::Some(last) = before else {
+            return false;
+        };
+        if token_is(in src, in t, last, in "pub") {
+            before = prev_token(in t, last);
             continue;
         }
-        if kind_of(in t, at) == k_r_paren() {
-            at = prev_token(in t, matching_open(in t, at));
-            if at == NOWHERE {
+        let mut name = last;
+        if kind_of(in t, last) == k_r_paren() {
+            let Option::Some(open) = matching_open(in t, last) else {
                 return false;
-            }
+            };
+            let Option::Some(found) = prev_token(in t, open) else {
+                return false;
+            };
+            name = found;
         }
-        let sign = prev_token(in t, at);
-        if sign == NOWHERE || kind_of(in t, sign) != k_at() {
+        let Option::Some(sign) = prev_token(in t, name) else {
+            return false;
+        };
+        if kind_of(in t, sign) != k_at() {
             return false;
         }
-        if !token_is(in src, in t, at, in "allow") {
+        if !token_is(in src, in t, name, in "allow") {
             return true;
         }
-        at = prev_token(in t, sign);
+        before = prev_token(in t, sign);
     }
-    false
 }
 
 fn word_is(in w: Walk, word: Text, in want: Str) -> bool {
@@ -1361,7 +1383,7 @@ fn signature(
         }
         i = next_token(in w.tokens, end);
     }
-    if frame.owner != NONE {
+    if frame.owner != Option::None {
         owner(in src, in w, frame, inout plan);
     }
 }
@@ -1379,10 +1401,10 @@ fn owner(
     // a line before the method.
     let mut i = next_token(in w.tokens, widen_u64(node.start));
     loop {
-        i = prev_token(in w.tokens, i);
-        if i == NOWHERE {
+        let Option::Some(before) = prev_token(in w.tokens, i) else {
             return;
-        }
+        };
+        i = before;
         let start = start_of(in w.tokens, i);
         let at_margin = indent_at(in src, start) == start -% line_start(in src, start);
         if at_margin && indent_at(in src, start) < indent_at(in src, widen_u64(node.start)) {
@@ -1495,12 +1517,10 @@ fn interface(
         let declared_inside = binding.declared >= w.first && binding.declared < w.last;
         let is_param = !declared_inside && (binding.used & USED_INSIDE) != 0;
         let is_result = declared_inside
-            && w.expression == NONE
-            && binding.block == w.block
-            && widen_u64(binding.statement) >= w.from
-            && widen_u64(binding.statement) <= w.to
+            && w.expression == Option::None
+            && declared_in_run(in w, binding)
             && (binding.used & USED_AFTER) != 0;
-        let mut want = NOWHERE;
+        let mut want: Option[u64] = Option::None;
         if is_param {
             if binding.kind == BIND_CAPABILITY {
                 return false;
@@ -1511,7 +1531,7 @@ fn interface(
             plan.results.push(id);
         }
         if (is_param || is_result) && binding.kind != BIND_SELF && !present(in binding.written) {
-            want = plan.wants.len();
+            want = Option::Some(plan.wants.len());
             plan.wants.push(
                 if is_param {
                     binding.inside
@@ -1525,6 +1545,15 @@ fn interface(
     true
 }
 
+// Whether a `let` of the matched statement run declares `binding`.
+fn declared_in_run(in w: Walk, binding: Binding) -> bool {
+    let Option::Some(site) = binding.site else {
+        return false;
+    };
+    let statement = widen_u64(site.statement);
+    w.block == Option::Some(site.block) && statement >= w.from && statement <= w.to
+}
+
 // Whether statement `i` of the matched block binds names that all leave the
 // new function, so that none of its value stays behind.
 fn all_returned(in w: Walk, in bindings: Slice[Binding], i: u64) -> bool {
@@ -1533,7 +1562,10 @@ fn all_returned(in w: Walk, in bindings: Slice[Binding], i: u64) -> bool {
         let Option::Some(binding) = bindings.try_get(id) else {
             continue;
         };
-        if binding.block == w.block && widen_u64(binding.statement) == i {
+        let Option::Some(site) = binding.site else {
+            continue;
+        };
+        if w.block == Option::Some(site.block) && widen_u64(site.statement) == i {
             if (binding.used & USED_AFTER) == 0 {
                 return false;
             }
@@ -1545,8 +1577,8 @@ fn all_returned(in w: Walk, in bindings: Slice[Binding], i: u64) -> bool {
 
 // Wants the type of every value a selected `let` keeps to itself. Its owner
 // would be dropped when the new function returns, not where its scope ended.
-fn dropped_values(in w: Walk, inout plan.{bindings, drops, wants}: Plan) {
-    let node = expr_at(in w.ast, w.block);
+fn dropped_values(in w: Walk, block: u32, inout plan.{bindings, drops, wants}: Plan) {
+    let node = expr_at(in w.ast, block);
     for i in w.from..list_len(in w.ast, node.a) {
         if i > w.to {
             break;
@@ -1604,16 +1636,16 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     if from >= tokens.kind.len() || start_of(in tokens, from) >= last {
         return Option::None;
     }
-    let mut to = prev_token(in tokens, next_token(in tokens, last));
-    if to == NOWHERE || to < from || token_end(in tokens, to) > last {
+    let mut to = prev_token(in tokens, next_token(in tokens, last))?;
+    if to < from || token_end(in tokens, to) > last {
         return Option::None;
     }
     let begin = start_of(in tokens, from);
     let mut finish = token_end(in tokens, to);
     let semi = kind_of(in tokens, to) == k_semi();
     if semi {
-        to = prev_token(in tokens, to);
-        if to == NOWHERE || to < from {
+        to = prev_token(in tokens, to)?;
+        if to < from {
             return Option::None;
         }
         finish = token_end(in tokens, to);
@@ -1633,14 +1665,14 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
         last: finish,
         env_name: ChunkSeq::new[u32](),
         env_binding: ChunkSeq::new[u64](),
-        loop_start: NOWHERE,
-        closure_start: NOWHERE,
-        block: NONE,
+        loop_start: Option::None,
+        closure_start: Option::None,
+        block: Option::None,
         from: 0,
         to: 0,
         run: absent(),
         ends_block: false,
-        expression: NONE,
+        expression: Option::None,
         handled: ChunkSeq::new[Text](),
         escapes: false,
         refused: false,
@@ -1672,22 +1704,26 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     }
 
     let body_tail = expr_at(in w.ast, node.body).b;
-    if w.block != NONE && !(semi && w.ends_block) {
-        w.expression = NONE;
+    let run_block = match w.block {
+        Option::Some(block) if !(semi && w.ends_block) => Option::Some(block),
+        _ => Option::None,
+    };
+    if let Option::Some(found) = run_block {
+        w.expression = Option::None;
         plan.replace = w.run;
-        let block = expr_at(in w.ast, w.block);
+        let block = expr_at(in w.ast, found);
         if w.ends_block {
             plan.tail = true;
             plan.has_value = true;
             let tail = expr_at(in w.ast, block.b);
-            plan.value_want = plan.wants.len();
+            plan.value_want = Option::Some(plan.wants.len());
             plan.wants.push(Text { start: widen_u64(tail.start), end: widen_u64(tail.end) });
             if block.b == body_tail && node.result != NONE {
                 plan.value_written = result_type(in w, frame, limit_of(in w, node.body));
             }
         }
-    } else if w.expression != NONE {
-        let value = expr_at(in w.ast, w.expression);
+    } else if let Option::Some(found) = w.expression {
+        let value = expr_at(in w.ast, found);
         // A place or a literal on its own has nothing to move, and moving
         // a place would copy what the code around it writes.
         if value.kind == E_NAME
@@ -1700,7 +1736,7 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
         plan.statements = false;
         plan.replace = Text { start: begin, end: finish };
         plan.has_value = true;
-        plan.value_want = plan.wants.len();
+        plan.value_want = Option::Some(plan.wants.len());
         plan.wants.push(Text { start: begin, end: finish });
     } else {
         return Option::None;
@@ -1708,8 +1744,10 @@ pub fn extract_plan(in text: Str, first: u64, last: u64) -> Option[Plan] {
     if !interface(in w, in plan.bindings.as_slice(), inout plan) {
         return Option::None;
     }
-    if w.block != NONE && plan.statements {
-        dropped_values(in w, inout plan);
+    if let Option::Some(block) = w.block {
+        if plan.statements {
+            dropped_values(in w, block, inout plan);
+        }
     }
     copy_names(in src, in w.tokens, inout plan);
     plan.moved_indent = indent_at(in src, plan.replace.start);
@@ -1853,7 +1891,9 @@ pub fn extract_shape_matters(in plan: Plan, shape: u64) -> bool {
         return true;
     }
     for i in 0..plan.params.len() {
-        let id = plan.params.try_get(i).unwrap_or(NOWHERE);
+        let Option::Some(id) = plan.params.try_get(i) else {
+            continue;
+        };
         if let Option::Some(binding) = plan.bindings.try_get(id) {
             if (binding.used & USED_MOVE) != 0 {
                 return true;
@@ -1987,13 +2027,16 @@ fn put_type(
     in plan: Plan,
     in types: Types,
     written: Text,
-    want: u64,
+    want: Option[u64],
 ) -> bool {
     if present(in written) {
         r#out.extend(in src[written.start..written.end]);
         return true;
     }
-    let span = text_at(in types.spans.as_slice(), want);
+    let Option::Some(index) = want else {
+        return false;
+    };
+    let span = text_at(in types.spans.as_slice(), index);
     if !present(in span) {
         return false;
     }
@@ -2016,8 +2059,8 @@ fn path_text(in plan: Plan, i: u64) -> Text {
 }
 
 // The uses of the fields of `binding` below path `i`, its own included, or
-// NONE when another of its paths holds it.
-fn path_uses(in plan: Plan, binding: u64, i: u64) -> u32 {
+// nothing when another of its paths holds it.
+fn path_uses(in plan: Plan, binding: u64, i: u64) -> Option[u32] {
     let own = path_text(in plan, i);
     let pool = plan.pool.as_slice();
     let mut flags: u32 = 0;
@@ -2029,7 +2072,7 @@ fn path_uses(in plan: Plan, binding: u64, i: u64) -> u32 {
             continue;
         }
         if path_holds(in pool[other.path.start..other.path.end], in pool[own.start..own.end]) {
-            return NONE;
+            return Option::None;
         }
         if j == i
             || path_holds(in pool[own.start..own.end], in pool[other.path.start..other.path.end])
@@ -2037,7 +2080,7 @@ fn path_uses(in plan: Plan, binding: u64, i: u64) -> u32 {
             flags = flags | other.used;
         }
     }
-    flags
+    Option::Some(flags)
 }
 
 fn writes(flags: u32, mutable: bool) -> bool {
@@ -2073,7 +2116,7 @@ fn put_parameter(
         in plan,
         in types,
         binding.written,
-        plan.binding_want.try_get(id).unwrap_or(NOWHERE),
+        plan.binding_want.try_get(id).unwrap_or(Option::None),
     ) {
         return false;
     }
@@ -2114,9 +2157,10 @@ fn put_parameter(
             if field.binding != id {
                 continue;
             }
-            let flags = path_uses(in plan, id, i);
-            if flags != NONE && !writes(flags, binding.mutable) {
-                mixed = true;
+            if let Option::Some(flags) = path_uses(in plan, id, i) {
+                if !writes(flags, binding.mutable) {
+                    mixed = true;
+                }
             }
         }
     }
@@ -2131,10 +2175,9 @@ fn put_parameter(
             if field.binding != id {
                 continue;
             }
-            let flags = path_uses(in plan, id, i);
-            if flags == NONE {
+            let Option::Some(flags) = path_uses(in plan, id, i) else {
                 continue;
-            }
+            };
             if !first {
                 put(inout paths, in ", ");
             }
@@ -2361,7 +2404,9 @@ pub fn extract_render(
 ) -> Option[Render] {
     let src = text.as_bytes();
     for k in 0..plan.drops.len() {
-        let i = plan.drops.try_get(k).unwrap_or(NOWHERE);
+        let Option::Some(i) = plan.drops.try_get(k) else {
+            return Option::None;
+        };
         let kept = type_of(in types, i);
         if !plain_type(in src, in plan, in kept.as_slice()) {
             return Option::None;
@@ -2374,7 +2419,9 @@ pub fn extract_render(
     let mut args = ChunkSeq::new[u8]();
     let mut arg_ends = ChunkSeq::new[u64]();
     for i in 0..plan.params.len() {
-        let id = plan.params.try_get(i).unwrap_or(NOWHERE);
+        let Option::Some(id) = plan.params.try_get(i) else {
+            return Option::None;
+        };
         if !put_parameter(
             inout params,
             inout args,
@@ -2398,7 +2445,9 @@ pub fn extract_render(
     let count = plan.results.len();
     let indent = indent_at(in src, plan.replace.start);
     for i in 0..count {
-        let id = plan.results.try_get(i).unwrap_or(NOWHERE);
+        let Option::Some(id) = plan.results.try_get(i) else {
+            return Option::None;
+        };
         let Option::Some(binding) = plan.bindings.try_get(id) else {
             return Option::None;
         };
@@ -2407,7 +2456,7 @@ pub fn extract_render(
             put(inout receive, in ", ");
             put(inout returned, in ", ");
         }
-        let want = plan.binding_want.try_get(id).unwrap_or(NOWHERE);
+        let want = plan.binding_want.try_get(id).unwrap_or(Option::None);
         if !put_type(inout result, in src, in plan, in types, binding.written, want) {
             return Option::None;
         }

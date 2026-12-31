@@ -7,7 +7,7 @@ use self::records::{
     Flag,
     KIND_STATE_MASK,
     MAX_ALLOCATIONS,
-    NO_ADDRESS,
+    MAX_U64,
     SLOT_WORDS,
     SlotWord,
     flag,
@@ -59,6 +59,28 @@ pub fn book_new(c: Cfg) -> Book {
     }
 }
 
+// Limits of a lexical region. A single chunk spans the usable range.
+// Padding and guard pages in the backing remain outside this budget.
+pub const REGION_MAX_ALLOCATIONS: u64 = 1048576;
+pub const REGION_MAX_CHECKPOINTS: u64 = 256;
+pub const REGION_SERIAL_COUNT: u64 = 4398046511104;
+
+pub fn bounded_book(capacity: u64, max_align: u64) -> Book {
+    let mut book = book_new(Cfg {
+        initial: capacity,
+        max_chunk: capacity,
+        max_reserved: capacity,
+        max_align,
+        max_allocations: REGION_MAX_ALLOCATIONS,
+        max_checkpoints: REGION_MAX_CHECKPOINTS,
+        retained: capacity,
+    });
+    // A general Book stops at u64::MAX. Allocation and checkpoint serials
+    // are opaque within this book, so use the final interval of that space.
+    book.next_serial = MAX_U64 -% REGION_SERIAL_COUNT;
+    book
+}
+
 pub fn book_stats(in b: Book) -> Stats {
     let mut used: u64 = 0;
     for i in 0..b.nchunks {
@@ -89,24 +111,23 @@ pub fn book_take_pending(inout b.{pending}: Book) -> ChunkSeq[Action] {
 }
 
 // Byte and value reads need neither the element counts nor the linear
-// flags. A null address asks the caller to fetch the full diagnostic.
-pub fn book_try_range(in b: Book, slot: u64, serial: u64, kind: u64) -> ByteRange {
-    let miss = ByteRange { addr: NO_ADDRESS, len: 0 };
+// flags. `None` asks the caller to fetch the full diagnostic.
+pub fn book_try_range(in b: Book, slot: u64, serial: u64, kind: u64) -> Option[ByteRange] {
     if slot >= b.nslots {
-        return miss;
+        return Option::None;
     }
     let base = slot *% SLOT_WORDS;
     let s = b.slots.try_get(base +% SlotWord::Serial).unwrap_or(0);
     if s != serial {
-        return miss;
+        return Option::None;
     }
     let flags = b.slots.try_get(base +% SlotWord::Flags).unwrap_or(0);
     if (flags & KIND_STATE_MASK) != kind {
-        return miss;
+        return Option::None;
     }
     let addr = b.slots.try_get(base +% SlotWord::Addr).unwrap_or(0);
     let len = b.slots.try_get(base +% SlotWord::Len).unwrap_or(0);
-    ByteRange { addr, len }
+    Option::Some(ByteRange { addr, len })
 }
 
 pub fn book_view(in b: Book, slot: u64, serial: u64, kind: u64) -> Result[View, Fault] {

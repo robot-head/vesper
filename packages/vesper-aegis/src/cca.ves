@@ -25,6 +25,7 @@ use self::cbor::{
     decode,
     decode_span,
     decode_whole_at,
+    is_kind,
     kind,
     materialize_bytes,
     put_str,
@@ -78,6 +79,7 @@ const FORMAT_CCA_TOKEN: u64 = 4;
 const R_EXPECTED_MAP: u64 = 2;
 const R_NON_INTEGER_KEY: u64 = 3;
 const R_DUPLICATE_KEY: u64 = 4;
+@allow(adhoc_sentinel_protocol, reason = "an error code, not a stand-in for a missing value")
 const R_MISSING: u64 = 5;
 const R_EXPECTED_TEXT: u64 = 6;
 const R_UNSUPPORTED_HASH: u64 = 7;
@@ -172,9 +174,9 @@ fn int_key(in n: Slice[u64], i: u64) -> Option[u64] {
     if a > I64_MAX {
         return Option::None;
     }
-    if k == K_UINT {
+    if k == Option::Some(K_UINT) {
         Option::Some(a)
-    } else if k == K_NINT {
+    } else if k == Option::Some(K_NINT) {
         // -1 - a.
         Option::Some(a ^ ALL_BITS)
     } else {
@@ -185,7 +187,7 @@ fn int_key(in n: Slice[u64], i: u64) -> Option[u64] {
 // The integer node at `i` as a u64 (u64::try_from of an Integer: negative
 // integers and non-integers fail).
 fn uint(in n: Slice[u64], i: u64) -> Option[u64] {
-    if kind(in n, i) == K_UINT {
+    if is_kind(in n, i, K_UINT) {
         Option::Some(arg(in n, i))
     } else {
         Option::None
@@ -194,7 +196,7 @@ fn uint(in n: Slice[u64], i: u64) -> Option[u64] {
 
 // ClaimMap::new: the map node at `i` with integer keys, none repeated.
 fn claim_map(in n: Slice[u64], i: u64, field: u64) -> Unit eff [Fail[AErr]] {
-    if kind(in n, i) != K_MAP {
+    if !is_kind(in n, i, K_MAP) {
         cbor_err(field, R_EXPECTED_MAP);
     }
     let count = arg(in n, i);
@@ -244,7 +246,7 @@ fn find(in n: Slice[u64], i: u64, key: u64) -> Option[u64] {
             return Option::None;
         }
         let v = skip(in n, at);
-        if kind(in n, at) == K_UINT && arg(in n, at) == key {
+        if is_kind(in n, at, K_UINT) && arg(in n, at) == key {
             return Option::Some(v);
         }
         at = skip(in n, v);
@@ -262,7 +264,7 @@ fn get(in n: Slice[u64], i: u64, key: u64, field: u64) -> u64 eff [Fail[AErr]] {
 
 // A byte string node, or "expected byte string".
 fn bytes(in n: Slice[u64], i: u64, field: u64) -> u64 eff [Fail[AErr]] {
-    if kind(in n, i) != K_BYTES {
+    if !is_kind(in n, i, K_BYTES) {
         cbor_err(field, R_EXPECTED_BYTES);
     }
     str_len(in n, i)
@@ -271,7 +273,7 @@ fn bytes(in n: Slice[u64], i: u64, field: u64) -> u64 eff [Fail[AErr]] {
 // parse_algo: a hash algorithm name.
 fn algo(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], i: u64, field: u64) -> u64
     eff [Fail[AErr]] {
-    if kind(in n, i) != K_TEXT {
+    if !is_kind(in n, i, K_TEXT) {
         cbor_err(field, R_EXPECTED_TEXT);
     }
     if text_eq_s(in b, in s, in n, i, "sha-256".as_bytes()) {
@@ -326,7 +328,7 @@ fn realm_claims_node(
     }
     put_str(in n, rim, inout w);
     let rems = get(in n, m, REALM_EXTENSIBLE_MEASUREMENTS, F_REMS);
-    if kind(in n, rems) != K_ARRAY {
+    if !is_kind(in n, rems, K_ARRAY) {
         cbor_err(F_REMS, R_EXPECTED_ARRAY);
     }
     if arg(in n, rems) != CCA_REMS {
@@ -386,7 +388,7 @@ pub fn realm_claims(
 fn opt_text(in n: Slice[u64], m: u64, key: u64, field: u64, inout w: Slice[u64]) -> Unit
     eff [Fail[AErr]] {
     if let Option::Some(v) = find(in n, m, key) {
-        if kind(in n, v) != K_TEXT {
+        if !is_kind(in n, v, K_TEXT) {
             cbor_err(field, R_EXPECTED_TEXT);
         }
         put(inout w, 1);
@@ -407,7 +409,7 @@ fn sw_component(in n: Slice[u64], c: u64, inout w: Slice[u64]) -> Unit eff [Fail
             break;
         }
         let key = arg(in n, at);
-        if kind(in n, at) != K_UINT
+        if !is_kind(in n, at, K_UINT)
             || (key != SW_MEASUREMENT_TYPE
                 && key != SW_MEASUREMENT_VALUE
                 && key != SW_VERSION
@@ -449,7 +451,7 @@ fn tbb_rotpk(
         cbor_err(F_TBB_ROTPK, R_ROTPK_SHAPE);
     }
     let name = get(in n, r, ROTPK_NAME, F_ROTPK_NAME);
-    if kind(in n, name) != K_TEXT {
+    if !is_kind(in n, name, K_TEXT) {
         cbor_err(F_ROTPK_NAME, R_EXPECTED_TEXT);
     }
     if !text_eq_s(in b, in s, in n, name, "CM".as_bytes())
@@ -478,7 +480,7 @@ fn opt_array(in n: Slice[u64], m: u64, key: u64, field: u64, max: u64, too_many:
         Option::Some(v) => v,
         Option::None => return Option::None,
     };
-    if kind(in n, v) != K_ARRAY {
+    if !is_kind(in n, v, K_ARRAY) {
         cbor_err(field, R_EXPECTED_ARRAY);
     }
     if arg(in n, v) > max {
@@ -598,7 +600,7 @@ pub fn platform_claims(
 fn platform_profile_at(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], m: u64) -> u64
     eff [Fail[AErr]] {
     let p = get(in n, m, PROFILE, F_PLATFORM_PROFILE);
-    if kind(in n, p) != K_TEXT {
+    if !is_kind(in n, p, K_TEXT) {
         cbor_err(F_PLATFORM_PROFILE, R_EXPECTED_TEXT);
     }
     if text_eq_s(in b, in s, in n, p, "http://arm.com/CCA-SSD/1.0.0".as_bytes()) {
@@ -626,7 +628,7 @@ fn realm_profile_at(in b: Slice[u8], in s: Slice[u8], in n: Slice[u64], m: u64) 
         Option::Some(p) => p,
         Option::None => return 0,
     };
-    if kind(in n, p) != K_TEXT {
+    if !is_kind(in n, p, K_TEXT) {
         cbor_err(F_REALM_PROFILE, R_EXPECTED_TEXT);
     }
     if text_eq_s(in b, in s, in n, p, "tag:arm.com,2023:realm#1.0.0".as_bytes()) {
@@ -648,7 +650,7 @@ pub fn realm_profile(in b: Slice[u8], inout n: Slice[u64], inout st: Slice[u64])
 
 // CMW record `[263, bstr]`, returning the byte-string node.
 fn cmw_record_node(in n: Slice[u64], v: u64, field: u64) -> u64 eff [Fail[AErr]] {
-    if kind(in n, v) != K_ARRAY {
+    if !is_kind(in n, v, K_ARRAY) {
         cbor_err(field, R_CMW_NOT_ARRAY);
     }
     if arg(in n, v) != 2 {
@@ -656,7 +658,7 @@ fn cmw_record_node(in n: Slice[u64], v: u64, field: u64) -> u64 eff [Fail[AErr]]
     }
     let cf = v +% 2;
     let bnode = skip(in n, cf);
-    if kind(in n, cf) != K_UINT {
+    if !is_kind(in n, cf, K_UINT) {
         cbor_err(field, R_CMW_CF_NOT_INT);
     }
     if arg(in n, cf) != CCA_CMW_CONTENT_FORMAT {
@@ -705,7 +707,7 @@ pub fn cca_token_parse(
         raise(k_over_budget(), FORMAT_CCA_TOKEN, FIELD_TOKEN, MAX_CCA_TOKEN_LEN, b.len());
     }
     decode_whole_at(in b, 0, F_TOKEN_COLLECTION, inout n, inout st);
-    if kind(in n, 1) != K_TAG {
+    if !is_kind(in n, 1, K_TAG) {
         cbor_err(F_TOKEN_COLLECTION, R_MISSING_COLLECTION_TAG);
     }
     let tag = arg(in n, 1);

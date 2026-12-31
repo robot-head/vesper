@@ -25,36 +25,54 @@ use @vesper/check-data::names::{
     region_operation,
     region_sequence_arity,
 };
-use @vesper/check-data::types::{TyKind, TyPass};
+use @vesper/check-data::types::{TyKind, TyMode, TyPass};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, w};
-use @vesper/check-data::world::region_source_name;
-use @vesper/check-regions-seqs::regions::{box_label, watermark_label};
-use @vesper/place-ir-lower::ast::{Ast, Ex, PT_MUTABLE, RegionSpan, call_arg_mode_pass};
+use @vesper/check-data::world::{
+    REGION_GENERIC_BOUND,
+    REGION_STORAGE_ARITY,
+    region_components,
+    region_source_name,
+};
+use @vesper/check-regions-seqs::regions::{box_label, seq_region_label, watermark_label};
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    Ex,
+    LOCAL_CALLABLE,
+    PT_MUTABLE,
+    Pm,
+    RegionSpan,
+    X_ASSIGN,
+    X_BLOCK,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_HANDLE,
+    X_NAME,
+    X_STRUCT,
+    X_TUPLE,
+    call_arg_mode_pass,
+};
 use @vesper/place-ir-lower::lower::{
     L,
+    binds_at,
     closure_free_names,
+    ctor_of,
     expression_nodes,
     free_names_new,
     free_names_of,
+    function_effect_row,
+    pattern_binds,
+    pattern_params,
 };
 use @vesper/place-ir::codes::Pat;
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
-// `Ex.kind` of a name, a field access, a block and a call.
-const X_NAME: u8 = 2;
-const X_TUPLE: u8 = 3;
-const X_FIELD: u8 = 5;
-const X_BLOCK: u8 = 10;
-const X_CALL: u8 = 11;
 // A block statement: its let flag, its pattern, its value expression.
 const STATEMENT_WORDS: u64 = 3;
 const STATEMENT_VALUE: u64 = 2;
 // A constructor pattern's field: its name, then its pattern.
 const FIELD_PATTERN_WORDS: u64 = 2;
-const X_ASSIGN: u8 = 9;
-const X_CLOSURE: u8 = 21;
-const X_HANDLE: u8 = 22;
 const LET: u64 = 1;
 const ARG_WORDS: u64 = 2;
 const PAYLOAD: u64 = 1;
@@ -64,6 +82,10 @@ const LOCAL_MARK: Str = "rewind requires a checkpoint acquired and consumed dire
 const RETAINED: Str = "a write may retain a post-checkpoint region handle";
 const DISCARDED: Str = "rewind discards this storage";
 const REWIND_CODE: Str = "E0796";
+const ORDER_CODE: Str = "E0315";
+const ORDER_MESSAGE: Str = "cannot rewind past a newer live checkpoint of this region";
+const ORDER_RELATED: Str = "newer checkpoint acquired here";
+const ORDER_HELP: Str = "commit or rewind the newer checkpoint first";
 const REWIND_MESSAGE_HEAD: Str = "region box '";
 const REWIND_MESSAGE_TAIL: Str = "' is used after a rewind discarded its allocation";
 const REWIND_RELATED: Str = "rewound past the allocation here";
@@ -99,18 +121,19 @@ fn executed_calls(in ast: Ast, id: u64) -> Option[ChunkSeq[u64]] {
         return Option::None;
     };
     let mut calls = ChunkSeq::new[u64]();
-    let mut nested_start = NONE64;
-    let mut nested_end = NONE64;
+    // The closure the walk is inside.
+    let mut closure: Option[Ex] = Option::None;
     for i in 0..nodes.len() {
         let node = u64_at(in nodes, i);
         let site = ast.ex(node);
-        if nested_start != NONE64 && nested_start <= site.s0 && site.s1 <= nested_end {
-            continue;
+        if let Option::Some(outer) = closure {
+            if outer.s0 <= site.s0 && site.s1 <= outer.s1 {
+                continue;
+            }
         }
-        nested_start = NONE64;
+        closure = Option::None;
         if site.kind == X_CLOSURE {
-            nested_start = site.s0;
-            nested_end = site.s1;
+            closure = Option::Some(site);
         } else if site.kind == X_CALL {
             calls.push(node);
         }
@@ -118,14 +141,28 @@ fn executed_calls(in ast: Ast, id: u64) -> Option[ChunkSeq[u64]] {
     Option::Some(calls)
 }
 
+// Whether `start` comes after `best`, or there is no `best` yet.
+fn later_than(start: u64, best: Option[u64]) -> bool {
+    best.unwrap_or(start) < start || best.is_none()
+}
+
 // Select the nearest binding, including a mutable shadow which invalidates
 // the proof. Each immutable alias leads to a strictly earlier expression.
-fn callback_initializer(in low: L, callee: Ex) -> u64 {
-    let mut start = NONE64;
-    let mut body = NONE64;
+fn callback_initializer(in low: L, callee: Ex) -> Option[u64] {
+    let mut start: Option[u64] = Option::None;
+    let mut body: Option[u64] = Option::None;
     for i in 0..low.ast.exs.len() {
         let block = low.ast.ex(i);
-        if block.kind != X_BLOCK || block.s0 > callee.s0 || block.s1 < callee.s1 {
+        if block.s0 > callee.s0 || block.s1 < callee.s1 {
+            continue;
+        }
+        if block.kind != X_BLOCK {
+            // Parameters and patterns can shadow a let without
+            // introducing a let of their own.
+            if later_than(block.s0, start) && binds_at(in low, block, n32(callee.a), callee.s0) {
+                start = Option::Some(block.s0);
+                body = Option::None;
+            }
             continue;
         }
         for j in 0..block.n {
@@ -133,95 +170,32 @@ fn callback_initializer(in low: L, callee: Ex) -> u64 {
             if low.ast.x(statement) != LET {
                 continue;
             }
-            let pat = low.ast.pt(low.ast.x(inc(statement)));
-            if pat.kind != Pat::Bind
-                || pat.a != callee.a
-                || pat.s1 >= callee.s0
-                || (start != NONE64 && pat.s0 <= start)
-            {
+            let pattern = low.ast.x(inc(statement));
+            let pat = low.ast.pt(pattern);
+            if pat.s1 >= callee.s0 || !later_than(pat.s0, start) {
+                continue;
+            }
+            if pat.kind == Pat::Bind {
+                if pat.a != callee.a {
+                    continue;
+                }
+            } else if !pattern_binds(in low, pattern, n32(callee.a)) {
                 continue;
             }
             let id = statement_value(in low.ast, block, j);
-            let value = low.ast.ex(id);
-            start = pat.s0;
-            body = if pat.b != PT_MUTABLE && value.s1 <= callee.s0 && value.s0 < callee.s0 {
-                id
+            // Inside the initializer, an earlier binding still applies.
+            if id != NONE64 && low.ast.ex(id).s1 > callee.s0 {
+                continue;
+            }
+            start = Option::Some(pat.s0);
+            body = if pat.kind == Pat::Bind && pat.b != PT_MUTABLE && id != NONE64 {
+                Option::Some(id)
             } else {
-                NONE64
+                Option::None
             };
         }
     }
     body
-}
-
-// A closed local callback can carry a brand without checkpointing or
-// constructing a sequence. Prove that it calls only known operations.
-fn callback_compatible(in low: L, callee: Ex, label: u32, owner: bool) -> bool {
-    let mut target = callee;
-    while target.kind == X_NAME {
-        let initializer = callback_initializer(in low, target);
-        if initializer == NONE64 {
-            return false;
-        }
-        target = low.ast.ex(initializer);
-    }
-    if target.kind != X_CLOSURE {
-        return false;
-    }
-    let Option::Some(nodes) = executed_calls(in low.ast, target.c) else {
-        return false;
-    };
-    for i in 0..nodes.len() {
-        let site = low.ast.ex(u64_at(in nodes, i));
-        let method = low.ast.ex(site.a);
-        if method.kind != X_FIELD {
-            return false;
-        }
-        let receiver = low.ast.ex(method.a);
-        let ty = expression_type(in low, receiver);
-        if ty != NONE32
-            && sequence_label(in low, ty) != 0
-            && region_sequence_arity(in low.ctx.names, n32(method.b)).is_some()
-        {
-            continue;
-        }
-        if receiver.kind != X_NAME || n32(receiver.a) +% 1 != label {
-            return false;
-        }
-        if ty != NONE32 && low.ctx.types.kind(ty) != TyKind::Infer {
-            return false;
-        }
-        let mut found = false;
-        for j in 0..REGION_OPERATIONS {
-            if low.ctx.names.spells(n32(method.b), in region_operation(j).as_bytes()) {
-                found = true;
-                break;
-            }
-        }
-        if !found
-            || (owner && low.ctx.names.spells(n32(method.b), in REGION_CHECKPOINT.as_bytes()))
-            || (!owner && low.ctx.names.spells(n32(method.b), in REGION_SEQ_OP.as_bytes()))
-        {
-            return false;
-        }
-    }
-    true
-}
-
-// The typed callee span records a callable for indirect dispatch. Its
-// capability row is an upper bound on accessible brands. In the absence
-// of a checked implementation, either operation must be assumed possible.
-// Do this before looking up a same-named package function, which a local
-// callable or parameter can shadow.
-fn indirect_conflict(in low: L, target: Ex, label: u32, cap: u32, owner: bool) -> bool {
-    let ty = expression_type(in low, target);
-    if ty == NONE32
-        || low.ctx.types.kind(ty) != TyKind::Fn
-        || !type_contains_capability(in low.ctx.types, ty, cap)
-    {
-        return false;
-    }
-    target.kind != X_NAME || !callback_compatible(in low, target, label, owner)
 }
 
 copy struct RegionScope {
@@ -230,95 +204,145 @@ copy struct RegionScope {
     label: u32,
 }
 
-// Specialization rewrites the formal operation receivers and effect
-// labels to the selected caller label. Follow each reachable function once
-// for that label. A private region has its own normalized capability.
-fn helper_conflict(
+// The same helper can be reached through several closures, or through
+// a recursive cycle. Visit each body once for the brand it observes.
+// An immutable local closure keeps the caller's brand. A specialized
+// function refers to the formal at its own position in the effect row.
+copy struct StorageBody {
+    body: u64,
+    brand: u32,
+    closure: bool,
+}
+
+fn enqueue_body(inout work: ChunkSeq[StorageBody], next: StorageBody) {
+    for i in 0..work.len() {
+        if let Option::Some(old) = work.try_get(i) {
+            if old.body == next.body && old.brand == next.brand {
+                return;
+            }
+        }
+    }
+    work.push(next);
+}
+
+fn local_callback(in low: L, callee: Ex) -> Option[Ex] {
+    let mut target = callee;
+    while target.kind == X_NAME {
+        let initializer = callback_initializer(in low, target)?;
+        target = low.ast.ex(initializer);
+    }
+    if target.kind == X_CLOSURE {
+        Option::Some(target)
+    } else {
+        Option::None
+    }
+}
+
+// An unknown method in a closure may itself have access to the brand.
+// Only the builtin region operations and sequence methods have known
+// effects here. Keep the syntactic check even if the result was erased.
+fn callback_method(
     in low: L,
     in scopes: Slice[RegionScope],
-    call: Ex,
+    method: Ex,
     label: u32,
-    cap: u32,
+    brand: u32,
     owner: bool,
-    inout work: ChunkSeq[u64],
 ) -> bool {
-    let callee = low.ast.ex(call.a);
-    if indirect_conflict(in low, callee, label, cap, owner) {
+    let receiver = low.ast.ex(method.a);
+    let ty = expression_type(in low, receiver);
+    if ty != NONE32
+        && sequence_label(in low, ty) != 0
+        && region_sequence_arity(in low.ctx.names, n32(method.b)).is_some()
+    {
         return true;
     }
-    if callee.kind != X_NAME || label == NONE32 {
+    if receiver.kind != X_NAME {
         return false;
     }
-    let first = low.ast.fn_index(n32(callee.a));
-    if first >= low.ast.fns.len() {
+    if ty != NONE32 && low.ctx.types.kind(ty) != TyKind::Infer {
         return false;
     }
-    if shadowed_region(in low, in scopes, call, label, cap) {
-        return false;
-    }
-    // Borrow the unused tail of the caller's expression buffer. The
-    // prefix contains call sites and must stay intact for the outer walk.
-    let start = work.len();
-    work.push(first);
-    let mut i = start;
-    while i < work.len() {
-        let f = low.ast.function(u64_at(in work, i));
-        i = inc(i);
-        let effects = low.ctx.types.row(f.effects);
-        let mut brand = 0u32;
-        for index in 0..w(effects.n) {
-            let effect = low.ctx.types.effect_at(add(w(effects.a), index));
-            if effect.name == low.ctx.world.k.region && effect.label == label {
-                let sym = function_region_lookup(in low.ctx.names, f.name, index);
-                if sym == NONE32 {
-                    return true;
-                }
-                brand = sym +% 1;
-            }
+    let forbidden = if owner {
+        REGION_CHECKPOINT
+    } else {
+        REGION_SEQ_OP
+    };
+    for j in 0..REGION_OPERATIONS {
+        if low.ctx.names.spells(n32(method.b), in region_operation(j).as_bytes()) {
+            // A callback may open a disjoint scratch region, even with
+            // the enclosing region's own source spelling.
+            let actual = n32(receiver.a) +% 1;
+            return shadowed_region(in low, in scopes, method, actual, brand)
+                || (actual == label
+                    && !low.ctx.names.spells(n32(method.b), in forbidden.as_bytes()));
         }
-        if brand == 0 {
-            continue;
-        }
-        // Entry pruning clears has_body only for emission. A retained
-        // expression is checked even when another entry is selected.
-        if f.body >= low.ast.exs.len() {
+    }
+    false
+}
+
+fn storage_conflict(
+    in low: L,
+    in scopes: Slice[RegionScope],
+    site: Ex,
+    label: u32,
+    context: StorageBody,
+    owner: bool,
+    inout work: ChunkSeq[StorageBody],
+) -> bool {
+    let ty = expression_type(in low, site);
+    if ty != NONE32 {
+        let other = if owner {
+            watermark_label(in low.ctx.types, low.ctx.world.k, ty)
+        } else {
+            sequence_label(in low, ty)
+        };
+        if other == context.brand {
             return true;
         }
-        let Option::Some(nodes) = executed_calls(in low.ast, f.body) else {
+    }
+    // Look at a local callable before a package function of the same
+    // name. A branded function with no visible body may do either thing.
+    let target = low.ast.ex(site.a);
+    let callable = expression_type(in low, target);
+    if callable != NONE32
+        && low.ctx.types.kind(callable) == TyKind::Fn
+        && (context.closure || type_contains_capability(in low.ctx.types, callable, context.brand))
+    {
+        let Option::Some(literal) = local_callback(in low, target) else {
             return true;
         };
-        for j in 0..nodes.len() {
-            let site = low.ast.ex(u64_at(in nodes, j));
-            let target = low.ast.ex(site.a);
-            if indirect_conflict(in low, target, label, brand, owner) {
+        enqueue_body(
+            inout work,
+            StorageBody { body: literal.c, brand: context.brand, closure: true },
+        );
+        return false;
+    }
+    if target.kind == X_FIELD {
+        return context.closure
+            && !callback_method(in low, in scopes, target, label, context.brand, owner);
+    }
+    if target.kind != X_NAME || label == NONE32 {
+        return context.closure;
+    }
+    if shadowed_region(in low, in scopes, site, label, context.brand) {
+        return false;
+    }
+    let index = low.ast.fn_index(n32(target.a));
+    if index >= low.ast.fns.len() {
+        return context.closure;
+    }
+    let f = low.ast.function(index);
+    let effects = low.ctx.types.row(function_effect_row(in low, index));
+    for j in 0..w(effects.n) {
+        let effect = low.ctx.types.effect_at(add(w(effects.a), j));
+        if effect.name == low.ctx.world.k.region && effect.label == label {
+            let sym = function_region_lookup(in low.ctx.names, f.name, j);
+            // Entry pruning can clear has_body while retaining the expression.
+            if sym == NONE32 || f.body >= low.ast.exs.len() {
                 return true;
             }
-            if target.kind == X_NAME && !shadowed_region(in low, in scopes, site, label, brand) {
-                let next = low.ast.fn_index(n32(target.a));
-                if next >= low.ast.fns.len() {
-                    continue;
-                }
-                let mut seen = false;
-                for k in start..work.len() {
-                    if u64_at(in work, k) == next {
-                        seen = true;
-                        break;
-                    }
-                }
-                if !seen {
-                    work.push(next);
-                }
-            } else if target.kind == X_FIELD {
-                let ty = expression_type(in low, site);
-                let other = if owner {
-                    watermark_label(in low.ctx.types, low.ctx.world.k, ty)
-                } else {
-                    sequence_label(in low, ty)
-                };
-                if other == brand {
-                    return true;
-                }
-            }
+            enqueue_body(inout work, StorageBody { body: f.body, brand: sym +% 1, closure: false });
         }
     }
     false
@@ -334,19 +358,19 @@ fn shadowed_region(
     label: u32,
     cap: u32,
 ) -> bool {
-    let mut first = NONE64;
+    let mut first: Option[u64] = Option::None;
     for scope in scopes {
         if scope.start <= call.s0
             && call.s1 <= scope.end
             && scope.label == label
-            && (first == NONE64 || scope.start > first)
+            && later_than(scope.start, first)
         {
-            first = scope.start;
+            first = Option::Some(scope.start);
         }
     }
-    if first == NONE64 {
+    let Option::Some(first) = first else {
         return false;
-    }
+    };
     let lexical = region_identity_lookup(in low.ctx.names, first);
     lexical != NONE32 && lexical +% 1 != cap
 }
@@ -355,10 +379,14 @@ const SEQUENCE_CONFLICT: Str = "a sequence and a checkpoint cannot be live in th
 const SEQUENCE_HELP: Str = "use a nested region for temporary storage or end the sequence scope first";
 
 fn sequence_label(in low: L, ty: u32) -> u32 {
-    if ty == NONE32 || low.ctx.types.name(ty) != low.ctx.world.k.region_seq {
+    if ty == NONE32 {
         return 0;
     }
-    box_label(in low.ctx.types, low.ctx.world.k, ty)
+    if low.ctx.types.name(ty) == low.ctx.world.k.region_seq {
+        box_label(in low.ctx.types, low.ctx.world.k, ty)
+    } else {
+        seq_region_label(in low.ctx.types, low.ctx.world.k, ty)
+    }
 }
 
 fn sequence_conflict(inout rows: Diags, site: Ex) {
@@ -408,29 +436,45 @@ fn check_storage_expression(
     owner: bool,
     inout rows: Diags,
 ) -> bool {
-    let mut nodes = match executed_calls(in low.ast, id) {
-        Option::Some(all) => all,
-        Option::None => return false,
+    let Option::Some(nodes) = executed_calls(in low.ast, id) else {
+        return false;
     };
-    let count = nodes.len();
-    for i in 0..count {
+    let root = StorageBody { body: id, brand: cap, closure: false };
+    let mut work = ChunkSeq::new[StorageBody]();
+    for i in 0..nodes.len() {
         let site = low.ast.ex(u64_at(in nodes, i));
-        let ty = expression_type(in low, site);
-        if ty == NONE32 {
-            continue;
+        work.clear();
+        let mut conflict = storage_conflict(
+            in low,
+            in scopes,
+            site,
+            label,
+            root,
+            owner,
+            inout work,
+        );
+        let mut next = 0u64;
+        while !conflict && next < work.len() {
+            let Option::Some(current) = work.try_get(next) else {
+                return false;
+            };
+            next = inc(next);
+            let Option::Some(calls) = executed_calls(in low.ast, current.body) else {
+                conflict = true;
+                break;
+            };
+            for j in 0..calls.len() {
+                let inner = low.ast.ex(u64_at(in calls, j));
+                if storage_conflict(in low, in scopes, inner, label, current, owner, inout work) {
+                    conflict = true;
+                    break;
+                }
+            }
         }
-        let other = if owner {
-            watermark_label(in low.ctx.types, low.ctx.world.k, ty)
-        } else {
-            sequence_label(in low, ty)
-        };
-        if other == cap
-            || helper_conflict(in low, in scopes, site, label, cap, owner, inout nodes)
-        {
+        if conflict {
             sequence_conflict(inout rows, site);
             return true;
         }
-        nodes.truncate(count);
     }
     true
 }
@@ -442,161 +486,458 @@ fn operand(in ast: Ast, parent: Ex, index: u64) -> u64 {
     ast.x(inc(add(parent.b, index *% ARG_WORDS)))
 }
 
+// A generic parameter T can receive a sequence without spelling
+// RegionSeq in its signature. Carry the actual brand into the callee,
+// including through another generic sink. Check each binding and
+// normalized brand once, so forwarding cycles reach a fixed point.
+copy struct StorageInterval {
+    // The function whose parameter this follows.
+    function: Option[u64],
+    sequence: bool,
+    binding: Option[u32],
+    label: u32,
+    brand: u32,
+}
+
+fn same_function(function: Option[u64], index: u64) -> bool {
+    function.is_some() && function.unwrap_or(0) == index
+}
+
+fn record_parameter(
+    in low: L,
+    index: u64,
+    binding: Option[u32],
+    source: u32,
+    declared: u32,
+    inout pending: ChunkSeq[StorageInterval],
+) {
+    let f = low.ast.function(index);
+    let mut label = NONE32;
+    let mut brand = declared;
+    let effects = low.ctx.types.row(function_effect_row(in low, index));
+    for i in 0..w(effects.n) {
+        let effect = low.ctx.types.effect_at(add(w(effects.a), i));
+        if effect.name != low.ctx.world.k.region {
+            continue;
+        }
+        let sym = function_region_lookup(in low.ctx.names, f.name, i);
+        if sym != NONE32 && (declared == sym +% 1 || source == effect.label) {
+            brand = sym +% 1;
+            label = effect.label;
+            break;
+        }
+    }
+    if brand == 0 {
+        return;
+    }
+    for i in 0..pending.len() {
+        if let Option::Some(p) = pending.try_get(i) {
+            if same_function(p.function, index)
+                && p.binding.is_some() == binding.is_some()
+                && p.binding.unwrap_or(0) == binding.unwrap_or(0)
+                && p.brand == brand
+            {
+                return;
+            }
+        }
+    }
+    pending.push(StorageInterval {
+        function: Option::Some(index),
+        sequence: true,
+        binding,
+        label,
+        brand,
+    });
+}
+
+fn direct_body(in low: L, call: Ex) -> Option[u64] {
+    if call.kind != X_CALL {
+        return Option::None;
+    }
+    let callee = low.ast.ex(call.a);
+    if callee.kind != X_NAME || callee.x == LOCAL_CALLABLE {
+        return Option::None;
+    }
+    let index = low.ast.fn_index(n32(callee.a));
+    if index >= low.ast.fns.len() {
+        return Option::None;
+    }
+    let f = low.ast.function(index);
+    if f.param_count != call.n || f.body >= low.ast.exs.len() {
+        return Option::None;
+    }
+    Option::Some(index)
+}
+
 // An evaluated operand stays live while its later siblings are evaluated,
 // even before the containing expression has a binding of its own.
 fn temporary_intervals(
-    in low: L,
+    inout low: L,
     in scopes: Slice[RegionScope],
     parent: Ex,
+    inout parts: ChunkSeq[u32],
+    inout pending: ChunkSeq[StorageInterval],
     inout rows: Diags,
 ) -> bool {
+    let callee = direct_body(in low, parent);
     for i in 0..parent.n {
+        if inc(i) == parent.n && callee.is_none() {
+            break;
+        }
         let site = low.ast.ex(operand(in low.ast, parent, i));
         let ty = expression_type(in low, site);
-        if ty == NONE32 {
-            continue;
+        parts.clear();
+        if !region_components(inout low.ctx.types, in low.ctx.world, ty, inout parts) {
+            return false;
         }
-        let owner = sequence_label(in low, ty);
-        let cap = if owner == 0 {
-            watermark_label(in low.ctx.types, low.ctx.world.k, ty)
-        } else {
-            owner
-        };
-        if cap == 0 {
-            continue;
-        }
-        let label = storage_label(in low, in scopes, site, cap);
-        for j in inc(i)..parent.n {
-            let next = operand(in low.ast, parent, j);
-            if !check_storage_expression(
-                in low,
-                in scopes,
-                next,
-                label,
-                cap,
-                owner != 0,
-                inout rows,
-            ) {
-                return false;
+        for k in 0..parts.len() {
+            let part = u32_at(in parts, k);
+            let owner = sequence_label(in low, part);
+            let cap = if owner == 0 {
+                watermark_label(in low.ctx.types, low.ctx.world.k, part)
+            } else {
+                owner
+            };
+            if cap == 0 {
+                continue;
+            }
+            let label = storage_label(in low, in scopes, site, cap);
+            if owner != 0 {
+                if let Option::Some(target) = callee {
+                    let f = low.ast.function(target);
+                    let p = low.ast.param(add(f.param_start, i));
+                    let name = if p.pass == TyPass::Sink {
+                        Option::Some(p.name)
+                    } else {
+                        Option::None
+                    };
+                    record_parameter(in low, target, name, label, 0, inout pending);
+                }
+            }
+            for j in inc(i)..parent.n {
+                let next = operand(in low.ast, parent, j);
+                if !check_storage_expression(
+                    in low,
+                    in scopes,
+                    next,
+                    label,
+                    cap,
+                    owner != 0,
+                    inout rows,
+                ) {
+                    return false;
+                }
             }
         }
     }
     true
 }
 
-// Walk subsequent statements including nested control flow. A descriptor
-// still owns storage after a move to another binding, even when empty.
-fn check_storage_interval(
+// A direct call may consume the last owner. Require a whole-place sink
+// into a checked body with no output loans that could retain it. If the
+// result owns a sequence, its binding or enclosing operand starts a new
+// interval. Borrowing the owner keeps this interval live across the call.
+fn transfers_owner(
     in low: L,
+    call: Ex,
+    owner: Option[u32],
+    label: u32,
+    inout pending: ChunkSeq[StorageInterval],
+) -> bool {
+    let Option::Some(owner) = owner else {
+        return false;
+    };
+    let Option::Some(index) = direct_body(in low, call) else {
+        return false;
+    };
+    let f = low.ast.function(index);
+    let mut moved: Option[u32] = Option::None;
+    for i in 0..call.n {
+        let p = low.ast.param(add(f.param_start, i));
+        if p.pass == TyPass::Inout || p.proj_count != 0 {
+            return false;
+        }
+        let at = add(call.b, i *% ARG_WORDS);
+        let arg = low.ast.ex(low.ast.x(inc(at)));
+        if p.pass == TyPass::Sink
+            && (arg.kind != X_NAME || call_arg_mode_pass(low.ast.x(at)) == TyPass::Sink)
+            && moves_value(in low, arg, owner)
+        {
+            moved = Option::Some(p.name);
+        }
+    }
+    if moved.is_none() {
+        return false;
+    }
+    record_parameter(in low, index, moved, label, 0, inout pending);
+    true
+}
+
+// A whole value used as a field or a tuple element moves to the
+// enclosing value. Borrowed operands and field projections cannot end
+// the whole owner's interval.
+fn moves_value(in low: L, value: Ex, name: u32) -> bool {
+    if value.kind == X_NAME {
+        return n32(value.a) == name;
+    }
+    if value.kind == X_CALL {
+        let target = low.ast.ex(value.a);
+        if target.kind != X_NAME
+            || target.x == LOCAL_CALLABLE
+            || ctor_of(in low, n32(target.a)) == NONE64
+        {
+            return false;
+        }
+    } else if value.kind != X_STRUCT && value.kind != X_TUPLE {
+        return false;
+    }
+    for i in 0..value.n {
+        let child = low.ast.ex(operand(in low.ast, value, i));
+        if moves_value(in low, child, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mentions_parameter(in low: L, ty: u32, name: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = low.ctx.types.node(ty);
+    if node.kind != TyKind::Named && node.kind != TyKind::Tuple {
+        return false;
+    }
+    if node.kind == TyKind::Named && node.name == name {
+        return true;
+    }
+    for i in 0..w(node.n) {
+        if mentions_parameter(in low, low.ctx.types.arg(ty, i), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Concrete fields get their own typed intervals. A generic field or
+// result can carry the caller's sequence without mentioning the brand.
+// Follow the affine parameter shared with the original sink.
+fn carries_parameter(in low: L, storage: StorageInterval, ty: u32) -> bool {
+    let Option::Some(function) = storage.function else {
+        return false;
+    };
+    if ty == NONE32 {
+        return false;
+    }
+    let f = low.ast.function(function);
+    for i in 0..f.param_count {
+        let p = low.ast.param(add(f.param_start, i));
+        if same_name(Option::Some(p.name), storage.binding) {
+            for j in 0..f.generic_count {
+                let g = low.ast.generic(add(f.generic_start, j));
+                if !g.is_row
+                    && g.bound != REGION_GENERIC_BOUND
+                    && g.bound != TyMode::Copy
+                    && mentions_parameter(in low, p.ty, g.name)
+                    && mentions_parameter(in low, ty, g.name)
+                {
+                    return true;
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+// Walk subsequent statements, including a nested block that can move
+// an outer value. Some(true) ends this binding's interval. Each new
+// owner starts its own interval, even inside a destructuring pattern.
+fn check_storage_interval(
+    inout low: L,
     in scopes: Slice[RegionScope],
     block: Ex,
     after: u64,
-    cap: u32,
-    owner_name: u32,
-    mark: u32,
+    storage: StorageInterval,
+    binding: u32,
+    inout pending: ChunkSeq[StorageInterval],
     inout rows: Diags,
-) -> bool {
-    let start = statement_value(in low.ast, block, after -% 1);
-    let origin = low.ast.ex(start);
-    let label = storage_label(in low, in scopes, origin, cap);
+) -> Option[bool] {
     let commit = low.ctx.names.lookup(in REGION_COMMIT.as_bytes());
     let rewind = low.ctx.names.lookup(in REGION_REWIND.as_bytes());
-    let mut tracked = owner_name;
-    let mut current_mark = mark;
+    let label = storage.label;
+    let cap = storage.brand;
+    let sequence = storage.sequence;
+    // The name that holds the sequence or checkpoint, until it is shadowed.
+    let mut tracked = Option::Some(binding);
+    let mut rebound = false;
     for j in after..inc(block.n) {
         let id = statement_value(in low.ast, block, j);
         if id == NONE64 {
             continue;
         }
         let value = low.ast.ex(id);
-        // An explicit discard consumes the descriptor. Stop only if
-        // the binding still denotes the original owner.
-        if j != block.n && tracked != NONE32 {
-            let statement = add(block.a, j *% STATEMENT_WORDS);
-            if low.ast.x(statement) == LET {
-                let pat = low.ast.pt(low.ast.x(inc(statement)));
-                if value.kind == X_NAME && n32(value.a) == tracked {
-                    if pat.kind == Pat::Wild {
-                        return true;
-                    }
-                    tracked = if pat.kind == Pat::Bind {
-                        n32(pat.a)
-                    } else {
-                        NONE32
-                    };
-                } else if pat.kind == Pat::Bind && n32(pat.a) == tracked {
-                    tracked = NONE32;
+        if !sequence
+            && (same_name(mark_argument(in low, value, commit), tracked)
+                || same_name(mark_argument(in low, value, rewind), tracked))
+        {
+            return Option::Some(true);
+        }
+        // A lexical region executes its body once. Moves of an outer
+        // sequence into the body have the same scope as ordinary blocks.
+        let nested = if value.kind == X_HANDLE
+            && low.ast.handler(value.a).eff_name == low.ctx.world.k.region
+        {
+            low.ast.ex(low.ast.handler(value.a).body)
+        } else {
+            value
+        };
+        let mut carried = false;
+        if sequence && transfers_owner(in low, value, tracked, label, inout pending) {
+            // Argument evaluation precedes the transfer. The callee's
+            // parameter interval then covers its own body.
+            for k in 0..value.n {
+                let arg = operand(in low.ast, value, k);
+                if !check_storage_expression(in low, in scopes, arg, label, cap, true, inout rows) {
+                    return Option::None;
                 }
             }
-        }
-        if current_mark != NONE32
-            && j != block.n
-            && value.kind == X_NAME
-            && n32(value.a) == current_mark
-        {
-            let statement = add(block.a, j *% STATEMENT_WORDS);
-            if low.ast.x(statement) == LET {
-                let pat = low.ast.pt(low.ast.x(inc(statement)));
-                if pat.kind == Pat::Bind {
-                    current_mark = n32(pat.a);
-                }
-            }
-        }
-        if current_mark != NONE32
-            && (mark_argument(in low, value, commit) == current_mark
-                || mark_argument(in low, value, rewind) == current_mark)
-        {
-            return true;
-        }
-        if !check_storage_expression(
+            carried = true;
+        } else if sequence && tracked.is_some() && nested.kind == X_BLOCK {
+            carried = check_storage_interval(
+                inout low,
+                in scopes,
+                nested,
+                0,
+                storage,
+                tracked.unwrap_or(binding),
+                inout pending,
+                inout rows,
+            )?;
+        } else if !check_storage_expression(
             in low,
             in scopes,
             id,
             label,
             cap,
-            mark == NONE32,
+            sequence,
+            inout rows,
+        ) {
+            return Option::None;
+        }
+        let Option::Some(current) = tracked else {
+            continue;
+        };
+        if carried && !carries_parameter(in low, storage, expression_type(in low, value)) {
+            return Option::Some(true);
+        }
+        let moved = carried || (sequence && moves_value(in low, value, current));
+        if j != block.n {
+            let statement = add(block.a, j *% STATEMENT_WORDS);
+            if low.ast.x(statement) == LET {
+                let pattern = low.ast.x(inc(statement));
+                let pat = low.ast.pt(pattern);
+                if moved {
+                    if pat.kind != Pat::Bind {
+                        if pat.kind != Pat::Wild && storage.function.is_some() {
+                            let ty = expression_type(in low, value);
+                            let mut fields = ChunkSeq::new[Pm]();
+                            pattern_params(inout low, pattern, ty, TyPass::Sink, inout fields);
+                            for i in 0..fields.len() {
+                                let Option::Some(field) = fields.try_get(i) else {
+                                    return Option::None;
+                                };
+                                if carries_parameter(in low, storage, field.ty) {
+                                    let _ = check_storage_interval(
+                                        inout low,
+                                        in scopes,
+                                        block,
+                                        inc(j),
+                                        storage,
+                                        field.name,
+                                        inout pending,
+                                        inout rows,
+                                    )?;
+                                }
+                            }
+                        }
+                        return Option::Some(true);
+                    }
+                    tracked = Option::Some(n32(pat.a));
+                    rebound = true;
+                } else if !sequence
+                    && value.kind == X_NAME
+                    && n32(value.a) == current
+                    && pat.kind == Pat::Bind
+                {
+                    tracked = Option::Some(n32(pat.a));
+                } else if pattern_binds(in low, pattern, current) {
+                    tracked = Option::None;
+                }
+                continue;
+            }
+        }
+        if moved {
+            return Option::Some(true);
+        }
+    }
+    Option::Some(rebound)
+}
+
+fn check_parameters(
+    inout low: L,
+    in scopes: Slice[RegionScope],
+    inout pending: ChunkSeq[StorageInterval],
+    inout rows: Diags,
+) -> bool {
+    let mut i = 0u64;
+    while i < pending.len() {
+        let Option::Some(p) = pending.try_get(i) else {
+            return false;
+        };
+        let Option::Some(function) = p.function else {
+            return false;
+        };
+        let id = low.ast.function(function).body;
+        let body = low.ast.ex(id);
+        if body.kind == X_BLOCK && p.binding.is_some() {
+            if !check_storage_interval(
+                inout low,
+                in scopes,
+                body,
+                0,
+                p,
+                p.binding.unwrap_or(0),
+                inout pending,
+                inout rows,
+            )
+                .is_some()
+            {
+                return false;
+            }
+        } else if !check_storage_expression(
+            in low,
+            in scopes,
+            id,
+            p.label,
+            p.brand,
+            true,
             inout rows,
         ) {
             return false;
         }
+        i = inc(i);
     }
     true
 }
 
-fn aggregate_intervals(
-    in low: L,
-    in scopes: Slice[RegionScope],
-    block: Ex,
-    after: u64,
-    ty: u32,
-    inout rows: Diags,
+// The arguments of a region-generic struct or enum identify the brand.
+// Substituting its fields reveals which sequences the parameter owns.
+fn declared_parameters(
+    inout low: L,
+    inout parts: ChunkSeq[u32],
+    inout pending: ChunkSeq[StorageInterval],
 ) -> bool {
-    let owner = sequence_label(in low, ty);
-    if owner != 0 {
-        return check_storage_interval(
-            in low,
-            in scopes,
-            block,
-            after,
-            owner,
-            NONE32,
-            NONE32,
-            inout rows,
-        );
-    }
-    let node = low.ctx.types.node(ty);
-    if node.kind == TyKind::Named || node.kind == TyKind::Tuple {
-        for i in 0..w(node.n) {
-            let child = low.ctx.types.arg(ty, i);
-            if !aggregate_intervals(in low, in scopes, block, after, child, inout rows) {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout rows: Diags) -> bool {
     for i in 0..low.ast.fns.len() {
         let f = low.ast.function(i);
         if f.body >= low.ast.exs.len() {
@@ -604,43 +945,96 @@ fn check_parameter_intervals(in low: L, in scopes: Slice[RegionScope], inout row
         }
         for j in 0..f.param_count {
             let p = low.ast.param(add(f.param_start, j));
-            let node = low.ctx.types.node(p.ty);
-            if node.kind != TyKind::Named || node.name != low.ctx.world.k.region_seq {
-                continue;
-            }
-            let mut cap = sequence_label(in low, p.ty);
-            let mut label = NONE32;
-            let effects = low.ctx.types.row(f.effects);
-            for index in 0..w(effects.n) {
-                let effect = low.ctx.types.effect_at(add(w(effects.a), index));
-                if effect.name != low.ctx.world.k.region {
-                    continue;
-                }
-                let sym = function_region_lookup(in low.ctx.names, f.name, index);
-                if sym == NONE32 {
-                    continue;
-                }
-                let normalized = sym +% 1;
-                let source = region_source_name(in low.ctx.types, low.ctx.types.arg(p.ty, 0));
-                if cap == normalized || source == effect.label {
-                    cap = normalized;
-                    label = effect.label;
-                    break;
-                }
-            }
-            if cap == 0 {
-                continue;
-            }
-            if !check_storage_expression(in low, in scopes, f.body, label, cap, true, inout rows) {
+            let owner = if p.pass == TyPass::Sink {
+                Option::Some(p.name)
+            } else {
+                Option::None
+            };
+            parts.clear();
+            if !region_components(inout low.ctx.types, in low.ctx.world, p.ty, inout parts) {
                 return false;
+            }
+            for k in 0..parts.len() {
+                let ty = u32_at(in parts, k);
+                let node = low.ctx.types.node(ty);
+                if node.kind == TyKind::Named
+                    && node.n == REGION_STORAGE_ARITY
+                    && (node.name == low.ctx.world.k.region_seq
+                        || node.name == low.ctx.world.k.tiled_seq)
+                {
+                    let row = if node.name == low.ctx.world.k.tiled_seq {
+                        1
+                    } else {
+                        0
+                    };
+                    let source = region_source_name(in low.ctx.types, low.ctx.types.arg(ty, row));
+                    record_parameter(
+                        in low,
+                        i,
+                        owner,
+                        source,
+                        sequence_label(in low, ty),
+                        inout pending,
+                    );
+                }
             }
         }
     }
     true
 }
 
-fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
-    // A function can receive a RegionSeq parameter even if this unit never
+fn binding_interval(
+    inout low: L,
+    in scopes: Slice[RegionScope],
+    block: Ex,
+    after: u64,
+    value: Ex,
+    name: u32,
+    ty: u32,
+    inout parts: ChunkSeq[u32],
+    inout pending: ChunkSeq[StorageInterval],
+    inout rows: Diags,
+) -> bool {
+    parts.clear();
+    if !region_components(inout low.ctx.types, in low.ctx.world, ty, inout parts) {
+        return false;
+    }
+    for k in 0..parts.len() {
+        let part = u32_at(in parts, k);
+        let owner = sequence_label(in low, part);
+        let mark = watermark_label(in low.ctx.types, low.ctx.world.k, part);
+        if owner == 0 && mark == 0 {
+            continue;
+        }
+        let cap = if owner == 0 { mark } else { owner };
+        let label = storage_label(in low, in scopes, value, cap);
+        let storage = StorageInterval {
+            function: Option::None,
+            sequence: owner != 0,
+            binding: Option::Some(name),
+            label,
+            brand: cap,
+        };
+        if !check_storage_interval(
+            inout low,
+            in scopes,
+            block,
+            after,
+            storage,
+            name,
+            inout pending,
+            inout rows,
+        )
+            .is_some()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn sequence_intervals(inout low: L, inout parts: ChunkSeq[u32], inout rows: Diags) -> bool {
+    // A function can receive a branded sequence even if this unit never
     // constructs one. Check its body independently of constructor spelling.
     // Index lexical scopes while scanning for constructors. Preserve
     // expression order for equal spans and the first matching origin.
@@ -667,17 +1061,26 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
     // A branded callback may perform either operation without a corresponding
     // constructor in this compilation unit. Parameters can also be the only
     // owners, so check their intervals even when neither result type appears.
-    if !check_parameter_intervals(in low, in scopes, inout rows) {
+    let mut pending = ChunkSeq::new[StorageInterval]();
+    if !declared_parameters(inout low, inout parts, inout pending) {
         return false;
     }
     if !has_sequence && !has_checkpoint {
-        return true;
+        return check_parameters(inout low, in scopes, inout pending, inout rows);
     }
+    let mut bindings = ChunkSeq::new[Pm]();
     for i in 0..low.ast.exs.len() {
         let block = low.ast.ex(i);
-        if (block.kind == X_TUPLE || block.kind == X_CALL)
-            && block.n > 1
-            && !temporary_intervals(in low, in scopes, block, inout rows)
+        if (((block.kind == X_TUPLE || block.kind == X_STRUCT) && block.n > 1)
+            || (block.kind == X_CALL && block.n != 0))
+            && !temporary_intervals(
+                inout low,
+                in scopes,
+                block,
+                inout parts,
+                inout pending,
+                inout rows,
+            )
         {
             return false;
         }
@@ -698,45 +1101,55 @@ fn sequence_intervals(in low: L, inout rows: Diags) -> bool {
             if ty == NONE32 {
                 continue;
             }
-            let owner = sequence_label(in low, ty);
-            let mark = watermark_label(in low.ctx.types, low.ctx.world.k, ty);
-            if owner == 0
-                && mark == 0
-                && !aggregate_intervals(in low, in scopes, block, inc(j), ty, inout rows)
-            {
-                return false;
-            }
-            if owner != 0
-                && !check_storage_interval(
-                    in low,
+            if pat.kind == Pat::Bind {
+                if !binding_interval(
+                    inout low,
                     in scopes,
                     block,
                     inc(j),
-                    owner,
+                    value,
                     n32(pat.a),
-                    NONE32,
+                    ty,
+                    inout parts,
+                    inout pending,
                     inout rows,
-                )
-            {
-                return false;
-            }
-            if mark != 0
-                && !check_storage_interval(
-                    in low,
-                    in scopes,
-                    block,
-                    inc(j),
-                    mark,
-                    NONE32,
-                    n32(pat.a),
-                    inout rows,
-                )
-            {
-                return false;
+                ) {
+                    return false;
+                }
+            } else {
+                // A destructuring move can split one aggregate into
+                // several owners. Track each field by its concrete type.
+                bindings.clear();
+                pattern_params(
+                    inout low,
+                    low.ast.x(inc(statement)),
+                    ty,
+                    TyPass::Sink,
+                    inout bindings,
+                );
+                for k in 0..bindings.len() {
+                    let Option::Some(p) = bindings.try_get(k) else {
+                        return false;
+                    };
+                    if !binding_interval(
+                        inout low,
+                        in scopes,
+                        block,
+                        inc(j),
+                        value,
+                        p.name,
+                        p.ty,
+                        inout parts,
+                        inout pending,
+                        inout rows,
+                    ) {
+                        return false;
+                    }
+                }
             }
         }
     }
-    true
+    check_parameters(inout low, in scopes, inout pending, inout rows)
 }
 
 copy struct Mark {
@@ -844,7 +1257,65 @@ fn contains_storage(in low: L, ty: u32, cap: u32) -> bool {
     false
 }
 
+// Inspect the same writes in a known local callback as at the call site.
+// A read through a captured capability alone cannot retain a young handle.
+// An unresolved call can, even if its result is a scalar.
 fn publishes(in low: L, e: Ex, cap: u32) -> bool {
+    if writes_storage(in low, e, cap) {
+        return true;
+    }
+    if !calls_branded(in low, e, cap) {
+        return false;
+    }
+    let Option::Some(root) = local_callback(in low, low.ast.ex(e.a)) else {
+        return true;
+    };
+    let mut work = ChunkSeq::new[StorageBody]();
+    enqueue_body(inout work, StorageBody { body: root.c, brand: cap, closure: true });
+    let mut at = 0u64;
+    while at < work.len() {
+        let Option::Some(current) = work.try_get(at) else {
+            return true;
+        };
+        at = inc(at);
+        let Option::Some(nodes) = expression_nodes(in low.ast, current.body) else {
+            return true;
+        };
+        for i in 0..nodes.len() {
+            let site = low.ast.ex(u64_at(in nodes, i));
+            if writes_storage(in low, site, cap) {
+                return true;
+            }
+            if calls_branded(in low, site, cap) {
+                let Option::Some(literal) = local_callback(in low, low.ast.ex(site.a)) else {
+                    return true;
+                };
+                enqueue_body(
+                    inout work,
+                    StorageBody { body: literal.c, brand: cap, closure: true },
+                );
+            }
+        }
+    }
+    false
+}
+
+fn calls_branded(in low: L, e: Ex, cap: u32) -> bool {
+    if e.kind != X_CALL {
+        return false;
+    }
+    let callee = low.ast.ex(e.a);
+    // The synthetic name of a specialized call may share the span
+    // (and result type) of the entire call. A returned handle is
+    // tracked separately in the local flow.
+    let ty = expression_type(in low, callee);
+    callee.kind != X_FIELD
+        && ty != NONE32
+        && low.ctx.types.kind(ty) == TyKind::Fn
+        && type_contains_capability(in low.ctx.types, ty, cap)
+}
+
+fn writes_storage(in low: L, e: Ex, cap: u32) -> bool {
     // A closure can retain a handle even if its signature and effect
     // row omit the brand. Treat this as a write to hidden closure state.
     if e.kind == X_CLOSURE && !branded(in low, e, cap) {
@@ -879,12 +1350,6 @@ fn publishes(in low: L, e: Ex, cap: u32) -> bool {
         return false;
     }
     let callee = low.ast.ex(e.a);
-    if callee.kind != X_FIELD
-        && branded(in low, callee, cap)
-        && !(callee.kind == X_NAME && low.ast.fn_index(n32(callee.a)) < low.ast.fns.len())
-    {
-        return true;
-    }
     let stores = callee.kind == X_FIELD
         && (low.ctx.names.spells(n32(callee.b), in SET.as_bytes())
             || low.ctx.names.spells(n32(callee.b), in INSERT.as_bytes()));
@@ -964,6 +1429,22 @@ fn bind(
     after: u64,
     inout names: ChunkSeq[u32],
 ) {
+    // Moving a watermark preserves its place in the stack and the
+    // identities of allocations made since it was taken.
+    let pat = low.ast.pt(pattern);
+    if pat.kind == Pat::Bind && value.kind == X_NAME {
+        for i in 0..flow.marks.len() {
+            if let Option::Some(mark) = flow.marks.try_get(i) {
+                if mark.live && mark.name == n32(value.a) {
+                    let mut moved = mark;
+                    moved.name = n32(pat.a);
+                    shadow(inout flow, moved.name);
+                    let _ = flow.marks.try_set(i, moved);
+                    return;
+                }
+            }
+        }
+    }
     let mut pending = ChunkSeq::new[Allocated]();
     bindings(in low, in flow, pattern, value, inout pending, inout names);
     names.clear();
@@ -972,7 +1453,7 @@ fn bind(
         shadow(inout flow, u32_at(in names, i));
     }
     flow.boxes.extend(in pending.as_slice());
-    if low.ast.pt(pattern).kind == Pat::Bind && value.kind == X_CALL {
+    if pat.kind == Pat::Bind && value.kind == X_CALL {
         let callee = low.ast.ex(value.a);
         if callee.kind == X_FIELD
             && low.ctx.names.spells(n32(callee.b), in REGION_CHECKPOINT.as_bytes())
@@ -990,33 +1471,36 @@ fn bind(
 }
 
 // A direct commit and a direct rewind both consume their argument.
-fn mark_argument(in low: L, value: Ex, operation: u32) -> u32 {
+fn mark_argument(in low: L, value: Ex, operation: u32) -> Option[u32] {
     if value.kind != X_CALL || value.n != 1 {
-        return NONE32;
+        return Option::None;
     }
     let callee = low.ast.ex(value.a);
     if callee.kind != X_FIELD || n32(callee.b) != operation {
-        return NONE32;
+        return Option::None;
     }
     let arg = low.ast.ex(low.ast.x(inc(value.b)));
     if arg.kind == X_NAME
         && watermark_label(in low.ctx.types, low.ctx.world.k, expression_type(in low, arg)) != 0
     {
-        n32(arg.a)
+        Option::Some(n32(arg.a))
     } else {
-        NONE32
+        Option::None
     }
+}
+
+// Whether both hold the same name.
+fn same_name(a: Option[u32], b: Option[u32]) -> bool {
+    a.is_some() && b.is_some() && a.unwrap_or(0) == b.unwrap_or(0)
 }
 
 fn close_mark(
     inout flow.{dead, live_dead, marks, boxes}: BlockFlow,
     value: Ex,
-    name: u32,
+    name: Option[u32],
     discard: bool,
 ) -> Option[Mark] {
-    if name == NONE32 {
-        return Option::None;
-    }
+    let name = name?;
     for i in 0..flow.marks.len() {
         let mut mark = match flow.marks.try_get(i) {
             Option::Some(row) => row,
@@ -1183,11 +1667,29 @@ fn statement_value(in ast: Ast, block: Ex, index: u64) -> u64 {
 fn block_rewinds(in low: L, block: Ex, rewind: u32) -> bool {
     for i in 0..inc(block.n) {
         let id = statement_value(in low.ast, block, i);
-        if id != NONE64 && mark_argument(in low, low.ast.ex(id), rewind) != NONE32 {
+        if id != NONE64 && mark_argument(in low, low.ast.ex(id), rewind).is_some() {
             return true;
         }
     }
     false
+}
+
+// A commit removes one protection. A rewind would invalidate every
+// newer token, even when two checkpoints save the same byte cursor.
+fn check_order(in low: L, in flow: BlockFlow, block: Ex, mark: Mark, at: Ex, inout rows: Diags) {
+    for i in 0..flow.marks.len() {
+        let Option::Some(other) = flow.marks.try_get(i) else {
+            continue;
+        };
+        if other.live && other.region == mark.region && other.after > mark.after {
+            let site = low.ast.ex(statement_value(in low.ast, block, other.after -% 1));
+            let code = rows.open(ORDER_CODE);
+            let msg = rows.text.len();
+            rows.text.extend(in ORDER_MESSAGE.as_bytes());
+            related(inout rows, code, msg, at, site, ORDER_RELATED, ORDER_HELP);
+            return;
+        }
+    }
 }
 
 fn check_writes(in low: L, block: Ex, mark: Mark, stop: u64, at: Ex, inout rows: Diags) -> bool {
@@ -1302,7 +1804,10 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
     if !builtin_region(in low.ast, in low.ctx.names, low.ctx.world.k.region) {
         return Option::Some(rows);
     }
-    if !sequence_intervals(in low, inout rows) {
+    let mut parts = take_vector[u32](inout low.ctx.types.work.ids);
+    let checked = sequence_intervals(inout low, inout parts, inout rows);
+    return_vector[u32](inout low.ctx.types.work.ids, sink parts);
+    if !checked {
         return Option::None;
     }
     let rewind_name = low.ctx.names.lookup(in REGION_REWIND.as_bytes());
@@ -1334,13 +1839,14 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
             }
             let value = low.ast.ex(id);
             let mark_name = mark_argument(in low, value, rewind_name);
-            let discard = mark_name != NONE32;
+            let discard = mark_name.is_some();
             let name = if discard || commit_name == NONE32 {
                 mark_name
             } else {
                 mark_argument(in low, value, commit_name)
             };
             if let Option::Some(mark) = close_mark(inout flow, value, name, discard) {
+                check_order(in low, in flow, block, mark, value, inout rows);
                 if !check_writes(in low, block, mark, j, value, inout rows) {
                     return Option::None;
                 }
@@ -1354,7 +1860,7 @@ pub fn rewind_rows(inout low: L) -> Option[Diags] {
         return_vector[u32](inout low.ctx.types.work.ids, sink scratch);
     }
     // Every actual rewind must have been certified by its own enclosing
-    // block. A moved mark or a rewind hidden in another expression fails.
+    // block. A rewind hidden in another expression fails.
     for i in 0..low.ast.exs.len() {
         let e = low.ast.ex(i);
         if e.kind != X_CALL || e.n != 1 || proven.try_get(i).unwrap_or(false) {

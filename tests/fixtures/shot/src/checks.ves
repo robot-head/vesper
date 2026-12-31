@@ -13,6 +13,11 @@ use @vesper/shot-core::directives::{
 use @vesper/shot-core::faces::{Faces, faces_new, load_faces, used_faces};
 use @vesper/shot-core::fixed::at_f32;
 use @vesper/shot-core::font::{Font, font_empty, open, shaped_new};
+use @vesper/shot-core::png::encode_png;
+use @vesper/shot-core::raster::{paint_png, paint_scene};
+use @vesper/shot-core::rgba::BYTES_PER_PIXEL;
+use @vesper/shot-core::rpath::{path_push_circle, path_push_rect, rpath_new};
+use @vesper/shot-core::rscan::{fill_path, paint_rgba8, pixmap_fill, pixmap_new};
 use @vesper/shot-core::scene::{
     PRIM_SLOTS,
     SLOT_FONT_SIZE,
@@ -44,6 +49,23 @@ fn ligature(in font: Font, in text: Str, id: u64) -> bool {
         && is_substituted(in font, in s, 1)
         && at_u64(in s.advances, 0) == ADVANCE
         && at_u64(in s.advances, 1) == ADVANCE
+}
+
+// Each arrow straddles a word boundary in the lookup's position mask.
+// The run also has a nonmatching glyph at the same bit in another word.
+fn long_ligatures(in font: Font) -> bool {
+    let text = "a123456789012345678901234567890123456789012345678901234567890a -> 123456789012345678901234567890123456789012345678901234567890 -> 123456789012345678901234567890123456789012345678901234567890 =>";
+    let mut s = shaped_new();
+    shape(in font, in text.as_bytes(), inout s);
+    s.glyphs.len() == text.as_bytes().len()
+        && at_u64(in s.glyphs, 63) == SPACER
+        && at_u64(in s.glyphs, 64) == HYPHEN_GREATER
+        && at_u64(in s.glyphs, 127) == SPACER
+        && at_u64(in s.glyphs, 128) == HYPHEN_GREATER
+        && at_u64(in s.glyphs, 191) == SPACER
+        && at_u64(in s.glyphs, 192) == EQUAL_GREATER
+        && at_u64(in s.clusters, 192) == 192
+        && !is_substituted(in font, in s, 0)
 }
 
 fn check_marks(in font: Font) -> bool {
@@ -123,6 +145,93 @@ fn advances(in scene: Scene, in font: Font) -> bool {
     arrow && abs(commit - start - 25.2) < EPSILON
 }
 
+// The second row has four identical samples. The next row has a hole
+// starting halfway down it. The partial rows at the top and bottom
+// exercise the last sub-row's distinct weight for a fully covered pixel.
+fn check_coverage() -> bool {
+    let mut pm = pixmap_new(3, 4);
+    let mut path = rpath_new();
+    path_push_rect(inout path, 0.25, 0.25, 2.25, 3.5);
+    path_push_rect(inout path, 1.5, 2.5, 0.5, 1.0);
+    let white = paint_rgba8(0xffffff, 255);
+    fill_path(inout pm, in path, true, in white, true);
+    let alpha: [u8; 12] = [144, 191, 96, 192, 255, 128, 192, 192, 128, 144, 128, 96];
+    for i in 0..12 {
+        for c in 0..BYTES_PER_PIXEL {
+            if pm.data.try_get(i *% BYTES_PER_PIXEL +% c) != Option::Some(alpha[i]) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+const RETINA_SCALE: u64 = 4;
+
+// A clipped edge can contribute to a column that the following span
+// also covers. Rounding once at the end changes its red channel to 75.
+fn clipped_circle() -> bool {
+    let mut pm = pixmap_new(8, 8);
+    let bg = paint_rgba8(0xaaaaaa, 255);
+    pixmap_fill(inout pm, in bg);
+    let mut path = rpath_new();
+    path_push_circle(inout path, 7.25, 2.75, 1.0);
+    let ink = paint_rgba8(0x191919, 143);
+    fill_path(inout pm, in path, true, in ink, true);
+    let at = (pm.width +% 7) *% BYTES_PER_PIXEL;
+    let expected: [u8; 4] = [74, 74, 74, 255];
+    for c in 0..BYTES_PER_PIXEL {
+        if pm.data.try_get(at +% c) != Option::Some(expected[c]) {
+            return false;
+        }
+    }
+    true
+}
+
+// A single odd-width run and its individual pixel columns must agree,
+// including when both pixels in a pair start with different colours.
+fn paired_pixels() -> bool {
+    let width: u64 = 9;
+    let mut row = pixmap_new(width, 1);
+    let mut singles = pixmap_new(width, 1);
+    for i in 0..width {
+        let mut column = rpath_new();
+        path_push_rect(inout column, nearest_f32(i), 0.0, 1.0, 1.0);
+        let bg = if i % 2 == 0 {
+            paint_rgba8(0x1953ee, 255)
+        } else {
+            paint_rgba8(0xd78123, 111)
+        };
+        fill_path(inout row, in column, true, in bg, true);
+        fill_path(inout singles, in column, true, in bg, true);
+    }
+    let mut full = rpath_new();
+    path_push_rect(inout full, 0.0, 0.0, nearest_f32(width), 1.0);
+    let alphas: [u64; 5] = [0, 1, 127, 254, 255];
+    for a in 0..5 {
+        let ink = paint_rgba8(0xbd4437, alphas[a]);
+        fill_path(inout row, in full, true, in ink, true);
+        for i in 0..width {
+            let mut column = rpath_new();
+            path_push_rect(inout column, nearest_f32(i), 0.0, 1.0, 1.0);
+            fill_path(inout singles, in column, true, in ink, true);
+        }
+        if !row.data.as_slice().eq(in singles.data.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
+// The strip renderer must preserve subpixel rounding, both sides of
+// a boundary and the encoder's history, down to the last compressed byte.
+fn same_card(in scene: Scene, in font: Font, scale: u64) -> bool {
+    let pm = paint_scene(in scene, in font, scale);
+    let frame = encode_png(in pm.data.as_slice(), pm.width, pm.height);
+    let strips = paint_png(in scene, in font, scale);
+    !frame.is_empty() && frame.as_slice().eq(in strips.as_slice())
+}
+
 fn check_scene(in font: Font, inout error: ChunkSeq[u8]) -> Str {
     let text = "fn commit() -> u64 { 0 }";
     let mut doc = document_empty();
@@ -130,9 +239,8 @@ fn check_scene(in font: Font, inout error: ChunkSeq[u8]) -> Str {
     if !parse_shot_source(in text.as_bytes(), inout doc, inout error) {
         return "parse signature";
     }
-    let h = match tier0_highlight(in text, TIER_LOSSLESS, sink no_fallback()) {
-        Option::Some(h) => h,
-        Option::None => return "highlight signature",
+    let Option::Some(h) = tier0_highlight(in text, TIER_LOSSLESS, sink no_fallback()) else {
+        return "highlight signature";
     };
     let mut spans = spans_of(in h);
     let pins = pins_empty();
@@ -153,6 +261,11 @@ fn check_scene(in font: Font, inout error: ChunkSeq[u8]) -> Str {
         || !advances(in scene, in font)
     {
         return "glyph runs, advances or ligatures";
+    }
+    for scale in 1..(RETINA_SCALE +% 1) {
+        if !same_card(in scene, in font, scale) {
+            return "strip rendering changed the PNG";
+        }
     }
     spans.ends.try_set(spans.ends.len() -% 1, doc.display.len() -% 1);
     let mut invalid = scene_empty();
@@ -305,6 +418,7 @@ pub fn check_library(in font: Font, inout error: ChunkSeq[u8]) -> Str {
         || !ligature(in font, in "->", HYPHEN_GREATER)
         || !ligature(in font, in "=>", EQUAL_GREATER)
         || !ligature(in font, in "::", COLON_COLON)
+        || !long_ligatures(in font)
     {
         return "bundled font or ligatures";
     }
@@ -313,6 +427,15 @@ pub fn check_library(in font: Font, inout error: ChunkSeq[u8]) -> Str {
     }
     if !check_header(inout error) {
         return "header and callout coordinates";
+    }
+    if !paired_pixels() {
+        return "paired full-coverage pixels";
+    }
+    if !clipped_circle() {
+        return "clipped antialiased circle";
+    }
+    if !check_coverage() {
+        return "antialiased coverage at sub-row boundaries";
     }
     check_scene(in font, inout error)
 }
