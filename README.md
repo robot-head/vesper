@@ -122,7 +122,8 @@ Use `--tempest` to run only the tests whose `@test` carries a `tempest = ...`
 plan, the mark of a Vesper Tempest harness.
 Use `--sim-ui` to run only the UI tests, which drive the simulated desktop of
 [`@vesper/aura`](packages/vesper-aura/README.md) and run under every order its
-pending events can arrive in.
+pending events can arrive in, up to 4096 orders under one fault position. A pass
+that stopped at that bound says `delivery orders bounded`.
 Use `--no-opt` with `--mutate` to run the unit baseline and mutant replay
 in the evaluator with optimization disabled.
 Anvil's `@test` attributes also work inside a test block, including

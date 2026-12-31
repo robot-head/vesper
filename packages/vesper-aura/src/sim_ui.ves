@@ -4,7 +4,8 @@
 //
 // A test that makes a `SimAura` has the `UiThread` effect. `vesper test` runs it
 // under every order that `UiThread::next_event` can deliver the pending events
-// in, and `vesper test --sim-ui` runs those tests alone.
+// in, up to the engine's bound, and `vesper test --sim-ui` runs those tests
+// alone.
 use self::codes::{Event, Prop, ValueTag, WidgetKind};
 use self::{
     Prepared,
@@ -29,11 +30,11 @@ use self::recording::{rslot, widget_slot};
 use self::util::{inc, tprop};
 use self::winui::{winui_publish, winui_stage_prepared};
 
-// The capability to drive the UI thread. `attach` takes it for a new desktop,
-// and `next_event` picks which of `pending` events the event loop delivers: a
+// The capability to drive the UI thread. `attach` takes it for a new desktop
+// and answers that desktop's number, and `next_event` picks which of `pending` events the event loop delivers: a
 // number below `pending`.
 pub effect UiThread {
-    fn attach();
+    fn attach() -> u64;
     fn next_event(pending: u64) -> u64;
 }
 
@@ -106,6 +107,7 @@ pub copy struct AccessNode {
 // A window's close request. It is linear: every path answers it with
 // `veto` or `allow_close`.
 pub linear struct CloseDecision {
+    desktop: u64,
     window: u64,
 }
 
@@ -274,6 +276,8 @@ pub trait UiBackend {
 
 // The simulated desktop.
 pub struct SimAura {
+    // What `UiThread::attach` numbered this desktop.
+    desktop: u64,
     core: Reconciler,
     screen: Recorder,
     windows: ChunkSeq[Window],
@@ -285,6 +289,8 @@ pub struct SimAura {
     edits: ChunkSeq[Node],
     typed: ChunkSeq[u8],
     input: ChunkSeq[UiEvent],
+    // The subscription each event of `input` was raised on.
+    input_subscriptions: ChunkSeq[u64],
     input_head: u64,
     completions: ChunkSeq[UiEvent],
     active: u64,
@@ -304,9 +310,10 @@ fn limits() -> ChunkSeq[u64] {
 }
 
 pub fn sim_aura() -> SimAura eff [UiThread] {
-    UiThread::attach();
+    let desktop = UiThread::attach();
     let budgets = limits();
     SimAura {
+        desktop,
         core: reconciler_new(SIM_SESSION, in budgets.as_slice()),
         screen: recorder_new(in budgets.as_slice()),
         windows: ChunkSeq::new[Window](),
@@ -316,6 +323,7 @@ pub fn sim_aura() -> SimAura eff [UiThread] {
         edits: ChunkSeq::new[Node](),
         typed: ChunkSeq::new[u8](),
         input: ChunkSeq::new[UiEvent](),
+        input_subscriptions: ChunkSeq::new[u64](),
         input_head: 0,
         completions: ChunkSeq::new[UiEvent](),
         active: 0,
@@ -530,7 +538,37 @@ fn commit(inout ui: SimAura) -> Option[UiFault] {
         return Option::Some(UiFault::Backend);
     }
     reconciler_adopt(inout ui.core, in prepared);
+    drop_stale_input(inout ui);
     Option::None
+}
+
+// Drops the queued keyboard events whose subscription the last commit ended,
+// as a native backend never delivers them.
+fn drop_stale_input(inout ui.{core, input, input_subscriptions, input_head}: SimAura) {
+    let mut events = ChunkSeq::new[UiEvent]();
+    let mut subscriptions = ChunkSeq::new[u64]();
+    for i in ui.input_head..ui.input.len() {
+        if let Option::Some(event) = ui.input.try_get(i) {
+            let raised_on = ui.input_subscriptions.try_get(i);
+            let code = if event.kind == UiEventKind::Changed {
+                Event::Changed
+            } else {
+                Event::Click
+            };
+            let live = reconciler_subscription(in ui.core, global(event.window, event.key), code);
+            if live == raised_on {
+                if let Option::Some(subscription) = live {
+                    events.push(event);
+                    subscriptions.push(subscription);
+                }
+            }
+        }
+    }
+    ui.input.clear();
+    ui.input.extend(in events.as_slice());
+    ui.input_subscriptions.clear();
+    ui.input_subscriptions.extend(in subscriptions.as_slice());
+    ui.input_head = 0;
 }
 
 // Replaces the nodes of `window` with `source`'s, keeping the other windows'.
@@ -648,7 +686,25 @@ pub fn render(inout ui: SimAura, window: u64, in v: View) -> Option[UiFault] {
         return Option::Some(fault);
     }
     drop_edits(inout ui, window);
+    drop_lost_focus(inout ui, window);
     Option::None
+}
+
+// Clears the focus of `window` when its control was removed, hidden or
+// disabled.
+fn drop_lost_focus(inout ui: SimAura, window: u64) {
+    let Option::Some(w) = window_of(in ui, window) else {
+        return;
+    };
+    let Option::Some(key) = w.focus else {
+        return;
+    };
+    let keys = focus_keys(in ui, window);
+    if index_of(in keys.as_slice(), key).is_none() {
+        let mut changed = w;
+        changed.focus = Option::None;
+        set_window(inout ui, changed);
+    }
 }
 
 // Starts an asynchronous operation of `window`. Its completion reaches the
@@ -797,15 +853,22 @@ fn activate(inout ui: SimAura) {
     if let Option::Some(node) = focused_node(in ui) {
         if node.role == Role::Button {
             if let Option::Some(handler) = node.handler {
-                ui.input.push(
-                    UiEvent {
-                        kind: UiEventKind::Click,
-                        window: node.window,
-                        key: node.key,
-                        handler,
-                        value: 0,
-                    },
-                );
+                if let Option::Some(subscription) = reconciler_subscription(
+                    in ui.core,
+                    global(node.window, node.key),
+                    Event::Click,
+                ) {
+                    ui.input_subscriptions.push(subscription);
+                    ui.input.push(
+                        UiEvent {
+                            kind: UiEventKind::Click,
+                            window: node.window,
+                            key: node.key,
+                            handler,
+                            value: 0,
+                        },
+                    );
+                }
             }
         }
     }
@@ -879,17 +942,18 @@ pub fn type_text(inout ui: SimAura, in text: Str) -> bool {
     ) {
         reconciler_edited(inout ui.core, subscription);
         recorder_edited(inout ui.screen, subscription);
-    }
-    if let Option::Some(handler) = node.handler {
-        ui.input.push(
-            UiEvent {
-                kind: UiEventKind::Changed,
-                window: node.window,
-                key: node.key,
-                handler,
-                value: 0,
-            },
-        );
+        if let Option::Some(handler) = node.handler {
+            ui.input_subscriptions.push(subscription);
+            ui.input.push(
+                UiEvent {
+                    kind: UiEventKind::Changed,
+                    window: node.window,
+                    key: node.key,
+                    handler,
+                    value: 0,
+                },
+            );
+        }
     }
     true
 }
@@ -1003,12 +1067,15 @@ pub fn request_close(inout ui: SimAura, window: u64) -> Option[CloseDecision] {
     let mut changed = w;
     changed.closing = true;
     set_window(inout ui, changed);
-    Option::Some(CloseDecision { window })
+    Option::Some(CloseDecision { desktop: ui.desktop, window })
 }
 
-// Keeps the window open.
+// Keeps the window open. A decision of another desktop is ignored.
 pub fn veto(inout ui: SimAura, sink decision: CloseDecision) {
-    let CloseDecision { window } = decision;
+    let CloseDecision { desktop, window } = decision;
+    if desktop != ui.desktop {
+        return;
+    }
     if let Option::Some(w) = window_of(in ui, window) {
         let mut changed = w;
         changed.closing = false;
@@ -1016,9 +1083,13 @@ pub fn veto(inout ui: SimAura, sink decision: CloseDecision) {
     }
 }
 
-// Closes the window and removes its widgets.
+// Closes the window and removes its widgets. A decision of another desktop
+// is ignored.
 pub fn allow_close(inout ui: SimAura, sink decision: CloseDecision) {
-    let CloseDecision { window } = decision;
+    let CloseDecision { desktop, window } = decision;
+    if desktop != ui.desktop {
+        return;
+    }
     let Option::Some(w) = window_of(in ui, window) else {
         return;
     };
