@@ -18,7 +18,7 @@
 // - cpu.ves: the machine code of the `vstd_cpu_` functions
 //   (with its entry `ffi_cpu_code`).
 
-use @vesper/vsys::DESC_SOURCE_STRUCTS;
+use @vesper/vsys::{DESC_NOCAPTURE_SLICE_DATA, DESC_RETAINED_SLICE_DATA, DESC_SOURCE_STRUCTS};
 use @vesper/vsys::module_memory::LINK_SECOND;
 use self::cpu::{
     ARCH_AARCH64,
@@ -32,7 +32,6 @@ use self::cpu::{
 };
 
 const NONE: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 // Scalars, in the order of the `.vsys` descriptor's scalars; the first nine symbols of
 // every state are their names, so a scalar's code is its name's symbol.
@@ -1046,8 +1045,11 @@ fn read_param(inout reader.{pos}: Reader, in bytes: Slice[u8], inout state: S) -
         let (access_start, access_end) = reader.field(in bytes);
         param.access = access_code(in bytes, access_start, access_end);
         param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
-    } else if field_is(in bytes, tag_start, tag_end, in "nocapture-slice-data") {
+    } else if field_is(in bytes, tag_start, tag_end, in DESC_NOCAPTURE_SLICE_DATA)
+        || field_is(in bytes, tag_start, tag_end, in DESC_RETAINED_SLICE_DATA)
+    {
         param.tag = P_SLICE_DATA;
+        param.retained = field_is(in bytes, tag_start, tag_end, in DESC_RETAINED_SLICE_DATA);
         let (access_start, access_end) = reader.field(in bytes);
         param.access = access_code(in bytes, access_start, access_end);
         param.elem_scalar = scalar_code(field_sym(inout reader, in bytes, inout state));
@@ -1428,47 +1430,47 @@ pub fn read_library(in bytes: Slice[u8], start: u64, end: u64, handler: u64, ino
 
 // ----- the type mapping --------------------------------------------------------
 
-// The wire struct of library `lib` named `name`, or NONE64.
-fn lib_ws(in state: S, lib: u64, name: u32) -> u64 {
+// The wire struct of library `lib` named `name`.
+fn lib_ws(in state: S, lib: u64, name: u32) -> Option[u64] {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.wire_count {
         if state.ws(add(lib_row.wire_start, i)).name == name {
-            return add(lib_row.wire_start, i);
+            return Option::Some(add(lib_row.wire_start, i));
         }
     }
-    NONE64
+    Option::None
 }
 
-pub fn find_gs(in state: S, name: u32) -> u64 {
+pub fn find_gs(in state: S, name: u32) -> Option[u64] {
     for i in 0.. state.gen_structs.len() {
         if state.gs(i).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
-pub fn find_ge(in state: S, name: u32) -> u64 {
+pub fn find_ge(in state: S, name: u32) -> Option[u64] {
     for i in 0.. state.gen_enums.len() {
         if state.ge(i).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
-pub fn find_gh(in state: S, name: u32) -> u64 {
+pub fn find_gh(in state: S, name: u32) -> Option[u64] {
     for i in 0.. state.gen_handles.len() {
         if state.gh(i).name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
-// `field_integer`: the source carrier of a wire integer field, or NONE
+// `field_integer`: the source carrier of a wire integer field, or nothing
 // after writing its error at `out[mark..]`.
-fn field_integer(inout state: S, bits: u64, signed: bool) -> u32 {
+fn field_integer(inout state: S, bits: u64, signed: bool) -> Option[u32] {
     let base = if bits == 8 {
         SC_U8
     } else if bits == 16 {
@@ -1486,9 +1488,9 @@ fn field_integer(inout state: S, bits: u64, signed: bool) -> u32 {
         }
         state.put_u64(bits);
         state.put(in " has no source carrier");
-        return NONE;
+        return Option::None;
     };
-    if signed { sym8(base +% 1) } else { sym8(base) }
+    Option::Some(if signed { sym8(base +% 1) } else { sym8(base) })
 }
 
 // `struct_adt` of wire struct row `row`: a new generated struct (not yet
@@ -1509,24 +1511,27 @@ fn struct_adt(inout state: S, lib: u64, row: u64, depth: u64) -> Gs {
         let mut ty = NONE;
         if field.kind == F_INT {
             let mark = state.r#out.len();
-            let scalar = field_integer(inout state, field.bits, field.signed);
-            if scalar == NONE {
-                adt.ok = false;
-                adt.err = state.intern_tail(mark);
-                return adt;
-            }
+            let scalar = match field_integer(inout state, field.bits, field.signed) {
+                Option::Some(scalar) => scalar,
+                Option::None => {
+                    adt.ok = false;
+                    adt.err = state.intern_tail(mark);
+                    return adt;
+                },
+            };
             ty = state.ty_name(scalar);
         } else if field.kind == F_BYTES {
             let u8_ty = state.ty_name(sym8(SC_U8));
             ty = state.ty_repeat(u8_ty, field.size);
         } else if field.kind == F_STRUCT {
-            let inner = lib_ws(in state, lib, field.struct_name);
-            if depth < MAX_WIRE_STRUCT_DEPTH {
-                let inner_adt = struct_adt(inout state, lib, inner, inc(depth));
-                if !inner_adt.ok {
-                    adt.ok = false;
-                    adt.err = inner_adt.err;
-                    return adt;
+            if let Option::Some(inner) = lib_ws(in state, lib, field.struct_name) {
+                if depth < MAX_WIRE_STRUCT_DEPTH {
+                    let inner_adt = struct_adt(inout state, lib, inner, inc(depth));
+                    if !inner_adt.ok {
+                        adt.ok = false;
+                        adt.err = inner_adt.err;
+                        return adt;
+                    }
                 }
             }
             ty = state.ty_name(field.struct_name);
@@ -1591,8 +1596,7 @@ fn collect_structs(in state: S, lib: u64, row: u64, inout r#out: ChunkSeq[u64], 
     for j in 0..wire.field_count {
         let field = state.wf(add(wire.field_start, j));
         if field.kind == F_STRUCT {
-            let inner = lib_ws(in state, lib, field.struct_name);
-            if inner != NONE64 {
+            if let Option::Some(inner) = lib_ws(in state, lib, field.struct_name) {
                 collect_structs(in state, lib, inner, inout r#out, inc(depth));
             }
         }
@@ -1619,26 +1623,34 @@ pub fn generate(inout state: S) -> Err {
         for i in 0..layouts.len() {
             let row = u64_at(in layouts.as_slice(), i);
             let adt = struct_adt(inout state, li, row, 0);
-            let at = find_gs(in state, adt.name);
-            if at == NONE64 {
-                state.gen_structs.push(adt);
-            } else if !gs_eq(in state, state.gs(at), adt) {
-                return duplicate(inout state, adt.name);
-            } else if adt.source {
-                let mut kept = state.gs(at);
-                kept.source = true;
-                let _ = state.gen_structs.try_set(at, kept);
+            match find_gs(in state, adt.name) {
+                Option::None => {
+                    state.gen_structs.push(adt);
+                },
+                Option::Some(at) => {
+                    if !gs_eq(in state, state.gs(at), adt) {
+                        return duplicate(inout state, adt.name);
+                    } else if adt.source {
+                        let mut kept = state.gs(at);
+                        kept.source = true;
+                        let _ = state.gen_structs.try_set(at, kept);
+                    }
+                },
             }
         }
         state.work_words = layouts;
         for i in 0..lib_row.enum_count {
             let row = add(lib_row.enum_start, i);
             let name = state.enum_row(row).name;
-            let at = find_ge(in state, name);
-            if at == NONE64 {
-                state.gen_enums.push(Ge { name, row });
-            } else if !enum_eq(in state, state.ge(at).row, row) {
-                return duplicate(inout state, name);
+            match find_ge(in state, name) {
+                Option::None => {
+                    state.gen_enums.push(Ge { name, row });
+                },
+                Option::Some(at) => {
+                    if !enum_eq(in state, state.ge(at).row, row) {
+                        return duplicate(inout state, name);
+                    }
+                },
             }
         }
     }
@@ -1646,9 +1658,9 @@ pub fn generate(inout state: S) -> Err {
         let lib_row = state.lib(li);
         for i in 0..lib_row.extern_count {
             let ext_type = state.xt(add(lib_row.extern_start, i));
-            if find_gh(in state, ext_type.name) != NONE64
-                || find_gs(in state, ext_type.name) != NONE64
-                || find_ge(in state, ext_type.name) != NONE64
+            if find_gh(in state, ext_type.name).is_some()
+                || find_gs(in state, ext_type.name).is_some()
+                || find_ge(in state, ext_type.name).is_some()
             {
                 return duplicate(inout state, ext_type.name);
             }
@@ -1679,28 +1691,30 @@ fn shape_err(inout state: S, mark: u64) -> Sh {
     Sh { ok: false, err: state.intern_tail(mark), param_start: 0, param_count: 0, result: NONE }
 }
 
-// `Generated::pointee`: the source type of a pointee, or NONE after
+// `Generated::pointee`: the source type of a pointee, or nothing after
 // writing the error.
-fn pointee(inout state: S, param: Par) -> u32 {
+fn pointee(inout state: S, param: Par) -> Option[u32] {
     if !param.elem_is_struct {
-        return state.ty_name(sym8(param.elem_scalar));
+        return Option::Some(state.ty_name(sym8(param.elem_scalar)));
     }
-    let at = find_gs(in state, param.type_name);
-    if at == NONE64 {
-        state.put(in "wire struct ");
-        state.put_name(param.type_name);
-        state.put(in " was not generated");
-        return NONE;
-    }
+    let at = match find_gs(in state, param.type_name) {
+        Option::Some(at) => at,
+        Option::None => {
+            state.put(in "wire struct ");
+            state.put_name(param.type_name);
+            state.put(in " was not generated");
+            return Option::None;
+        },
+    };
     let adt = state.gs(at);
     if !adt.ok {
         state.put(in "wire struct ");
         state.put_name(param.type_name);
         state.put(in ": ");
         state.put_name(adt.err);
-        return NONE;
+        return Option::None;
     }
-    state.ty_name(param.type_name)
+    Option::Some(state.ty_name(param.type_name))
 }
 
 fn in_place_element(param: Par) -> bool {
@@ -1731,8 +1745,8 @@ const USERDATA_NAME: Str = "userdata__";
 const DESTROY_NAME: Str = "destroy__";
 
 // The position, after the pointer itself, of the context parameter of callback
-// type `name` of library row `lib`, or NONE64.
-fn userdata_position(in state: S, lib: u64, name: u32) -> u64 {
+// type `name` of library row `lib`.
+fn userdata_position(in state: S, lib: u64, name: u32) -> Option[u64] {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.fun_count {
         let func = state.fun(add(lib_row.fun_start, i));
@@ -1740,12 +1754,12 @@ fn userdata_position(in state: S, lib: u64, name: u32) -> u64 {
             for j in 1..func.param_count {
                 let param = state.par(add(func.param_start, j));
                 if state.spells(param.name, in USERDATA_NAME.as_bytes()) {
-                    return j -% 1;
+                    return Option::Some(j -% 1);
                 }
             }
         }
     }
-    NONE64
+    Option::None
 }
 
 // Whether the function parameter `param` of library `library` takes a closure:
@@ -1754,30 +1768,33 @@ pub fn callback_takes_context(in state: S, library: u32, param: u64) -> bool {
     let p = state.par(param);
     for i in 0.. state.libs.len() {
         if state.lib(i).name == library {
-            return userdata_position(in state, i, p.type_name) != NONE64;
+            return userdata_position(in state, i, p.type_name).is_some();
         }
     }
     false
 }
 
 // `Generated::callback_type`: the source type of a Vesper function C calls
-// as callback type `name` of library row `lib`, or NONE after writing the
+// as callback type `name` of library row `lib`, or nothing after writing the
 // error. Its parameters and result each cross as one C word or float, and
 // its row holds the direct libraries' effects and `Realtime`.
-fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
+fn callback_type(inout state: S, lib: u64, name: u32) -> Option[u32] {
     let lib_row = state.lib(lib);
-    let mut fi = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..lib_row.fun_count {
         let func = state.fun(add(lib_row.fun_start, i));
         if func.indirect && func.sym == name {
-            fi = add(lib_row.fun_start, i);
+            found = Option::Some(add(lib_row.fun_start, i));
         }
     }
-    if fi == NONE64 {
-        state.put_name(name);
-        state.put(in " is not a callback type");
-        return NONE;
-    }
+    let fi = match found {
+        Option::Some(fi) => fi,
+        Option::None => {
+            state.put_name(name);
+            state.put(in " is not a callback type");
+            return Option::None;
+        },
+    };
     let func = state.fun(fi);
     // Callback arguments and results are leaves, so creating their type
     // nodes never appends a nested argument list.
@@ -1821,13 +1838,13 @@ fn callback_type(inout state: S, lib: u64, name: u32) -> u32 {
         state.put(
             in " only with integer or float parameters and an integer, float or Unit result, without errno, for now"
         );
-        return NONE;
+        return Option::None;
     }
     let passes = state.fn_passes.len();
     for j in 1..func.param_count {
         state.fn_passes.push(PASS_IN);
     }
-    state.finish_type(kind, n32(passes), start)
+    Option::Some(state.finish_type(kind, n32(passes), start))
 }
 
 // `Generated::compute_shape` of function row `fi`.
@@ -1867,10 +1884,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
                 return shape_err(inout state, mark);
             }
         } else if param.tag == P_POINTER {
-            let pointee_ty = pointee(inout state, param);
-            if pointee_ty == NONE {
-                return shape_err(inout state, mark);
-            }
+            let pointee_ty = match pointee(inout state, param) {
+                Option::Some(ty) => ty,
+                Option::None => return shape_err(inout state, mark),
+            };
             shape_param.ty = if param.nullable {
                 state.ty_app1(S_OPTION, pointee_ty)
             } else {
@@ -1887,10 +1904,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             } else {
                 PASS_INOUT
             };
-            let elem_ty = pointee(inout state, param);
-            if elem_ty == NONE {
-                return shape_err(inout state, mark);
-            }
+            let elem_ty = match pointee(inout state, param) {
+                Option::Some(ty) => ty,
+                Option::None => return shape_err(inout state, mark),
+            };
             shape_param.slice = true;
             shape_param.ty = elem_ty;
             // A slice is lent as it is. An address is taken in place
@@ -1904,10 +1921,10 @@ pub fn compute_shape(inout state: S, fi: u64) -> Sh {
             shape_param.ty = state.ty_name(param.type_name);
         } else if param.tag == P_FUNCTION {
             // A named Vesper function, handed to C as a trampoline.
-            shape_param.ty = callback_type(inout state, func.lib, param.type_name);
-            if shape_param.ty == NONE {
-                return shape_err(inout state, mark);
-            }
+            shape_param.ty = match callback_type(inout state, func.lib, param.type_name) {
+                Option::Some(ty) => ty,
+                Option::None => return shape_err(inout state, mark),
+            };
             // A closure is lent for the call, and may write what it captures,
             // or given to C to keep.
             if state.tn(shape_param.ty).kind == TK_CLOSURE {
@@ -2096,6 +2113,7 @@ fn err_at(kind: u8, msg: u32, has_span: bool, start: u64, end: u64) -> Err {
 
 // The checks this lowering of `check_module` does not run, by what an
 // import needs them for (`unported_check`).
+@allow(adhoc_sentinel_protocol, reason = "one of the unported_check codes")
 pub const UNPORTED_NONE: u64 = 0;
 pub const UNPORTED_PINNED: u64 = 1;
 pub const UNPORTED_CALLBACK: u64 = 2;
@@ -2461,6 +2479,7 @@ pub const BODY_PARAM_DESTROY: u64 = 24;
 pub const BODY_CARRIER_FLOAT: u64 = 65536;
 // A callback signature's result flag: nothing returned, or a value (then
 // its word).
+@allow(adhoc_sentinel_protocol, reason = "a flag word of the body plan")
 pub const BODY_CALLBACK_NO_RESULT: u64 = 0;
 pub const BODY_CALLBACK_RESULT: u64 = 1;
 // The FNV-1a 64-bit offset basis and prime of `callback_key`, and the
@@ -2507,11 +2526,13 @@ const NAME_F32: Str = "f32";
 // How a call reads the OS error code after it (`errno` imports, a
 // `(value, code)` pair): not at all, or through `__errno_location`
 // (Linux), `__error` (Darwin, FreeBSD) or `GetLastError` (Windows).
+@allow(adhoc_sentinel_protocol, reason = "a word of the body plan, read by the backends")
 pub const BODY_ERRNO_NONE: u64 = 0;
 pub const BODY_ERRNO_LOCATION: u64 = 1;
 pub const BODY_ERRNO_ERROR: u64 = 2;
 pub const BODY_ERRNO_LAST_ERROR: u64 = 3;
 // A target without an OS error code (`os_error_symbol` refuses it).
+@allow(adhoc_sentinel_protocol, reason = "a word of the body plan, read by the backends")
 pub const BODY_ERRNO_UNSUPPORTED: u64 = 18446744073709551615;
 // The target names `os_error_symbol` tells apart (a triple's OS, or
 // @vesper/stage2's OS names).
@@ -2536,6 +2557,7 @@ const MAX_PACKED_U32_BYTES: u64 = 1073741823;
 
 // `os_error_symbol` of target `target` (a triple, or an OS name) as a
 // body word: BODY_ERRNO_UNSUPPORTED for a target without one.
+@allow(adhoc_sentinel_protocol, reason = "a word of the body plan, read by the backends")
 pub fn body_os_error(in target: Slice[u8]) -> u64 {
     if mentions(in target, in OS_LINUX.as_bytes()) {
         BODY_ERRNO_LOCATION
@@ -2549,6 +2571,12 @@ pub fn body_os_error(in target: Slice[u8]) -> u64 {
     } else {
         BODY_ERRNO_UNSUPPORTED
     }
+}
+
+// Whether the body word `os_error` names no way to read an OS error code.
+@allow(adhoc_sentinel_protocol, reason = "compares a word of the body plan")
+fn lacks_os_error(os_error: u64) -> bool {
+    os_error == BODY_ERRNO_UNSUPPORTED
 }
 
 // A CPU function's `code` as `BODY_CALL_CPU`'s trailing words.
@@ -2596,26 +2624,25 @@ fn mentions(in text: Slice[u8], in part: Slice[u8]) -> bool {
 }
 
 // The parameter count of the native backend's own import of `symbol` (its
-// runtimes and C string arguments), or NONE64 for a symbol it does not
-// import.
-fn body_runtime_params(in symbol: Slice[u8]) -> u64 {
+// runtimes and C string arguments), if it imports that symbol.
+fn body_runtime_params(in symbol: Slice[u8]) -> Option[u64] {
     if symbol.eq(in "write".as_bytes())
         || symbol.eq(in "memcpy".as_bytes())
         || symbol.eq(in "memmove".as_bytes())
         || symbol.eq(in "memset".as_bytes())
         || symbol.eq(in "memchr".as_bytes())
     {
-        RUNTIME_WIDE_PARAMS
+        Option::Some(RUNTIME_WIDE_PARAMS)
     } else if symbol.eq(in "calloc".as_bytes()) || symbol.eq(in "realloc".as_bytes()) {
-        RUNTIME_PAIR_PARAMS
+        Option::Some(RUNTIME_PAIR_PARAMS)
     } else if symbol.eq(in "malloc".as_bytes())
         || symbol.eq(in "free".as_bytes())
         || symbol.eq(in "exit".as_bytes())
         || symbol.eq(in "strlen".as_bytes())
     {
-        1
+        Option::Some(1)
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -2633,10 +2660,10 @@ fn body_runtime_words(
     in words: Slice[u64],
     inout key: ChunkSeq[u64],
 ) -> bool {
-    let params = body_runtime_params(in symbol);
-    if params == NONE64 {
-        return false;
-    }
+    let params = match body_runtime_params(in symbol) {
+        Option::Some(params) => params,
+        Option::None => return false,
+    };
     let returns = body_runtime_returns(in symbol);
     key.clear();
     if !body_signature(in words, inout key) {
@@ -2761,10 +2788,10 @@ fn wire_words(in state: S, lib: u64, row: u64, inout words: ChunkSeq[u64]) -> bo
             words.push(BODY_WIRE_PADDING);
             words.push(f.offset);
         } else {
-            let inner = lib_ws(in state, lib, f.struct_name);
-            if inner == NONE64 {
-                return false;
-            }
+            let inner = match lib_ws(in state, lib, f.struct_name) {
+                Option::Some(inner) => inner,
+                Option::None => return false,
+            };
             words.push(BODY_WIRE_STRUCT);
             words.push(f.offset);
             if !wire_words(in state, lib, inner, inout words) {
@@ -2776,10 +2803,10 @@ fn wire_words(in state: S, lib: u64, row: u64, inout words: ChunkSeq[u64]) -> bo
 }
 
 fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
-    let row = lib_ws(in state, lib, name);
-    if row == NONE64 {
-        return 0;
-    }
+    let row = match lib_ws(in state, lib, name) {
+        Option::Some(row) => row,
+        Option::None => return 0,
+    };
     let wire = state.ws(row);
     if wire.size == 0
         || wire.size > MAX_PACKED_U32_BYTES
@@ -2803,9 +2830,9 @@ fn packed_u32_struct_size(in state: S, lib: u64, name: u32) -> u64 {
     wire.size
 }
 
-// The library row of effect `eff_name` (`Ffi$Lib`), or NONE64.
-fn effect_lib(in state: S, eff_name: u32) -> u64 {
-    let mut lib = NONE64;
+// The library row of effect `eff_name` (`Ffi$Lib`).
+fn effect_lib(in state: S, eff_name: u32) -> Option[u64] {
+    let mut lib: Option[u64] = Option::None;
     for li in 0.. state.libs.len() {
         let name = state.lib(li).name;
         let eff_start = state.start(eff_name);
@@ -2813,7 +2840,7 @@ fn effect_lib(in state: S, eff_name: u32) -> u64 {
             && state.text[eff_start..add(eff_start, 4)].eq(in "Ffi$".as_bytes())
             && state.spells(name, in state.text[add(eff_start, 4).. state.end(eff_name)])
         {
-            lib = li;
+            lib = Option::Some(li);
         }
     }
     lib
@@ -2839,14 +2866,14 @@ fn callback_key(in state: S, lib: u64, callback: u32) -> u64 {
 }
 
 // A callback signature's carrier word: a scalar's, or a float's width over
-// `BODY_CARRIER_FLOAT`. NONE64 for any other value type.
-fn callback_carrier(in state: S, vt: Vt) -> u64 {
+// `BODY_CARRIER_FLOAT`. No other value type has one.
+fn callback_carrier(in state: S, vt: Vt) -> Option[u64] {
     if vt.tag == VT_SCALAR {
-        body_scalar(vt.scalar)
+        Option::Some(body_scalar(vt.scalar))
     } else if vt.tag == VT_FLOAT {
-        BODY_CARRIER_FLOAT | body_float_bits(in state, vt.name)
+        Option::Some(BODY_CARRIER_FLOAT | body_float_bits(in state, vt.name))
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -2863,16 +2890,17 @@ fn callback_words(
     inout tail: ChunkSeq[u64],
 ) -> bool {
     let lib_row = state.lib(lib);
-    let mut fi = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..lib_row.fun_count {
         let func = state.fun(add(lib_row.fun_start, i));
         if func.indirect && func.sym == callback {
-            fi = add(lib_row.fun_start, i);
+            found = Option::Some(add(lib_row.fun_start, i));
         }
     }
-    if fi == NONE64 {
-        return false;
-    }
+    let fi = match found {
+        Option::Some(fi) => fi,
+        Option::None => return false,
+    };
     let func = state.fun(fi);
     tail.push(func.param_count -% 1);
     for j in 1..func.param_count {
@@ -2880,19 +2908,19 @@ fn callback_words(
         if param.tag != P_VALUE {
             return false;
         }
-        let word = callback_carrier(in state, param.value_ty);
-        if word == NONE64 {
-            return false;
-        }
+        let word = match callback_carrier(in state, param.value_ty) {
+            Option::Some(word) => word,
+            Option::None => return false,
+        };
         tail.push(word);
     }
     if func.result.tag == VT_UNIT {
         tail.push(BODY_CALLBACK_NO_RESULT);
     } else {
-        let word = callback_carrier(in state, func.result);
-        if word == NONE64 {
-            return false;
-        }
+        let word = match callback_carrier(in state, func.result) {
+            Option::Some(word) => word,
+            Option::None => return false,
+        };
         tail.push(BODY_CALLBACK_RESULT);
         tail.push(word);
     }
@@ -2920,7 +2948,7 @@ fn has_destroy(in state: S, start: u64, count: u64, name: u32) -> bool {
 
 // The position of the callback parameter whose name the parameter `name`
 // gives after `prefix`, among the `count` parameters from `start` of a
-// function, or NONE64. After `USERDATA_NAME`, `name` passes its context.
+// function. After `USERDATA_NAME`, `name` passes its context.
 fn env_function_param(
     in state: S,
     lib: u64,
@@ -2928,26 +2956,26 @@ fn env_function_param(
     count: u64,
     name: u32,
     in prefix: Slice[u8],
-) -> u64 {
+) -> Option[u64] {
     let at = state.start(name);
     let end = state.end(name);
     if end -% at <= prefix.len() || !state.text[at..add(at, prefix.len())].eq(in prefix) {
-        return NONE64;
+        return Option::None;
     }
     for k in 0..count {
         let p = state.par(add(start, k));
         if p.tag == P_FUNCTION
-            && userdata_position(in state, lib, p.type_name) != NONE64
+            && userdata_position(in state, lib, p.type_name).is_some()
             && state.spells(p.name, in state.text[add(at, prefix.len())..end])
         {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
 
 // `plan_probe::body_call` of operation `op` of `eff_name`: the C symbol a
-// direct call imports (NONE when the plan has no such operation), with
+// direct call imports (nothing when the plan has no such operation), with
 // its words appended to `words`: BODY_CALL_DIRECT (BODY_CALL_INDIRECT for a
 // callback type's call), the parameter count, a form and
 // a scalar word per parameter and for the result, then how it reads the
@@ -2963,25 +2991,26 @@ pub fn body_call(
     apple: bool,
     plan_cpu: bool,
     inout words: ChunkSeq[u64],
-) -> u32 {
+) -> Option[u32] {
     // Callers may pack several signatures into one buffer. Patching the
     // call kind or rejecting this row must preserve the earlier rows.
     let row_start = words.len();
-    let lib = effect_lib(in state, eff_name);
-    if lib == NONE64 {
-        return NONE;
-    }
+    let lib = match effect_lib(in state, eff_name) {
+        Option::Some(lib) => lib,
+        Option::None => return Option::None,
+    };
     let symbol = op;
     let lib_row = state.lib(lib);
-    let mut fi = NONE64;
+    let mut found: Option[u64] = Option::None;
     for i in 0..lib_row.fun_count {
         if state.fun(add(lib_row.fun_start, i)).sym == symbol {
-            fi = add(lib_row.fun_start, i);
+            found = Option::Some(add(lib_row.fun_start, i));
         }
     }
-    if fi == NONE64 {
-        return NONE;
-    }
+    let fi = match found {
+        Option::Some(fi) => fi,
+        Option::None => return Option::None,
+    };
     let func = state.fun(fi);
     let link = if lib_row.handler == H_MPK {
         let mut seen = false;
@@ -3034,10 +3063,10 @@ pub fn body_call(
             p.name,
             in DESTROY_NAME.as_bytes(),
         );
-        if context != NONE64 {
+        if let Option::Some(context) = context {
             words.push(BODY_PARAM_USERDATA);
             words.push(context);
-        } else if destroyed != NONE64 {
+        } else if let Option::Some(destroyed) = destroyed {
             words.push(BODY_PARAM_DESTROY);
             words.push(destroyed);
         } else if p.tag == P_VALUE && p.value_ty.tag == VT_SCALAR {
@@ -3087,8 +3116,11 @@ pub fn body_call(
             words.push(BODY_PARAM_PINNED);
             words.push(0);
         } else if p.tag == P_SLICE || p.tag == P_SLICE_DATA {
+            // An isolated gate takes the length of a slice address too, so
+            // that it lends exactly the slice's bytes, and passes C the
+            // address alone.
             words.push(
-                if p.tag == P_SLICE {
+                if p.tag == P_SLICE || lib_row.handler == H_MPK {
                     BODY_PARAM_SLICE
                 } else {
                     BODY_PARAM_SLICE_DATA
@@ -3099,7 +3131,7 @@ pub fn body_call(
             let wire = if p.elem_is_struct {
                 lib_ws(in state, lib, p.type_name)
             } else {
-                NONE64
+                Option::None
             };
             let identical = if p.elem_is_struct {
                 identical_struct(in state, lib, p.type_name) != 0
@@ -3114,10 +3146,15 @@ pub fn body_call(
             );
             if p.elem_is_struct {
                 enums.push(BODY_SLICE_STRUCT);
-                if wire == NONE64 {
-                    plain = false;
-                } else if !identical && !wire_words(in state, lib, wire, inout enums) {
-                    plain = false;
+                match wire {
+                    Option::None => {
+                        plain = false;
+                    },
+                    Option::Some(wire) => {
+                        if !identical && !wire_words(in state, lib, wire, inout enums) {
+                            plain = false;
+                        }
+                    },
                 }
             } else {
                 enums.push(BODY_SLICE_SCALAR);
@@ -3154,11 +3191,12 @@ pub fn body_call(
         } else if p.tag == P_POINTER
             && !p.nullable
             && p.elem_is_struct
-            && lib_ws(in state, lib, p.type_name) != NONE64
+            && lib_ws(in state, lib, p.type_name).is_some()
         {
             // Any other wire struct is marshalled through a buffer in its C
             // layout, and its layout joins the tables.
-            let row = lib_ws(in state, lib, p.type_name);
+            // The branch's test found it.
+            let row = lib_ws(in state, lib, p.type_name).unwrap_or(0);
             words.push(BODY_PARAM_STRUCT_POINTER);
             words.push(state.ws(row).size);
             if !wire_words(in state, lib, row, inout enums) {
@@ -3176,12 +3214,12 @@ pub fn body_call(
             // A function handed to C as a trampoline of a callback type.
             let mut key: u64 = 0;
             let env_at = userdata_position(in state, lib, p.type_name);
-            if env_at != NONE64 {
+            if let Option::Some(env_at) = env_at {
                 enums.push(env_at);
             }
             if callback_words(in state, lib, p.type_name, inout key, inout enums) {
                 words.push(
-                    if env_at == NONE64 {
+                    if env_at.is_none() {
                         BODY_PARAM_FUNCTION
                     } else if has_destroy(in state, func.param_start, func.param_count, p.name) {
                         BODY_PARAM_KEPT_ENV_FUNCTION
@@ -3284,7 +3322,7 @@ pub fn body_call(
     }
     if !func.errno {
         words.push(BODY_ERRNO_NONE);
-    } else if os_error == BODY_ERRNO_UNSUPPORTED {
+    } else if lacks_os_error(os_error) {
         plain = false;
     } else {
         words.push(os_error);
@@ -3295,8 +3333,7 @@ pub fn body_call(
     // signature, whichever declares it first.
     if !func.indirect {
         let symbol = state.text[state.start(link).. state.end(link)];
-        let shared = body_runtime_params(in symbol);
-        if shared != NONE64 {
+        if let Option::Some(shared) = body_runtime_params(in symbol) {
             // Otherwise the object declares the symbol with the word
             // signature and the call goes through its address with the C
             // signature: the words, the shared parameter count and whether
@@ -3333,7 +3370,7 @@ pub fn body_call(
         words.push(BODY_CALL_OTHER);
     }
     state.work_words = enums;
-    link
+    Option::Some(link)
 }
 
 // The C signature of a direct call's `body_call` words, as the carriers
@@ -3351,7 +3388,10 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
     let np = words.try_get(1).unwrap_or(0);
     let mut k: u64 = 2;
     for _ in 0..np {
-        let form = words.try_get(k).unwrap_or(NONE64);
+        let form = match words.try_get(k) {
+            Option::Some(form) => form,
+            Option::None => return false,
+        };
         let word = words.try_get(add(k, 1)).unwrap_or(0);
         k = add(k, 2);
         if form == BODY_PARAM_SCALAR || form == BODY_PARAM_ENUM {
@@ -3383,7 +3423,10 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
         }
     }
     key.push(BODY_SIGNATURE_RESULT);
-    let result = words.try_get(k).unwrap_or(NONE64);
+    let result = match words.try_get(k) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
     let word = words.try_get(add(k, 1)).unwrap_or(0);
     if result == BODY_RESULT_SCALAR || result == BODY_RESULT_ENUM || result == BODY_RESULT_RANGE {
         key.push(body_carrier(word));
@@ -3409,6 +3452,7 @@ pub fn body_signature(in words: Slice[u64], inout key: ChunkSeq[u64]) -> bool {
 
 // `body_signature`'s mark between the parameters' carriers and the
 // result's.
+@allow(adhoc_sentinel_protocol, reason = "a mark between words of the carrier list")
 const BODY_SIGNATURE_RESULT: u64 = 18446744073709551615;
 // A float's carrier: its width above this mark, so that no integer carrier
 // (`bits | signed << 8`, below it) is the same.
@@ -3498,8 +3542,12 @@ fn gate_type(inout state: S, lib: u64, t: Vt) {
     }
 }
 
-// ARGS and GATE are the typed thunk macros in the CLI's bridge_linux.c.
-fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
+// ARGS and GATE are the typed thunk macros in the CLI's bridge_linux.c. An
+// `ARGS` entry is an argument of both the gate and C (`F` the first, `N` the
+// others) or one the gate takes and C does not (`H`, a slice address's
+// length). `refused` receives the parameter that keeps a function from being
+// gated, if one does.
+fn gate_binding(inout state: S, lib: u64, f: Fun, inout refused: u32) -> bool {
     let row = state.lib(lib);
     let link = if f.link == NONE { f.sym } else { f.link };
     if f.indirect
@@ -3511,27 +3559,30 @@ fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
     }
     let id = gate_name(inout state, row.name, f.sym);
     state.put(in GATE_LINE);
-    state.put(in "#define ARGS(F,N)");
+    state.put(in "#define ARGS(F,N,H)");
     let mut index: u64 = 0;
     for i in 0..f.param_count {
         let p = state.par(add(f.param_start, i));
         state.put(in if index == 0 { " F(" } else { " N(" });
+        // C keeps a retained address after the call, when the loan is over.
+        let slice = p.tag == P_SLICE || (p.tag == P_SLICE_DATA && !p.retained);
         if p.tag == P_VALUE {
             gate_type(inout state, lib, p.value_ty);
         } else if p.tag == P_POINTER
-            || p.tag == P_SLICE
+            || slice
             || (p.tag == P_HANDLE && !is_mapping(in state, lib, p.type_name))
         {
             state.put(in "void*");
         } else {
+            refused = p.name;
             return false;
         }
         state.put(in ",a");
         state.put_u64(index);
-        if p.tag == P_POINTER || p.tag == P_SLICE {
+        if p.tag == P_POINTER || slice {
             state.put(in ",LOAN(a");
             state.put_u64(index);
-            if p.tag == P_SLICE {
+            if slice {
                 state.put(in ",a");
                 state.put_u64(inc(index));
             } else {
@@ -3540,6 +3591,7 @@ fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
             state.put(in ",");
             let width = element_bytes(in state, lib, p);
             if width == 0 {
+                refused = p.name;
                 return false;
             }
             state.put_u64(width);
@@ -3550,9 +3602,15 @@ fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
             } else {
                 state.put(in ",READ_WRITE))");
             }
-            if p.tag == P_SLICE {
+            if slice {
                 index = inc(index);
-                state.put(in " N(uint64_t,a");
+                state.put(
+                    in if p.tag == P_SLICE {
+                        " N(uint64_t,a"
+                    } else {
+                        " H(uint64_t,a"
+                    }
+                );
                 state.put_u64(index);
                 state.put(in ",VALUE(a");
                 state.put_u64(index);
@@ -3591,8 +3649,9 @@ fn gate_binding(inout state: S, lib: u64, f: Fun) -> bool {
 
 // Append the gates referenced by body_call to the executable link plan.
 // Keep the digest adjacent to the requested library, even for two .vsys
-// descriptors that use the same archive.
-pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
+// descriptors that use the same archive. For a function that cannot be gated,
+// `refused` receives its name, and its parameter's when one is why.
+pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8], inout refused: ChunkSeq[u8]) -> bool {
     if state.gates.is_empty() {
         return true;
     }
@@ -3626,7 +3685,9 @@ pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
                 first = false;
             }
             let f = state.fun(fi);
-            if !gate_binding(inout state, li, f) {
+            let mut parameter = NONE;
+            if !gate_binding(inout state, li, f, inout parameter) {
+                put_refused(inout state, row.name, f.sym, parameter, inout refused);
                 return false;
             }
         }
@@ -3634,6 +3695,29 @@ pub fn gate_plan(inout state: S, inout plan: ChunkSeq[u8]) -> bool {
     plan.extend(in state.r#out[mark.. state.r#out.len()]);
     state.r#out.truncate(mark);
     true
+}
+
+// Names the function a gate refused: `library::function`, then its parameter.
+fn put_refused(
+    inout state: S,
+    library: u32,
+    symbol: u32,
+    parameter: u32,
+    inout refused: ChunkSeq[u8],
+) {
+    let mark = state.r#out.len();
+    state.put(in "`");
+    state.put_name(library);
+    state.put(in "::");
+    state.put_name(symbol);
+    state.put(in "`");
+    if parameter != NONE {
+        state.put(in " parameter `");
+        state.put_name(parameter);
+        state.put(in "`");
+    }
+    refused.extend(in state.r#out[mark.. state.r#out.len()]);
+    state.r#out.truncate(mark);
 }
 
 // Whether extern type `name` of library row `lib` is a mapping.

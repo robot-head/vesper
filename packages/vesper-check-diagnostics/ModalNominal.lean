@@ -38,27 +38,15 @@ theorem nominal_value
   by_cases owned : key = capsule
   · simp [Vesper.nominal, owned, Id.run, pure]
     rfl
-  have selected : (if indexed adts aliases graph then
-      (table_row adts aliases count graph 1 key,
-        table_row adts aliases count graph 1 key != NameIndex.noRow)
-      else nominal_row adts aliases key).2 = hit ∧
-      (hit = true → (if indexed adts aliases graph then
-        (table_row adts aliases count graph 1 key,
-          table_row adts aliases count graph 1 key != NameIndex.noRow)
-        else nominal_row adts aliases key).1 = i) := by
-    cases built : indexed adts aliases graph with
-    | false => simp [row]
-    | true =>
-      have held := tables built
-      have read := held.read
-      have live := held.live
-      rw [row] at read live
-      cases hit with
-      | false => simp [read]
-      | true => simp [read, live rfl]
+  have read : indexed adts aliases graph = true →
+      table_row adts aliases count graph 1 key = if hit then some i else none := by
+    intro built
+    have held := (tables built).read
+    rw [row] at held
+    exact held
   cases built : indexed adts aliases graph <;> cases hit <;>
-    simp [built, row] at selected <;>
-    simp [Vesper.nominal, absent, owned, built, selected, Id.run, pure, row,
+    simp [built] at read <;>
+    simp [Vesper.nominal, absent, owned, built, read, Id.run, pure, row,
       emittedIndex, apply_name, graph_word, builtin, pinnedHandles, region_class, scalar_class]
   repeat' first | rfl | split
   all_goals grind

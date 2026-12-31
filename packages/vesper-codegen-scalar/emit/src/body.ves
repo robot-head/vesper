@@ -75,6 +75,7 @@ use @vesper/codegen-seq-emit::drops::{
     NODE_BOX,
     emit_drop_elements_tree_words,
     emit_drop_tree_words,
+    emit_own_empty_sequences,
     skip_drop_tree_words,
 };
 use @vesper/codegen-seq-emit::hoist::bounds_guard;
@@ -12861,7 +12862,20 @@ impl Body {
             let depth = w.next();
             let index = w.next();
             let lane = w.next();
-            let r#out = self.perform_effect(inout b, inout m, inout w, depth, index, lane, in ops);
+            let mut loans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+            for _ in 0..w.next() {
+                loans.push(w.next());
+            }
+            let r#out = self.perform_effect(
+                inout b,
+                inout m,
+                inout w,
+                depth,
+                index,
+                lane,
+                in ops,
+                in loans,
+            );
             if is_invalid(r#out) {
                 return false;
             }
@@ -13404,6 +13418,39 @@ impl Body {
 
     // `copy_bindings`: each slot's value in a fresh variable, with fresh
     // storage for an aggregate. The new scope is those names only.
+    // `emit_own_empty_sequences` of the struct or enum in `slot`, whose drop
+    // tree is the `len` words of `w` at `tree`. A freestanding image grows no
+    // sequence, and a JIT does not know the shared empty header's address.
+    fn own_empty_sequences(
+        inout self,
+        inout b.{raw}: Builder,
+        inout m: Module,
+        in w: Words,
+        tree: u64,
+        len: u64,
+        slot: u64,
+    ) -> bool {
+        if module_kind(in m) == module_freestanding() {
+            return true;
+        }
+        if module_kind(in m) == module_jit() {
+            return false;
+        }
+        self.ensure_runtime(inout m);
+        let Option::Some(id) = m.get_data(in SEQ_EMPTY.as_bytes()) else {
+            return false;
+        };
+        let gv = import_data(inout b, in m, id);
+        let empty = ins_symbol_value(inout b, ty_i64(), gv);
+        let address = self.use_slot(inout b, slot);
+        let mut words = ChunkSeq::with_capacity[u64](len);
+        for k in 0..len {
+            words.push(w.arg(tree +% k));
+        }
+        emit_own_empty_sequences(in words.as_slice(), inout b, inout m, address, empty);
+        true
+    }
+
     fn copy_bindings(
         inout self,
         inout b.{raw}: Builder,
@@ -14698,6 +14745,21 @@ impl Body {
             cap_names.push(name);
             cap_slots.push(slot);
         }
+        // Structs and enums the clauses capture whose inline sequences get
+        // their own headers before the copy: each a name and its drop tree.
+        let owned = w.next();
+        for _ in 0..owned {
+            let name = w.next();
+            let len = w.next();
+            let tree = w.at;
+            w.at = w.at +% len;
+            let slot = self.lookup(name);
+            if slot == NONE64
+                || !self.own_empty_sequences(inout b, inout m, in w, tree, len, slot)
+            {
+                return bad;
+            }
+        }
         let mut captured_names = checkout(inout self.free_words);
         let mut captured_slots = checkout(inout self.free_words);
         self.copy_bindings(
@@ -15183,7 +15245,8 @@ impl Body {
     }
 
     // `perform_values` of operation `index` of the handler at `depth`
-    // (#6683) with `ops` its arguments: the handler's captures copied and the
+    // (#6683) with `ops` its arguments taken by value and `loans` the local
+    // each other one lends `inout`: the handler's captures copied and the
     // arguments (then the state) bound to the clause's patterns; the
     // continuation's entry block (the operation's result, then the state's
     // new value) and its control tag; the clause, its result coerced to the
@@ -15198,6 +15261,7 @@ impl Body {
         index: u64,
         lane: u64,
         in ops: ChunkSeq[u64],
+        in loans: ChunkSeq[u64],
     ) -> Value {
         let bad = Value { id: invalid() };
         let mut p = at64(in self.hops_at.as_slice(), depth);
@@ -15209,7 +15273,7 @@ impl Body {
         let cont_name = at64(in self.hop_words.as_slice(), p +% OP_CONT);
         let state_name = at64(in self.hop_words.as_slice(), p +% OP_STATE);
         let nparams = at64(in self.hop_words.as_slice(), p +% OP_PARAMS);
-        if nparams != ops.len() {
+        if nparams != loans.len() {
             return bad;
         }
         let a = at64(in self.hcap_a.as_slice(), depth);
@@ -15231,13 +15295,36 @@ impl Body {
         recycle(inout self.free_words, sink cap_slots);
         swap(inout names, inout self.snames);
         swap(inout slots, inout self.sslots);
+        let mut taken: u64 = 0;
         for k in 0..nparams {
-            let arg = self.value(at64(in ops.as_slice(), k));
-            self.bind_name(
-                inout b,
-                at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k),
-                arg,
-            );
+            let name = at64(in self.hop_words.as_slice(), (p +% OP_ENTRY_WORDS) +% k);
+            let local = at64(in loans.as_slice(), k);
+            if local == NONE64 {
+                if taken >= ops.len() {
+                    return bad;
+                }
+                let arg = self.value(at64(in ops.as_slice(), taken));
+                taken = taken +% 1;
+                self.bind_name(inout b, name, arg);
+                continue;
+            }
+            // The clause's name is the caller's local, so the resumed
+            // computation and the clause see each other's writes.
+            if local >= self.locals.len() {
+                return bad;
+            }
+            for j in 0..self.narrow.len() / NARROW_WORDS {
+                if at64(in self.narrow.as_slice(), j *% NARROW_WORDS) == local {
+                    return bad;
+                }
+            }
+            if name != NO_LOCAL {
+                let var = at32(in self.locals.as_slice(), local);
+                let address = at32(in self.addresses.as_slice(), local);
+                let slot = self.new_slot(var, 0, address, true);
+                self.snames.push(name);
+                self.sslots.push(slot);
+            }
         }
         let state = Var { id: at32(in self.hstate.as_slice(), depth) };
         let stateful = state.id != invalid();

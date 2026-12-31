@@ -482,7 +482,7 @@ impl<'a> Cursor<'a> {
         self.check_cfa(cfa)?;
         let recover = |n: u16, width: usize| -> Result<Option<u128>, UnwindError> {
             let r = Register(n);
-            let v = match row.register(r) {
+            let v = match row.register(r).unwrap_or(RegisterRule::Undefined) {
                 RegisterRule::Undefined if n == ARCH.ra => None,
                 RegisterRule::SameValue | RegisterRule::Undefined => self.value(r),
                 RegisterRule::Offset(o) => Some(self.read(cfa.wrapping_add_signed(o), width)?),

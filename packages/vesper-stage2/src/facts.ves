@@ -115,7 +115,7 @@ use @vesper/place-ir-lower::ast::{
 use @vesper/place-ir::codes::{Lit, Pat};
 use self::linear::INDEX_WRITE_PREFIX;
 use self::traits::split_last_colon;
-use self::typecheck::{lookup_eop, sort_spans};
+use self::typecheck::{find_effect_method, lookup_eop, sort_spans};
 
 const NONE32: u32 = 4294967295;
 const NONE64: u64 = 18446744073709551615;
@@ -200,6 +200,9 @@ struct Fw {
     total_operands: u64,
     next_id: u64,
     next_mutation: u64,
+    // Walking an operation clause whose parameter is the caller's own local,
+    // which any call there can change by resuming.
+    lends: bool,
 }
 
 // ----- values ------------------------------------------------------------
@@ -3242,7 +3245,7 @@ fn ev_call(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
             }
         }
     }
-    if call_invalidates(in tables, inout fw, in a, e, callee) {
+    if fw.lends || call_invalidates(in tables, inout fw, in a, e, callee) {
         invalidate_borrowed(inout fw);
     }
     if callee.kind == X_FIELD {
@@ -3421,6 +3424,77 @@ fn ev_closure(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
     set_env(inout fw, sink saved);
 }
 
+// The locals of `env` a clause starts with: every name, keeping the facts of
+// the integers alone, since a clause writes through to other values.
+fn clause_environment(in tables: FactTables, in env: ChunkSeq[FB]) -> ChunkSeq[FB] {
+    let mut r#out = copy_env(in env);
+    for i in 0..r#out.len() {
+        if let Option::Some(binding) = r#out.try_get(i) {
+            if !integer_type(in tables, binding.ty) {
+                let mut unknown = binding;
+                unknown.has_int = false;
+                unknown.nonzero = false;
+                unknown.has_range = false;
+                let _set = r#out.try_set(i, unknown);
+            }
+        }
+    }
+    r#out
+}
+
+fn integer_type(in tables: FactTables, ty: u32) -> bool {
+    if ty == NONE32 {
+        return false;
+    }
+    let node = tables.types.node(ty);
+    node.kind == TyKind::Lit
+        || (node.kind == TyKind::Named && node.n == 0 && tables.world.k.is_integer(node.name))
+}
+
+// Gives the parameters of the operation clause `cl` of `h` that alias an
+// argument taken `inout` that pass, so a call forgets what is known of them,
+// and returns whether there is one. A clause of an operation that is not found
+// counts as having one.
+fn lend_parameters(in tables: FactTables, inout fw: Fw, in a: Ast, h: Hd, cl: Cl) -> bool {
+    let found = find_effect_method(in a, h.eff_name, cl.name);
+    let mut lends = found.is_none();
+    for pi in 0..cl.pattern_count {
+        let lent = match found {
+            Option::Some((_ef, op)) => {
+                if pi < op.param_count {
+                    match a.pms.try_get(op.param_start +% pi) {
+                        Option::Some(param) => param.pass == TyPass::Inout,
+                        Option::None => true,
+                    }
+                } else {
+                    false
+                }
+            },
+            Option::None => true,
+        };
+        if !lent {
+            continue;
+        }
+        lends = true;
+        let Option::Some(pattern) = a.pts.try_get(xs(in a, cl.pattern_start +% pi)) else {
+            continue;
+        };
+        if pattern.kind != Pat::Bind {
+            continue;
+        }
+        let at = lookup(in fw, n32(pattern.a));
+        match binding(in fw, at) {
+            Option::Some(bound) => {
+                let mut shared = bound;
+                shared.pass = TyPass::Inout;
+                put_binding(inout fw, at, shared);
+            },
+            Option::None => {},
+        }
+    }
+    lends
+}
+
 fn ev_handle(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
     let Option::Some(h) = a.hds.try_get(e.a) else {
         return;
@@ -3452,13 +3526,15 @@ fn ev_handle(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
             Option::None => {},
         }
     }
-    // Clauses check in an environment of their own.
+    // A clause reads each local as it was when the handler was installed, in a
+    // copy of its own, so what was known of an integer then still holds.
+    let at_entry = clause_environment(in tables, in outer);
     let after = take_env(inout fw);
     let saved_marks = fw.marks.len();
     for ci in 0..(h.op_count +% 1) {
         match a.cls.try_get(h.return_clause +% ci) {
             Option::Some(cl) => {
-                fw.env.clear();
+                set_env(inout fw, sink copy_env(in at_entry));
                 fw.frames.push(Fr {
                     kind: FRAME_OTHER,
                     entry_len: 0,
@@ -3475,7 +3551,11 @@ fn ev_handle(in tables: FactTables, inout fw: Fw, in a: Ast, e: Ex) {
                         NONE32,
                     );
                 }
+                let outer_lends = fw.lends;
+                // `ci` 0 is the `return` clause, which lends nothing.
+                fw.lends = ci != 0 && lend_parameters(in tables, inout fw, in a, h, cl);
                 let _c = ev(in tables, inout fw, in a, cl.body);
+                fw.lends = outer_lends;
                 pop_scope(inout fw);
                 fw.marks.truncate(saved_marks);
                 let _f = fw.frames.pop();
@@ -3535,6 +3615,7 @@ fn fresh_walk() -> Fw {
         total_operands: 0,
         next_id: 0,
         next_mutation: 0,
+        lends: false,
     }
 }
 

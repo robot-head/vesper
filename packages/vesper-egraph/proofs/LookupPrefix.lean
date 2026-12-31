@@ -85,10 +85,9 @@ def unaryValue (p q : P) (k : UInt8) (v : Ex) : Ex :=
 def unaryBuildCost (k : UInt8) :=
   if k != k_star then 4 * branchCost + 1 else 3 * branchCost + 1
 
-def missingText : UInt64 := 18446744073709551615
-
-def wideEnd (r : InfixInputs) (u : P) (k : UInt8) : UInt64 :=
-  if k == k_minus && r.wide u (idx u 0) then parse_tend u (idx u 0) else missingText
+-- Whether the negated operand is too wide, and where it ends if so.
+def wideEnd (r : InfixInputs) (u : P) (k : UInt8) : Bool × UInt64 :=
+  if k == k_minus && r.wide u (idx u 0) then (true, parse_tend u (idx u 0)) else (false, 0)
 
 def wideMessage := "integer literal exceeds i128 range when negated"
 
@@ -128,41 +127,41 @@ def restoreOperand (u q : P) (k : UInt8) :=
 def literalOnly (q : P) (v : Ex) (operand : UInt64) (suffix : Bool) :=
   suffix && UInt64.ofInt (Int.ofNat v.end.toNat) == parse_tend q operand
 
-def afterWide (r : InfixInputs) (q : P) (operand stop : UInt64) (suffix misfit : Bool) (v : Ex) :=
+def afterWide (r : InfixInputs) (q : P) (operand : UInt64) (stop : Bool × UInt64)
+    (suffix misfit : Bool) (v : Ex) :=
   if literalOnly q v operand suffix then
-    if stop != missingText then (r.error q wideMessage).2
+    if stop.1 then (r.error q wideMessage).2
     else if !r.fits q operand true then (r.rangeError q operand).2 else q
   else if suffix && misfit then (r.rangeError q operand).2
-  else if stop != missingText && UInt64.ofInt (Int.ofNat v.end.toNat) == stop
+  else if stop.1 && UInt64.ofInt (Int.ofNat v.end.toNat) == stop.2
   then (r.error q wideMessage).2 else q
 
-def diagnosticCost (alone suffix misfit : Bool) (stop : UInt64) :=
-  branchCost * (if alone then (if stop != missingText then 2 else 3)
+def diagnosticCost (alone suffix misfit : Bool) (stop : Bool × UInt64) :=
+  branchCost * (if alone then (if stop.1 then 2 else 3)
                 else if suffix && misfit then 3 else 5)
 
 def unaryTail (next : InfixLoop) := openz30 (openz33 (openz12 next))
 
-private theorem unary_tail (n : Nat) (next : InfixLoop) (cp min operand stop : UInt64)
-    (r : InfixInputs) (p q : P) (k : UInt8) (v : Ex) (suffix misfit : Bool) :
+private theorem unary_tail (n : Nat) (next : InfixLoop) (cp min operand : UInt64)
+    (stop : Bool × UInt64) (r : InfixInputs) (p q : P) (k : UInt8) (v : Ex) (suffix misfit : Bool) :
   let alone := literalOnly q v operand suffix
   let state := afterWide r q operand stop suffix misfit v
   let lhs := unaryValue p state k v
-  unaryTail next (parse_cur_start p) cp operand stop suffix k v misfit
+  unaryTail next (parse_cur_start p) cp operand stop.1 stop.2 suffix k v misfit
     r.recursive r.consume r.error r.expr r.report min q r.rangeError r.fits r.op r.place alone =
     next lhs cp r.recursive r.consume r.error r.expr r.report min state r.op r.place ∧
   «$block_parse_binary_inner_30$fuel» (m := Option)
     (n+unaryBuildCost k+1+diagnosticCost alone suffix misfit stop)
-    (parse_cur_start p) cp operand stop suffix k v misfit
+    (parse_cur_start p) cp operand stop.1 stop.2 suffix k v misfit
     r.recursive r.consume r.error r.expr r.report min q r.rangeError r.fits r.op r.place alone =
     «$block_parse_binary_inner_64$fuel» n lhs cp
       r.recursive r.consume r.error r.expr r.report min state r.op r.place := by
   have finish := unary_build n next cp min r p (afterWide r q operand stop suffix misfit v) k v
   cases alone : literalOnly q v operand suffix
-  · cases s : suffix <;> cases m : misfit <;> cases away : stop != missingText <;>
-      cases matchesEnd : UInt64.ofInt (Int.ofNat v.end.toNat) == stop
+  · cases s : suffix <;> cases m : misfit <;> cases away : stop.1 <;>
+      cases matchesEnd : UInt64.ofInt (Int.ofNat v.end.toNat) == stop.2
     all_goals
       simp only [s] at alone
-      unfold missingText at away
       simp only [unaryTail, openz30, diagnosticCost, branchCost, Nat.reduceMul,
         «$block_parse_binary_inner_30$fuel», «$block_parse_binary_inner_32$fuel»,
         «$block_parse_binary_inner_40$fuel», «$block_parse_binary_inner_41$fuel»,
@@ -172,12 +171,11 @@ private theorem unary_tail (n : Nat) (next : InfixLoop) (cp min operand stop : U
         «$block_parse_binary_inner_48$fuel», «$block_parse_binary_inner_49$fuel»,
         «$block_parse_binary_inner_50$fuel», «$block_parse_binary_inner_51$fuel»,
         invoke_err, «$block_invoke_err_0», invoke_range_err, «$block_invoke_range_err_0»,
-        Id.run, pure, afterWide, wideMessage, missingText, s, m, alone, away, matchesEnd,
+        Id.run, pure, afterWide, wideMessage, s, m, alone, away, matchesEnd,
         Bool.false_and, Bool.true_and, Bool.false_eq_true, ↓reduceIte] at finish ⊢
       exact finish
-  · cases away : stop != missingText <;> cases fits : r.fits q operand true
+  · cases away : stop.1 <;> cases fits : r.fits q operand true
     all_goals
-      unfold missingText at away
       simp only [unaryTail, openz30, diagnosticCost, branchCost, Nat.reduceMul,
         «$block_parse_binary_inner_30$fuel», «$block_parse_binary_inner_31$fuel»,
         «$block_parse_binary_inner_34$fuel», «$block_parse_binary_inner_35$fuel»,
@@ -185,7 +183,7 @@ private theorem unary_tail (n : Nat) (next : InfixLoop) (cp min operand stop : U
         «$block_parse_binary_inner_38$fuel», «$block_parse_binary_inner_39$fuel»,
         invoke_err, «$block_invoke_err_0», invoke_range_err, «$block_invoke_range_err_0»,
         invoke_suffixed_int_fits, «$block_invoke_suffixed_int_fits_0»,
-        Id.run, pure, afterWide, wideMessage, missingText, alone, away, fits,
+        Id.run, pure, afterWide, wideMessage, alone, away, fits,
         Bool.not_true, Bool.not_false, Bool.false_eq_true, ↓reduceIte] at finish ⊢
       exact finish
 
@@ -196,16 +194,16 @@ def unaryCall (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop
 def unaryState (r : InfixInputs) (u q : P) (k : UInt8) (v : Ex) :=
   afterWide r (restoreOperand u q k) (idx u 0) (wideEnd r u k) (suffixFlag u k) q.deferred_misfit v
 
-def unaryCallCost (u q : P) (k : UInt8) (v : Ex) (stop : UInt64) :=
+def unaryCallCost (u q : P) (k : UInt8) (v : Ex) (stop : Bool × UInt64) :=
   let suffix := suffixFlag u k
   let alone := literalOnly (restoreOperand u q k) v (idx u 0) suffix
   unaryBuildCost k + 1 + diagnosticCost alone suffix q.deferred_misfit stop + 3
 
-def unaryReadCost (u q : P) (k : UInt8) (v : Ex) (stop : UInt64) :=
+def unaryReadCost (u q : P) (k : UInt8) (v : Ex) (stop : Bool × UInt64) :=
   unaryCallCost u q k v stop + 4 * branchCost
 
 private theorem unary_call (labels : LabelPass) (skip : Skipping) (n : Nat) (next : InfixLoop)
-    (cp min stop : UInt64) (r : InfixInputs) (p u q : P) (k : UInt8) (v : Ex)
+    (cp min : UInt64) (stop : Bool × UInt64) (r : InfixInputs) (p u q : P) (k : UInt8) (v : Ex)
     (exec : let halt := exhaustion labels skip n
       openy (openk (openn halt) (openp halt)) (deferOperand u k) unaryPower r.recursive r.report = (v, q))
     (fuel : «parse_binary$fuel» (m := Option) (n+unaryCallCost u q k v stop) (deferOperand u k) unaryPower
