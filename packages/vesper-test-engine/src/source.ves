@@ -14,6 +14,7 @@ use @vesper-std/fs::{
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_end, entry_kind, entry_start, list_dir_path};
 use @vesper-std/sugar::guard;
+use @vesper/driver-front::load::{SourceOverlay, has_dev_catalog};
 use @vesper/loom-calculus::loader::parse_manifest;
 
 // `MAX_SOURCE_BYTES` and `SourceLimits::default().max_ancestors`.
@@ -125,6 +126,18 @@ fn has_prefix(in path: Slice[u8], in prefix: Slice[u8]) -> bool {
         }
     }
     path.len() == prefix.len() || path.try_get(prefix.len()).unwrap_or(0) == SLASH
+}
+
+// The package-relative suffix of a module in a loaded file listing.
+// Both paths use the compiler's normalized display spelling.
+pub fn below_root(in root: Slice[u8], in full: Slice[u8]) -> Option[u64] {
+    if root.is_empty() {
+        return Option::Some(0);
+    }
+    if full.len() > root.len() && has_prefix(in full, in root) {
+        return Option::Some(root.len() +% 1);
+    }
+    Option::None
 }
 
 const DOT: u8 = 46;
@@ -260,6 +273,40 @@ fn same_path(in a: Slice[u8], in b: Slice[u8]) -> bool {
         }
     }
     true
+}
+
+// Rebuilding generated rows must preserve the same edited bytes that the
+// loader resolved. A dependency path may contain ".." or be symlinked.
+pub fn source_with_change(in path: Slice[u8], in change: Option[SourceOverlay]) -> Source
+    eff [Ffi[StdFs]] {
+    if let Option::Some(edit) = change {
+        let canonical = handle Fail[IoError] in {
+            canonicalize_path(in path)
+        } with {
+            return value => value,
+            raise(_, _) => ChunkSeq::new[u8](),
+        };
+        if !canonical.is_empty() && canonical.as_slice().eq(in edit.path.as_slice()) {
+            return match String::from_utf8(in edit.text.as_slice()) {
+                Option::Some(text) => Source::SourceText(text),
+                Option::None => Source::SourceNotUtf8,
+            };
+        }
+    }
+    read_source(in path)
+}
+
+// A test graph can grant extra imports only after the production graph
+// resolves independently. Avoid loading ordinary packages twice.
+pub fn has_development_edges(in root: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let path = join(in root, in MANIFEST);
+    handle Fail[IoError] in {
+        let bytes = read_path_limit(in path.as_slice(), MAX_SOURCE_BYTES);
+        has_dev_catalog(in root, false, in bytes.as_slice())
+    } with {
+        return value => value,
+        raise(_, _) => true,
+    }
 }
 
 // The `[package]` name of the manifest of `root`, empty when it cannot be

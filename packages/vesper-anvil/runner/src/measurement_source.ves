@@ -1,0 +1,172 @@
+// vesper-bench checks the signature of every function in its input. Keep
+// the selected scalar entry and every possibly referenced helper. Retain
+// non-function items verbatim so a dependency cannot silently disappear.
+// The full package remains the input to checking and the assertion.
+use @vesper/front::Tokens;
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{k_fn, k_l_brace, k_lower};
+use @vesper/front::lex::{
+    lex,
+    max_diagnostics,
+    token_end,
+    token_kind,
+    token_start,
+    token_sym,
+    trivia_kind,
+};
+use @vesper/front::parse::{hard_depth, parse_tokens};
+use @vesper/front::tree::{NodeKind, build_tree, tree_new};
+
+copy struct Function {
+    start: u64,
+    end: u64,
+    first: u64,
+    after: u64,
+}
+
+fn name_token(in tokens: Tokens, first: u64, after: u64) -> Option[u64] {
+    let mut after_fn = false;
+    for i in first..after {
+        let kind = token_kind(in tokens, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        if kind == k_l_brace() {
+            return Option::None;
+        }
+        if after_fn {
+            if kind == k_lower() {
+                return Option::Some(i);
+            }
+            return Option::None;
+        }
+        after_fn = kind == k_fn();
+    }
+    Option::None
+}
+
+// Identifier symbols are interned by the lexer. Conservatively keep a
+// function even if a local with the same name might shadow it. Never
+// treat a comment, quoted identifier text or string literal as a call.
+fn reachable(
+    in tokens: Tokens,
+    in functions: Slice[Function],
+    in by_name: Slice[Option[u64]],
+    selected: u64,
+) -> ChunkSeq[Option[u64]] {
+    // A marked function holds the next work-list index, with len as
+    // the end marker. Leave it marked on removal to terminate on cycles.
+    let mut live = ChunkSeq::new[Option[u64]]();
+    let end = functions.len();
+    live.resize(end, Option::None);
+    live.try_set(selected, Option::Some(end));
+    let mut head = selected;
+    while head < end {
+        let index = head;
+        head = live.try_get(index).unwrap_or(Option::None).unwrap_or(end);
+        if let Option::Some(f) = functions.try_get(index) {
+            for i in f.first..f.after {
+                let sym = widen_u64(token_sym(in tokens, i));
+                if let Option::Some(next) = by_name.try_get(sym).unwrap_or(Option::None) {
+                    if live.try_get(next) == Option::Some(Option::None) {
+                        live.try_set(next, Option::Some(head));
+                        head = next;
+                    }
+                }
+            }
+        }
+    }
+    live
+}
+
+// None leaves the original source and all ordinary bench guards in
+// effect. Only unambiguous top-level functions can be removed.
+pub fn for_entry(in source: Slice[u8], in entry: Str) -> Option[ChunkSeq[u8]] {
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    if tokens.limited || tokens.rejected || !diagnostics.code.is_empty() {
+        return Option::None;
+    }
+    let p = parse_tokens(in source, sink tokens, sink diagnostics, max_diagnostics(), hard_depth());
+    if !p.d.code.is_empty() {
+        return Option::None;
+    }
+    let mut tree = tree_new();
+    build_tree(inout tree, in p);
+    let mut functions = ChunkSeq::new[Function]();
+    let mut by_name = ChunkSeq::new[Option[u64]]();
+    by_name.resize(p.t.sym_start.len() +% 1, Option::None);
+    let mut selected: Option[u64] = Option::None;
+    let mut cursor: u64 = 0;
+    for node in 0..tree.node_kind.len() {
+        if tree.node_kind.try_get(node) != Option::Some(NodeKind::Item)
+            || tree.node_parent.try_get(node) != Option::Some(0)
+        {
+            continue;
+        }
+        let start = widen_u64(tree.node_start.try_get(node)?);
+        let end = widen_u64(tree.node_end.try_get(node)?);
+        while cursor < p.t.kind.len() && token_start(in p.t, cursor) < start {
+            cursor = cursor +% 1;
+        }
+        let first = cursor;
+        while cursor < p.t.kind.len() && token_start(in p.t, cursor) < end {
+            cursor = cursor +% 1;
+        }
+        if let Option::Some(name) = name_token(in p.t, first, cursor) {
+            let sym = widen_u64(token_sym(in p.t, name));
+            if sym == 0 || by_name.try_get(sym)?.is_some() {
+                return Option::None;
+            }
+            if source[token_start(in p.t, name)..token_end(in p.t, name)].eq(in entry.as_bytes()) {
+                selected = Option::Some(functions.len());
+            }
+            by_name.try_set(sym, Option::Some(functions.len()));
+            functions.push(Function { start, end, first, after: cursor });
+        }
+    }
+    let live = reachable(in p.t, in functions.as_slice(), in by_name.as_slice(), selected?);
+    let mut result = ChunkSeq::new[u8]();
+    let mut from: u64 = 0;
+    for index in 0..functions.len() {
+        if live.try_get(index)?.is_none() {
+            let f = functions.try_get(index)?;
+            result.extend(in source[from..f.start]);
+            result.extend(in "\n".as_bytes());
+            from = f.end;
+        }
+    }
+    if from == 0 {
+        return Option::None;
+    }
+    result.extend(in source[from..source.len()]);
+    Option::Some(result)
+}
+
+test {
+    fn reduced(in source: Slice[u8], in entry: Str) -> bool {
+        match for_entry(in source, in entry) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_measurement_keeps_only_reachable_functions() -> bool {
+        let input = "fn check() -> bool { chain() }\n@test(max_stack = 72)\nfn unrelated() -> bool eff [Realtime] { true }\nfn leaf() -> bool { true }\nfn chain() -> bool { leaf() }\n";
+        match for_entry(in input.as_bytes(), in "check") {
+            Option::Some(body) =>
+                !reduced(in body.as_slice(), in "check")
+                    && reduced(in body.as_slice(), in "leaf")
+                    && !reduced(in body.as_slice(), in "unrelated"),
+            Option::None => false,
+        }
+    }
+
+    fn test_measurement_keeps_cycles_and_declines_ambiguous_entries() -> bool {
+        let cycle = "fn a() -> bool { b() } fn b() -> bool { a() }";
+        let duplicate = "fn a() -> bool { true } fn a() -> bool { false }";
+        !reduced(in cycle.as_bytes(), in "a")
+            && !reduced(in duplicate.as_bytes(), in "a")
+            && !reduced(in cycle.as_bytes(), in "missing")
+    }
+}

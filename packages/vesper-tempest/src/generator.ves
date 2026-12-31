@@ -1,0 +1,181 @@
+// A generator has no access to the cluster or an ambient source of time.
+// Bits in free_clients name reusable physical slots. The history contains
+// the independently allocated logical process ids.
+use self::history::{EventPhase, HistoryEvent};
+use self::nemesis::{CrashChoice, FaultChoice, GrudgeTopology, NemesisPackage};
+use self::tape::FuzzSource;
+
+pub const MAX_CLIENTS: u64 = 64;
+
+pub copy struct GenContext {
+    pub virtual_ns: u64,
+    pub free_clients: u64,
+    pub active_topology: GrudgeTopology,
+}
+
+pub copy struct HistoryView[Op] {
+    pub operation: Op,
+    pub event: HistoryEvent,
+}
+
+pub copy enum GenStep[Op, NextGen] {
+    Emit(Op, NextGen),
+    Pending(NextGen),
+    Exhausted,
+}
+
+pub trait PureGenerator[Op] {
+    fn next_op(in self, in ctx: GenContext) -> GenStep[Op, Self] eff [FuzzSource];
+    fn on_event(sink self, in ctx: GenContext, in ev: HistoryView[Op]) -> Self;
+}
+
+pub copy enum ListRequest {
+    ReadList,
+    AppendValue(u64),
+}
+
+pub copy struct ListOp {
+    pub slot: u64,
+    pub node: u64,
+    pub key: u64,
+    pub request: ListRequest,
+}
+
+pub copy struct ElleListAppendGen {
+    pub clients: u64,
+    pub keys: u64,
+    pub nodes: u64,
+    pub stagger_ns: u64,
+    pub until: u64,
+    pub due: u64,
+    pub issued: u64,
+    pub completed: u64,
+    pub uncertain: u64,
+}
+
+pub fn stagger(
+    clients: u64,
+    keys: u64,
+    nodes: u64,
+    stagger_ns: u64,
+    until: u64,
+) -> Option[ElleListAppendGen] {
+    if clients == 0
+        || clients > MAX_CLIENTS
+        || keys == 0
+        || nodes == 0
+        || stagger_ns == 0
+        || until == 0
+    {
+        return Option::None;
+    }
+    Option::Some(ElleListAppendGen {
+        clients,
+        keys,
+        nodes,
+        stagger_ns,
+        until,
+        due: 0,
+        issued: 0,
+        completed: 0,
+        uncertain: 0,
+    })
+}
+
+pub fn slot_bit(slot: u64) -> u64 {
+    if slot >= MAX_CLIENTS {
+        0
+    } else {
+        wrapping_shl_u64(1, wrapping_u32(slot))
+    }
+}
+
+impl PureGenerator[ListOp] for ElleListAppendGen {
+    fn next_op(in self, in ctx: GenContext) -> GenStep[ListOp, Self] eff [FuzzSource] {
+        if ctx.virtual_ns >= self.until {
+            return GenStep::Exhausted;
+        }
+        if ctx.virtual_ns < self.due {
+            return GenStep::Pending(self);
+        }
+        let mut free: u64 = 0;
+        for slot in 0..self.clients {
+            if ctx.free_clients & slot_bit(slot) != 0 {
+                free = free +% 1;
+            }
+        }
+        if free == 0 {
+            return GenStep::Pending(self);
+        }
+        let mut which = FuzzSource::draw_u64_bounded(free -% 1);
+        let mut chosen: u64 = 0;
+        for slot in 0..self.clients {
+            if ctx.free_clients & slot_bit(slot) != 0 {
+                if which == 0 {
+                    chosen = slot;
+                    break;
+                }
+                which = which -% 1;
+            }
+        }
+        let mut next = self;
+        next.issued = self.issued +% 1;
+        next.due = checked_add_u64(ctx.virtual_ns, self.stagger_ns).unwrap_or(self.until);
+        let request = if FuzzSource::draw_u64_bounded(1) == 0 {
+            ListRequest::ReadList
+        } else {
+            ListRequest::AppendValue(next.issued)
+        };
+        GenStep::Emit(
+            ListOp {
+                slot: chosen,
+                node: FuzzSource::draw_u64_bounded(self.nodes -% 1),
+                key: FuzzSource::draw_u64_bounded(self.keys -% 1),
+                request,
+            },
+            next,
+        )
+    }
+
+    fn on_event(sink self, in ctx: GenContext, in ev: HistoryView[ListOp]) -> Self {
+        let mut next = self;
+        if ev.event.phase != EventPhase::Invoke && ev.event.virtual_time_ns <= ctx.virtual_ns {
+            next.completed = next.completed +% 1;
+            if ev.event.phase == EventPhase::Indeterminate {
+                next.uncertain = next.uncertain +% 1;
+            }
+        }
+        next
+    }
+}
+
+pub fn next_fault(in spec: NemesisPackage, nodes: u32) -> FaultChoice eff [FuzzSource] {
+    let node = FuzzSource::draw_u64_bounded(widen_u64(nodes) -% 1);
+    let skew = wrapping_i64(FuzzSource::draw_u64_bounded(spec.max_clock_strobe_ns));
+    let negative = FuzzSource::draw_u64_bounded(1) == 1;
+    let persisted = FuzzSource::draw_u64_bounded(1);
+    let torn = if persisted == 0 {
+        FuzzSource::draw_u64_bounded(widen_u64(spec.max_torn_wal_bytes))
+    } else {
+        0
+    };
+    FaultChoice {
+        node: wrapping_u32(node),
+        clock_offset_ns: if negative { 0 -% skew } else { skew },
+        crash: CrashChoice {
+            persisted_records: wrapping_u32(persisted),
+            torn_bytes: wrapping_u32(torn),
+        },
+    }
+}
+
+pub fn strobe(now: u64, offset: i64) -> u64 {
+    if offset < 0 {
+        let back = 0 -% wrapping_u64(offset);
+        if now > back { now -% back } else { 0 }
+    } else {
+        checked_add_u64(now, wrapping_u64(offset)).unwrap_or(MAX_NS)
+    }
+}
+
+const MAX_NS: u64 = 0xffffffffffffffff;

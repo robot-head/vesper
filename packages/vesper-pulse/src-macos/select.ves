@@ -1,6 +1,6 @@
 // Runtime driver selection: the macOS driver (kqueue) behind the type the
 // other hosts share.
-use self::sys::pulse_sys::{c_string_length, get_bytes, strerror};
+use self::sys::pulse_sys::{DriverWait, POLLIN, wait_driver, c_string_length, get_bytes, strerror};
 use self::{
     DriverKind,
     IoCompletion,
@@ -211,6 +211,27 @@ pub fn any_driver_has_ready(in d: AnyDriver) -> bool {
     }
 }
 
+// Interrupt a long wait for scheduler maintenance without touching the
+// outstanding requests. Polling the driver afterwards handles synchronous
+// completions and drains the notification before observing new CQEs.
+const PARK_MS: i32 = 50;
+const RETRY_MS: i32 = 1;
+
+pub fn scheduler_poll(inout d: AnyDriver, wait: bool) -> AnyPoll eff [Ffi[PulseSys]] {
+    if wait && any_driver_pending(in d) != 0 && !any_driver_has_ready(in d) {
+        let fd = match any_driver_pollable_fd(inout d) {
+            Result::Ok(fd) => fd,
+            Result::Err(_) => -1,
+        };
+        // poll ignores negative descriptors. Back off briefly if the
+        // kernel cannot allocate the notification descriptor.
+        let mut slot = DriverWait { fd, events: POLLIN, revents: 0 };
+        let ms = if fd < 0 { RETRY_MS } else { PARK_MS };
+        let _ = wait_driver(inout slot, 1, ms);
+    }
+    any_driver_poll(inout d, false)
+}
+
 // Collect completions, waiting for one when `wait` is set and a request is
 // outstanding.
 pub fn any_driver_poll(inout d: AnyDriver, wait: bool) -> AnyPoll eff [Ffi[PulseSys]] {
@@ -270,7 +291,7 @@ fn driver_message(errno: u32) -> Str {
 pub fn io_error_text(errno: u32) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
     let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let own = driver_message(errno);
-    if own.as_bytes().len() != 0 {
+    if !own.as_bytes().is_empty() {
         text.extend(in own.as_bytes());
         return text;
     }

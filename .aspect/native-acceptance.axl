@@ -3,6 +3,7 @@ load("./compiler-corpus-witness.axl", "COMPILER_INPUT", "parser_source_paths")
 load("./expanded-verifier-coverage.axl", "CHECKER_UNIT")
 load("./lint-contexts.axl", "SIMD_SOURCE", "lint_context_source", "lint_fragment", "needs_lint_contexts", "stage_lint_contexts")
 load("./lib/bazel_exec.axl", "executable", "VESPER")
+load("./lib/package-graph.axl", "path_dependencies", "with_dependents")
 load("./lib/process.axl", "capture", "check", "command", "cpu_count", "exit_code", "memory_capped_workers", "root_path", "run_pool", "scratch_dir", "wasmtime_memory_args")
 load("./logos-sweep.axl", "check_fiber_image")
 
@@ -336,10 +337,16 @@ test_fmt = task(
 
 _CLI_WASM = "//:cli_wasm"
 _FMT_TIMEOUT = "600s"
-# A compiler graph can occupy most of a CI runner. Larger hosts scale up
-# automatically via memory_capped_workers, and VESPER_LINT_JOBS overrides it.
+# A package that depends on the type checker loads the compiler with it and
+# takes 4 to 13 GiB to lint, while most others stay within 2 GiB. A 16 GiB
+# runner therefore lints three packages at once, at most one of them large.
+# Larger hosts scale both up via memory_capped_workers, and VESPER_LINT_JOBS
+# overrides the number at once.
+LINT_LARGE_DEPENDENCY = "packages/vesper-check-core-typing"
+_LINT_LARGE_MIB_PER_WORKER = 14336
+_LINT_PACKAGE_MIB_PER_WORKER = 3072
 _LINT_PACKAGE_WORKERS = 1
-_LINT_PACKAGE_MIB_PER_WORKER = 14336
+_LINT_NO_LARGE = struct(packages = {}, limit = 0)
 _LINT_MODULE_MIB_PER_WORKER = 768
 _LINT_RESERVE_MIB = 3072
 # Each CLI graph can occupy over 16 GiB. Avoid running them alongside
@@ -409,7 +416,34 @@ def _lint_groups(ctx, root, files):
         groups.setdefault(folder, []).append(path)
     return groups
 
-def _lint_reports(ctx, root, wasmtime, target, paths, workers, isolated, profile = ""):
+def _large_packages(ctx: TaskContext, root: str, workers: int):
+    """The packages that are large to lint, and how many of them may run at once."""
+    listed = capture(ctx, "git", ["ls-files", "-z", "--", "*/Loom.toml"], root)
+    dependencies = {}
+    for path in listed.split("\x00"):
+        if path:
+            directory = path.rpartition("/")[0]
+            dependencies[directory] = path_dependencies(ctx.std.fs.read_to_string(root + "/" + path), directory)
+    return struct(
+        packages = with_dependents(dependencies, LINT_LARGE_DEPENDENCY),
+        limit = min(workers, memory_capped_workers(ctx, root, _LINT_LARGE_MIB_PER_WORKER, _LINT_RESERVE_MIB)),
+    )
+
+def next_lint_package(queue: list[str], running: list[str], large) -> int:
+    """The position in `queue` of the package to start beside `running`, or -1 to wait.
+
+    A large package goes first while fewer than `large.limit` of them run.
+    """
+    if len([path for path in running if path in large.packages]) < large.limit:
+        for i, path in enumerate(queue):
+            if path in large.packages:
+                return i
+    for i, path in enumerate(queue):
+        if path not in large.packages:
+            return i
+    return -1
+
+def _lint_reports(ctx, root, wasmtime, target, paths, workers, isolated, profile = "", large = _LINT_NO_LARGE):
     # Apply the same memory limits to the native staging workspace.
     serial = [path for path in paths if path in _LINT_SERIAL_PACKAGES]
     parallel = [path for path in paths if path not in _LINT_SERIAL_PACKAGES]
@@ -424,11 +458,11 @@ def _lint_reports(ctx, root, wasmtime, target, paths, workers, isolated, profile
             if attempt:
                 for path in pending:
                     ctx.std.io.stderr.write("vesper lint: retrying %s after SIGKILL with one worker\n" % path)
-            completed, pending = _lint_batch(ctx, root, wasmtime, target, pending, 1 if attempt else jobs, isolated, profile, attempt < _LINT_KILLED_RETRIES)
+            completed, pending = _lint_batch(ctx, root, wasmtime, target, pending, 1 if attempt else jobs, isolated, profile, attempt < _LINT_KILLED_RETRIES, large)
             results.extend(completed)
     return results
 
-def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, retry_killed):
+def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, retry_killed, large):
     # A package report can exceed the pipe buffer before the oldest
     # package finishes. Spool stdout only for parallel package batches.
     # Aspect retains a file handle until task exit, so keep the much
@@ -439,38 +473,14 @@ def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, 
     killed = []
     timeout = ctx.std.process.which("timeout") if ctx.std.env.os() == "linux" else None
     mem_args = wasmtime_memory_args(ctx)
-    for i in range(len(paths) + workers):
-        if len(active) == workers or (active and i >= len(paths)):
-            ready = 0
-            if spool:
-                # Bound polling so that even a child blocked on a long
-                # error message eventually has its stderr drained.
-                for _ in range(_LINT_POLL_ROUNDS):
-                    finished = False
-                    for index, (_, process, _) in enumerate(active):
-                        if process.try_wait(timeout_ms = _LINT_POLL_MS) != None:
-                            ready = index
-                            finished = True
-                            break
-                    if finished:
-                        break
-            path, child, log = active.pop(ready)
-            output = child.wait_with_output()
-            report = json.try_decode(ctx.std.fs.read_to_string(log) if log else output.stdout)
-            error = ""
-            if not output.status.success or type(report) != "dict":
-                detail = output.stderr.strip() or ("invalid JSON" if type(report) != "dict" else report.get("status", "failed"))
-                error = "exit %d: %s" % (exit_code(output.status), detail)
-            if retry_killed and exit_code(output.status) == _LINT_KILLED_EXIT:
-                killed.append(path)
-            else:
-                results.append((path, report if type(report) == "dict" else {}, error))
-            done = len(results) + len(killed)
-            if done % _LINT_PROGRESS_INTERVAL == 0 or done == len(paths):
-                unit = "isolated files" if isolated else "packages"
-                ctx.std.io.stderr.write("vesper lint: %d/%d %s processed\n" % (done, len(paths), unit))
-        if i < len(paths):
-            path = paths[i]
+    queue = list(paths)
+    # Each round starts what may run, then collects one result.
+    for _ in range(len(paths)):
+        for _ in range(workers - len(active)):
+            at = next_lint_package(queue, [entry[0] for entry in active], large)
+            if at < 0:
+                break
+            path = queue.pop(at)
             argv = ["run"] + mem_args + ["--allow-precompiled", "--dir", root + "::.", "--argv0", "vesper", target, "lint", path, "--json"]
             if isolated:
                 argv.append("--isolated")
@@ -480,9 +490,37 @@ def _lint_batch(ctx, root, wasmtime, target, paths, workers, isolated, profile, 
                 argv.extend(["--target", _LINT_TARGETS[path]])
             if timeout:
                 argv = [_LINT_TIMEOUT, wasmtime] + argv
-            log = spool + "/" + str(i) + ".json" if spool else ""
+            log = spool + "/" + str(len(queue)) + ".json" if spool else ""
             child = command(ctx, timeout or wasmtime, argv, root).stdout(ctx.std.fs.create(log) if log else "piped").stderr("piped").spawn()
             active.append((path, child, log))
+        ready = 0
+        if spool:
+            # Bound polling so that even a child blocked on a long
+            # error message eventually has its stderr drained.
+            for _ in range(_LINT_POLL_ROUNDS):
+                finished = False
+                for index, (_, process, _) in enumerate(active):
+                    if process.try_wait(timeout_ms = _LINT_POLL_MS) != None:
+                        ready = index
+                        finished = True
+                        break
+                if finished:
+                    break
+        path, child, log = active.pop(ready)
+        output = child.wait_with_output()
+        report = json.try_decode(ctx.std.fs.read_to_string(log) if log else output.stdout)
+        error = ""
+        if not output.status.success or type(report) != "dict":
+            detail = output.stderr.strip() or ("invalid JSON" if type(report) != "dict" else report.get("status", "failed"))
+            error = "exit %d: %s" % (exit_code(output.status), detail)
+        if retry_killed and exit_code(output.status) == _LINT_KILLED_EXIT:
+            killed.append(path)
+        else:
+            results.append((path, report if type(report) == "dict" else {}, error))
+        done = len(results) + len(killed)
+        if done % _LINT_PROGRESS_INTERVAL == 0 or done == len(paths):
+            unit = "isolated files" if isolated else "packages"
+            ctx.std.io.stderr.write("vesper lint: %d/%d %s processed\n" % (done, len(paths), unit))
     return results, killed
 
 # The bootstrap front end builds two overlapping compilation units. A
@@ -592,7 +630,7 @@ def _host_reports(ctx, root, wasmtime, target, groups, reports, errors, contexts
             fs.copy(root + "/" + path, dest)
     return scratch
 
-def _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors):
+def _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors, large):
     # These modules require a separate compilation context. Reuse the
     # builds' own staging rules, including their exact source order.
     scratch = scratch_dir(ctx, "vesper-lint-staged-")
@@ -608,20 +646,20 @@ def _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors
             folder, directory, _ = staged.rsplit("/", 2)
             profile = _LINT_PROFILES.get(directory, "")
             profiles.setdefault(profile, {}).setdefault(folder, {})[staged] = [path]
-    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors)
+    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors, large)
 
-def _context_reports(ctx, root, scratch, wasmtime, target, files, planner, workers, reports, errors):
+def _context_reports(ctx, root, scratch, wasmtime, target, files, planner, workers, reports, errors, large = _LINT_NO_LARGE):
     profiles = {}
     contexts = stage_lint_contexts(ctx.std.fs, scratch, files, planner, _LINT_WINDOWS)
     for folder, (profile, paths) in contexts.items():
         members = [path for path in paths if path in files]
         profiles.setdefault(profile, {})[folder] = {folder + "/src/lib.ves": members}
-    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors)
+    _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors, large)
 
-def _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors):
+def _mapped_reports(ctx, root, scratch, wasmtime, target, profiles, workers, reports, errors, large):
     fs = ctx.std.fs
     for profile, roots in profiles.items():
-        for folder, batch, error in _lint_reports(ctx, scratch, wasmtime, target, sorted(roots), min(workers, len(roots)), False, profile):
+        for folder, batch, error in _lint_reports(ctx, scratch, wasmtime, target, sorted(roots), min(workers, len(roots)), False, profile, large):
             if error or batch.get("status") not in ["passed", "partial"]:
                 errors[folder + " (staged)"] = batch.get("error") or error or "invalid staged report"
             missing = dict(roots[folder])
@@ -674,7 +712,8 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
     workers = int(ctx.std.env.var("VESPER_LINT_JOBS") or str(memory_capped_workers(ctx, root, _LINT_PACKAGE_MIB_PER_WORKER, _LINT_RESERVE_MIB)))
     if workers < 1:
         ctx.std.process.exit(2, "VESPER_LINT_JOBS must be positive")
-    for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, packages, workers, False):
+    large = _large_packages(ctx, root, workers)
+    for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, packages, workers, False, large = large):
         if error or batch.get("status") not in ["passed", "partial"] or type(batch.get("files")) != "list":
             errors[folder] = batch.get("error") or error or "invalid package report"
         for entry in batch.get("files") or []:
@@ -699,7 +738,7 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
             missing = [path for path in groups[folder] if path.startswith(prefix) and path not in reports]
             if missing:
                 roots[folder] = missing
-        for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, sorted(roots), min(workers, len(roots)), False, triple):
+        for folder, batch, error in _lint_reports(ctx, root, wasmtime, target, sorted(roots), min(workers, len(roots)), False, triple, large):
             if error or batch.get("status") not in ["passed", "partial"]:
                 errors[folder + "/" + directory] = batch.get("error") or error or "invalid profile report"
             for entry in batch.get("files") or []:
@@ -712,9 +751,9 @@ def _lint_check(ctx: TaskContext, root: str, cli_wasm: str, wasmtime: str) -> in
                 if path not in reports:
                     errors[path] = "missing report for " + triple
 
-    _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors)
+    _staged_reports(ctx, root, wasmtime, target, files, workers, reports, errors, large)
     if contexts:
-        _context_reports(ctx, root, workspace, wasmtime, target, files, planner, workers, reports, errors)
+        _context_reports(ctx, root, workspace, wasmtime, target, files, planner, workers, reports, errors, large)
 
     # Loose modules and files outside a package's source roots still
     # need a report. Never clear a package failure.

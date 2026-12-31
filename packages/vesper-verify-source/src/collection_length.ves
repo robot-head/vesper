@@ -826,6 +826,69 @@ pub fn singleton_loop(
     Option::Some(row)
 }
 
+// The head of a lookup's two arms, returning the name the hit binds.
+fn some_arm(inout p: Parser, in src: Slice[u8]) -> Option[u32] {
+    if !words(inout p, in src, in ") { Option :: Some (") {
+        return Option::None;
+    }
+    let row = symbol(inout p, k_lower())?;
+    if !words(inout p, in src, in ") =>") {
+        return Option::None;
+    }
+    Option::Some(row)
+}
+
+// The miss arm and the end of its `match`, returning what a miss reads.
+fn none_arm(inout p: Parser, in src: Slice[u8]) -> Option[Fallback] {
+    if !words(inout p, in src, in ", Option :: None =>") {
+        return Option::None;
+    }
+    let fallback = fallback_body(inout p, in src)?;
+    let comma = take_word(inout p, in src, in ",");
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(fallback)
+}
+
+// `match table.try_get(widen_u64(index))`, reading the row or one value.
+fn indexed_match(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    index: u32,
+    in table: Slice[u8],
+    in field: Slice[u8],
+    widened: bool,
+) -> Option[Fallback] {
+    if !same_member(inout p, in src, in receiver, in table)
+        || !words(inout p, in src, in ". try_get (")
+        || !widened_index(inout p, in src, index)
+    {
+        return Option::None;
+    }
+    let row = some_arm(inout p, in src)?;
+    if (widened && !words(inout p, in src, in "widen_u64 ("))
+        || symbol(inout p, k_lower()) != Option::Some(row)
+    {
+        return Option::None;
+    }
+    if !field.is_empty() {
+        if !take_word(inout p, in src, in ".")
+            || !declaration_field(inout p, in src, in field, widened)
+        {
+            return Option::None;
+        }
+    } else if widened && !take_word(inout p, in src, in ")") {
+        return Option::None;
+    }
+    let fallback = none_arm(inout p, in src)?;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    Option::Some(fallback)
+}
+
 // The successful branch returns from a singleton view of the same table
 // and index used by the contract. The fallback is a separate obligation.
 fn indexed_body(
@@ -838,6 +901,13 @@ fn indexed_body(
     widened: bool,
     wide: bool,
 ) -> Option[Fallback] {
+    let body = p.pos;
+    let body_end = p.last_end;
+    if words(inout p, in src, in "{ match") {
+        return indexed_match(inout p, in src, in receiver, index, in table, in field, widened);
+    }
+    p.pos = body;
+    p.last_end = body_end;
     let (at, init) = indexed_start(inout p, in src, index, wide)?;
     let target = if let Option::Some((local, _)) = init {
         Option::Some(local)
@@ -893,6 +963,85 @@ fn indexed_field(
     Option::Some((start, end))
 }
 
+// The nested `match` form of `chained_body`: a missing row, a relative index
+// past the row's count and a missing value all read the same fallback.
+fn chained_match(
+    inout p: Parser,
+    in src: Slice[u8],
+    in receiver: Slice[u8],
+    receiver_name: Option[u32],
+    index: u32,
+    key: u32,
+    in rows: Slice[u8],
+    in count_field: Slice[u8],
+    in base_field: Slice[u8],
+    in values: Slice[u8],
+    in field: Slice[u8],
+    widened: bool,
+) -> Option[Fallback] {
+    if !same_member(inout p, in src, in receiver, in rows)
+        || !words(inout p, in src, in ". try_get (")
+        || !widened_index(inout p, in src, index)
+    {
+        return Option::None;
+    }
+    let row = some_arm(inout p, in src)?;
+    if row == key
+        || receiver_name == Option::Some(row)
+        || !take_word(inout p, in src, in "if")
+        || symbol(inout p, k_lower()) != Option::Some(key)
+        || !words(inout p, in src, in "< widen_u64 (")
+        || symbol(inout p, k_lower()) != Option::Some(row)
+        || !take_word(inout p, in src, in ".")
+        || !declaration_field(inout p, in src, in count_field, true)
+        || !words(inout p, in src, in "{ match")
+        || !same_member(inout p, in src, in receiver, in values)
+        || !words(inout p, in src, in ". try_get (")
+    {
+        return Option::None;
+    }
+    let prefix = take_word(inout p, in src, in "wrapping_add");
+    if (prefix && !take_word(inout p, in src, in "("))
+        || !words(inout p, in src, in "widen_u64 (")
+        || symbol(inout p, k_lower()) != Option::Some(row)
+        || !take_word(inout p, in src, in ".")
+        || !declaration_field(inout p, in src, in base_field, true)
+        || !take_word(inout p, in src, in if prefix { "," } else { "+%" })
+        || symbol(inout p, k_lower()) != Option::Some(key)
+        || (prefix && !take_word(inout p, in src, in ")"))
+    {
+        return Option::None;
+    }
+    let selected = some_arm(inout p, in src)?;
+    if (widened && !words(inout p, in src, in "widen_u64 ("))
+        || symbol(inout p, k_lower()) != Option::Some(selected)
+    {
+        return Option::None;
+    }
+    if (!field.is_empty())
+        && (!take_word(inout p, in src, in ".")
+            || !declaration_field(inout p, in src, in field, widened))
+    {
+        return Option::None;
+    }
+    let missing_value = none_arm(inout p, in src)?;
+    if !words(inout p, in src, in "} else {") {
+        return Option::None;
+    }
+    let past_count = fallback_body(inout p, in src)?;
+    if !take_word(inout p, in src, in "}") {
+        return Option::None;
+    }
+    let missing_row = none_arm(inout p, in src)?;
+    if missing_value != past_count
+        || past_count != missing_row
+        || !take_word(inout p, in src, in "}")
+    {
+        return Option::None;
+    }
+    Option::Some(missing_row)
+}
+
 // These three guards account for a missing row, an out-of-range relative
 // index, and an out-of-range physical index. All three use the same fallback.
 fn chained_body(
@@ -910,6 +1059,26 @@ fn chained_body(
     widened: bool,
     wide: bool,
 ) -> Option[Fallback] {
+    let body = p.pos;
+    let body_end = p.last_end;
+    if words(inout p, in src, in "{ match") {
+        return chained_match(
+            inout p,
+            in src,
+            in receiver,
+            receiver_name,
+            index,
+            key,
+            in rows,
+            in count_field,
+            in base_field,
+            in values,
+            in field,
+            widened,
+        );
+    }
+    p.pos = body;
+    p.last_end = body_end;
     let (at, init) = indexed_start(inout p, in src, index, wide)?;
     let target = if let Option::Some((local, _)) = init {
         Option::Some(local)

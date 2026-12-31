@@ -1,3 +1,5 @@
+use super::{Captured, Completion};
+
 const CARRIAGE_RETURN: u8 = 13;
 const LINE_FEED: u8 = 10;
 const SCRATCH_TOKEN: Str = "$SCRATCH";
@@ -41,6 +43,40 @@ pub fn match_output(
     } else {
         GoldenVerdict::Differs
     }
+}
+
+/// Compare a complete CLI transcript. A timed-out or stopped child can
+/// leave an exact prefix on both pipes, even when its final code is zero.
+pub fn match_capture(
+    in actual: Captured,
+    code: i64,
+    in expected_stdout: Slice[u8],
+    in expected_stderr: Slice[u8],
+    in scratch: Str,
+) -> GoldenVerdict {
+    if actual.truncated {
+        return GoldenVerdict::OutputTruncated;
+    }
+    if let Completion::Exited(status) = actual.completion {
+        if status.exited
+            && status.code == code
+            && match_output(
+                in actual.stdout_bytes.as_slice(),
+                in expected_stdout,
+                in scratch,
+                false,
+            )
+                == GoldenVerdict::Matches
+        {
+            return match_output(
+                in actual.stderr_bytes.as_slice(),
+                in expected_stderr,
+                in scratch,
+                false,
+            );
+        }
+    }
+    GoldenVerdict::Differs
 }
 
 fn path_boundary(byte: Option[u8]) -> bool {
@@ -116,6 +152,40 @@ fn same(in left: Slice[u8], in right: Slice[u8]) -> bool {
 }
 
 test {
+    use @vesper-std/io::{ExitStatus};
+
+    fn test_golden_requires_a_complete_exit_and_both_streams() -> bool {
+        let status = ExitStatus { code: 1, signal: 0, exited: true };
+        let mut transcript = Captured {
+            completion: Completion::Exited(status),
+            stdout_bytes: ChunkSeq::new[u8](),
+            stderr_bytes: ChunkSeq::new[u8](),
+            truncated: false,
+        };
+        transcript.stderr_bytes.extend(in "/tmp/test/file.ves:1\r\n".as_bytes());
+        let expected = "$SCRATCH/file.ves:1\n".as_bytes();
+        let empty = "".as_bytes();
+        let dir = "/tmp/test";
+        if match_capture(in transcript, 1, in empty, in expected, in dir) != GoldenVerdict::Matches
+            || match_capture(in transcript, 0, in empty, in expected, in dir)
+                != GoldenVerdict::Differs
+            || match_capture(in transcript, 1, in expected, in expected, in dir)
+                != GoldenVerdict::Differs
+        {
+            return false;
+        }
+        transcript.completion = Completion::TimedOut(status);
+        if match_capture(in transcript, 1, in empty, in expected, in dir)
+            != GoldenVerdict::Differs
+        {
+            return false;
+        }
+        transcript.completion = Completion::Exited(status);
+        transcript.truncated = true;
+        match_capture(in transcript, 1, in empty, in expected, in dir)
+            == GoldenVerdict::OutputTruncated
+    }
+
     // @case scratch_and_windows_lines("error: C:\\scratch\\item.ves\r\n", "error: $SCRATCH\\item.ves\n", "C:\\scratch", false, GoldenVerdict::Matches)
     // @case preserves_other_paths("/tmp/run-other /a/tmp/run", "/tmp/run-other /a/tmp/run", "/tmp/run", false, GoldenVerdict::Matches)
     // @case preserves_spaces("hello \n", "hello\n", "", false, GoldenVerdict::Differs)

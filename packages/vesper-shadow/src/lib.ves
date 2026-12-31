@@ -327,3 +327,82 @@ pub fn shrink_bytes(in input: ChunkSeq[u8], diverges: fn(in ChunkSeq[u8]) -> boo
     }
     best
 }
+
+// A byte-oriented shadow compares the returned bits and the entire
+// post-call buffer. A missing byte distinguishes truncation from writing 0.
+pub copy struct BufferMismatch {
+    pub legacy_result: Outcome[u64],
+    pub replacement_result: Outcome[u64],
+    pub first_byte: Option[u64],
+    pub legacy_byte: Option[u8],
+    pub replacement_byte: Option[u8],
+}
+
+// Accept observations separately so an isolated foreign handler can supply
+// its result without moving that call into the trusted process.
+pub fn compare_buffers(
+    legacy_result: Outcome[u64],
+    in legacy: Slice[u8],
+    replacement_result: Outcome[u64],
+    in replacement: Slice[u8],
+) -> Option[BufferMismatch] {
+    let mut at: u64 = 0;
+    while at < legacy.len() && at < replacement.len() {
+        if legacy.try_get(at).unwrap_or(0) != replacement.try_get(at).unwrap_or(0) {
+            break;
+        }
+        at = at +% 1;
+    }
+    let equal = at == legacy.len() && at == replacement.len();
+    if equal && same_outcome(legacy_result, replacement_result) {
+        return Option::None;
+    }
+    Option::Some(BufferMismatch {
+        legacy_result,
+        replacement_result,
+        first_byte: if equal {
+            Option::None
+        } else {
+            Option::Some(at)
+        },
+        legacy_byte: legacy.try_get(at),
+        replacement_byte: replacement.try_get(at),
+    })
+}
+
+// In-process adapter for two trusted implementations. Each gets a fresh
+// copy, so the second implementation cannot observe the first one's writes.
+pub fn check_buffers(
+    in input: Slice[u8],
+    legacy: fn(inout ChunkSeq[u8]) -> Outcome[u64],
+    replacement: fn(inout ChunkSeq[u8]) -> Outcome[u64],
+) -> Option[BufferMismatch] {
+    let mut left = to_seq(in input);
+    let mut right = to_seq(in input);
+    let l = legacy(inout left);
+    let r = replacement(inout right);
+    compare_buffers(l, in left.as_slice(), r, in right.as_slice())
+}
+
+test {
+    fn test_shadow_distinguishes_truncation_from_zero() -> bool {
+        let ok = Outcome::Returned[u64](0);
+        match compare_buffers(ok, in "a".as_bytes(), ok, in "a\0".as_bytes()) {
+            Option::Some(diff) =>
+                diff.first_byte.unwrap_or(0) == 1
+                    && diff.legacy_byte.is_none()
+                    && diff.replacement_byte.unwrap_or(1) == 0,
+            Option::None => false,
+        }
+    }
+
+    fn test_shadow_compares_both_outcomes_and_bytes() -> bool {
+        let ok = Outcome::Returned[u64](1);
+        let fault = Outcome::Failed[u64](PanicKind::RuntimeFault);
+        let a = "abc".as_bytes();
+        let b = "adc".as_bytes();
+        compare_buffers(ok, in a, ok, in a).is_none()
+            && compare_buffers(ok, in a, fault, in a).is_some()
+            && compare_buffers(fault, in a, fault, in b).is_some()
+    }
+}

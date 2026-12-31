@@ -95,8 +95,10 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
+use @vesper/ast::benchmark::{BENCH_MARK, needs_harness};
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
+    ensure_bench_harness,
     ensure_emit_effect,
     has_contracts,
     needs_emit_effect,
@@ -159,6 +161,7 @@ use @vesper/check-diagnostics::{
     option_try_plain_module,
     plain_move_fields,
     recheck_pact_bodies,
+    resolved_vector_methods,
     skip_diag_tail,
     source_params,
     struct_update_lowering_module,
@@ -177,7 +180,12 @@ use @vesper/check-diagnostics::holes::{HoleExpansion, expand_holes};
 use @vesper/check-diagnostics::modes_4axis::has_modal;
 use @vesper/check-diagnostics::out_dest::output_probe;
 use @vesper/check-diagnostics::pact_ast::INSTANCE_INFIX;
-use @vesper/check-diagnostics::profiles::{has_simd_bound, may_call_vector_methods};
+use @vesper/check-diagnostics::profiles::{
+    ProfileStage,
+    has_simd_bound,
+    may_call_vector_methods,
+    specialize_profiles,
+};
 use @vesper/check-diagnostics::source_contracts::{Decision, erase_contracts, verify_contracts};
 use @vesper/check-diagnostics::type_alias::{AliasExpansion, expand_type_aliases};
 use @vesper/front::measure::{MEASURE_TOKEN_WORDS, loop_measure_tokens, measure_tokens};
@@ -1211,6 +1219,26 @@ fn typed_for_lowering(
         Option::Some(m) => m,
         Option::None => return Option::None,
     };
+    match typed_for_verification(in source, in elaborated, verification_regions, inout code) {
+        Option::Some(t) => Option::Some(t),
+        Option::None => {
+            if code != DECLINED_OPTION_TRY {
+                return Option::None;
+            }
+            // A `?` on an Option that returns early is checked and lowered
+            // as a match, as the compiler reads it.
+            let matched = @vesper/check-diagnostics::option_try_module(in source, in elaborated)?;
+            typed_for_verification(in source, in matched, verification_regions, inout code)
+        },
+    }
+}
+
+fn typed_for_verification(
+    in source: Str,
+    in elaborated: Ast,
+    verification_regions: bool,
+    inout code: u64,
+) -> Option[Typed] {
     let typing = @vesper/check-world::verification_typing_input_words_of(in source, in elaborated);
     if word_at(in typing.as_slice(), 0) != PRODUCED {
         code = DECLINED_WORLD;
@@ -1224,7 +1252,7 @@ fn typed_for_lowering(
     typed_from(
         sink w,
         in typing,
-        verification,
+        true,
         verification_regions,
         in answers,
         in answer_texts,
@@ -1272,6 +1300,29 @@ pub fn lint_module_with_target(
     lint_module_in(in source, sink parsed, native_regions, true, inout code)
 }
 
+// Lint the same operations the standalone checker sees. Put the ambient
+// effect in the module as well as in the typed world so the lint pass can
+// resolve the batch, its callbacks and the progress point. Only use a
+// profile substitution that preserves the original source coordinates.
+fn lint_benchmark(in source: Str, sink parsed: Ast) -> Ast {
+    if parsed.names.lookup(in BENCH_MARK).is_none() {
+        return parsed;
+    }
+    let mut module = parsed;
+    if needs_harness(in module) {
+        ensure_bench_harness(inout module);
+        @vesper/ast::lower_wire_fields(inout module);
+    }
+    let specialized = match specialize_profiles(in module, source.len(), NO_BUILTINS) {
+        ProfileStage::ProfileLowered(p) if p.copies.is_empty() => p.module,
+        _ => module,
+    };
+    match resolved_vector_methods(in source, in specialized) {
+        Option::Some(rewritten) => rewritten,
+        Option::None => specialized,
+    }
+}
+
 fn lint_module_in(
     in source: Str,
     sink parsed: Ast,
@@ -1279,6 +1330,7 @@ fn lint_module_in(
     order_only: bool,
     inout code: u64,
 ) -> Option[(Ast, LintWorld, LintFacts)] {
+    let parsed = lint_benchmark(in source, sink parsed);
     let generators = has_generator(in parsed);
     let a = if generators {
         match lower_shells(in source, sink parsed) {
@@ -4141,6 +4193,38 @@ pub fn checked_all(in source: Str) -> CheckedFields {
     }
 }
 
+const LINEAR_DECLINE: Str = "ownership-linear";
+
+// Whether `source` checks with no diagnostic but those coded `tolerated`, as
+// far as its projections go: the walk of linear values gives up on a name the
+// source imports, and it runs after the projection checks.
+pub fn checks_but_for(in source: Str, in tolerated: Str) -> bool {
+    match checked_all(in source) {
+        CheckedFields::Fields(count, bytes) => {
+            let view = bytes.as_slice();
+            let mut at = WORD_BYTES;
+            for _ in 0..count {
+                let code_len = view.try_read_u64_le(at).unwrap_or(0);
+                let code_at = at +% WORD_BYTES;
+                let message_len_at = code_at +% code_len;
+                if !view[code_at..message_len_at].eq(in tolerated.as_bytes()) {
+                    return false;
+                }
+                let message_len = view.try_read_u64_le(message_len_at).unwrap_or(0);
+                // The message, the span, then the related labels and help.
+                at = message_len_at +% WORD_BYTES +% message_len +% WORD_BYTES +% WORD_BYTES;
+                skip_diag_tail(in view, inout at);
+            }
+            true
+        },
+        CheckedFields::Declined(why) => {
+            let reason = why.as_slice();
+            let head = LINEAR_DECLINE.len();
+            reason.len() >= head && reason[0..head].eq(in LINEAR_DECLINE.as_bytes())
+        },
+    }
+}
+
 // `checked_all` of a source whose holes are declared.
 fn checked_all_expanded(in source: Str) -> CheckedFields {
     let (deferred, markers) = checked_markers_deferred(in source);
@@ -5307,6 +5391,12 @@ pub fn expression_type_rows_sites(
     in spans: ChunkSeq[u64],
     inout why: u64,
 ) -> Option[TypeRows] {
+    // This is the Bridge's private probe, with most bodies replaced
+    // by stubs. Use the normal value types of wire fields here. Running
+    // shape elaboration over a stubbed module can lose the types of
+    // unrelated buffer arguments. The intact AST still undergoes the
+    // full wire layout and foreign-memory checks.
+    @vesper/ast::lower_wire_fields(inout a);
     stub_unqueried_bodies(inout a, in spans);
     expression_type_rows_why(in source, in a, in spans, inout why)
 }

@@ -22,6 +22,7 @@ use self::aliases::{
     check_aliases,
     has_aliases,
 };
+use self::bench::{BENCH_ATTRIBUTE, attribute_message, contract_tokens};
 use self::diag::{YIELD_CONTEXT_DIAGNOSTIC, diag_push_limit, diags_new, limit_message};
 use self::kinds::{
     TokenSentinel,
@@ -1408,6 +1409,42 @@ fn at_realtime(in p: P, offset: u64) -> bool {
         && tok_is(in p, idx(in p, name), in REALTIME_ATTRIBUTE)
 }
 
+fn at_bench(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in BENCH_ATTRIBUTE)
+}
+
+fn bench_attr(inout p: P, seen: bool) {
+    if seen {
+        err(inout p, in "duplicate @bench attribute");
+    }
+    let first = idx(in p, 0);
+    bump(inout p);
+    bump(inout p);
+    if at(in p, k_l_paren()) {
+        attr_paren_args(inout p);
+    }
+    if p.halted {
+        return;
+    }
+    match contract_tokens(in p.src.as_slice(), in p.t, first, p.pos) {
+        Result::Ok(_) => {},
+        Result::Err(e) => {
+            let offset = tstart(in p, first) +% widen_u64(e.offset);
+            let end = if offset < last_end(in p) {
+                inc(offset)
+            } else {
+                offset
+            };
+            if diag_open(inout p, offset, end) {
+                p.d.text.extend(in attribute_message(e.kind).as_bytes());
+            }
+        },
+    }
+}
+
 fn at_sentinel_packed(in p: P, offset: u64) -> bool {
     let name = inc(offset);
     nth(in p, offset) == k_at()
@@ -1478,7 +1515,7 @@ fn realtime_args(inout p: P) {
 }
 
 // The first token at or after `i` that is not trivia, or the token count.
-fn significant(in tokens: Tokens, i: u64) -> u64 {
+pub fn significant(in tokens: Tokens, i: u64) -> u64 {
     let mut at = i;
     while at < token_count(in tokens) && trivia_kind(token_kind(in tokens, at)) {
         at = inc(at);
@@ -1529,7 +1566,7 @@ pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
     Option::None
 }
 
-fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
+pub fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
     let start = token_start(in tokens, i);
     token_text_is(in source, start, token_end(in tokens, i) -% start, in word.as_bytes())
 }
@@ -1673,6 +1710,7 @@ fn pub_item_follows(in p: P) -> bool {
         || at_lint_attr(in p, 1)
         || at_inspect(in p, 1)
         || at_realtime(in p, 1)
+        || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
@@ -1832,6 +1870,7 @@ fn declaration(inout p: P) -> bool {
     let mut fip = false;
     let mut trusted = false;
     let mut realtime = false;
+    let mut bench = false;
     let mut has_test_attr = false;
     let mut exported = false;
     let mut inspect = false;
@@ -1849,6 +1888,11 @@ fn declaration(inout p: P) -> bool {
         }
         if realtime_attr(inout p, realtime) {
             realtime = true;
+            continue;
+        }
+        if at_bench(in p, 0) {
+            bench_attr(inout p, bench);
+            bench = true;
             continue;
         }
         if at_inspect(in p, 0) {
@@ -1904,6 +1948,9 @@ fn declaration(inout p: P) -> bool {
     }
     if realtime && !at(in p, k_fn()) {
         err(inout p, in "@realtime may only annotate a fn declaration");
+    }
+    if bench && !at(in p, k_fn()) {
+        err(inout p, in "@bench may only annotate a fn declaration");
     }
     if inspect
         && !at(in p, k_fn())

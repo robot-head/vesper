@@ -2,6 +2,9 @@
 // and at the hardware vector length on SVE2 and RVV.
 use super::vvec::ScanCounts;
 
+// Every supported byte-lane profile fits in this logical extent.
+const FULL_MASK_EXTENT: u64 = 18446744073709551615;
+
 pub fn scan_record_delimiters[P: IsaProfile](in data: ByteSlice, delim: u8) -> (u64, u8)
     eff [Isa[P]] {
     let needle = VVec::splat[P, u8](delim);
@@ -9,15 +12,24 @@ pub fn scan_record_delimiters[P: IsaProfile](in data: ByteSlice, delim: u8) -> (
     let mut matches: u64 = 0;
     let mut at: u64 = 0;
     let len = data.len();
-    while at != len {
+    // The profile's full mask and stride are invariant for the complete
+    // vectors, including when the hardware vector length is scalable.
+    let full: VMask[P, u8] = P::active_mask[u8](0, FULL_MASK_EXTENT);
+    let stride = P::lanes[u8](full);
+    while len -% at >= stride {
+        let chunk = VVec::load_masked(in data, at, full, 0);
+        matches = matches +% chunk.simd_eq(needle).count_ones();
+        xor_acc = xor_acc.bit_xor(chunk);
+        at = at +% stride;
+    }
+    if at < len {
         let mask: VMask[P, u8] = P::active_mask[u8](at, len);
-        let chunk = VVec::load_masked(in data, at, mask, 0);
+        let tail = VVec::load_masked(in data, at, mask, 0);
         // Inactive lanes load zero. In particular a zero delimiter must
         // not count those lanes as matches.
-        let hits = chunk.simd_eq(needle).and(mask);
+        let hits = tail.simd_eq(needle).and(mask);
         matches = matches +% hits.count_ones();
-        xor_acc = xor_acc.bit_xor(chunk);
-        at = at +% P::lanes[u8](mask);
+        xor_acc = xor_acc.bit_xor(tail);
     }
     (matches, xor_acc.reduce_xor())
 }

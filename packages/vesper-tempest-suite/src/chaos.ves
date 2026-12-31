@@ -1,0 +1,400 @@
+// SimPulse owns every clock advance. A pure staggered generator and the
+// nemesis are separate tasks. Requests park for I/O and may wake in a
+// different epoch. The final phase must drain them before checking Elle.
+use @vesper-std/sugar::guard;
+use @vesper-test/tempest::elle::Report;
+use @vesper-test/tempest::epoch::{ObligationLedger, ledger};
+use @vesper-test/tempest::generator::{
+    ElleListAppendGen,
+    GenContext,
+    GenStep,
+    HistoryView,
+    PureGenerator,
+    next_fault,
+    slot_bit,
+    stagger,
+};
+use @vesper-test/tempest::history::HistoryEvent;
+use @vesper-test/tempest::nemesis::{
+    Fault,
+    FaultChoice,
+    GrudgeTopology,
+    NemesisPackage,
+    ScheduledFault,
+    schedule,
+};
+use @vesper-test/tempest::tape::{ChoiceTape, FuzzSource, Trial, minimize, replay};
+use @vesper/simpulse::{
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task_choosing,
+    kernel_now_ns,
+    kernel_schedule_io,
+    kernel_sleep,
+    kernel_spawn,
+};
+use self::mvcc::{CLIENTS, Job, Workload, workload};
+use self::replication::{CHAOS_NODES, Replicated, cluster};
+
+pub const CHAOS_CASES: u64 = 256;
+pub const STAGGER_GLOBAL_NS: u64 = 50000;
+pub const FAULT_CYCLE_NS: u64 = 5000000;
+pub const FINAL_QUIESCE_NS: u64 = 20000000;
+const MAX_CLOCK_STROBE_NS: u64 = 250000000;
+const MAX_TORN_WAL_BYTES: u32 = 64;
+const FAULT_CYCLES: u64 = 2;
+const RUNTIME_NS: u64 = FAULT_CYCLE_NS *% (FAULT_CYCLES +% 1);
+const MIN_IO_NS: u64 = 25000;
+const JITTER_NS: u64 = 375000;
+const TASK_CHOICES: u64 = 65535;
+const KERNEL_OK: u64 = 0;
+const IO_OK: u64 = 0;
+const CONTROLLER_TASKS: u64 = 2;
+const FIRST_JOB: u64 = CONTROLLER_TASKS +% 1;
+const MAX_TURNS: u64 = 4096;
+const GENERATOR_TASK: u64 = 1;
+const NEMESIS_TASK: u64 = 2;
+const WAKE_START: u64 = 0;
+const WAKE_IO: u64 = 3;
+
+fn all_free() -> u64 { slot_bit(CLIENTS) -% 1 }
+
+pub enum Problem: _ {
+    InvalidPlan,
+    Election,
+    Scheduling,
+    Transaction,
+    Recovery,
+    LeakedObligation,
+    MissingQuiescence,
+    MalformedHistory,
+    Isolation,
+    InvalidTape,
+}
+
+pub struct Run {
+    pub failure: Option[u64],
+    pub events: ChunkSeq[HistoryEvent],
+    pub observed: ChunkSeq[u64],
+    pub witness: ChunkSeq[u64],
+    pub now: u64,
+    pub commits: u64,
+    pub lost: u64,
+    pub uncertain: u64,
+}
+
+struct Simulation {
+    kernel: Kernel,
+    group: Replicated,
+    db: Workload,
+    owners: ObligationLedger,
+    generator: ElleListAppendGen,
+    free: u64,
+    jobs: ChunkSeq[Job],
+    faults: ChunkSeq[ScheduledFault],
+    next_fault: u64,
+    settled: bool,
+}
+
+pub fn nemesis() -> NemesisPackage {
+    NemesisPackage {
+        topology: GrudgeTopology::MajoritiesRing,
+        interval_ns: FAULT_CYCLE_NS,
+        max_clock_strobe_ns: MAX_CLOCK_STROBE_NS,
+        max_torn_wal_bytes: MAX_TORN_WAL_BYTES,
+        heal_quiesce_ns: FINAL_QUIESCE_NS,
+    }
+}
+
+fn setup() -> Result[Simulation, u64] eff [FuzzSource] {
+    let spec = nemesis();
+    let mut choices = ChunkSeq::new[FaultChoice]();
+    for _ in 0..FAULT_CYCLES {
+        choices.push(next_fault(in spec, wrapping_u32(CHAOS_NODES)));
+    }
+    guard let Result::Ok(faults) = schedule(
+        in spec,
+        wrapping_u32(CHAOS_NODES),
+        FAULT_CYCLE_NS,
+        in choices.as_slice(),
+    ) else {
+        return Result::Err(Problem::InvalidPlan);
+    };
+    guard let Option::Some(group) = cluster() else {
+        return Result::Err(Problem::Election);
+    };
+    guard let Option::Some(generator) = stagger(
+        CLIENTS,
+        self::mvcc::KEYS,
+        CHAOS_NODES,
+        STAGGER_GLOBAL_NS,
+        RUNTIME_NS,
+    ) else {
+        return Result::Err(Problem::InvalidPlan);
+    };
+    let mut kernel = kernel_new(0);
+    for _ in 0..CONTROLLER_TASKS {
+        if kernel_spawn(inout kernel).code != KERNEL_OK {
+            return Result::Err(Problem::Scheduling);
+        }
+    }
+    Result::Ok(Simulation {
+        kernel,
+        group,
+        db: workload(),
+        owners: ledger(CHAOS_NODES, FAULT_CYCLES),
+        generator,
+        free: all_free(),
+        jobs: ChunkSeq::new[Job](),
+        faults,
+        next_fault: 0,
+        settled: false,
+    })
+}
+
+impl Simulation {
+    fn context(in self) -> GenContext {
+        GenContext {
+            virtual_ns: kernel_now_ns(in self.kernel),
+            free_clients: self.free,
+            active_topology: self.group.topology,
+        }
+    }
+
+    fn generate(inout self, task: u64) -> bool eff [FuzzSource] {
+        let ctx = self.context();
+        match self.generator.next_op(in ctx) {
+            GenStep::Pending(next) => self.generator = next,
+            GenStep::Exhausted =>
+                return kernel_finish(inout self.kernel, task, true).code == KERNEL_OK,
+            GenStep::Emit(op, next) => {
+                guard let Option::Some(epoch) = self.owners.current(op.node) else {
+                    return false;
+                };
+                guard let Option::Some(job) = self.db.begin(op, epoch, ctx.virtual_ns) else {
+                    return false;
+                };
+                let spawned = kernel_spawn(inout self.kernel);
+                if spawned.code != KERNEL_OK
+                    || spawned.value != FIRST_JOB +% self.jobs.len()
+                    || !self.owners.acquire_owner(job.owner)
+                {
+                    return false;
+                }
+                self.generator = next;
+                self.free = self.free ^ slot_bit(op.slot);
+                self.jobs.push(job);
+            },
+        }
+        kernel_sleep(inout self.kernel, task, true, STAGGER_GLOBAL_NS).code == KERNEL_OK
+    }
+
+    fn complete(inout self, task: u64, now: u64) -> bool {
+        guard let Option::Some(job) = self.jobs.try_get(task -% FIRST_JOB) else {
+            return false;
+        };
+        let lost = self.owners.current(job.owner.node) != Option::Some(job.owner.epoch);
+        if !lost && !self.owners.retire_owner(job.owner) {
+            return false;
+        }
+        guard let Option::Some(event) = self.db.finish(inout self.group, job, now, lost) else {
+            return false;
+        };
+        self.free = self.free | slot_bit(job.op.slot);
+        self.generator = self.generator
+            .on_event(in self.context(), in HistoryView { operation: job.op, event });
+        kernel_finish(inout self.kernel, task, true).code == KERNEL_OK
+    }
+
+    fn pending_for(in self, node: u64) -> u64 {
+        for job in self.jobs.as_slice() {
+            if job.owner.node == node {
+                if let Option::Some(client) = self.db.pool.slot(job.op.slot) {
+                    if client.pending == Option::Some(job.invocation) {
+                        return job.invocation.op_index;
+                    }
+                }
+            }
+        }
+        self.jobs.len()
+    }
+
+    fn apply_fault(inout self, fault: Fault, now: u64) -> bool {
+        match fault {
+            Fault::Partition(topology) => self.group.topology = topology,
+            Fault::ClockStrobe(node, offset) => self.group.strobe_node(widen_u64(node), offset),
+            Fault::CrashEpoch(node, cut) => {
+                let id = widen_u64(node);
+                let pending = self.pending_for(id);
+                if !self.owners.crash(id, now)
+                    || !self.group.crash_node(id, pending, cut, now)
+                    || self.owners.restart(id).is_none()
+                {
+                    return false;
+                }
+            },
+            Fault::HealAndRecover => return self.group.heal(now),
+            Fault::Quiesced => self.settled = true,
+        }
+        true
+    }
+
+    fn rotate(inout self, task: u64, now: u64) -> bool {
+        loop {
+            guard let Option::Some(entry) = self.faults.try_get(self.next_fault) else {
+                return kernel_finish(inout self.kernel, task, true).code == KERNEL_OK;
+            };
+            if entry.virtual_ns > now {
+                return kernel_sleep(inout self.kernel, task, true, entry.virtual_ns -% now).code
+                    == KERNEL_OK;
+            }
+            if entry.virtual_ns != now || !self.apply_fault(entry.fault, now) {
+                return false;
+            }
+            self.next_fault = self.next_fault +% 1;
+        }
+    }
+}
+
+fn drive(inout sim: Simulation, stale: bool) -> Option[u64] eff [FuzzSource] {
+    for _ in 0..MAX_TURNS {
+        if kernel_is_complete(in sim.kernel) {
+            break;
+        }
+        let choice = FuzzSource::draw_schedule(TASK_CHOICES);
+        let next = kernel_next_task_choosing(inout sim.kernel, choice);
+        if next.code != KERNEL_OK || next.task == 0 {
+            return Option::Some(Problem::Scheduling);
+        }
+        let now = kernel_now_ns(in sim.kernel);
+        if next.task == GENERATOR_TASK {
+            if !sim.generate(next.task) {
+                return Option::Some(Problem::Transaction);
+            }
+        } else if next.task == NEMESIS_TASK {
+            if !sim.rotate(next.task, now) {
+                return Option::Some(Problem::Recovery);
+            }
+        } else if next.wk == WAKE_START {
+            let delay = MIN_IO_NS +% FuzzSource::draw_u64_bounded(JITTER_NS);
+            let parked = kernel_schedule_io(inout sim.kernel, next.task, true, delay, IO_OK, 0);
+            if parked.code != KERNEL_OK {
+                return Option::Some(Problem::Scheduling);
+            }
+        } else if next.wk != WAKE_IO || !sim.complete(next.task, now) {
+            return Option::Some(Problem::Transaction);
+        }
+    }
+    let now = kernel_now_ns(in sim.kernel);
+    if !kernel_is_complete(in sim.kernel)
+        || sim.free != all_free()
+        || sim.generator.issued != sim.generator.completed
+        || !sim.settled
+        || now != RUNTIME_NS +% FINAL_QUIESCE_NS
+        || sim.group.topology != GrudgeTopology::HealAll
+    {
+        return Option::Some(Problem::MissingQuiescence);
+    }
+    if let Result::Err(_) = sim.owners.assert_zero_live_epoch_leaks() {
+        return Option::Some(Problem::LeakedObligation);
+    }
+    if !sim.db.final_reads(now, stale) {
+        return Option::Some(Problem::Transaction);
+    }
+    Option::None
+}
+
+fn failed(reason: u64) -> Run {
+    Run {
+        failure: Option::Some(reason),
+        events: ChunkSeq::new[HistoryEvent](),
+        observed: ChunkSeq::new[u64](),
+        witness: ChunkSeq::new[u64](),
+        now: 0,
+        commits: 0,
+        lost: 0,
+        uncertain: 0,
+    }
+}
+
+fn run(stale: bool) -> Run eff [FuzzSource] {
+    let mut sim = match setup() {
+        Result::Ok(s) => s,
+        Result::Err(problem) => return failed(problem),
+    };
+    let mut failure = drive(inout sim, stale);
+    let mut witness = ChunkSeq::new[u64]();
+    if failure.is_none() {
+        match sim.db.check_history() {
+            Report::Consistent => {},
+            Report::Violation(_, ids) => {
+                witness = ids;
+                failure = Option::Some(Problem::Isolation);
+            },
+            _ => failure = Option::Some(Problem::MalformedHistory),
+        }
+    }
+    Run {
+        failure,
+        now: kernel_now_ns(in sim.kernel),
+        commits: sim.db.commits,
+        lost: sim.owners.lost.len(),
+        uncertain: sim.generator.uncertain,
+        events: sim.db.pool.events,
+        observed: sim.db.observed,
+        witness,
+    }
+}
+
+pub fn run_sim_chaos(sink tape: ChoiceTape, stale: bool) -> (Run, ChoiceTape) {
+    let (outcome, choices) = handle FuzzSource state cursor = tape in {
+        run(stale)
+    } with {
+        return (value, cursor) => (value, cursor),
+        draw_u64_bounded(max, cursor, k) => {
+            let mut next = cursor;
+            let word = next.draw(max, false);
+            k(word, sink next)
+        },
+        draw_schedule(max, cursor, k) => {
+            let mut next = cursor;
+            let word = next.draw(max, true);
+            k(word, sink next)
+        },
+        assume_guard(cond, cursor, k) => {
+            let mut next = cursor;
+            next.valid = next.valid && cond;
+            k((), sink next)
+        },
+    };
+
+    if !choices.valid {
+        return (failed(Problem::InvalidTape), choices);
+    }
+    (outcome, choices)
+}
+
+fn try_normal(sink tape: ChoiceTape) -> Trial {
+    let (result, used) = run_sim_chaos(sink tape, false);
+    Trial { failure: result.failure, tape: used }
+}
+
+fn try_stale(sink tape: ChoiceTape) -> Trial {
+    let (result, used) = run_sim_chaos(sink tape, true);
+    Trial { failure: result.failure, tape: used }
+}
+
+pub fn shrink(failure: u64, sink tape: ChoiceTape, stale: bool, limit: u64) -> (Run, ChoiceTape) {
+    let initial = Trial { failure: Option::Some(failure), tape };
+    let best = if stale {
+        minimize(sink initial, limit, try_stale)
+    } else {
+        minimize(sink initial, limit, try_normal)
+    };
+    run_sim_chaos(
+        replay(in best.tape.values.words.as_slice(), in best.tape.schedule.words.as_slice()),
+        stale,
+    )
+}

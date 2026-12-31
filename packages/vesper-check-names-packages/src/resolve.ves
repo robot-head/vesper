@@ -56,7 +56,11 @@ use self::state::{
 
 const STREAM_LIBRARY_PACKAGE: Str = "@vesper-std/stream";
 
-pub fn no_key() -> u64 { 18446744073709551615 }
+// The item `lookup` found: its key and kind.
+pub copy struct ItemKey {
+    key: u64,
+    kind: u8,
+}
 
 // Codes of the loader's diagnostics (src/packages.rs).
 pub fn unknown_import() -> u32 { 111 }
@@ -626,8 +630,8 @@ pub fn collect_module_aliases(inout loader: St) {
                     loader.err_code = 0;
                     continue;
                 }
-                let (key, _) = lookup(inout loader, parent, name, same, in shown, start, end);
-                let missing = key == no_key() && loader.err_code == unknown_import();
+                let found = lookup(inout loader, parent, name, same, in shown, start, end);
+                let missing = found.is_none() && loader.err_code == unknown_import();
                 loader.err_code = 0;
                 if !missing {
                     continue;
@@ -655,7 +659,7 @@ pub fn collect_module_aliases(inout loader: St) {
 
 // `Resolver::lookup`: item `name` of `target_module`, declared there (and
 // `pub`, unless the lookup comes from that module) or one of its `pub use`
-// names. Returns the item key (or `no_key()`) and its kind.
+// names.
 pub fn lookup(
     inout loader: St,
     target_module: u32,
@@ -664,7 +668,7 @@ pub fn lookup(
     in shown: String,
     start: u32,
     end: u32,
-) -> (u64, u8) {
+) -> Option[ItemKey] {
     let declared = pair(target_module, name);
     let item = if loader.item_kind.contains_key(declared) {
         name
@@ -684,9 +688,9 @@ pub fn lookup(
                 loader.err_msg.push_str(in msg);
                 loader.err_help.push_str(in "mark the item `pub` to export it");
                 loader.err_has_help = true;
-                return (no_key(), 0);
+                return Option::None;
             }
-            return (key, kind);
+            return Option::Some(ItemKey { key, kind });
         },
         Option::None => {},
     }
@@ -697,12 +701,12 @@ pub fn lookup(
                 Option::Some(stored_kind) => stored_kind,
                 Option::None => 0,
             };
-            return (target, kind);
+            return Option::Some(ItemKey { key: target, kind });
         },
         Option::None => {},
     }
     if loader.foreign_types.contains_key(local_key) {
-        return (local_key, kind_both());
+        return Option::Some(ItemKey { key: local_key, kind: kind_both() });
     }
     err(inout loader, unknown_import(), start, end);
     let mut msg = String::new();
@@ -723,7 +727,7 @@ pub fn lookup(
         );
         loader.err_has_help = true;
     }
-    (no_key(), 0)
+    Option::None
 }
 
 // The local name of use-name row `name_row` (`UseName::local`).
@@ -820,8 +824,9 @@ pub fn group(
         }
         let local = at32(in loader.path_reexport_name, w(row));
         let member = sym_slice(inout loader, local, prefix_len, sym_len(in loader, local));
-        let key = at64_key(in loader, pair(target_module, local));
-        grp_insert(inout loader, member, key);
+        if let Option::Some(key) = loader.reexport_key.get(pair(target_module, local)) {
+            grp_insert(inout loader, member, key);
+        }
         row = at32(in loader.path_reexport_next, w(row));
     }
     if loader.result_members.is_empty() {
@@ -918,7 +923,7 @@ pub fn reexports(inout loader: St) {
                                         }
                                     }
                                 } else {
-                                    let (found, kind) = lookup(
+                                    let found = lookup(
                                         inout loader,
                                         target_module,
                                         at32(in loader.import_name, name_row),
@@ -928,8 +933,14 @@ pub fn reexports(inout loader: St) {
                                         at32(in loader.import_end, name_row),
                                     );
                                     loader.err_code = 0;
-                                    if found != no_key() {
-                                        reexp_add(inout loader, n32(module), local, found, kind);
+                                    if let Option::Some(item) = found {
+                                        reexp_add(
+                                            inout loader,
+                                            n32(module),
+                                            local,
+                                            item.key,
+                                            item.kind,
+                                        );
                                         changed = true;
                                     }
                                 }
@@ -991,7 +1002,8 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
         if sugar {
             continue;
         }
-        let item = at64_key(in loader, pair(root, written));
+        // Every re-exported name has a key, so the fallback names itself.
+        let item = loader.reexport_key.get(pair(root, written)).unwrap_or(pair(root, written));
         let local = written;
         if hi(item) == root && lo(item) == local {
             continue;
@@ -1041,13 +1053,6 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
                 loader.renamed.insert(item, local);
             },
         }
-    }
-}
-
-fn at64_key(in loader: St, key: u64) -> u64 {
-    match loader.reexport_key.get(key) {
-        Option::Some(target) => target,
-        Option::None => no_key(),
     }
 }
 
@@ -1239,25 +1244,27 @@ fn qualified_name_with_buffers(
             return none();
         }
     }
-    let (key, kind) = lookup(inout loader, module, item, same, in shown, start, end);
-    if key == no_key() {
-        let first_byte = sym_byte(in loader, item, 0);
-        if loader.err_code == unknown_import()
-            && inc(module_len) < rest
-            && sym_len(in loader, item) > 0
-            && first_byte >= 97
-            && first_byte <= 122
-        {
-            err(inout loader, unknown_import(), start, end);
-            let mut msg = String::new();
-            msg.push_str(in "no module ");
-            msg.push_str(in shown);
-            msg.push_str(in "::");
-            push_sym(in loader, item, inout msg);
-            loader.err_msg.push_str(in msg);
+    let key = match lookup(inout loader, module, item, same, in shown, start, end) {
+        Option::Some(found) => found.key,
+        Option::None => {
+            let first_byte = sym_byte(in loader, item, 0);
+            if loader.err_code == unknown_import()
+                && inc(module_len) < rest
+                && sym_len(in loader, item) > 0
+                && first_byte >= 97
+                && first_byte <= 122
+            {
+                err(inout loader, unknown_import(), start, end);
+                let mut msg = String::new();
+                msg.push_str(in "no module ");
+                msg.push_str(in shown);
+                msg.push_str(in "::");
+                push_sym(in loader, item, inout msg);
+                loader.err_msg.push_str(in msg);
+            }
+            return none();
         }
-        return none();
-    }
+    };
     let target = resolved_name(inout loader, key, definition_path);
     if inc(module_len) >= rest {
         return target;
@@ -1276,20 +1283,16 @@ fn qualified_name_with_buffers(
 // then its own import aliases. Returns the internal name, or `none()`; a
 // failed import resolves nothing and reports nothing.
 pub fn sugar_name(inout loader: St, scope: u32, name: u32, ns: u8) -> u32 {
-    let key = sugar_key(inout loader, scope, name, ns);
-    if key == no_key() {
-        none()
-    } else {
-        resolved_name(inout loader, key, false)
+    match sugar_key(inout loader, scope, name, ns) {
+        Option::Some(key) => resolved_name(inout loader, key, false),
+        Option::None => none(),
     }
 }
 
 pub fn sugar_identity(inout loader: St, scope: u32, name: u32, ns: u8) -> u32 {
-    let key = sugar_key(inout loader, scope, name, ns);
-    if key == no_key() {
-        none()
-    } else {
-        shown(inout loader, key)
+    match sugar_key(inout loader, scope, name, ns) {
+        Option::Some(key) => shown(inout loader, key),
+        Option::None => none(),
     }
 }
 
@@ -1305,12 +1308,12 @@ fn resolved_name(inout loader: St, key: u64, definition_path: bool) -> u32 {
     }
 }
 
-fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> u64 {
+pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64] {
     let own = pair(scope, name);
     match loader.item_kind.get(own) {
         Option::Some(kind) => {
             if kind_has(kind, ns) {
-                return own;
+                return Option::Some(own);
             }
         },
         Option::None => {},
@@ -1331,9 +1334,9 @@ fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> u64 {
             let target = use_module(inout loader, scope, n32(use_row), inout shown);
             loader.err_code = 0;
             if target == none() {
-                return no_key();
+                return Option::None;
             }
-            let (key, kind) = lookup(
+            let found = lookup(
                 inout loader,
                 target,
                 at32(in loader.import_name, name_row),
@@ -1343,11 +1346,15 @@ fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> u64 {
                 at32(in loader.import_end, name_row),
             );
             loader.err_code = 0;
-            if key == no_key() || !kind_has(kind, ns) {
-                return no_key();
-            }
-            return key;
+            return match found {
+                Option::Some(item) => if kind_has(item.kind, ns) {
+                    Option::Some(item.key)
+                } else {
+                    Option::None
+                },
+                Option::None => Option::None,
+            };
         }
     }
-    no_key()
+    Option::None
 }

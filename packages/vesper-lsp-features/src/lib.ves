@@ -70,7 +70,6 @@ use self::lint_preflight::lint_preflight;
 use self::nav::{
     ERR_DOCUMENTS_QUERY,
     ERR_INVALID_SPAN,
-    ERR_NONE,
     ERR_OUTPUT_BYTES,
     ERR_POSITION,
     ERR_SYMBOLS,
@@ -90,6 +89,7 @@ use self::nav::{
     decl_span,
     in_doc_comment,
     index_new,
+    ix_code,
     ix_contains,
     ix_err,
     ix_span_err,
@@ -206,8 +206,8 @@ fn symbols_json_body(
     inout err_code: u64,
     inout err_span: SpanError,
 ) -> bool {
-    if ix_err(in index) != ERR_NONE {
-        err_code = ix_err(in index);
+    if ix_err(in index).is_some() {
+        err_code = ix_code(in index);
         err_span = ix_span_err(in index);
         return false;
     }
@@ -227,7 +227,7 @@ fn symbols_json_body(
         let start = body.len();
         if !symbol(inout body, inout index, i, in uri, false) {
             body.truncate(before);
-            err_code = ix_err(in index);
+            err_code = ix_code(in index);
             err_span = ix_span_err(in index);
             return false;
         }
@@ -247,7 +247,7 @@ fn symbols_json_body(
             body.truncate(start);
             if !symbol(inout body, inout index, i, in uri, true) {
                 body.truncate(before);
-                err_code = ix_err(in index);
+                err_code = ix_code(in index);
                 err_span = ix_span_err(in index);
                 return false;
             }
@@ -268,7 +268,7 @@ fn symbols_json_body(
 fn symbols_answer(inout r#out: ChunkSeq[u8], inout index: Ix, in uri: Str, hierarchical: bool) {
     let start = r#out.len();
     r#out.push(82);
-    let mut err_code: u64 = ERR_NONE;
+    let mut err_code: u64 = ERR_INVALID_SPAN;
     let mut err_span = SpanError::InvalidLimits;
     if !symbols_json_body(
         inout r#out,
@@ -312,7 +312,7 @@ pub fn document_symbols_json(
     };
     let limits = default_index_limits();
     let mut index = outline_new(sink src_s, in limits);
-    let mut err_code: u64 = ERR_NONE;
+    let mut err_code: u64 = ERR_INVALID_SPAN;
     let mut err_span = SpanError::InvalidLimits;
     symbols_json_body(
         inout r#out,
@@ -361,7 +361,7 @@ pub fn lsp_document_symbols_kept(in input: Str) -> ChunkSeq[u64] {
     for i in 0..n {
         if i > 0 {
             r#out.push(10);
-            if ix_err(in index) == ERR_NONE || ix_err(in index) == ERR_INVALID_SPAN {
+            if ix_code(in index) == ERR_INVALID_SPAN {
                 reindex(inout index);
             }
         }
@@ -381,13 +381,13 @@ fn definition_answer(
     in facts: DocFacts,
     has_facts: bool,
 ) {
-    if ix_err(in index) != ERR_NONE {
-        put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
+    if let Option::Some(code) = ix_err(in index) {
+        put_error_answer(inout r#out, code, ix_span_err(in index));
         return;
     }
     let mut at: u64 = 0;
     if !cursor(inout index, line, character, inout at) {
-        put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
+        put_error_answer(inout r#out, ix_code(in index), ix_span_err(in index));
         return;
     }
     let mut target = definition_target(in index, at);
@@ -400,11 +400,12 @@ fn definition_answer(
             r#out.push(68);
             return;
         }
-        let mut err = ERR_NONE;
-        target = doc_target(in index, in facts, at, inout err);
-        if target == NOT_FOUND_TARGET {
-            put_error_answer(inout r#out, err, ix_span_err(in index));
-            return;
+        match doc_target(in index, in facts, at) {
+            Result::Ok(found) => target = found,
+            Result::Err(code) => {
+                put_error_answer(inout r#out, code, ix_span_err(in index));
+                return;
+            }
         }
         if target == 0 {
             put(inout r#out, in "Rnull");
@@ -416,8 +417,8 @@ fn definition_answer(
     r#out.push(82);
     if !put_location(inout r#out, inout index, span, in uri) {
         r#out.truncate(mark);
-        if ix_err(in index) != ERR_NONE {
-            put_error_answer(inout r#out, ix_err(in index), ix_span_err(in index));
+        if let Option::Some(code) = ix_err(in index) {
+            put_error_answer(inout r#out, code, ix_span_err(in index));
         } else {
             put_error_answer(inout r#out, ERR_OUTPUT_BYTES, SpanError::InvalidLimits);
         }
@@ -469,7 +470,7 @@ pub fn definition_json(
     };
     let limits = default_index_limits();
     let mut index = index_new(sink src_s, in limits);
-    if ix_err(in index) != ERR_NONE {
+    if ix_err(in index).is_some() {
         return false;
     }
     let mut at: u64 = 0;
@@ -490,11 +491,10 @@ pub fn definition_json(
         // The cursor is in a documentation comment: a local intra-doc
         // reference names a declaration of the checked document.
         let facts = facts_from_source(in index);
-        let mut err = ERR_NONE;
-        target = doc_target(in index, in facts, at, inout err);
-        if target == NOT_FOUND_TARGET {
+        let Result::Ok(found) = doc_target(in index, in facts, at) else {
             return false;
-        }
+        };
+        target = found;
         if target == 0 {
             put(inout r#out, in "null");
             return true;
@@ -510,7 +510,7 @@ pub fn definition_start(in src: Slice[u8], line: u32, character: u32) -> Option[
     let src_s = String::from_utf8(in src)?;
     let limits = default_index_limits();
     let mut index = index_new(sink src_s, in limits);
-    if ix_err(in index) != ERR_NONE {
+    if ix_err(in index).is_some() {
         return Option::None;
     }
     let mut at: u64 = 0;
@@ -547,24 +547,23 @@ pub fn definition_error(
     };
     let limits = default_index_limits();
     let mut index = index_new(sink src_s, in limits);
-    if ix_err(in index) != ERR_NONE {
-        put_error(inout r#out, ix_err(in index), ix_span_err(in index));
+    if let Option::Some(code) = ix_err(in index) {
+        put_error(inout r#out, code, ix_span_err(in index));
         return true;
     }
     let mut at: u64 = 0;
     if !cursor(inout index, line, character, inout at) {
-        put_error(inout r#out, ix_err(in index), ix_span_err(in index));
+        put_error(inout r#out, ix_code(in index), ix_span_err(in index));
         return true;
     }
     if definition_target(in index, at) != 0 || !in_doc_comment(in index, at) {
         return false;
     }
     let facts = facts_from_source(in index);
-    let mut err = ERR_NONE;
-    if doc_target(in index, in facts, at, inout err) != NOT_FOUND_TARGET {
+    let Result::Err(code) = doc_target(in index, in facts, at) else {
         return false;
-    }
-    put_error(inout r#out, err, ix_span_err(in index));
+    };
+    put_error(inout r#out, code, ix_span_err(in index));
     true
 }
 
@@ -625,10 +624,7 @@ pub fn lsp_definitions(in input: Str) -> ChunkSeq[u64] {
     for i in 0..n {
         if i > 0 {
             r#out.push(10);
-            if ix_err(in index) == ERR_NONE
-                || ix_err(in index) == ERR_POSITION
-                || ix_err(in index) == ERR_INVALID_SPAN
-            {
+            if ix_code(in index) == ERR_INVALID_SPAN || ix_code(in index) == ERR_POSITION {
                 reindex(inout index);
             }
         }
@@ -676,8 +672,8 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
             return plain_error(ERR_URI_BYTES);
         }
         let mut index = outline_new(sink src, in limits);
-        if ix_err(in index) != ERR_NONE {
-            return error(ix_err(in index), ix_span_err(in index));
+        if let Option::Some(code) = ix_err(in index) {
+            return error(code, ix_span_err(in index));
         }
         for i in 0..decl_count(in index) {
             if !ix_contains(in index, i, in query) {
@@ -698,7 +694,7 @@ pub fn lsp_workspace_symbols(in input: Str) -> ChunkSeq[u64] {
             put_u64(inout r#out, decl_kind(in index, i));
             put(inout r#out, in ",\"location\":{\"range\":");
             if !put_source_range(inout r#out, inout index, sel_start, sel_end) {
-                return error(ix_err(in index), ix_span_err(in index));
+                return error(ix_code(in index), ix_span_err(in index));
             }
             put(inout r#out, in ",\"uri\":");
             put_string(inout r#out, in uri.as_bytes());
@@ -755,7 +751,7 @@ pub fn workspace_symbols_doc(
     };
     let limits = default_index_limits();
     let mut index = outline_new(sink src_s, in limits);
-    if ix_err(in index) != ERR_NONE {
+    if ix_err(in index).is_some() {
         return true;
     }
     for i in 0..decl_count(in index) {
@@ -849,17 +845,14 @@ pub fn lsp_hovers(in input: Str) -> ChunkSeq[u64] {
     for i in 0..n {
         if i > 0 {
             r#out.push(10);
-            if ix_err(in index) == ERR_NONE
-                || ix_err(in index) == ERR_POSITION
-                || ix_err(in index) == ERR_INVALID_SPAN
-            {
+            if ix_code(in index) == ERR_INVALID_SPAN || ix_code(in index) == ERR_POSITION {
                 reindex(inout index);
             }
         }
         let line = wrapping_u32(word(in bytes, inout cursors));
         let character = wrapping_u32(word(in bytes, inout cursors));
-        let code = hover_answer(inout r#out, inout index, inout facts, line, character);
-        if code != ERR_NONE {
+        let refused = hover_answer(inout r#out, inout index, inout facts, line, character);
+        if let Option::Some(code) = refused {
             put_error_answer(inout r#out, code, ix_span_err(in index));
         }
     }
@@ -881,11 +874,13 @@ fn hover_declaration(inout index: Ix, line: u32, character: u32) -> Option[u64] 
     let mut target = node_target(in index, at);
     if target == 0 && in_doc_comment(in index, at) {
         let facts = facts_from_source(in index);
-        let mut err = ERR_NONE;
-        target = doc_target(in index, in facts, at, inout err);
-        if target == 0 || target == NOT_FOUND_TARGET {
+        let Result::Ok(found) = doc_target(in index, in facts, at) else {
+            return Option::None;
+        };
+        if found == 0 {
             return Option::None;
         }
+        target = found;
     }
     let offset = if target == 0 {
         at
@@ -920,7 +915,7 @@ pub fn hover_session(
     character: u32,
     inout declaration: Option[u64],
     inout result: ChunkSeq[u8],
-) -> u64 {
+) -> Option[u64] {
     let mut facts = facts_new(sink ctx);
     let mut next: u64 = 0;
     for i in 0..fn_name.len() {
@@ -944,13 +939,13 @@ pub fn hover_session(
         next = next +% fn_param_count.try_get(i).unwrap_or(0);
     }
     let mut index = index_new(sink src, in default_index_limits());
-    let code = hover_answer(inout result, inout index, inout facts, line, character);
-    if code != ERR_NONE {
+    let refused = hover_answer(inout result, inout index, inout facts, line, character);
+    if let Option::Some(code) = refused {
         put_error_answer(inout result, code, ix_span_err(in index));
     } else {
         declaration = hover_declaration(inout index, line, character);
     }
-    code
+    refused
 }
 
 // Whether the cursor at `line` and `character` of `src` names a field or method:
@@ -961,7 +956,7 @@ pub fn member_position(in src: Slice[u8], line: u32, character: u32) -> bool {
     };
     let mut index = index_new(sink src_s, in default_index_limits());
     let mut at: u64 = 0;
-    ix_err(in index) == ERR_NONE
+    ix_err(in index).is_none()
         && cursor(inout index, line, character, inout at)
         && member_cursor(in index, at)
 }
@@ -987,7 +982,7 @@ pub fn receiver_type_session(
 ) {
     let mut index = index_new(sink src, in default_index_limits());
     let mut at: u64 = 0;
-    if ix_err(in index) != ERR_NONE || !cursor(inout index, line, character, inout at) {
+    if ix_err(in index).is_some() || !cursor(inout index, line, character, inout at) {
         return;
     }
     let mut facts = facts_new(sink ctx);
@@ -1070,10 +1065,7 @@ pub fn callout_session(
             span_end.try_get(i).unwrap_or(0),
         );
         let answer = one.as_slice();
-        if code == ERR_NONE
-            && answer.len() > 1
-            && answer.try_get(0) == Option::Some(ANSWER_RESULT)
-        {
+        if code.is_none() && answer.len() > 1 && answer.try_get(0) == Option::Some(ANSWER_RESULT) {
             result.extend(in answer[1..answer.len()]);
         } else {
             result.extend(in "null".as_bytes());
@@ -1233,9 +1225,6 @@ pub fn lsp_lint_preflight(in input: Str) -> ChunkSeq[u64] {
     pack(sink r#out)
 }
 
-// `doc_target` answers this when the reference analysis failed (the error code is in `err`).
-const NOT_FOUND_TARGET: u64 = 18446744073709551615;
-
 // The answer tags `pack` carries: `R` a JSON-RPC result, `D` deferred to
 // the caller.
 const ANSWER_RESULT: u8 = 82;
@@ -1334,6 +1323,6 @@ test {
             return false;
         };
         let index = index_new(sink src, in default_index_limits());
-        ix_err(in index) == ERR_NONE
+        ix_err(in index).is_none()
     }
 }

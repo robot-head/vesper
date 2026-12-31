@@ -3,21 +3,17 @@
 // of those are vector-typed, the evidence of `--asm` and
 // `--expect-vectorized`.
 //
-// The compiler lists the optimized CLIF that `vesper emit --emit clif`
-// prints, then disassembles every function of the
+// The native library build records the reachable optimized CLIF.
+// The optional machine listing disassembles every function of the
 // object the kernel was built from (@vesper/disasm) in the
 // notation of Cranelift's machine listing, with the object's
 // size and BLAKE3. An object the disassembler does not read
 // leaves the machine listing out; the CLIF listing is printed
 // either way.
 //
-// The text gives no value's type, only a type suffix on an instruction and
-// the block parameters' types, so an instruction is vector-typed when it
-// names a vector type or reads a value that is: a block parameter with a
-// vector type, or a result of an instruction that names one or, with no
-// type of its own, reads one (`icmp` of two vectors). An instruction that
-// reduces a vector to a scalar gives a scalar.
-use @vesper/json-doc::json::{put, put_string, put_u64};
+// The compiler counts vector values on the final typed instructions.
+// Text alone loses types at SSA aliases and scalar mask reductions.
+use @vesper/bench-abi::{CLIF_COUNTS_PREFIX, MASK_COUNT_FIELD};
 use @vesper/disasm::{
     OBJECT_ARCH,
     OBJECT_CODE_END,
@@ -29,45 +25,24 @@ use @vesper/disasm::{
     object_field,
     object_functions,
 };
+use @vesper/json-doc::json::{put, put_string, put_u64};
 
 const NEWLINE: u8 = 10;
 const SPACE: u8 = 32;
-const TAB: u8 = 9;
-const COLON: u8 = 58;
 const OPEN_PAREN: u8 = 40;
-const DOT: u8 = 46;
-const AT_SIGN: u8 = 64;
-const SEMICOLON: u8 = 59;
-const LOWER_V: u8 = 118;
-const LOWER_X: u8 = 120;
-const LOWER_I: u8 = 105;
-const LOWER_F: u8 = 102;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
-const LOWER_A: u8 = 97;
-const LOWER_Z: u8 = 122;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
-const UNDERSCORE: u8 = 95;
+const MAX_COUNT: u64 = 18446744073709551615;
 const DECIMAL_BASE: u64 = 10;
 
 const FUNCTION_PREFIX: Str = "function ";
 // The comment line before a function that names its source function.
 const NAME_COMMENT_PREFIX: Str = "; ";
 const FUNCTION_END: Str = "}";
-const BLOCK_PREFIX: Str = "block";
-const ALIAS_ARROW: Str = "-> ";
-const RESULTS_SEPARATOR: Str = " = ";
-
-// The instructions whose result is a scalar though they read a vector.
-const REDUCES_EXTRACTLANE: Str = "extractlane";
-const REDUCES_ANY_TRUE: Str = "vany_true";
-const REDUCES_ALL_TRUE: Str = "vall_true";
-const REDUCES_HIGH_BITS: Str = "vhigh_bits";
-
+const BAD_COUNTS: Str = "missing or inconsistent optimized CLIF counts";
 const NO_FUNCTIONS: Str = "no compiled functions to list";
-const LISTING_SCOPE: Str = "the benchmark's optimized CLIF as `vesper emit --emit clif` prints it, and the machine code of the kernel object the benchmark runs, disassembled in Cranelift's machine listing notation; the object's size and BLAKE3 cover the whole kernel object";
-const UNLISTED_SCOPE: Str = "the benchmark's optimized CLIF as `vesper emit --emit clif` prints it; the disassembler does not read this kernel object, so there is no machine listing, and the object's size and BLAKE3 cover the whole kernel object";
+const LISTING_SCOPE: Str = "optimized CLIF reachable from the measured library export, with the machine listing, byte size and BLAKE3 of the whole object";
+const UNLISTED_SCOPE: Str = "optimized CLIF reachable from the measured library export and the byte size and BLAKE3 of the whole object. The disassembler does not support this object";
 
 // A machine listing line that names a vector register, as Rust's `--asm`
 // counts them: an x86-64 vector register, an Arm64 arrangement or an SVE
@@ -101,46 +76,24 @@ fn vector_register_lines(in text: Slice[u8]) -> u64 {
     count
 }
 
-// One function of the listing, as a row of `FIELDS` words of a flat table:
-// its bytes in the text, its name and source name, and its counts.
-const FIELDS: u64 = 8;
-const FIELD_START: u64 = 0;
-const FIELD_END: u64 = 1;
-const FIELD_NAME_START: u64 = 2;
-const FIELD_NAME_END: u64 = 3;
-const FIELD_SOURCE_START: u64 = 4;
-const FIELD_SOURCE_END: u64 = 5;
-const FIELD_INSTRUCTIONS: u64 = 6;
-const FIELD_VECTOR: u64 = 7;
-
-// The counts of the function being read.
-struct Counts {
-    vectors: ChunkSeq[u64],
+copy struct Counts {
     instructions: u64,
-    vector: u64,
+    vectors: u64,
+    masks: u64,
 }
 
-fn field(in rows: Slice[u64], row: u64, column: u64) -> u64 {
-    rows.try_get((row *% FIELDS) +% column).unwrap_or(0)
-}
-
-fn str_len(in s: Str) -> u64 {
-    s.as_bytes().len()
+copy struct ListedFunction {
+    start: u64,
+    end: u64,
+    name_start: u64,
+    name_end: u64,
+    source_start: u64,
+    source_end: u64,
+    counts: Counts,
 }
 
 fn at(in text: Slice[u8], i: u64) -> u8 {
     text.try_get(i).unwrap_or(0)
-}
-
-fn is_digit(b: u8) -> bool {
-    b >= DIGIT_ZERO && b <= DIGIT_NINE
-}
-
-fn is_word(b: u8) -> bool {
-    is_digit(b)
-        || (b >= LOWER_A && b <= LOWER_Z)
-        || (b >= UPPER_A && b <= UPPER_Z)
-        || b == UNDERSCORE
 }
 
 // Whether `text[from..end]` starts with `prefix`.
@@ -169,259 +122,143 @@ fn find(in text: Slice[u8], from: u64, end: u64, in needle: Str) -> u64 {
     end
 }
 
-fn skip_blanks(in text: Slice[u8], from: u64, end: u64) -> u64 {
-    let mut i = from;
-    while i < end && (at(in text, i) == SPACE || at(in text, i) == TAB) {
-        i = i +% 1;
-    }
-    i
-}
-
-fn word_end(in text: Slice[u8], from: u64, end: u64) -> u64 {
-    let mut i = from;
-    while i < end && at(in text, i) != SPACE && at(in text, i) != TAB {
-        i = i +% 1;
-    }
-    i
-}
-
-// Whether a vector type such as `i8x16` or `f32x4` starts at `i`.
-fn vector_type_at(in text: Slice[u8], i: u64, end: u64) -> bool {
-    if i > 0 && is_word(at(in text, i -% 1)) {
-        return false;
-    }
-    let lead = at(in text, i);
-    if lead != LOWER_I && lead != LOWER_F {
-        return false;
-    }
-    let mut j = i +% 1;
-    let bits_start = j;
-    while j < end && is_digit(at(in text, j)) {
-        j = j +% 1;
-    }
-    if j == bits_start || at(in text, j) != LOWER_X {
-        return false;
-    }
-    j = j +% 1;
-    let lanes_start = j;
-    while j < end && is_digit(at(in text, j)) {
-        j = j +% 1;
-    }
-    j != lanes_start && !(j < end && is_word(at(in text, j)))
-}
-
-fn names_vector_type(in text: Slice[u8], from: u64, end: u64) -> bool {
-    let mut i = from;
-    while i < end {
-        if vector_type_at(in text, i, end) {
-            return true;
-        }
-        i = i +% 1;
-    }
-    false
-}
-
-// The value number of a `v<digits>` name at `i`, if one starts there.
-fn value_at(in text: Slice[u8], i: u64, end: u64) -> Option[u64] {
-    if at(in text, i) != LOWER_V || (i > 0 && is_word(at(in text, i -% 1))) {
-        return Option::None;
-    }
-    let mut j = i +% 1;
+fn decimal(in text: Slice[u8], inout pos: u64, end: u64) -> Option[u64] {
+    let start = pos;
     let mut n: u64 = 0;
-    while j < end && is_digit(at(in text, j)) {
-        let digit = widen_u64(at(in text, j)) -% widen_u64(DIGIT_ZERO);
-        n = (n *% DECIMAL_BASE) +% digit;
-        j = j +% 1;
+    while pos < end {
+        let byte = at(in text, pos);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            break;
+        }
+        let digit = widen_u64(byte -% DIGIT_ZERO);
+        if n > (MAX_COUNT -% digit) / DECIMAL_BASE {
+            return Option::None;
+        }
+        n = n *% DECIMAL_BASE +% digit;
+        pos = pos +% 1;
     }
-    if j == (i +% 1) || (j < end && is_word(at(in text, j))) {
+    if start == pos {
+        Option::None
+    } else {
+        Option::Some(n)
+    }
+}
+
+fn counts_at(in text: Slice[u8], from: u64, end: u64) -> Option[Counts] {
+    let mut pos = from;
+    let instructions = decimal(in text, inout pos, end)?;
+    if pos >= end || at(in text, pos) != SPACE {
         return Option::None;
     }
-    Option::Some(n)
-}
-
-fn holds(in values: Slice[u64], v: u64) -> bool {
-    for k in 0..values.len() {
-        if values.try_get(k).unwrap_or(0) == v {
-            return true;
-        }
+    pos = pos +% 1;
+    let vectors = decimal(in text, inout pos, end)?;
+    if pos >= end || at(in text, pos) != SPACE {
+        return Option::None;
     }
-    false
-}
-
-fn reads_vector(in text: Slice[u8], from: u64, end: u64, in vectors: ChunkSeq[u64]) -> bool {
-    let mut i = from;
-    while i < end {
-        match value_at(in text, i, end) {
-            Option::Some(v) => {
-                if holds(in vectors.as_slice(), v) {
-                    return true;
-                }
-            },
-            Option::None => {},
-        }
-        i = i +% 1;
+    pos = pos +% 1;
+    let masks = decimal(in text, inout pos, end)?;
+    if pos != end || masks > vectors || vectors > instructions {
+        return Option::None;
     }
-    false
+    Option::Some(Counts { instructions, vectors, masks })
 }
 
-// Adds every value named in `text[from..end]` to `vectors`.
-fn mark_values(in text: Slice[u8], from: u64, end: u64, inout vectors: ChunkSeq[u64]) {
-    let mut i = from;
-    while i < end {
-        match value_at(in text, i, end) {
-            Option::Some(v) => vectors.push(v),
-            Option::None => {},
-        }
-        i = i +% 1;
-    }
-}
-
-// Block parameters of a vector type, from `block1(v3: i8x16, v4: i64):`.
-fn mark_vector_params(in text: Slice[u8], from: u64, end: u64, inout vectors: ChunkSeq[u64]) {
-    let mut i = from;
-    while i < end {
-        match value_at(in text, i, end) {
-            Option::Some(v) => {
-                let mut j = i +% 1;
-                while j < end && is_digit(at(in text, j)) {
-                    j = j +% 1;
-                }
-                if at(in text, j) == COLON {
-                    let type_start = skip_blanks(in text, j +% 1, end);
-                    if vector_type_at(in text, type_start, end) {
-                        vectors.push(v);
-                    }
-                }
-                i = j;
-            },
-            Option::None => {
-                i = i +% 1;
-            },
-        }
-    }
-}
-
-fn is_reduction(in text: Slice[u8], from: u64, end: u64) -> bool {
-    let name_end = word_end(in text, from, end);
-    is_word_at(in text, from, name_end, in REDUCES_EXTRACTLANE)
-        || is_word_at(in text, from, name_end, in REDUCES_ANY_TRUE)
-        || is_word_at(in text, from, name_end, in REDUCES_ALL_TRUE)
-        || is_word_at(in text, from, name_end, in REDUCES_HIGH_BITS)
-}
-
-// Whether `text[from..end]` is exactly `name`.
-fn is_word_at(in text: Slice[u8], from: u64, end: u64, in name: Str) -> bool {
-    (end -% from) == str_len(in name) && starts(in text, from, end, in name)
-}
-
-// Counts one instruction line `text[from..end]` (blanks and any source
-// location already skipped) into `f`, and marks its vector results.
-fn count_instruction(in text: Slice[u8], from: u64, end: u64, inout f: Counts) {
-    f.instructions = f.instructions +% 1;
-    let separator = find(in text, from, end, in RESULTS_SEPARATOR);
-    let opcode_start = if separator == end {
-        from
-    } else {
-        skip_blanks(in text, separator +% str_len(in RESULTS_SEPARATOR), end)
-    };
-    let opcode_end = word_end(in text, opcode_start, end);
-    let typed_vector = names_vector_type(in text, opcode_start, end);
-    let reads = reads_vector(in text, opcode_end, end, in f.vectors);
-    if typed_vector || reads {
-        f.vector = f.vector +% 1;
-    }
-    if separator == end {
-        return;
-    }
-    let has_suffix = find(in text, opcode_start, opcode_end, in ".") != opcode_end;
-    let opcode_vector = names_vector_type(in text, opcode_start, opcode_end);
-    let untyped_vector = !has_suffix && reads && !is_reduction(in text, opcode_start, end);
-    if opcode_vector || untyped_vector {
-        mark_values(in text, from, separator, inout f.vectors);
-    }
-}
-
-// Every function of the CLIF `text`, with its counts.
-fn listed_functions(in text: Slice[u8]) -> ChunkSeq[u64] {
-    let mut functions = ChunkSeq::new[u64]();
-    let mut counts = Counts { vectors: ChunkSeq::new[u64](), instructions: 0, vector: 0 };
-    let mut function_start: u64 = 0;
-    let mut function_name_start: u64 = 0;
-    let mut function_name_end: u64 = 0;
-    let mut function_source_start: u64 = 0;
-    let mut function_source_end: u64 = 0;
-    let mut inside = false;
-    let mut in_blocks = false;
-    // The name in the comment line just before, if the last line was one.
+// Each count header belongs to exactly one function. Exclude the private
+// header from the CLIF users copy out of a report.
+fn listed_functions(in text: Slice[u8]) -> Option[ChunkSeq[ListedFunction]] {
+    let mut functions = ChunkSeq::new[ListedFunction]();
+    let mut counts: Option[Counts] = Option::None;
+    let mut start: u64 = 0;
+    let mut name_start: u64 = 0;
+    let mut name_end: u64 = 0;
     let mut source_start: u64 = 0;
     let mut source_end: u64 = 0;
-    let mut line = 0;
-    let total = text.len();
-    while line < total {
-        let mut line_end = line;
-        while line_end < total && at(in text, line_end) != NEWLINE {
-            line_end = line_end +% 1;
+    let mut inside = false;
+    let mut line: u64 = 0;
+    while line < text.len() {
+        let mut end = line;
+        while end < text.len() && at(in text, end) != NEWLINE {
+            end = end +% 1;
         }
-        let named = !inside && starts(in text, line, line_end, in NAME_COMMENT_PREFIX);
-        if named {
-            source_start = line +% str_len(in NAME_COMMENT_PREFIX);
-            source_end = line_end;
-        } else if starts(in text, line, line_end, in FUNCTION_PREFIX) {
-            let name_start = line +% str_len(in FUNCTION_PREFIX);
-            let mut name_end = name_start;
-            while name_end < line_end && at(in text, name_end) != OPEN_PAREN {
+        if starts(in text, line, end, in CLIF_COUNTS_PREFIX) {
+            if inside || counts.is_some() {
+                return Option::None;
+            }
+            let first = line +% CLIF_COUNTS_PREFIX.as_bytes().len();
+            counts = Option::Some(counts_at(in text, first, end)?);
+        } else if !inside && starts(in text, line, end, in NAME_COMMENT_PREFIX) {
+            source_start = line +% NAME_COMMENT_PREFIX.as_bytes().len();
+            source_end = end;
+        } else if starts(in text, line, end, in FUNCTION_PREFIX) {
+            if inside || counts.is_none() {
+                return Option::None;
+            }
+            start = line;
+            name_start = line +% FUNCTION_PREFIX.as_bytes().len();
+            name_end = name_start;
+            while name_end < end && at(in text, name_end) != OPEN_PAREN {
                 name_end = name_end +% 1;
             }
-            counts.instructions = 0;
-            counts.vector = 0;
-            function_start = line;
-            function_name_start = name_start;
-            function_name_end = name_end;
-            function_source_start = source_start;
-            function_source_end = source_end;
-            counts.vectors.clear();
-            source_start = 0;
-            source_end = 0;
+            if name_start == name_end || name_end == end {
+                return Option::None;
+            }
             inside = true;
-            in_blocks = false;
-        } else if !inside {
+        } else if starts(in text, line, end, in FUNCTION_END) {
+            let values = counts?;
+            if !inside || values.instructions > end -% start {
+                return Option::None;
+            }
+            functions.push(ListedFunction {
+                start,
+                end,
+                name_start,
+                name_end,
+                source_start,
+                source_end,
+                counts: values,
+            });
+            counts = Option::None;
             source_start = 0;
             source_end = 0;
-        } else if starts(in text, line, line_end, in FUNCTION_END) {
-            functions.push(function_start);
-            functions.push(line_end);
-            functions.push(function_name_start);
-            functions.push(function_name_end);
-            functions.push(function_source_start);
-            functions.push(function_source_end);
-            functions.push(counts.instructions);
-            functions.push(counts.vector);
             inside = false;
-        } else {
-            let mut i = skip_blanks(in text, line, line_end);
-            if at(in text, i) == AT_SIGN {
-                i = skip_blanks(in text, word_end(in text, i, line_end), line_end);
-            }
-            let code = i != line_end && at(in text, i) != SEMICOLON;
-            if code && starts(in text, i, line_end, in BLOCK_PREFIX) {
-                in_blocks = true;
-                mark_vector_params(in text, i, line_end, inout counts.vectors);
-            } else if code && in_blocks {
-                let after = skip_blanks(in text, word_end(in text, i, line_end), line_end);
-                let alias = value_at(in text, i, line_end).is_some()
-                    && starts(in text, after, line_end, in ALIAS_ARROW);
-                if !alias {
-                    let mut code_end = i;
-                    while code_end < line_end && at(in text, code_end) != SEMICOLON {
-                        code_end = code_end +% 1;
-                    }
-                    count_instruction(in text, i, code_end, inout counts);
-                }
-            }
         }
-        line = line_end +% 1;
+        line = end +% 1;
     }
-    functions
+    if inside || counts.is_some() {
+        return Option::None;
+    }
+    Option::Some(functions)
+}
+
+test {
+    fn invalid_header(in text: Str) -> bool {
+        match listed_functions(in text.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_clif_count_header() -> bool {
+        let good = "; entry\n;; metronome 12 8 3\nfunction u0:1() {\n}\n";
+        let missing = "function u0:0() {\n}\n";
+        let bad = ";; metronome 4 2 3\nfunction u0:0() {\n}\n";
+        let overflow = ";; metronome 18446744073709551616 0 0\nfunction u0:0() {\n}\n";
+        let extra = ";; metronome 4 2 1 0\nfunction u0:0() {\n}\n";
+        let Option::Some(rows) = listed_functions(in good.as_bytes()) else {
+            return false;
+        };
+        let Option::Some(f) = rows.try_get(0) else {
+            return false;
+        };
+        rows.len() == 1
+            && f.counts.instructions == 12
+            && f.counts.vectors == 8
+            && f.counts.masks == 3
+            && invalid_header(in missing)
+            && invalid_header(in bad)
+            && invalid_header(in overflow)
+            && invalid_header(in extra)
+    }
 }
 
 fn put_range(inout r#out: ChunkSeq[u8], in text: Slice[u8], from: u64, end: u64) {
@@ -459,7 +296,9 @@ pub fn asm_listing(
     in object_blake3: Slice[u8],
 ) -> ChunkSeq[u8] {
     let object_bytes = object.len();
-    let functions = listed_functions(in clif);
+    let Option::Some(functions) = listed_functions(in clif) else {
+        return listing_error(in BAD_COUNTS);
+    };
     if functions.is_empty() {
         return listing_error(in NO_FUNCTIONS);
     }
@@ -468,16 +307,22 @@ pub fn asm_listing(
     put_string(inout views.json, in target);
     put(inout views.json, in ",\"functions\":[");
     let mut total_vector: u64 = 0;
-    let count = functions.len() / FIELDS;
-    for k in 0..count {
-        let start = field(in functions.as_slice(), k, FIELD_START);
-        let end = field(in functions.as_slice(), k, FIELD_END);
-        let name_start = field(in functions.as_slice(), k, FIELD_NAME_START);
-        let name_end = field(in functions.as_slice(), k, FIELD_NAME_END);
-        let source_start = field(in functions.as_slice(), k, FIELD_SOURCE_START);
-        let source_end = field(in functions.as_slice(), k, FIELD_SOURCE_END);
-        let instructions = field(in functions.as_slice(), k, FIELD_INSTRUCTIONS);
-        let vector = field(in functions.as_slice(), k, FIELD_VECTOR);
+    let mut total_masks: u64 = 0;
+    for k in 0..functions.len() {
+        let Option::Some(f) = functions.try_get(k) else {
+            return listing_error(in BAD_COUNTS);
+        };
+        let ListedFunction {
+            start,
+            end,
+            name_start,
+            name_end,
+            source_start,
+            source_end,
+            counts,
+        } = f;
+        let Counts { instructions, vectors: vector, masks } = counts;
+        total_masks = total_masks +% masks;
         total_vector = total_vector +% vector;
         views.text.extend(in ";; ".as_bytes());
         append_range(inout views.text, in clif, name_start, name_end);
@@ -490,7 +335,9 @@ pub fn asm_listing(
         put_u64(inout views.text, instructions);
         views.text.extend(in " CLIF instructions, ".as_bytes());
         put_u64(inout views.text, vector);
-        views.text.extend(in " vector-typed\n".as_bytes());
+        views.text.extend(in " vector-typed, ".as_bytes());
+        put_u64(inout views.text, masks);
+        views.text.extend(in " mask operations\n".as_bytes());
         append_range(inout views.text, in clif, start, end);
         views.text.extend(in "\n".as_bytes());
         if k != 0 {
@@ -506,6 +353,10 @@ pub fn asm_listing(
         put_u64(inout views.json, instructions);
         put(inout views.json, in ",\"vector_clif_instructions\":");
         put_u64(inout views.json, vector);
+        put(inout views.json, in ",");
+        put_string(inout views.json, in MASK_COUNT_FIELD.as_bytes());
+        put(inout views.json, in ":");
+        put_u64(inout views.json, masks);
         put(inout views.json, in "}");
     }
     // The machine code of every function of the object.
@@ -513,6 +364,10 @@ pub fn asm_listing(
     let machine_count = machine_rows.len() / OBJECT_FIELDS;
     put(inout views.json, in "],\"object_bytes\":");
     put_u64(inout views.json, object_bytes);
+    put(inout views.json, in ",");
+    put_string(inout views.json, in MASK_COUNT_FIELD.as_bytes());
+    put(inout views.json, in ":");
+    put_u64(inout views.json, total_masks);
     put(inout views.json, in ",\"object_blake3\":");
     put_string(inout views.json, in object_blake3);
     put(inout views.json, in ",\"machine_functions\":[");

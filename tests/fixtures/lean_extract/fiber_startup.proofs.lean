@@ -183,8 +183,9 @@ def read (blocks : List (List String)) : Option Program := do
     "retired:" :: "0," :: "};" :: "if" :: "reused" :: "{" :: "let" :: "_" :: "=" ::
     "fibers.records.try_set(index," :: "record);" :: "}" :: "else" :: "{" ::
     "fibers.records.push(record);" :: "}" :: "handle" :: [] := make | none
-  let "fn" :: "run(inout" :: "fibers:" :: "Fibers," :: "record:" :: "Record," :: "kind:" :: "u64," ::
-    "value:" :: "u64," :: "identity:" :: "u64)" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::
+  let "fn" :: "run(" :: "inout" :: "fibers.{idle," :: "records," :: "cache_sizes}:" :: "Fibers," ::
+    "record:" :: "Record," :: "kind:" :: "u64," :: "value:" :: "u64," :: "identity:" :: "u64," ::
+    ")" :: "->" :: "u64" :: "eff" :: "[Ffi[FiberSys]," ::
     "Ffi[Switch]]" :: "{" :: "let" :: "ctx" :: "=" :: "record.ctx;" :: "write_word(ctx" ::
     "+%" :: "AT_RESUME," :: "kind);" :: "write_word(ctx" :: "+%" :: "AT_RESUME_VALUE," ::
     "value);" :: "write_word(ctx" :: "+%" :: "AT_RESUME_DATA_BASE," :: "record.data);" ::

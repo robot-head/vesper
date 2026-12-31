@@ -1,16 +1,38 @@
-// `vesper-bench` from the command line to the exit status
-// (crates/vesper-tools/src/bench.rs `run`, `execute` and `read_source`):
-// every line printed and every error text is what the Rust tool prints.
-use self::deterministic::deterministic;
-use @vesper-std/fs::{IoError, error_text, kind_file, read_nofollow_limit, symlink_metadata_path};
+// Run the selected benchmark and enforce its evidence requirements.
+use @vesper/tool-bench-kit::contract::select_contract;
+use @vesper-std/fs::{
+    IoError,
+    Opened,
+    error_text,
+    kind_file,
+    read_nofollow_limit,
+    symlink_metadata_path,
+};
+use @vesper/bench-affinity::{bind_thread, restore};
 use @vesper/bench-baseline::git::load;
 use @vesper/bench-baseline::report::{cas_json, default_store};
-use @vesper/bench-compile::{Compiled, compile, discard_image, image_of};
+use @vesper/bench-compile::{
+    Compiled,
+    MAX_INPUT_BYTES,
+    compile,
+    content_id,
+    discard_image,
+    frame_input,
+    image_of,
+};
 use @vesper/bench-run::outcome_new;
 use @vesper/bench-run::arms::{Timed, measure_arms};
 use @vesper/bench-run::layout::{layout_parent, measure_laid_out};
 use @vesper/tool-bench-kit::step_repetitions;
-use @vesper/tool-bench-kit::options::{BENCH_HELP, Options, Parse, options_new, parse};
+use @vesper/tool-bench-kit::options::{
+    BENCH_HELP,
+    Options,
+    Parse,
+    input_text,
+    layout_count,
+    options_new,
+    parse,
+};
 use @vesper/tool-kit::{
     Arguments,
     EXIT_FAILED,
@@ -24,6 +46,7 @@ use @vesper/tool-kit::{
     same,
     utf8_error,
 };
+use self::deterministic::deterministic;
 
 // The limit on a bench source.
 const MAX_SOURCE_BYTES: u64 = 262144;
@@ -114,6 +137,51 @@ pub fn read_source(
     good
 }
 
+// Read just one binary snapshot. The two compilers receive the same
+// immutable bytes even if the path changes during the comparison.
+fn snapshot(
+    inout o.{input_path, input_bytes, input_frame, input_blake3}: Options,
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
+    if o.input_path.is_empty() {
+        return true;
+    }
+    let opened = handle Fail[IoError] in {
+        Result::Ok[Opened, IoError](read_nofollow_limit(
+            in o.input_path.as_slice(),
+            MAX_INPUT_BYTES +% 1,
+        ))
+    } with {
+        return v => v,
+        raise(e, _) => Result::Err[Opened, IoError](e),
+    };
+    let file = match opened {
+        Result::Ok(f) => f,
+        Result::Err(e) => {
+            error.extend(in o.input_path.as_slice());
+            put(inout error, in SEPARATOR);
+            error.extend(in error_text(e).as_slice());
+            return false;
+        },
+    };
+    if !file.id.regular
+        || file.id.size > MAX_INPUT_BYTES
+        || file.bytes.len() != file.id.size
+        || file.bytes.is_empty()
+    {
+        put(inout error, in "--input requires a regular file of 1 to 131072 bytes");
+        return false;
+    }
+    if o.input_bytes != 0 && o.input_bytes != file.bytes.len() {
+        put(inout error, in "--input-bytes differs from the actual --input length");
+        return false;
+    }
+    o.input_bytes = file.bytes.len();
+    o.input_blake3 = content_id(in file.bytes.as_slice());
+    o.input_frame = frame_input(in file.bytes.as_slice());
+    true
+}
+
 fn wants_json(in args: Arguments) -> bool {
     for i in 0..argument_count(in args) {
         let arg = argument(in args, i);
@@ -152,7 +220,17 @@ fn compile_arm(
         Option::None
     };
     let asked = o.asm || o.expect_vectorized;
-    match compile(in source, in entry, steps, asked, o.expect_zero_alloc, number, inout error) {
+    match compile(
+        in source,
+        in entry,
+        steps,
+        asked,
+        o.expect_zero_alloc,
+        layout_count(in o) != 0,
+        in o.input_frame.as_slice(),
+        number,
+        inout error,
+    ) {
         Option::Some(compiled) => {
             match image_of(in compiled, inout error) {
                 Option::Some(_) => Option::Some(compiled),
@@ -183,6 +261,7 @@ fn timed(
 ) -> u64
     eff [
         Ffi[BenchImage],
+        Ffi[host_memory],
         Ffi[StdProcess],
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -229,10 +308,15 @@ fn timed(
 }
 
 // `--randomize-layout`: the children measure, this process only compares.
-fn layouts(in o: Options, json: bool, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+fn layouts(
+    in o: Options,
+    in candidate_id: Slice[u8],
+    json: bool,
+    inout r#out: ChunkSeq[u8],
+    inout error: ChunkSeq[u8],
+) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut outcome = outcome_new();
-    if !layout_parent(in o, inout outcome, inout error) {
+    if !layout_parent(in o, in candidate_id, inout outcome, inout error) {
         return EXIT_FAILED;
     }
     if json {
@@ -315,7 +399,7 @@ fn resolve_compare(
 
 // What `run` does after the options are good.
 fn execute(
-    in o: Options,
+    inout o: Options,
     in compared: Compared,
     json: bool,
     inout r#out: ChunkSeq[u8],
@@ -326,12 +410,25 @@ fn execute(
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[BenchImage],
+        Ffi[host_memory],
+        Ffi[BenchAffinity],
         Ffi[perf_sys],
         Ffi[pmc_sys],
         Ffi[KpcSys]
     ] {
     if o.has_layouts {
-        return layouts(in o, json, inout r#out, inout error);
+        let mut candidate = ChunkSeq::new[u8]();
+        if !read_source(in o.path.as_slice(), inout candidate, inout error) {
+            label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+            return EXIT_FAILED;
+        }
+        if !snapshot(inout o, inout error)
+            || !select_contract(in candidate.as_slice(), inout o, inout error)
+        {
+            return EXIT_FAILED;
+        }
+        let candidate_id = content_id(in candidate.as_slice());
+        return layouts(in o, in candidate_id.as_slice(), json, inout r#out, inout error);
     }
     let mut baseline: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if o.has_compare {
@@ -343,6 +440,11 @@ fn execute(
     let mut candidate: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !read_source(in o.path.as_slice(), inout candidate, inout error) {
         label_arm(in CANDIDATE_LABEL, in o.path.as_slice(), inout error);
+        return EXIT_FAILED;
+    }
+    if !snapshot(inout o, inout error)
+        || !select_contract(in candidate.as_slice(), inout o, inout error)
+    {
         return EXIT_FAILED;
     }
     let base = match compile_arm(
@@ -384,15 +486,33 @@ fn execute(
     let status = if o.deterministic {
         deterministic(in o, in base, in cand, json, inout r#out, inout error)
     } else {
-        timed(
-            in o,
-            in base,
-            in cand,
-            in compared.error_path.as_slice(),
-            json,
-            inout r#out,
-            inout error,
-        )
+        match bind_thread() {
+            Option::Some(binding) => {
+                o.pinned_cpu = binding.cpu;
+                let result = timed(
+                    in o,
+                    in base,
+                    in cand,
+                    in compared.error_path.as_slice(),
+                    json,
+                    inout r#out,
+                    inout error,
+                );
+                if restore(sink binding) {
+                    result
+                } else {
+                    put(
+                        inout error,
+                        in "benchmark thread migrated or its original affinity could not be restored",
+                    );
+                    EXIT_FAILED
+                }
+            },
+            Option::None => {
+                put(inout error, in "could not bind the benchmark to a measurement thread");
+                EXIT_FAILED
+            },
+        }
     };
     discard_image(in base);
     discard_image(in cand);
@@ -406,6 +526,8 @@ pub fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[BenchImage],
+        Ffi[host_memory],
+        Ffi[BenchAffinity],
         Ffi[perf_sys],
         Ffi[pmc_sys],
         Ffi[KpcSys],
@@ -424,14 +546,19 @@ pub fn run(in args: Arguments, inout r#out: ChunkSeq[u8], inout error: ChunkSeq[
     // The baseline file is read as `--baseline` (or the candidate) names it,
     // unless `--compare` takes it from git.
     let mut compared = Compared { source: ChunkSeq::new[u8](), error_path: ChunkSeq::new[u8]() };
-    if o.has_compare && !o.has_layouts {
+    if o.has_compare {
         if !resolve_compare(inout o, inout compared, inout error) {
             return EXIT_FAILED;
         }
     } else {
         compared.error_path.extend(in o.baseline.as_slice());
     }
-    execute(in o, in compared, wants_json(in args), inout r#out, inout error)
+    let json = wants_json(in args);
+    let status = execute(inout o, in compared, json, inout r#out, inout error);
+    if !json && !r#out.is_empty() {
+        input_text(inout r#out, in o);
+    }
+    status
 }
 
 // What `main` does: run, print what the tool printed and, as the Rust tool
@@ -443,6 +570,8 @@ pub fn tool_main() -> u64
         Ffi[StdEnv],
         Ffi[StdProcess],
         Ffi[BenchImage],
+        Ffi[host_memory],
+        Ffi[BenchAffinity],
         Ffi[perf_sys],
         Ffi[pmc_sys],
         Ffi[KpcSys],

@@ -15,8 +15,9 @@
 // `DEBOUNCE_MILLIS`. A check that gives no answer leaves the open documents
 // with their one-file answers.
 //
-// While a check is due, editing the primary or a related location
-// withdraws a diagnostic. Unaffected diagnostics move with their lines.
+// While a check is due, a token-changing edit invalidates the package's
+// diagnostic report, including errors whose source locations did not move.
+// Trivia-only edits preserve diagnostics that can move with their lines.
 //
 // An edit of only white space and comments (trivia.ves) starts no check while
 // none is waiting or running: the last check's diagnostics move with their
@@ -178,7 +179,7 @@ pub struct PackageChecks {
     // values. Their documents get one-file answers without waiting.
     declined: ChunkSeq[u8],
     // What each open document shows from a check: the text the check read,
-    // then each diagnostic and its related locations (`shown_rows`).
+    // then each diagnostic and its related locations (`put_diagnostic`).
     shown: ChunkSeq[u8],
     // Each open document as the running check started (`open_buffers`).
     running_input: ChunkSeq[u8],
@@ -544,6 +545,82 @@ fn retire(
     checks.reported = kept;
 }
 
+// The package's settled report was computed from an older source snapshot.
+// An unchanged primary range does not establish semantic validity: editing
+// a definition elsewhere can fix the error without touching any label.
+// Only invalidate an existing report, and leave a proven trivia edit alone.
+fn invalidates_report(
+    in settled: Slice[u8],
+    in reported: Slice[u8],
+    in docs: Documents,
+    in uri: Slice[u8],
+    in root_dir: Slice[u8],
+    trivia: bool,
+) -> bool {
+    if trivia || !any_value(in reported, in root_dir) {
+        return false;
+    }
+    let Option::Some((start, past)) = book_span(in settled, in root_dir) else {
+        return true;
+    };
+    let input = settled[start +% STATUS_BYTES..past];
+    let Option::Some((first, end)) = book_span(in input, in uri) else {
+        // A newly opened document may overlay the disk source the check read.
+        return true;
+    };
+    let Option::Some(at) = doc_index(in docs, in uri) else {
+        return true;
+    };
+    let old = input[first..end];
+    if doc_matches_at(in docs, at, in uri, in old) {
+        return false;
+    }
+    if !ends_in(in uri, in SOURCE_EXTENSION) || reads_as_sys_module(in uri) {
+        return true;
+    }
+    let mut text = ChunkSeq::new[u8]();
+    doc_text_at(in docs, at, inout text);
+    !pair_texts(in old, in text.as_slice()).same
+}
+
+// Withdraw only the previous report of the package being checked. An open
+// document carries its current version and digest, and a document with a
+// syntax error retains its independently computed one-file answer.
+@allow(demote_alloc_to_region)
+fn withdraw_package(
+    inout reported: ChunkSeq[u8],
+    inout shown: ChunkSeq[u8],
+    in unparsed: Slice[u8],
+    in docs: Documents,
+    in root_dir: Slice[u8],
+    inout outbox: ChunkSeq[u8],
+) {
+    let mut kept = ChunkSeq::new[u8]();
+    let mut at: u64 = 0;
+    let mut uri = ChunkSeq::new[u8]();
+    let mut owner = ChunkSeq::new[u8]();
+    while book_next(in reported.as_slice(), inout at, inout uri, inout owner) {
+        if !owner.as_slice().eq(in root_dir) {
+            mirror_append(inout kept, in uri.as_slice(), in owner.as_slice());
+            continue;
+        }
+        mirror_forget(inout shown, in uri.as_slice());
+        if book_has(in unparsed, in uri.as_slice()) {
+            continue;
+        }
+        if doc_index(in docs, in uri.as_slice()).is_some() {
+            withdraw_all(in docs, in uri.as_slice(), inout outbox);
+        } else {
+            let mut params = ChunkSeq::new[u8]();
+            put(inout params, in "{\"diagnostics\":[],\"uri\":");
+            put_string(inout params, in uri.as_slice());
+            put(inout params, in "}");
+            mirror_set(inout outbox, in uri.as_slice(), in params.as_slice());
+        }
+    }
+    reported = kept;
+}
+
 // Routes the noted notification: publishes its one-file params unless a check
 // has to answer for the document, and queues that check. Answers whether a
 // check answers for the document.
@@ -623,12 +700,33 @@ pub fn route_change(
     } else {
         mirror_forget(inout checks.unparsed, in uri.as_slice());
     }
-    withdraw_edited(inout checks.shown, in docs, in uri.as_slice(), inout outbox);
+    let invalidated = invalidates_report(
+        in checks.settled.as_slice(),
+        in checks.reported.as_slice(),
+        in docs,
+        in uri.as_slice(),
+        in found.as_slice(),
+        saved.same,
+    );
+    let was_reported = book_has(in checks.reported.as_slice(), in uri.as_slice());
+    if invalidated {
+        withdraw_package(
+            inout checks.reported,
+            inout checks.shown,
+            in checks.unparsed.as_slice(),
+            in docs,
+            in found.as_slice(),
+            inout outbox,
+        );
+    } else {
+        withdraw_edited(inout checks.shown, in docs, in uri.as_slice(), inout outbox);
+    }
     let reported = !parse_failed && book_has(in checks.reported.as_slice(), in uri.as_slice());
-    // A syntax error is the package's answer too.
+    // A syntax error is the package's answer too. A one-file pass does not
+    // replace an explicitly withdrawn package error with a clean report.
     if parse_failed
         || book_has(in checks.declined.as_slice(), in found.as_slice())
-        || (passed && !reported)
+        || (passed && !reported && !(invalidated && was_reported))
     {
         mirror_set(inout outbox, in uri.as_slice(), in notice.noted_params.as_slice());
     } else if mended || (reported && !book_has(in checks.shown.as_slice(), in uri.as_slice())) {
@@ -2033,9 +2131,12 @@ fn put_head(inout r#out: ChunkSeq[u8], in doc: Doc, diagnostic: Node, flags: u64
     put(inout r#out, in ",\"range\":");
 }
 
-// One report diagnostic of the document `uri` as an LSP diagnostic.
+// Open documents keep the same ranges and JSON fragments for later edits.
+// Copy each fragment from the output before writing the surrounding fields.
 fn put_diagnostic(
     inout r#out: ChunkSeq[u8],
+    inout record: ChunkSeq[u8],
+    remember: bool,
     in doc: Doc,
     diagnostic: Node,
     in uri: Slice[u8],
@@ -2043,24 +2144,46 @@ fn put_diagnostic(
     in starts: Slice[u64],
     flags: u64,
 ) {
+    let head = r#out.len();
     put_head(inout r#out, in doc, diagnostic, flags);
-    put_range(
-        inout r#out,
-        span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts),
-    );
+    let primary = span_range(in doc, field(in doc, diagnostic, in "span"), in text, in starts);
     let related = field(in doc, diagnostic, in "related");
-    if items(in doc, related) != 0 && (flags & PUBLICATION_RELATED) != 0 {
+    let labels = items(in doc, related);
+    let published = (flags & PUBLICATION_RELATED) != 0;
+    if remember {
+        put_part(inout record, primary, in r#out[head..r#out.len()]);
+        put_word_le(inout record, labels);
+    }
+    put_range(inout r#out, primary);
+    if published && labels != 0 {
         put(inout r#out, in ",\"relatedInformation\":[");
-        for i in 0..items(in doc, related) {
-            let label = item(in doc, related, i);
+    }
+    for i in 0..labels {
+        // Retain each range for edit tracking. An empty payload means the
+        // client does not receive related information. Even an empty JSON
+        // string has two quote bytes.
+        if !published && !remember {
+            break;
+        }
+        let label = item(in doc, related, i);
+        let range = span_range(in doc, field(in doc, label, in "span"), in text, in starts);
+        let mut message: u64 = r#out.len();
+        if published {
             if i != 0 {
                 put(inout r#out, in ",");
             }
-            let range = span_range(in doc, field(in doc, label, in "span"), in text, in starts);
             put_related_start(inout r#out, range, in uri);
+            message = r#out.len();
             put_member(inout r#out, in doc, field(in doc, label, in "message"));
+        }
+        if remember {
+            put_part(inout record, range, in r#out[message..r#out.len()]);
+        }
+        if published {
             put(inout r#out, in "}");
         }
+    }
+    if published && labels != 0 {
         put(inout r#out, in "]");
     }
     put(inout r#out, in DIAGNOSTIC_TAIL);
@@ -2090,8 +2213,11 @@ test {
         let doc = parse(in source.as_bytes());
         let mut params = ChunkSeq::new[u8]();
         let empty = "".as_bytes();
+        let mut rows = ChunkSeq::new[u8]();
         let count = put_diagnostics(
             inout params,
+            inout rows,
+            false,
             in doc,
             in paths.as_slice(),
             in target,
@@ -2115,6 +2241,8 @@ test {
 // many there are.
 fn put_diagnostics(
     inout r#out: ChunkSeq[u8],
+    inout record: ChunkSeq[u8],
+    remember: bool,
     in doc: Doc,
     in paths: Slice[u8],
     in path: Slice[u8],
@@ -2138,8 +2266,14 @@ fn put_diagnostics(
             } else {
                 starts = line_starts(in text);
             }
+            if remember && count == 0 {
+                put_word_le(inout record, text.len());
+                record.extend(in text);
+            }
             put_diagnostic(
                 inout r#out,
+                inout record,
+                remember,
                 in doc,
                 item(in doc, list, i),
                 in uri,
@@ -2153,61 +2287,6 @@ fn put_diagnostics(
     }
     put(inout r#out, in "]");
     count
-}
-
-// The `shown` record of the report's diagnostics of `path`.
-@allow(demote_alloc_to_region)
-fn shown_rows(
-    in doc: Doc,
-    in paths: Slice[u8],
-    in path: Slice[u8],
-    in text: Slice[u8],
-    flags: u64,
-) -> ChunkSeq[u8] {
-    let starts = line_starts(in text);
-    let list = root(in doc);
-    let mut record = ChunkSeq::new[u8]();
-    put_word_le(inout record, text.len());
-    record.extend(in text);
-    let mut count: u64 = 0;
-    let mut i: u64 = 0;
-    let mut at: u64 = 0;
-    while at < paths.len() && count < MAX_FILE_DIAGNOSTICS {
-        let (first, past) = next_report_path(in paths, inout at);
-        if paths[first..past].eq(in path) {
-            let diagnostic = item(in doc, list, i);
-            let span = field(in doc, diagnostic, in "span");
-            let mut head = ChunkSeq::new[u8]();
-            put_head(inout head, in doc, diagnostic, flags);
-            put_part(
-                inout record,
-                span_range(in doc, span, in text, in starts.as_slice()),
-                in head.as_slice(),
-            );
-            let related = field(in doc, diagnostic, in "related");
-            // Retain each range for edit tracking. An empty payload
-            // means the client does not receive related information.
-            // Even an empty JSON string has two quote bytes.
-            let labels = items(in doc, related);
-            put_word_le(inout record, labels);
-            for j in 0..labels {
-                let label = item(in doc, related, j);
-                let mut message = ChunkSeq::new[u8]();
-                if (flags & PUBLICATION_RELATED) != 0 {
-                    put_member(inout message, in doc, field(in doc, label, in "message"));
-                }
-                let label_span = field(in doc, label, in "span");
-                put_part(
-                    inout record,
-                    span_range(in doc, label_span, in text, in starts.as_slice()),
-                    in message.as_slice(),
-                );
-            }
-            count = count +% 1;
-        }
-        i = i +% 1;
-    }
-    record
 }
 
 // The report occupies the first line that begins with an array. Ignore
@@ -2336,8 +2415,11 @@ fn finish(
         let mut text = ChunkSeq::new[u8]();
         doc_text_at(in docs, i, inout text);
         let mut params = ChunkSeq::new[u8]();
+        let mut rows = ChunkSeq::new[u8]();
         let count = put_diagnostics(
             inout params,
+            inout rows,
+            true,
             in doc,
             in paths.as_slice(),
             in path.as_slice(),
@@ -2348,13 +2430,6 @@ fn finish(
         if count == 0 {
             mirror_forget(inout checks.shown, in uri.as_slice());
         } else {
-            let rows = shown_rows(
-                in doc,
-                in paths.as_slice(),
-                in path.as_slice(),
-                in text.as_slice(),
-                flags,
-            );
             mirror_set(inout checks.shown, in uri.as_slice(), in rows.as_slice());
         }
         if count == 0 && clean {
@@ -2410,8 +2485,11 @@ fn finish(
             }
         };
         let mut params = ChunkSeq::new[u8]();
+        let mut unused = ChunkSeq::new[u8]();
         let _count = put_diagnostics(
             inout params,
+            inout unused,
+            false,
             in doc,
             in paths.as_slice(),
             in path,
@@ -2486,6 +2564,45 @@ test {
             && !tokens_match(in "a + c".as_bytes(), in text, false, inout saved)
             && tokens_match(in " a + b".as_bytes(), in text, false, inout saved)
             && paired_offset(in saved, 0) == 2
+    }
+
+    fn test_publication_keeps_ranges_and_escaped_related_text() -> bool {
+        let doc = parse(
+            in "[{\"code\":\"E\",\"message\":\"m\",\"span\":{\"start\":0,\"end\":1},\"related\":[{\"message\":\"a\\\"b\",\"span\":{\"start\":2,\"end\":3}}]}]"
+                .as_bytes()
+        );
+        let mut paths = ChunkSeq::new[u8]();
+        let path = "a.ves".as_bytes();
+        put_word_le(inout paths, path.len());
+        paths.extend(in path);
+        let mut params = ChunkSeq::new[u8]();
+        let mut rows = ChunkSeq::new[u8]();
+        let count = put_diagnostics(
+            inout params,
+            inout rows,
+            true,
+            in doc,
+            in paths.as_slice(),
+            in path,
+            in "file:///a.ves".as_bytes(),
+            in "a\nb".as_bytes(),
+            PUBLICATION_RELATED,
+        );
+        let mut expected = ChunkSeq::new[u8]();
+        put_word_le(inout expected, 3);
+        put(inout expected, in "a\nb");
+        put_part(
+            inout expected,
+            LineRange { start_line: 0, start_column: 0, end_line: 0, end_column: 1 },
+            in "{\"code\":\"E\",\"message\":\"m\",\"range\":".as_bytes(),
+        );
+        put_word_le(inout expected, 1);
+        put_part(
+            inout expected,
+            LineRange { start_line: 1, start_column: 0, end_line: 1, end_column: 1 },
+            in "\"a\\\"b\"".as_bytes(),
+        );
+        count == 1 && rows.as_slice().eq(in expected.as_slice())
     }
 
     fn test_library_files() -> bool {

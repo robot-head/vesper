@@ -274,13 +274,13 @@ remote cache, run targets, not `//...`:
 | Changed paths | Run locally | Linux check |
 | --- | --- | --- |
 | a crate `crates/<name>/` | `bazel test --config=cloud //crates/<name>/...` (its tests, Clippy and rustfmt) and the crates that depend on it (`bazel query 'rdeps(//..., //crates/<name>)'`) | Test all targets |
-| Vesper sources | `vesper fmt --check`, `aspect acceptance test-lint`, `aspect ci check-packages`, and the package's own tests (`vesper test <package>`; give a test that runs out of fuel more with `--fuel N`) | Native and acceptance scripts |
-| `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts |
+| Vesper sources | `vesper fmt --check`, `aspect acceptance test-lint`, `aspect ci check-packages`, and the package's own tests (`vesper test <package>`; give a test that runs out of fuel more with `--fuel N`) | Lint, Native and acceptance scripts |
+| `.aspect/`, acceptance fixtures, CLI output | the matching `aspect acceptance test-<name>` tasks and `aspect ci check-automation-policy -- --base origin/main` | Native and acceptance scripts, Golden replays |
 | Lean-facing paths (`.aspect/lean-replay-scope.axl`) | `aspect ci check-lean-models`; the Lean replays (`aspect ci test-lean-replay`) need Lean and several 6 GiB slots, so run one target at a time | Lean replay, Lean replay 2 |
 | `Cargo.toml`, `Cargo.lock`, new crates | `aspect maintenance bazel sync-build-files -- --check` and the crates whose dependencies changed | Test all targets |
 
-Pull request checks do not run a package's own tests. The scheduled run of
-"Native and acceptance scripts" on main runs them for every package, with
+Pull request checks do not run a package's own tests. The "Package tests" job
+of the scheduled run on main runs them for every package, with
 `aspect acceptance test-packages`, which also lists the packages that cannot
 pass and why.
 
