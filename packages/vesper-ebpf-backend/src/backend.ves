@@ -122,7 +122,12 @@ const REP_UNIT: u8 = 0;
 const REP_SCALAR: u8 = 1;
 const REP_ENUM: u8 = 8;
 const REP_OPT: u8 = 9;
+// A ring buffer record, held by value: REP_RECORD plus its 8-byte words.
+const REP_RECORD: u8 = 128;
 const REP_BAD: u8 = 255;
+// The bytes of one stack slot.
+const SLOT_BYTES: u64 = 8;
+const SLOT_WIDTH: u32 = 8;
 
 // Locations.
 copy enum LocKind {
@@ -157,6 +162,15 @@ const MO_DISCARD: u8 = 7;
 // `backend.action` of an XDP program, and where `struct xdp_md` keeps the
 // packet's start and end.
 const ACTION_XDP: u8 = 0;
+// `backend.action` of a tc program and of an LSM program.
+const ACTION_TC: u8 = 1;
+pub const ACTION_LSM: u8 = 2;
+// The variants an entry's action enum declares.
+const XDP_VARIANTS: u32 = 5;
+const TC_VARIANTS: u32 = 8;
+const LSM_VARIANTS: u32 = 2;
+// The sections of LSM programs are `lsm/<hook>`.
+const LSM_SECTION_PREFIX: Str = "lsm/";
 const XDP_MD_DATA: i16 = 0;
 const XDP_MD_DATA_END: i16 = 4;
 // The same two fields of a TC program's `__sk_buff`.
@@ -167,6 +181,8 @@ const TUPLE_PATTERN_ARITY_WORD: u64 = 3;
 const TUPLE_PATTERN_FIRST_WORD: u64 = 4;
 // The largest wire struct a view reads: a load's offset is a signed 16 bits.
 const MAX_VIEW_BYTES: u64 = 32767;
+// The largest ring buffer record: it is built on the 512-byte stack.
+const MAX_RECORD_BYTES: u64 = 512;
 // Widths of a wire struct's integer fields, in bytes.
 const BYTE_WIDTH: u64 = 1;
 const HALF_WIDTH: u64 = 2;
@@ -233,6 +249,8 @@ pub copy struct EOp {
     key: u8,
     value: u8,
     map_kind: u8,
+    // the bytes of a wire struct record of a ring buffer, or 0
+    record: u32,
 }
 
 // A parameter of the function being lowered (its IR header).
@@ -258,6 +276,8 @@ pub struct G {
     ir_by_name: ChunkSeq[u32],
     // surface
     action: u8,
+    // the entry function's name
+    entry: u32,
     map_defs: ChunkSeq[MapRow],
     map_effects: ChunkSeq[u32],
     eops: ChunkSeq[EOp],
@@ -353,6 +373,7 @@ pub fn g_new() -> G {
         message: ChunkSeq::new[u8](),
         ir_by_name: ChunkSeq::new[u32](),
         action: 0,
+        entry: 0,
         map_defs: ChunkSeq::new[MapRow](),
         map_effects: ChunkSeq::new[u32](),
         eops: ChunkSeq::new[EOp](),
@@ -395,6 +416,7 @@ pub fn g_new() -> G {
         stands: Stands {
             slots: ChunkSeq::new[u32](),
             views: ChunkSeq::new[u32](),
+            records: ChunkSeq::new[RingRecord](),
             packet_ctx: 0,
             view_method: 0,
             kernel_views: ChunkSeq::new[u32](),
@@ -687,11 +709,33 @@ fn map_bytes(scalar: u8) -> u32 {
 fn rep_slots(rep: u8) -> u32 {
     if rep == REP_UNIT {
         0
+    } else if is_record(rep) {
+        widen_u32(rep -% REP_RECORD)
     } else if rep >= REP_OPT {
         2
     } else {
         1
     }
+}
+
+fn is_record(rep: u8) -> bool {
+    rep >= REP_RECORD && rep != REP_BAD
+}
+
+fn is_option(rep: u8) -> bool {
+    rep >= REP_OPT && rep < REP_RECORD
+}
+
+// The words of the ring buffer record `name`, if it is one.
+fn record_words(in records: Slice[RingRecord], name: u32) -> Option[u8] {
+    for i in 0..records.len() {
+        if let Option::Some(record) = records.try_get(i) {
+            if record.name == name {
+                return Option::Some(record.words);
+            }
+        }
+    }
+    Option::None
 }
 
 fn is_named(in types: Types, ty: u32, name: u32, arity: u32) -> bool {
@@ -721,6 +765,12 @@ fn type_name(in ctx: Ctx, ty: u32) -> u32 {
     ctx.types.name(ty)
 }
 
+// A wire struct that a ring buffer carries.
+copy struct RingRecord {
+    name: u32,
+    words: u8,
+}
+
 // The structs the backend does not lay out: each stands for an address or for
 // nothing at run time.
 pub struct Stands {
@@ -728,6 +778,8 @@ pub struct Stands {
     slots: ChunkSeq[u32],
     // the wire structs, held as the address of a view into the packet
     views: ChunkSeq[u32],
+    // the wire structs that are ring buffer records, held by value
+    records: ChunkSeq[RingRecord],
     // the packet context, which is the program's context register; 0 when the
     // source does not name it
     packet_ctx: u32,
@@ -777,13 +829,21 @@ fn repr_of(inout ctx.{types, names, world}: Ctx, in stands: Stands, ty: u32) -> 
         if inner.kind == TyKind::Named && one_of(in stands.slots.as_slice(), inner.name) {
             return add8(REP_OPT, S_U64);
         }
-        if inner.kind == TyKind::Named && one_of(in stands.views.as_slice(), inner.name) {
+        if inner.kind == TyKind::Named
+            && record_words(in stands.records.as_slice(), inner.name).is_none()
+            && one_of(in stands.views.as_slice(), inner.name)
+        {
             return add8(REP_OPT, S_VIEW);
         }
         return REP_BAD;
     }
     if node.kind == TyKind::Named && one_of(in stands.slots.as_slice(), node.name) {
         return add8(REP_SCALAR, S_U64);
+    }
+    if node.kind == TyKind::Named && node.n == 0 {
+        if let Option::Some(words) = record_words(in stands.records.as_slice(), node.name) {
+            return add8(REP_RECORD, words);
+        }
     }
     if node.kind == TyKind::Named && one_of(in stands.views.as_slice(), node.name) {
         return add8(REP_SCALAR, S_VIEW);
@@ -887,8 +947,17 @@ fn eop_index(in backend: G, callee: u32) -> u64 {
 fn eop_at(in backend: G, i: u64) -> EOp {
     match backend.eops.try_get(i) {
         Option::Some(e) => e,
-        Option::None =>
-            EOp { kind: 0, packet: 0, helper: 0, map: 0, map_op: 0, key: 0, value: 0, map_kind: 0 },
+        Option::None => EOp {
+            kind: 0,
+            packet: 0,
+            helper: 0,
+            map: 0,
+            map_op: 0,
+            key: 0,
+            value: 0,
+            map_kind: 0,
+            record: 0,
+        },
     }
 }
 
@@ -908,11 +977,18 @@ fn add_eop(inout backend: G, inout names: Names, eff: u32, op: u32, eop: EOp) {
     }
 }
 
+fn starts_with(in text: Slice[u8], in prefix: Str) -> bool {
+    let bytes = prefix.as_bytes();
+    text.len() >= bytes.len() && text[0..bytes.len()].eq(in bytes)
+}
+
 fn prog_type(backend: G) -> ProgramType {
-    if backend.action == 0 {
+    if backend.action == ACTION_XDP {
         ProgramType::Xdp
-    } else {
+    } else if backend.action == ACTION_TC {
         ProgramType::SchedCls
+    } else {
+        ProgramType::Lsm
     }
 }
 
@@ -942,6 +1018,7 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
         }
     }
     let entry = extra.entry;
+    backend.entry = entry;
     let entry_index = extra.fn_index(entry);
     if entry_index == 0 {
         fail(inout backend, R_ENTRY, entry, false, 0, 0);
@@ -953,14 +1030,16 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     let entry_fn = extra.func(entry_index -% 1);
     let result_name = type_name(in ctx, entry_fn.result);
     if is(in ctx.names, result_name, "XdpAction") {
-        backend.action = 0;
+        backend.action = ACTION_XDP;
     } else if is(in ctx.names, result_name, "TcAction") {
-        backend.action = 1;
+        backend.action = ACTION_TC;
+    } else if is(in ctx.names, result_name, "LsmAction") {
+        backend.action = ACTION_LSM;
     } else {
         fail(inout backend, R_ENTRY, entry, true, entry_fn.s0, entry_fn.s1);
         txt(
             inout backend.message,
-            "an eBPF entry returns `XdpAction` (XDP) or `TcAction` (tc), not `",
+            "an eBPF entry returns `XdpAction` (XDP), `TcAction` (tc) or `LsmAction` (LSM), not `",
         );
         if ctx.names.size(result_name) == 0 {
             display(in ctx.types, in ctx.names, entry_fn.result, inout backend.message);
@@ -1112,7 +1191,13 @@ fn effect_prefix(inout names: Names, callee: u32) -> Option[u32] {
 }
 
 fn variant_names_are(in ctx: Ctx, adt: Adt, action: u8) -> bool {
-    let want: u32 = if action == 0 { 5 } else { 8 };
+    let want = if action == ACTION_XDP {
+        XDP_VARIANTS
+    } else if action == ACTION_TC {
+        TC_VARIANTS
+    } else {
+        LSM_VARIANTS
+    };
     if adt.vn != want {
         return false;
     }
@@ -1121,7 +1206,12 @@ fn variant_names_are(in ctx: Ctx, adt: Adt, action: u8) -> bool {
         if variant.fc != 0 {
             return false;
         }
-        let ok = if action == 0 {
+        let ok = if action == ACTION_LSM {
+            match i {
+                0 => is(in ctx.names, variant.name, "Allow"),
+                _ => is(in ctx.names, variant.name, "Deny"),
+            }
+        } else if action == ACTION_XDP {
             match i {
                 0 => is(in ctx.names, variant.name, "Aborted"),
                 1 => is(in ctx.names, variant.name, "Drop"),
@@ -1166,10 +1256,12 @@ fn check_action(
     backend.message.push(96);
     sym(inout backend.message, in ctx.names, enum_name);
     txt(inout backend.message, "` must declare exactly the field-less variants ");
-    if backend.action == 0 {
+    if backend.action == ACTION_XDP {
         txt(inout backend.message, "Aborted, Drop, Pass, Tx, Redirect");
-    } else {
+    } else if backend.action == ACTION_TC {
         txt(inout backend.message, "Ok, Reclassify, Shot, Pipe, Stolen, Queued, Repeat, Redirect");
+    } else {
+        txt(inout backend.message, "Allow, Deny");
     }
     txt(inout backend.message, " in this order (the tag is the kernel return code)");
     false
@@ -1249,6 +1341,11 @@ fn packet_effect(
     function: u32,
     decl: XEff,
 ) -> bool {
+    if backend.action == ACTION_LSM {
+        fail(inout backend, R_EFFECT, function, true, decl.s0, decl.s1);
+        txt(inout backend.message, "an LSM program has no packet for `Packet` to read");
+        return false;
+    }
     for k in 0..decl.op_count {
         let op = extra.op(add(decl.op_start, k));
         let view = if is(in ctx.names, op.name, "load_u8") {
@@ -1303,6 +1400,7 @@ fn packet_effect(
                 key: 0,
                 value: 0,
                 map_kind: 0,
+                record: 0,
             },
         );
     }
@@ -1375,6 +1473,7 @@ fn helper_effect(
                 key: 0,
                 value: 0,
                 map_kind: 0,
+                record: 0,
             },
         );
     }
@@ -1688,6 +1787,7 @@ fn map_effect(
                 key,
                 value,
                 map_kind,
+                record: 0,
             },
         );
     }
@@ -1699,6 +1799,8 @@ const RING_OUTPUT: Str = "output";
 const RING_RESERVE: Str = "reserve";
 const RING_SUBMIT: Str = "submit";
 const RING_DISCARD: Str = "discard";
+// Why a record is neither a parameter nor a result.
+const RECORD_STAYS: Str = "a ring buffer record is built and sent in one function";
 
 // Whether every operation of `decl` is a ring buffer's.
 fn ringbuf_shaped(in names: Names, in extra: Extra, decl: XEff) -> bool {
@@ -1749,8 +1851,40 @@ fn ringbuf_signature_error(
     );
 }
 
+// The wire struct `ty`, when it is one a ring buffer can carry.
+fn record_struct(inout ctx.{types}: Ctx, in extra: Extra, ty: u32) -> Option[XWire] {
+    let resolved = default_type(inout ctx.types, ty);
+    let node = ctx.types.node(resolved);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return Option::None;
+    }
+    match extra.wire(node.name) {
+        Option::Some(wire) if wire.kernel == 0 => Option::Some(wire),
+        _ => Option::None,
+    }
+}
+
+// Records `wire` as a ring buffer record; false when it cannot be one.
+fn add_record(inout records: ChunkSeq[RingRecord], in extra: Extra, wire: XWire) -> bool {
+    let mut fits = wire.size > 0 && wire.size <= MAX_RECORD_BYTES;
+    for i in 0..wire.field_count {
+        if let Option::Some(field) = extra.wire_fields.try_get(add(wire.field_start, i)) {
+            if field.kind == XWireKind::XFieldNested
+                || (field.kind == XWireKind::XFieldSigned && field.width != DOUBLE_WIDTH)
+            {
+                fits = false;
+            }
+        }
+    }
+    if fits && record_words(in records.as_slice(), wire.name).is_none() {
+        let words = (wire.size +% (SLOT_BYTES -% 1)) / SLOT_BYTES;
+        records.push(RingRecord { name: wire.name, words: wrapping_u8(words) });
+    }
+    fits
+}
+
 // A ring buffer effect: `output(value)`, and the protocol `reserve`,
-// `submit` and `discard`. A record is one u8, u32 or u64.
+// `submit` and `discard`. A record is one u8, u32 or u64, or a `wire struct`.
 fn ringbuf_effect(
     inout backend: G,
     inout ctx: Ctx,
@@ -1761,6 +1895,7 @@ fn ringbuf_effect(
 ) -> bool {
     let name = decl.name;
     let mut value: Option[u8] = Option::None;
+    let mut record: Option[XWire] = Option::None;
     let mut slot: u32 = NONE32;
     let mut ring_ops: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for k in 0..decl.op_count {
@@ -1800,32 +1935,60 @@ fn ringbuf_effect(
             }
             slot = found;
         }
-        if value_param != NONE64
-            && !unify(
+        if value_param != NONE64 {
+            let ty = op_param(in extra, op, value_param);
+            let found = record_struct(inout ctx, in extra, ty);
+            let mixed = match (found, record) {
+                (Option::Some(new), Option::Some(old)) => new.name != old.name,
+                (Option::Some(_), Option::None) => value != Option::None,
+                (Option::None, Option::Some(_)) => true,
+                (Option::None, Option::None) => false,
+            };
+            if mixed {
+                map_err(inout backend, function, decl);
+                txt(inout backend.message, "ring buffer effect `");
+                sym(inout backend.message, in ctx.names, name);
+                txt(inout backend.message, "` sends one record type");
+                return false;
+            }
+            if let Option::Some(wire) = found {
+                record = found;
+            } else if !unify(
                 inout backend,
                 inout ctx,
                 function,
                 decl,
                 inout value,
-                op_param(in extra, op, value_param),
+                ty,
                 false,
                 op.name,
-            )
-        {
-            return false;
+            ) {
+                return false;
+            }
         }
         ring_ops.push(ring_op);
     }
-    let value = match value {
-        Option::Some(scalar) => scalar,
-        Option::None => {
-            map_err(inout backend, function, decl);
-            txt(inout backend.message, "ring buffer effect `");
-            sym(inout backend.message, in ctx.names, name);
-            txt(inout backend.message, "` needs `output` or `submit` to fix its record type");
+    let mut record_bytes: u32 = 0;
+    if let Option::Some(wire) = record {
+        if !add_record(inout backend.stands.records, in extra, wire) {
+            fail(inout backend, R_MAP, function, true, decl.s0, decl.s1);
+            txt(inout backend.message, "ring buffer record `");
+            sym(inout backend.message, in ctx.names, wire.name);
+            txt(
+                inout backend.message,
+                "` must be a `wire struct` of 1 to 512 bytes whose fields are unsigned integers or `i64`",
+            );
             return false;
-        },
-    };
+        }
+        record_bytes = wrapping_u32(wire.size);
+    } else if value == Option::None {
+        map_err(inout backend, function, decl);
+        txt(inout backend.message, "ring buffer effect `");
+        sym(inout backend.message, in ctx.names, name);
+        txt(inout backend.message, "` needs `output` or `submit` to fix its record type");
+        return false;
+    }
+    let value = value.unwrap_or(S_U8);
     let mut map_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
     snake(in ctx.names, name, inout map_name);
     let mut spec_name: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -1914,6 +2077,7 @@ fn ringbuf_effect(
                 key: 0,
                 value,
                 map_kind: MK_RINGBUF,
+                record: record_bytes,
             },
         );
     }
@@ -2471,19 +2635,28 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
         return false;
     }
     let entry = u32_at(in backend.functions, 0);
+    let mut section: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if extra.section != 0 {
-        let mut section: ChunkSeq[u8] = ChunkSeq::new[u8]();
         ctx.names.write(extra.section, inout section);
-        if !xdp_section(in section.as_slice()) {
-            fail(inout backend, R_ENTRY, entry, false, 0, 0);
-            txt(inout backend.message, "`");
-            backend.message.extend(in section.as_slice());
-            txt(
-                inout backend.message,
-                "` is not an XDP section name: use `xdp`, `xdp.frags`, `xdp/devmap`, `xdp/cpumap`, `xdp.frags/devmap` or `xdp.frags/cpumap`",
-            );
-            return false;
-        }
+    }
+    let hooked = starts_with(in section.as_slice(), in LSM_SECTION_PREFIX);
+    if hooked != (backend.action == ACTION_LSM) {
+        fail(inout backend, R_ENTRY, entry, false, 0, 0);
+        txt(
+            inout backend.message,
+            "an LSM program is a function marked `@lsm_prog(hook = \"...\")` that returns `LsmAction`",
+        );
+        return false;
+    }
+    if extra.section != 0 && !hooked && !xdp_section(in section.as_slice()) {
+        fail(inout backend, R_ENTRY, entry, false, 0, 0);
+        txt(inout backend.message, "`");
+        backend.message.extend(in section.as_slice());
+        txt(
+            inout backend.message,
+            "` is not an XDP section name: use `xdp`, `xdp.frags`, `xdp/devmap`, `xdp/cpumap`, `xdp.frags/devmap` or `xdp.frags/cpumap`",
+        );
+        return false;
     }
     for i in 0..ctx.names.size(entry) {
         let ch = ctx.names.byte(entry, i);
@@ -2837,6 +3010,14 @@ fn check_signature(inout backend: G, inout ctx.{names, types, world}: Ctx) -> bo
         if rep == REP_BAD {
             return false;
         }
+        if is_record(rep) {
+            err_at(inout backend, R_CALL, param.s0, param.s1);
+            txt(inout backend.message, "parameter `");
+            sym(inout backend.message, in ctx.names, param.name);
+            txt(inout backend.message, "`: ");
+            txt(inout backend.message, RECORD_STAYS);
+            return false;
+        }
         if rep >= REP_OPT {
             err_at(inout backend, R_CALL, param.s0, param.s1);
             txt(inout backend.message, "parameter `");
@@ -2867,6 +3048,11 @@ fn check_signature(inout backend: G, inout ctx.{names, types, world}: Ctx) -> bo
         backend.f_s1,
     );
     if rep == REP_BAD {
+        return false;
+    }
+    if is_record(rep) {
+        fn_err(inout backend, R_CALL);
+        txt(inout backend.message, RECORD_STAYS);
         return false;
     }
     if rep >= REP_OPT {
@@ -3812,7 +3998,10 @@ fn instruction(
         if rep == REP_ENUM || rep == REP_UNIT {
             return true;
         }
-        if rep >= REP_OPT {
+        if is_record(rep) {
+            return record_literal(inout backend, in ctx, in program, in extra, inst);
+        }
+        if is_option(rep) {
             let mut dest: u32 = 0;
             let mut ok = true;
             if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
@@ -4030,7 +4219,14 @@ fn binary(inout backend: G, inout ctx: Ctx, in program: Program, inst: InstRow) 
         txt(inout backend.message, "` on a packet view; its fields are read one by one");
         return false;
     }
-    if operand >= REP_OPT && operand != REP_BAD {
+    if is_record(operand) {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        backend.message.push(96);
+        sym(inout backend.message, in ctx.names, bin_op);
+        txt(inout backend.message, "` on a ring buffer record");
+        return false;
+    }
+    if is_option(operand) {
         if !(eq || ne) {
             err_at(inout backend, R_OPERATION, s0, s1);
             backend.message.push(96);
@@ -4165,10 +4361,12 @@ fn arith(
         AluOp::SMod
     } else if bytes_are(in op, "%") {
         AluOp::Mod
-    } else if bytes_are(in op, "&&") {
+    } else if bytes_are(in op, "&&") || bytes_are(in op, "&") {
         AluOp::And
-    } else if bytes_are(in op, "||") {
+    } else if bytes_are(in op, "||") || bytes_are(in op, "|") {
         AluOp::Or
+    } else if bytes_are(in op, "^") {
+        AluOp::Xor
     } else {
         err_at(inout backend, R_OPERATION, s0, s1);
         txt(inout backend.message, "operator `");
@@ -4222,11 +4420,7 @@ fn bind(
         let name = pos32(in program, add(at, 3));
         let field_count = program.op(add(at, 5));
         let rep = vrep(in backend, value);
-        if rep >= REP_OPT
-            && rep != REP_BAD
-            && field_count == 1
-            && last_is(in ctx.names, name, "Some")
-        {
+        if is_option(rep) && field_count == 1 && last_is(in ctx.names, name, "Some") {
             let sub_at = add(at, 7);
             let sub_kind = program.op(sub_at);
             if sub_kind == Pat::Bind {
@@ -4370,7 +4564,7 @@ fn call(
     let mut dest: u32 = 0;
     let mut ok = true;
     if dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
-        if vrep(in backend, inst.dest) >= REP_OPT {
+        if is_option(vrep(in backend, inst.dest)) {
             // payload in the low 32 bits, tag above
             backend.asm.mov_reg(R1, R0);
             backend.asm.alu64(AluOp::Rsh, R1, Operand::Imm(OPTION_TAG_SHIFT));
@@ -4626,6 +4820,11 @@ fn field_read(
     let s0 = inst.s0;
     let s1 = inst.s1;
     let local_pos = local_index(in backend, root);
+    if local_pos != 0 && is_record(u8_at(in backend.local_rep, local_pos -% 1)) {
+        err_at(inout backend, R_OPERATION, s0, s1);
+        txt(inout backend.message, "the fields of a ring buffer record are not read back");
+        return false;
+    }
     if local_pos == 0 || u8_at(in backend.local_rep, local_pos -% 1) != add8(REP_SCALAR, S_VIEW) {
         projection_error(inout backend, s0, s1);
         return false;
@@ -4908,16 +5107,34 @@ fn ringbuf_op(
     let s0 = inst.s0;
     let s1 = inst.s1;
     let width = value_size(eop.value);
-    let bytes = map_bytes(eop.value);
+    let bytes = if eop.record != 0 {
+        eop.record
+    } else {
+        map_bytes(eop.value)
+    };
     if eop.map_op == MO_OUTPUT {
         let done = backend.asm.label();
         ringbuf_reserve(inout backend, eop.map, bytes);
         backend.asm.jmp_i(JmpOp::Eq, R0, 0, done);
-        if !ld(inout backend, in ctx, R1, arg_value(in program, inst, 0), 0, s0, s1) {
-            return false;
+        if eop.record != 0 {
+            backend.asm.mov_reg(R1, R0);
+            if !copy_record(
+                inout backend,
+                in ctx,
+                arg_value(in program, inst, 0),
+                eop.record,
+                s0,
+                s1,
+            ) {
+                return false;
+            }
+        } else {
+            if !ld(inout backend, in ctx, R1, arg_value(in program, inst, 0), 0, s0, s1) {
+                return false;
+            }
+            backend.asm.stx(width, R0, 0, R1);
+            backend.asm.mov_reg(R1, R0);
         }
-        backend.asm.stx(width, R0, 0, R1);
-        backend.asm.mov_reg(R1, R0);
         ringbuf_release(inout backend, Helper::RingbufSubmit);
         return asm_err_bind(inout backend, done);
     }
@@ -4947,13 +5164,125 @@ fn ringbuf_op(
         return false;
     }
     if eop.map_op == MO_SUBMIT {
-        if !ld(inout backend, in ctx, R2, arg_value(in program, inst, 1), 0, s0, s1) {
-            return false;
+        if eop.record != 0 {
+            if !copy_record(
+                inout backend,
+                in ctx,
+                arg_value(in program, inst, 1),
+                eop.record,
+                s0,
+                s1,
+            ) {
+                return false;
+            }
+        } else {
+            if !ld(inout backend, in ctx, R2, arg_value(in program, inst, 1), 0, s0, s1) {
+                return false;
+            }
+            backend.asm.stx(width, R1, 0, R2);
         }
-        backend.asm.stx(width, R1, 0, R2);
         ringbuf_release(inout backend, Helper::RingbufSubmit);
     } else {
         ringbuf_release(inout backend, Helper::RingbufDiscard);
+    }
+    true
+}
+
+// The frame offset of byte 0 of the record held in the slots of `v`, whose
+// slots run downwards.
+fn record_offset(in backend: G, v: u32) -> i16 {
+    let words = widen_u32(vrep(in backend, v) -% REP_RECORD);
+    slot_off(n32(loc_val(in backend, v)) +% words -% 1)
+}
+
+// Copies the `bytes` of the record `v` to the address in r1.
+fn copy_record(inout backend: G, in ctx: Ctx, v: u32, bytes: u32, s0: u64, s1: u64) -> bool {
+    if loc_kind(in backend, v) != LocKind::LocSlot || !is_record(vrep(in backend, v)) {
+        undefined(inout backend, in ctx, v, s0, s1);
+        return false;
+    }
+    let from = record_offset(in backend, v);
+    let mut at: u32 = 0;
+    for _ in 0..(bytes / SLOT_WIDTH) {
+        backend.asm.ldx(Size::DW, R2, backend.base, from +% wrapping_i16(widen_i64(at)));
+        backend.asm.stx(Size::DW, R1, wrapping_i16(widen_i64(at)), R2);
+        at = at +% SLOT_WIDTH;
+    }
+    for width in [WORD_WIDTH, HALF_WIDTH, BYTE_WIDTH] {
+        if widen_u64(bytes -% at) >= width {
+            let size = load_size(width);
+            backend.asm.ldx(size, R2, backend.base, from +% wrapping_i16(widen_i64(at)));
+            backend.asm.stx(size, R1, wrapping_i16(widen_i64(at)), R2);
+            at = at +% wrapping_u32(width);
+        }
+    }
+    true
+}
+
+fn load_size(width: u64) -> Size {
+    if width == BYTE_WIDTH {
+        Size::B
+    } else if width == HALF_WIDTH {
+        Size::H
+    } else if width == WORD_WIDTH {
+        Size::W
+    } else {
+        Size::DW
+    }
+}
+
+// A `wire struct` literal of a ring buffer record: its fields written to the
+// value's slots in their declared byte order, with the other bytes zero.
+fn record_literal(
+    inout backend: G,
+    in ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    inst: InstRow,
+) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    let record = type_name(in ctx, vty(in backend, inst.dest));
+    for part in 0..rep_slots(vrep(in backend, inst.dest)) {
+        st_imm(inout backend, dest +% part, 0);
+    }
+    let base_offset = record_offset(in backend, inst.dest);
+    let field_count = program.op(inc(inst.a));
+    for k in 0..field_count {
+        let pair_at = add(add(inst.a, 2), k *% 2);
+        let Option::Some(field) = wire_field(in extra, record, pos32(in program, pair_at)) else {
+            err_at(inout backend, R_OPERATION, s0, s1);
+            txt(inout backend.message, "a ring buffer record is built by a struct literal");
+            return false;
+        };
+        if field.kind == XWireKind::XFieldBytes {
+            continue;
+        }
+        if !ld(inout backend, in ctx, R1, pos32(in program, inc(pair_at)), 0, s0, s1) {
+            return false;
+        }
+        if field.big && field.width != BYTE_WIDTH {
+            backend.asm.endian(Endian::ToBe, wrapping_u8(field.width *% BITS_PER_BYTE), R1);
+        }
+        let at = base_offset +% wrapping_i16(wrapping_i64(field.offset));
+        if (field.offset & (field.width -% 1)) == 0 {
+            backend.asm.stx(load_size(field.width), backend.base, at, R1);
+        } else {
+            // the verifier takes only aligned stack stores
+            for b in 0..field.width {
+                backend.asm.stx(Size::B, backend.base, at +% wrapping_i16(wrapping_i64(b)), R1);
+                backend.asm.alu64(
+                    AluOp::Rsh,
+                    R1,
+                    Operand::Imm(wrapping_i32(wrapping_i64(BITS_PER_BYTE))),
+                );
+            }
+        }
     }
     true
 }
@@ -4973,7 +5302,7 @@ fn literal_at(in program: Program, at: u64) -> i64 {
 // parks the value and stops its loop instead.
 fn leave(inout backend: G, in ctx: Ctx, v: u32, s0: u64, s1: u64) -> bool {
     let rep = vrep(in backend, v);
-    if rep >= REP_OPT && rep != REP_BAD {
+    if is_option(rep) {
         if !ld(inout backend, in ctx, R0, v, 1, s0, s1) {
             return false;
         }
@@ -4984,6 +5313,10 @@ fn leave(inout backend: G, in ctx: Ctx, v: u32, s0: u64, s1: u64) -> bool {
         backend.asm.alu64(AluOp::Or, R0, Operand::Reg(R1));
     } else if !ld(inout backend, in ctx, R0, v, 0, s0, s1) {
         return false;
+    }
+    if backend.action == ACTION_LSM && backend.f_name == backend.entry {
+        // `Deny`, tag 1, is `-EPERM`; `Allow`, tag 0, is 0
+        backend.asm.alu64(AluOp::Neg, R0, Operand::Imm(0));
     }
     if backend.region != 0 {
         st(inout backend, backend.ret_slot, R0);
@@ -5080,7 +5413,7 @@ fn terminator(
                 break;
             }
             let target = jump_label(inout backend, target_index);
-            if kind == Pat::Constructor && rep >= REP_OPT {
+            if kind == Pat::Constructor && is_option(rep) {
                 let name = pos32(in program, add(pat, 3));
                 let some = last_is(in ctx.names, name, "Some");
                 let field_count = program.op(add(pat, 5));
