@@ -14355,7 +14355,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "home_cons", "place_tables", "field_tables", "home_tables", "place_shape", "field_width", chapter: 1)],
   [The reader appends the raw fields, the place triples and paths, and the leading keys in order. The number of field words is the record count times the stride modulo the word range.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "word_cons", "word_split", "read_places", "read_homes", "packed_homes", "packed_lookup", chapter: 1)],
-  [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key or the absent sentinel. The next unread word follows the last path.],
+  [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key, or nothing. The next unread word follows the last path.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tables_preserve_graph", "graph_homes", "graph_home_lookup", chapter: 1)],
   [These calls consume adjacent block-count and home records. The block layout and register capacity survive the home updates. The nested local declarations and preheader views before register setup still require separate proofs.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "lookup_loop", "lookup_local_exact", "slot_origin", "slot_presence", chapter: 1)],
