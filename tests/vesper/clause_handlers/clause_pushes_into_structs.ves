@@ -1,0 +1,267 @@
+// What a clause or the handled body pushes to a sequence inside a captured
+// struct, enum or tuple is seen by both, also when the sequence starts empty.
+// Run with `vesper test --engines all` (tests/vesper/README.md).
+
+effect Ask {
+    fn ask() -> u64;
+}
+
+struct One {
+    items: ChunkSeq[u64],
+}
+
+struct Two {
+    items: ChunkSeq[u64],
+    other: ChunkSeq[u64],
+}
+
+struct Deep {
+    inner: Two,
+    n: u64,
+}
+
+struct Maybe {
+    held: Option[ChunkSeq[u64]],
+}
+
+struct Node {
+    items: ChunkSeq[u64],
+    next: Option[Box[Node]],
+}
+
+struct Twice {
+    boxed: Box[Node],
+    inline: Node,
+}
+
+fn node() -> Node {
+    Node { items: ChunkSeq::new[u64](), next: Option::None }
+}
+
+fn one_field() -> u64 {
+    let mut st = One { items: ChunkSeq::new[u64]() };
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            st.items.push(5);
+            k(1)
+        },
+    };
+    st.items.len() *% 10 +% r
+}
+
+fn nested_struct() -> u64 {
+    let mut d = Deep {
+        inner: Two { items: ChunkSeq::new[u64](), other: ChunkSeq::new[u64]() },
+        n: 0,
+    };
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            d.inner.items.push(5);
+            d.inner.other.push(5);
+            k(1)
+        },
+    };
+    d.inner.items.len() *% 100 +% d.inner.other.len() *% 10 +% r
+}
+
+fn enum_payload() -> u64 {
+    let mut s: Option[ChunkSeq[u64]] = Option::Some(ChunkSeq::new[u64]());
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            match inout s {
+                Option::Some(q) => {
+                    q.push(5);
+                },
+                Option::None => {},
+            }
+            k(1)
+        },
+    };
+    match s {
+        Option::Some(q) => q.len() *% 10 +% r,
+        Option::None => r,
+    }
+}
+
+fn enum_field() -> u64 {
+    let mut m = Maybe { held: Option::Some(ChunkSeq::new[u64]()) };
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            match inout m.held {
+                Option::Some(q) => {
+                    q.push(5);
+                },
+                Option::None => {},
+            }
+            k(1)
+        },
+    };
+    match m.held {
+        Option::Some(q) => q.len() *% 10 +% r,
+        Option::None => r,
+    }
+}
+
+fn tuple_field() -> u64 {
+    let mut t = (ChunkSeq::new[u64](), 3);
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            match inout t {
+                (q, _) => {
+                    q.push(5);
+                },
+            }
+            k(1)
+        },
+    };
+    match t {
+        (q, n) => q.len() *% 10 +% n +% r,
+    }
+}
+
+fn growth_by_the_body() -> u64 {
+    let mut st = One { items: ChunkSeq::new[u64]() };
+    handle Ask in {
+        let mut i: u64 = 0;
+        while i < 50 decreases 50 -% i {
+            st.items.push(i);
+            i +%= 1;
+        }
+        Ask::ask()
+    } with {
+        return v => v +% st.items.len() *% 1000,
+        ask(k) => k(st.items.len()),
+    }
+}
+
+fn growth_by_the_return_clause() -> u64 {
+    let mut st = One { items: ChunkSeq::new[u64]() };
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => {
+            st.items.push(v);
+            v
+        },
+        ask(k) => k(1),
+    };
+    r *% 10 +% st.items.len()
+}
+
+fn abort() -> u64 eff [Fail[u64]] {
+    Fail::raise(7)
+}
+
+fn growth_by_a_raise_clause() -> u64 {
+    let mut st = One { items: ChunkSeq::new[u64]() };
+    let r = handle Fail[u64] in {
+        abort()
+    } with {
+        return v => v,
+        raise(e, _k) => {
+            st.items.push(e);
+            1
+        },
+    };
+    r *% 10 +% st.items.len()
+}
+
+// The node holds a box of its own type, and `Twice` holds a node a second
+// time beside the boxed one.
+fn recursive_type() -> u64 {
+    let mut p = Twice { boxed: Box::new(node()), inline: node() };
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            p.inline.items.push(5);
+            k(1)
+        },
+    };
+    p.inline.items.len() *% 10 +% r
+}
+
+fn beside_a_moved_field() -> u64 {
+    let mut st = Two { items: ChunkSeq::new[u64](), other: ChunkSeq::new[u64]() };
+    let mut gone = st.other;
+    gone.push(1);
+    let r = handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => {
+            st.items.push(5);
+            k(1)
+        },
+    };
+    st.items.len() *% 100 +% gone.len() *% 10 +% r
+}
+
+fn read_only(in st: One) -> u64 {
+    handle Ask in {
+        Ask::ask()
+    } with {
+        return v => v,
+        ask(k) => k(st.items.len() +% 3),
+    }
+}
+
+fn main() -> u64 {
+    let mut wrong: u64 = 0;
+    if one_field() != 11 {
+        wrong +%= 1;
+    }
+    if nested_struct() != 111 {
+        wrong +%= 2;
+    }
+    if enum_payload() != 11 {
+        wrong +%= 4;
+    }
+    if enum_field() != 11 {
+        wrong +%= 8;
+    }
+    if tuple_field() != 14 {
+        wrong +%= 16;
+    }
+    if growth_by_the_body() != 50050 {
+        wrong +%= 32;
+    }
+    if growth_by_the_return_clause() != 11 {
+        wrong +%= 64;
+    }
+    if growth_by_a_raise_clause() != 11 {
+        wrong +%= 128;
+    }
+    if recursive_type() != 11 {
+        wrong +%= 256;
+    }
+    if beside_a_moved_field() != 111 {
+        wrong +%= 512;
+    }
+    let st = One { items: ChunkSeq::new[u64]() };
+    if read_only(in st) != 3 {
+        wrong +%= 1024;
+    }
+    wrong
+}
+
+test {
+    @test
+    fn every_push_is_kept() -> bool { main() == 0 }
+}

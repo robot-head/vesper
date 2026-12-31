@@ -90,7 +90,17 @@ use @vesper/check-data::world::{
     mode_of,
 };
 use @vesper/check-regions-seqs::regions::watermark_label;
-use @vesper/place-ir-lower::ast::{Ast, CALL_ARG_VALUE_OFFSET, CALL_ARG_WORDS, Cl, Ef, Ex, FnR, Hd};
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
+    Cl,
+    Ef,
+    Ex,
+    FnR,
+    Hd,
+    LET_STATEMENT,
+};
 use @vesper/place-ir-lower::lower::{
     FreeNames,
     closure_free_names,
@@ -5027,6 +5037,211 @@ fn forwarded_call(in a: Ast, in types: Types, site: Ex, resume: u64) -> Option[E
     tail.s0 = site.s0;
     tail.s1 = site.s1;
     Option::Some(tail)
+}
+
+// Whether the closure literal `closure` takes nothing and only applies
+// `resume` to literals: the call it makes.
+fn closure_resumption(in a: Ast, closure: Ex, resume: u64) -> Option[Ex] {
+    if closure.kind != X_CLOSURE || closure.n != 0 {
+        return Option::None;
+    }
+    let mut body = a.ex(closure.c);
+    while body.kind == X_BLOCK && body.n == 0 && body.b != NONE64 {
+        body = a.ex(body.b);
+    }
+    if body.kind != X_CALL || body.m != 0 {
+        return Option::None;
+    }
+    let callee = a.ex(body.a);
+    if callee.kind != X_NAME || callee.a != resume {
+        return Option::None;
+    }
+    for i in 0..body.n {
+        if a.ex(a.x(inc(add(body.b, i *% PAIR_WORDS)))).kind != X_LITERAL {
+            return Option::None;
+        }
+    }
+    Option::Some(body)
+}
+
+// The one call `name()` among the expressions `roots`, where it is the only
+// use of `name` in them and nothing between stands in the way: no block,
+// branch, loop, closure or handler.
+fn sole_call(
+    in a: Ast,
+    inout types.{work.words}: Types,
+    in roots: ChunkSeq[u64],
+    name: u64,
+) -> Option[u64] {
+    let mut uses: u64 = 0;
+    let mut pending = take_vector[u64](inout types.work.words);
+    for i in 0..roots.len() {
+        pending.push(u64_at(in roots, i));
+    }
+    let mut cursor: u64 = 0;
+    while cursor < pending.len() {
+        let e = a.ex(u64_at(in pending, cursor));
+        cursor = inc(cursor);
+        if e.kind == X_NAME && e.a == name {
+            uses = inc(uses);
+        }
+        children(in a, e, inout pending);
+    }
+    pending.truncate(0);
+    for i in 0..roots.len() {
+        pending.push(u64_at(in roots, i));
+    }
+    let mut found: Option[u64] = Option::None;
+    cursor = 0;
+    while cursor < pending.len() {
+        let id = u64_at(in pending, cursor);
+        cursor = inc(cursor);
+        let e = a.ex(id);
+        if e.kind == X_CALL && e.n == 0 && e.m == 0 {
+            let callee = a.ex(e.a);
+            if callee.kind == X_NAME && callee.a == name {
+                found = Option::Some(id);
+            }
+        }
+        if e.kind == X_CALL
+            || e.kind == X_BINARY
+            || e.kind == X_UNARY
+            || e.kind == X_TUPLE
+            || e.kind == X_FIELD
+            || e.kind == X_TRY
+        {
+            children(in a, e, inout pending);
+        }
+    }
+    return_vector[u64](inout types.work.words, sink pending);
+    if uses == 1 { found } else { Option::None }
+}
+
+// Makes the closure literal `id`, and the blocks and call of its body, units.
+fn erase_closure(inout a: Ast, id: u64) {
+    let mut at = id;
+    loop {
+        let mut e = a.ex(at);
+        let next = if e.kind == X_CLOSURE {
+            e.c
+        } else if e.kind == X_BLOCK {
+            e.b
+        } else {
+            NONE64
+        };
+        e.kind = X_TUPLE;
+        e.n = 0;
+        e.m = 0;
+        a.exs.try_set(at, e);
+        if next == NONE64 {
+            break;
+        }
+        at = next;
+    }
+}
+
+// `let f = || k(literals); .. f() ..` resumes where `f` is called: a closure
+// that only applies the clause's continuation holds no frame of its own. Make
+// the application at its one call, so the one-shot check and the CPS split see
+// it.
+fn expose_closure_resumption(inout a: Ast, inout types: Types, id: u64, resume: u64) {
+    let mut block = a.ex(id);
+    // A generator's blocks also record loans.
+    if block.kind != X_BLOCK || block.c != 0 || block.m != 0 {
+        return;
+    }
+    for i in 0..block.n {
+        let at = add(block.a, i *% STATEMENT_WORDS);
+        if a.x(at) != LET_STATEMENT {
+            continue;
+        }
+        let pattern = a.pt(a.x(inc(at)));
+        // A written annotation is checked against the closure, so a `let`
+        // with one keeps it. One left out is an inferred type.
+        if pattern.kind != Pat::Bind
+            || (pattern.c != 0 && types.kind(n32(pattern.c -% 1)) != TyKind::Infer)
+        {
+            continue;
+        }
+        let resumed = match closure_resumption(in a, a.ex(a.x(add(at, PAIR_WORDS))), resume) {
+            Option::Some(call) => call,
+            Option::None => continue,
+        };
+        let mut roots = ChunkSeq::new[u64]();
+        // A later statement that could give either name another meaning.
+        let mut rebound = false;
+        for j in inc(i)..block.n {
+            let later = add(block.a, j *% STATEMENT_WORDS);
+            if a.x(later) == LET_STATEMENT {
+                let p = a.pt(a.x(inc(later)));
+                if p.kind != Pat::Bind && p.kind != Pat::Wild {
+                    rebound = true;
+                }
+                if p.kind == Pat::Bind && (p.a == resume || p.a == pattern.a) {
+                    rebound = true;
+                }
+            }
+            roots.push(a.x(add(later, PAIR_WORDS)));
+        }
+        if block.b != NONE64 {
+            roots.push(block.b);
+        }
+        if rebound {
+            continue;
+        }
+        let site = match sole_call(in a, inout types, in roots, pattern.a) {
+            Option::Some(found) => found,
+            Option::None => continue,
+        };
+        let used = a.ex(site);
+        let mut call = resumed;
+        call.s0 = used.s0;
+        call.s1 = used.s1;
+        a.exs.try_set(site, call);
+        // The closure is made nowhere. Its rows stay in the pool, which later
+        // passes read whole, so they become units.
+        erase_closure(inout a, a.x(add(at, PAIR_WORDS)));
+        for w in add(at, STATEMENT_WORDS)..add(block.a, block.n *% STATEMENT_WORDS) {
+            let word = a.x(w);
+            a.xs.try_set(w -% STATEMENT_WORDS, word);
+        }
+        block.n = block.n -% 1;
+        a.exs.try_set(id, block);
+        return;
+    }
+}
+
+// `expose_closure_resumption` over the clauses that bind a continuation. It
+// runs before the program is typed, so the call it leaves is typed where it
+// stands.
+pub fn inline_closure_resumptions(inout a: Ast, inout types: Types) {
+    for i in 0..a.hds.len() {
+        let h = a.handler(i);
+        for j in 0..h.op_count {
+            let clause = a.clause(add(inc(h.return_clause), j));
+            if clause.pattern_count == 0 {
+                continue;
+            }
+            let last = add(clause.pattern_start, clause.pattern_count) -% 1;
+            let k = a.pt(a.x(last));
+            if k.kind != Pat::Bind {
+                continue;
+            }
+            let mut pending = take_vector[u64](inout types.work.words);
+            pending.push(clause.body);
+            let mut cursor: u64 = 0;
+            while cursor < pending.len() {
+                let id = u64_at(in pending, cursor);
+                cursor = inc(cursor);
+                expose_closure_resumption(inout a, inout types, id, k.a);
+                let site = a.ex(id);
+                if site.kind != X_CLOSURE && site.kind != X_HANDLE {
+                    children(in a, site, inout pending);
+                }
+            }
+            return_vector[u64](inout types.work.words, sink pending);
+        }
+    }
 }
 
 pub fn expose_tail_resumptions(inout a: Ast, inout types: Types) {
