@@ -88,7 +88,6 @@ use self::arith::{K_I16, K_I32, K_I64, K_I8, K_U16, K_U32, K_U64, K_U8, wrap};
 use self::machine::{
     M,
     NONE32,
-    NONE64,
     T_BOOL,
     T_DATA,
     T_SEQ,
@@ -155,10 +154,10 @@ pub struct ForeignCall {
     lib: u64,
     fun: u64,
     // The C argument words (a callback type's first word is the function
-    // pointer). A word whose entry in `word_bufs` is not NONE64 is the
-    // address of that buffer.
+    // pointer). A word with a buffer in `word_bufs` is the address of that
+    // buffer.
     words: ChunkSeq[u64],
-    word_bufs: ChunkSeq[u64],
+    word_bufs: ChunkSeq[Option[u64]],
     // The buffers' bytes, one after another: buffer `i` is `buf_data[buf_starts[i]..buf_ends[i]]`.
     buf_data: ChunkSeq[u8],
     buf_starts: ChunkSeq[u64],
@@ -167,8 +166,8 @@ pub struct ForeignCall {
     buf_written: ChunkSeq[bool],
     // Buffer indices whose words pass an array of string pointers.
     string_lists: ChunkSeq[u64],
-    // Per parameter: its buffer (or NONE64) and its element count.
-    param_bufs: ChunkSeq[u64],
+    // Per parameter: its buffer, if it has one, and its element count.
+    param_bufs: ChunkSeq[Option[u64]],
     param_lens: ChunkSeq[u64],
     // A string argument held a NUL at this code unit offset: no call is made and
     // the answer is `Err(ForeignInvalid { raw })`.
@@ -191,13 +190,13 @@ pub fn call_new() -> ForeignCall {
         lib: 0,
         fun: 0,
         words: ChunkSeq::new[u64](),
-        word_bufs: ChunkSeq::new[u64](),
+        word_bufs: ChunkSeq::new[Option[u64]](),
         buf_data: ChunkSeq::new[u8](),
         buf_starts: ChunkSeq::new[u64](),
         buf_ends: ChunkSeq::new[u64](),
         buf_written: ChunkSeq::new[bool](),
         string_lists: ChunkSeq::new[u64](),
-        param_bufs: ChunkSeq::new[u64](),
+        param_bufs: ChunkSeq::new[Option[u64]](),
         param_lens: ChunkSeq::new[u64](),
         refused: false,
         refused_at: 0,
@@ -863,14 +862,30 @@ fn buffer_start(in call: ForeignCall, index: u64) -> u64 {
     u64_at(in call.buf_starts, index)
 }
 
+// The buffer whose address argument word `index` is, if it is one.
+pub fn buffer_word(in call: ForeignCall, index: u64) -> Option[u64] {
+    match call.word_bufs.try_get(index) {
+        Option::Some(buffer) => buffer,
+        Option::None => Option::None,
+    }
+}
+
+// The buffer of parameter `index`, if it has one.
+fn param_buffer(in call: ForeignCall, index: u64) -> Option[u64] {
+    match call.param_bufs.try_get(index) {
+        Option::Some(buffer) => buffer,
+        Option::None => Option::None,
+    }
+}
+
 fn push_word(inout call.{word_bufs, words}: ForeignCall, word: u64) {
     call.words.push(word);
-    call.word_bufs.push(NONE64);
+    call.word_bufs.push(Option::None);
 }
 
 fn push_address(inout call.{word_bufs, words}: ForeignCall, buffer: u64) {
     call.words.push(0);
-    call.word_bufs.push(buffer);
+    call.word_bufs.push(Option::Some(buffer));
 }
 
 // Each buffer becomes a separate, aligned allocation on the host. All
@@ -1042,7 +1057,7 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
             Option::Some(v) => v,
             Option::None => unit(),
         };
-        call.param_bufs.push(NONE64);
+        call.param_bufs.push(Option::None);
         call.param_lens.push(0);
         if par.tag == P_VALUE {
             if par.value_ty.tag == VT_ENUM {
@@ -1140,7 +1155,7 @@ pub fn take_foreign_call(inout machine: M) -> ForeignCall {
 }
 
 fn set_param(inout call.{param_bufs, param_lens}: ForeignCall, index: u64, buffer: u64, len: u64) {
-    let ok = call.param_bufs.try_set(index, buffer);
+    let ok = call.param_bufs.try_set(index, Option::Some(buffer));
     let ok2 = call.param_lens.try_set(index, len);
 }
 
@@ -1371,10 +1386,11 @@ pub fn answer_foreign_call(inout machine: M, in call: ForeignCall) {
     // Copy C's writes back into the caller's values.
     for i in 0..fun.param_count {
         let par = machine.fs.par(add(fun.param_start, i));
-        let buffer = u64_at(in call.param_bufs, i);
-        if buffer == NONE64 {
+        let found = param_buffer(in call, i);
+        if found.is_none() {
             continue;
         }
+        let buffer = found.unwrap_or(0);
         let base = buffer_start(in call, buffer);
         if (par.tag == P_SLICE || par.tag == P_SLICE_DATA) && par.access == A_INOUT {
             let size = pointee_size(in machine, call.lib, par);
@@ -1516,7 +1532,7 @@ test {
             && !call.refused
             && call.word_bufs.len() == 1
             && call.string_lists.len() == 1
-            && call.string_lists.try_get(0) == call.word_bufs.try_get(0)
+            && buffer_word(in call, 0) == call.string_lists.try_get(0)
             && call.buf_data.len() == 6
             && call.buf_data.try_get(0) == Option::Some(0)
             && call.buf_data.try_get(1) == Option::Some(97)

@@ -57,7 +57,7 @@ front end or the library IR pipeline declines (such as a type with no native
 layout), and every definition with no body plan. `--target` checks another
 triple and `--package` another executable package.
 
-The run also fails when the builder needs more than 13 GiB of memory
+The run also fails when the builder needs more than 14 GiB of memory
 (`_MEMORY_LIMIT_GIB` in `.aspect/native-refusals.axl`), with Wasmtime's
 `forcing trap when growing memory` in the output. This catches a change that
 makes compiling the package need much more memory before it lands. Raise the

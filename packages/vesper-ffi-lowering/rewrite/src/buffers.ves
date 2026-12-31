@@ -19,8 +19,8 @@
 // expression (`TypeMap`), which the input carries.
 //
 // Types are rows of `W`: Named (name, args), Tuple (items) or Other (every
-// type the walk never looks into, and `Infer`). NO_TY is an absent type
-// (Rust's `None`).
+// type the walk never looks into, and `Infer`). A type the walk cannot tell
+// is `Option::None` (Rust's `None`).
 
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
@@ -54,8 +54,6 @@ use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vec
 use @vesper/check-data::world::{SpanRow, sort_span_rows};
 
 const NONE: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
-const NO_TY: u32 = 4294967295;
 
 // Type row kinds.
 const TK_OTHER: u8 = 0;
@@ -272,9 +270,6 @@ impl W {
     }
 
     fn kind(in self, ty: u32) -> u8 {
-        if ty == NO_TY {
-            return 255;
-        }
         u8_at(in self.ty_kinds.as_slice(), w64(ty))
     }
 
@@ -286,11 +281,11 @@ impl W {
         u64_at(in self.tn.as_slice(), w64(ty))
     }
 
-    fn item(in self, ty: u32, i: u64) -> u32 {
+    fn item(in self, ty: u32, i: u64) -> Option[u32] {
         if i >= self.count(ty) {
-            return NO_TY;
+            return Option::None;
         }
-        u32_at(in self.ti.as_slice(), u64_at(in self.ta.as_slice(), w64(ty)) +% i)
+        Option::Some(u32_at(in self.ti.as_slice(), u64_at(in self.ta.as_slice(), w64(ty)) +% i))
     }
 
     // A recorded type of the checker, for span `start..end`.
@@ -309,10 +304,12 @@ impl W {
     pub fn missing_spans(inout self) -> ChunkSeq[u64] {
         sort_span_rows(inout self.missing);
         let mut spans = ChunkSeq::new[u64]();
-        let mut last_start: u64 = NONE64;
-        let mut last_end: u64 = NONE64;
+        let mut first = true;
+        let mut last_start: u64 = 0;
+        let mut last_end: u64 = 0;
         for row in self.missing.as_slice() {
-            if row.start != last_start || row.end != last_end {
+            if first || row.start != last_start || row.end != last_end {
+                first = false;
                 last_start = row.start;
                 last_end = row.end;
                 spans.push(row.start);
@@ -322,19 +319,19 @@ impl W {
         spans
     }
 
-    fn recorded(inout self, start: u32, end: u32) -> u32 {
+    fn recorded(inout self, start: u32, end: u32) -> Option[u32] {
         let key = (w64(start) << 32) | w64(end);
         let mut lo: u64 = 0;
         let mut hi = self.rec_key.len();
         loop {
             if lo >= hi {
-                self.missing.push(SpanRow { start: w64(start), end: w64(end), ty: NO_TY });
-                return NO_TY;
+                self.missing.push(SpanRow { start: w64(start), end: w64(end), ty: OTHER });
+                return Option::None;
             }
             let mid = (lo +% hi) >> 1;
             let entry = u64_at(in self.rec_key.as_slice(), mid);
             if entry == key {
-                return u32_at(in self.rec_ty.as_slice(), mid);
+                return Option::Some(u32_at(in self.rec_ty.as_slice(), mid));
             }
             if entry < key {
                 lo = mid +% 1;
@@ -344,22 +341,23 @@ impl W {
         }
     }
 
-    fn lookup(in self, name: u32) -> u32 {
+    fn lookup(in self, name: u32) -> Option[u32] {
         let mut i = self.bind_names.len();
         loop {
             if i == 0 {
-                return NO_TY;
+                return Option::None;
             }
             i = i -% 1;
             if u32_at(in self.bind_names.as_slice(), i) == name {
-                return u32_at(in self.bind_tys.as_slice(), i);
+                return Option::Some(u32_at(in self.bind_tys.as_slice(), i));
             }
         }
     }
 
-    fn push_binding(inout self.{bind_names, bind_tys}, name: u32, ty: u32) {
+    // A binding of no known type is bound at the Other type.
+    fn push_binding(inout self.{bind_names, bind_tys}, name: u32, ty: Option[u32]) {
         self.bind_names.push(name);
-        self.bind_tys.push(if ty == NO_TY { OTHER } else { ty });
+        self.bind_tys.push(ty.unwrap_or(OTHER));
     }
 
     fn open(inout self.{marks, bind_names}) {
@@ -381,28 +379,28 @@ impl W {
         has32(in self.buffers, name)
     }
 
-    fn find_adt(in self, name: u32) -> u32 {
+    fn find_adt(in self, name: u32) -> Option[u32] {
         let mut i = self.adt_name.len();
         loop {
             if i == 0 {
-                return NONE;
+                return Option::None;
             }
             i = i -% 1;
             if u32_at(in self.adt_name.as_slice(), i) == name {
-                return u32_at(in self.adt_node.as_slice(), i);
+                return Option::Some(u32_at(in self.adt_node.as_slice(), i));
             }
         }
     }
 
-    fn find_effect(in self, name: u32) -> u32 {
+    fn find_effect(in self, name: u32) -> Option[u32] {
         let mut i = self.eff_name.len();
         loop {
             if i == 0 {
-                return NONE;
+                return Option::None;
             }
             i = i -% 1;
             if u32_at(in self.eff_name.as_slice(), i) == name {
-                return u32_at(in self.eff_node.as_slice(), i);
+                return Option::Some(u32_at(in self.eff_node.as_slice(), i));
             }
         }
     }
@@ -490,10 +488,10 @@ fn field_at(in ast: Ast, i: u32) -> FieldNode {
     )
 }
 
-fn generic_name(in ast: Ast, i: u32) -> u32 {
+fn generic_name(in ast: Ast, i: u32) -> Option[u32] {
     match ast.generics.get(idx_from_raw[GenericNode](i)) {
-        Option::Some(g) => g.name,
-        Option::None => NONE,
+        Option::Some(g) => Option::Some(g.name),
+        Option::None => Option::None,
     }
 }
 
@@ -591,7 +589,7 @@ fn subst(inout walk: W, ty: u32, in names: ChunkSeq[u32], in vals: ChunkSeq[u32]
         }
         let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
         for i in 0..count {
-            let item = walk.item(ty, i);
+            let item = walk.item(ty, i).unwrap_or(OTHER);
             items.push(subst(inout walk, item, in names, in vals));
         }
         let resolved = walk.ty(TK_NAMED, name, in items);
@@ -601,7 +599,7 @@ fn subst(inout walk: W, ty: u32, in names: ChunkSeq[u32], in vals: ChunkSeq[u32]
     if kind == TK_TUPLE {
         let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
         for i in 0..walk.count(ty) {
-            let item = walk.item(ty, i);
+            let item = walk.item(ty, i).unwrap_or(OTHER);
             items.push(subst(inout walk, item, in names, in vals));
         }
         let resolved = walk.ty(TK_TUPLE, NONE, in items);
@@ -629,23 +627,23 @@ fn zip_vars(
         arg_count
     };
     for i in 0..pair_count {
-        names.push(generic_name(in ast, list_at(in ast, generics, i)));
-        vals.push(walk.item(ty, i));
+        names.push(generic_name(in ast, list_at(in ast, generics, i)).unwrap_or(NONE));
+        vals.push(walk.item(ty, i).unwrap_or(OTHER));
     }
 }
 
 // `Walk::field_type`: the type of field `field` of a value of type `ty`.
-fn field_type(in ast: Ast, inout walk: W, ty: u32, field: u32) -> u32 {
+fn field_type(in ast: Ast, inout walk: W, ty: u32, field: u32) -> Option[u32] {
     if walk.kind(ty) != TK_NAMED {
-        return NO_TY;
+        return Option::None;
     }
-    let adt_index = walk.find_adt(walk.name(ty));
-    if adt_index == NONE {
-        return NO_TY;
-    }
+    let adt_index = match walk.find_adt(walk.name(ty)) {
+        Option::Some(at) => at,
+        Option::None => return Option::None,
+    };
     let adt = adt_at(in ast, adt_index);
     if adt.is_enum || list_len(in ast, adt.variants) == 0 {
-        return NO_TY;
+        return Option::None;
     }
     let variant = variant_at(in ast, list_at(in ast, adt.variants, 0));
     for i in 0..list_len(in ast, variant.fields) {
@@ -658,17 +656,17 @@ fn field_type(in ast: Ast, inout walk: W, ty: u32, field: u32) -> u32 {
             let resolved = subst(inout walk, field_ty, in names, in vals);
             return_vector[u32](inout walk.work.ids, sink names);
             return_vector[u32](inout walk.work.ids, sink vals);
-            return resolved;
+            return Option::Some(resolved);
         }
     }
-    NO_TY
+    Option::None
 }
 
 // `Walk::payload`: the type of field `field` (position `i`) of constructor
 // `cname` of a value of type `ty`.
-fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) -> u32 {
+fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) -> Option[u32] {
     if walk.kind(ty) != TK_NAMED {
-        return NO_TY;
+        return Option::None;
     }
     let name = walk.name(ty);
     if (name == walk.s_option && cname == walk.s_some)
@@ -679,10 +677,10 @@ fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) 
     if name == walk.s_result && cname == walk.s_err {
         return walk.item(ty, 1);
     }
-    let adt_index = walk.find_adt(name);
-    if adt_index == NONE {
-        return NO_TY;
-    }
+    let adt_index = match walk.find_adt(name) {
+        Option::Some(at) => at,
+        Option::None => return Option::None,
+    };
     let adt = adt_at(in ast, adt_index);
     let mut found = NONE;
     for k in 0..list_len(in ast, adt.variants) {
@@ -693,7 +691,7 @@ fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) 
         }
     }
     if found == NONE {
-        return NO_TY;
+        return Option::None;
     }
     let variant = variant_at(in ast, found);
     let mut field_ast_ty = NONE;
@@ -708,7 +706,7 @@ fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) 
     }
     if !have {
         if i >= list_len(in ast, variant.fields) {
-            return NO_TY;
+            return Option::None;
         }
         field_ast_ty = field_at(in ast, list_at(in ast, variant.fields, i)).ty;
     }
@@ -719,28 +717,25 @@ fn payload(in ast: Ast, inout walk: W, ty: u32, cname: u32, field: u32, i: u64) 
     let resolved = subst(inout walk, field_ty, in names, in vals);
     return_vector[u32](inout walk.work.ids, sink names);
     return_vector[u32](inout walk.work.ids, sink vals);
-    resolved
+    Option::Some(resolved)
 }
 
 // `Walk::type_of`: the type of the place or value `expr_id`.
-fn type_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
+fn type_of(in ast: Ast, inout walk: W, expr_id: u32) -> Option[u32] {
     if expr_id == NONE {
-        return NO_TY;
+        return Option::None;
     }
     let node = expr_at(in ast, expr_id);
     if node.kind == E_NAME {
-        let ty = walk.lookup(node.a);
-        if ty != NO_TY {
-            return ty;
+        if let Option::Some(ty) = walk.lookup(node.a) {
+            return Option::Some(ty);
         }
         return walk.recorded(node.start, node.end);
     }
     if node.kind == E_FIELD {
-        let base_ty = type_of(in ast, inout walk, node.a);
-        if base_ty != NO_TY {
-            let field_ty = field_type(in ast, inout walk, base_ty, node.b);
-            if field_ty != NO_TY {
-                return field_ty;
+        if let Option::Some(base_ty) = type_of(in ast, inout walk, node.a) {
+            if let Option::Some(field_ty) = field_type(in ast, inout walk, base_ty, node.b) {
+                return Option::Some(field_ty);
             }
         }
         return walk.recorded(node.start, node.end);
@@ -750,7 +745,7 @@ fn type_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
 
 // `Walk::bind`: binds the names of pattern `pat_id`, which matches a value of
 // type `ty`.
-fn bind(in ast: Ast, inout walk: W, pat_id: u32, ty: u32) {
+fn bind(in ast: Ast, inout walk: W, pat_id: u32, ty: Option[u32]) {
     if pat_id == NONE {
         return;
     }
@@ -759,9 +754,19 @@ fn bind(in ast: Ast, inout walk: W, pat_id: u32, ty: u32) {
         walk.push_binding(node.a, ty);
     } else if node.kind == P_TUPLE {
         let count = list_len(in ast, node.a);
-        let split = walk.kind(ty) == TK_TUPLE && walk.count(ty) == count;
+        let split = match ty {
+            Option::Some(t) => if walk.kind(t) == TK_TUPLE && walk.count(t) == count {
+                Option::Some(t)
+            } else {
+                Option::None
+            },
+            Option::None => Option::None,
+        };
         for i in 0..count {
-            let item_ty = if split { walk.item(ty, i) } else { NO_TY };
+            let item_ty = match split {
+                Option::Some(t) => walk.item(t, i),
+                Option::None => Option::None,
+            };
             bind(in ast, inout walk, list_at(in ast, node.a, i), item_ty);
         }
     } else if node.kind == P_CONSTRUCTOR {
@@ -769,10 +774,9 @@ fn bind(in ast: Ast, inout walk: W, pat_id: u32, ty: u32) {
         for i in 0..count {
             let field = list_at(in ast, node.b, i << 1);
             let sub = list_at(in ast, node.b, (i << 1) +% 1);
-            let field_ty = if ty == NO_TY {
-                NO_TY
-            } else {
-                payload(in ast, inout walk, ty, node.a, field, i)
+            let field_ty = match ty {
+                Option::Some(t) => payload(in ast, inout walk, t, node.a, field, i),
+                Option::None => Option::None,
             };
             bind(in ast, inout walk, sub, field_ty);
         }
@@ -782,27 +786,28 @@ fn bind(in ast: Ast, inout walk: W, pat_id: u32, ty: u32) {
 // ---------------------------------------------------------------- buffers
 
 // `Walk::buffer_of`: the buffer type name when `expr_id` is `b.data` of a pinned
-// buffer or a mapping `b`, else NONE.
-fn buffer_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
+// buffer or a mapping `b`.
+fn buffer_of(in ast: Ast, inout walk: W, expr_id: u32) -> Option[u32] {
     if expr_id == NONE {
-        return NONE;
+        return Option::None;
     }
     let node = expr_at(in ast, expr_id);
     if node.kind != E_FIELD || node.b != walk.s_data {
-        return NONE;
+        return Option::None;
     }
-    let ty = type_of(in ast, inout walk, node.a);
-    if walk.kind(ty) == TK_NAMED && walk.is_buffer(walk.name(ty)) {
-        return walk.name(ty);
+    if let Option::Some(ty) = type_of(in ast, inout walk, node.a) {
+        if walk.kind(ty) == TK_NAMED && walk.is_buffer(walk.name(ty)) {
+            return Option::Some(walk.name(ty));
+        }
     }
-    NONE
+    Option::None
 }
 
 // `Walk::view_of`: the buffer type name when `expr_id` is a view of foreign
 // memory: `b.data`, `b.data[a..c]` or `b.data.as_slice()`.
-fn view_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
+fn view_of(in ast: Ast, inout walk: W, expr_id: u32) -> Option[u32] {
     if expr_id == NONE {
-        return NONE;
+        return Option::None;
     }
     let node = expr_at(in ast, expr_id);
     if node.kind == E_FIELD {
@@ -813,7 +818,7 @@ fn view_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
         if node.b != NONE && index_node.kind == E_BINARY && index_node.a == walk.s_range {
             return buffer_of(in ast, inout walk, node.a);
         }
-        return NONE;
+        return Option::None;
     }
     if node.kind == E_CALL {
         let callee = expr_at(in ast, node.a);
@@ -823,7 +828,7 @@ fn view_of(in ast: Ast, inout walk: W, expr_id: u32) -> u32 {
             return buffer_of(in ast, inout walk, callee.a);
         }
     }
-    NONE
+    Option::None
 }
 
 // `keeps_buffer`: the `ChunkSeq` methods that neither reallocate, nor
@@ -993,7 +998,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
     }
     let buffer = buffer_of(in ast, inout walk, expr_id);
     let node = expr_at(in ast, expr_id);
-    if buffer != NONE {
+    if let Option::Some(buffer) = buffer {
         if !ok {
             refuse(in ast, inout walk, buffer, expr_id);
         }
@@ -1018,7 +1023,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
             let stmt = stmt_at(in ast, list_at(in ast, node.a, i));
             if stmt.kind == ST_LET {
                 let view = view_of(in ast, inout walk, stmt.value);
-                if view != NONE {
+                if let Option::Some(view) = view {
                     let mut found = NONE;
                     for j in (i +% 1)..stmt_count {
                         let later = stmt_at(in ast, list_at(in ast, node.a, j)).value;
@@ -1048,7 +1053,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
                 let ty = if infer {
                     type_of(in ast, inout walk, stmt.value)
                 } else {
-                    from_ast(in ast, inout walk, stmt.ty)
+                    Option::Some(from_ast(in ast, inout walk, stmt.ty))
                 };
                 bind(in ast, inout walk, stmt.pat, ty);
             } else {
@@ -1072,7 +1077,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
             for i in 0..list_len(in ast, node.c) {
                 let arg = arg_at(in ast, list_at(in ast, node.c, i));
                 let view = view_of(in ast, inout walk, arg.expr);
-                if view != NONE {
+                if let Option::Some(view) = view {
                     refuse_view(
                         in ast,
                         inout walk,
@@ -1117,7 +1122,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
         for i in 0..list_len(in ast, node.a) {
             let param = param_at(in ast, list_at(in ast, node.a, i));
             let ty = from_ast(in ast, inout walk, param.ty);
-            walk.push_binding(param.name, ty);
+            walk.push_binding(param.name, Option::Some(ty));
         }
         expr(in ast, inout walk, node.e, false);
         walk.close();
@@ -1126,7 +1131,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
     } else if kind == E_FOR {
         expr(in ast, inout walk, node.b, false);
         walk.open();
-        bind(in ast, inout walk, node.a, NO_TY);
+        bind(in ast, inout walk, node.a, Option::None);
         expr(in ast, inout walk, node.c, false);
         walk.close();
     } else if kind == E_LOOP {
@@ -1146,7 +1151,7 @@ fn expr(in ast: Ast, inout walk: W, expr_id: u32, ok: bool) {
 fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     let node = expr_at(in ast, expr_id);
     let has_state = node.b != NONE;
-    let mut state_ty = NO_TY;
+    let mut state_ty: Option[u32] = Option::None;
     if has_state {
         expr(in ast, inout walk, node.c, false);
         state_ty = type_of(in ast, inout walk, node.c);
@@ -1154,15 +1159,16 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     expr(in ast, inout walk, node.d, false);
     let body_ty = type_of(in ast, inout walk, node.d);
     let ret_ty = if has_state {
-        if body_ty != NO_TY && state_ty != NO_TY {
-            let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
-            items.push(body_ty);
-            items.push(state_ty);
-            let resolved = walk.ty(TK_TUPLE, NONE, in items);
-            return_vector[u32](inout walk.work.ids, sink items);
-            resolved
-        } else {
-            NO_TY
+        match (body_ty, state_ty) {
+            (Option::Some(body), Option::Some(state)) => {
+                let mut items: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
+                items.push(body);
+                items.push(state);
+                let resolved = walk.ty(TK_TUPLE, NONE, in items);
+                return_vector[u32](inout walk.work.ids, sink items);
+                Option::Some(resolved)
+            },
+            _ => Option::None,
         }
     } else {
         body_ty
@@ -1172,7 +1178,7 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
         let return_clause = clause_at(in ast, list_at(in ast, node.e, 0));
         walk.open();
         for i in 0..list_len(in ast, return_clause.pats) {
-            let ty = if i == 0 { ret_ty } else { NO_TY };
+            let ty = if i == 0 { ret_ty } else { Option::None };
             bind(in ast, inout walk, list_at(in ast, return_clause.pats, i), ty);
         }
         expr(in ast, inout walk, return_clause.body, false);
@@ -1182,7 +1188,7 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
     let decl_index = walk.find_effect(eff.name);
     let mut names: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
     let mut vals: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
-    if decl_index != NONE {
+    if let Option::Some(decl_index) = decl_index {
         let decl = effect_decl(in ast, decl_index);
         let generic_count = list_len(in ast, decl.generics);
         let arg_count = list_len(in ast, eff.args);
@@ -1192,7 +1198,8 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
             arg_count
         };
         for i in 0..pair_count {
-            names.push(generic_name(in ast, list_at(in ast, decl.generics, i)));
+            let name = generic_name(in ast, list_at(in ast, decl.generics, i));
+            names.push(name.unwrap_or(NONE));
             let ty = from_ast(in ast, inout walk, list_at(in ast, eff.args, i));
             vals.push(ty);
         }
@@ -1201,7 +1208,7 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
         let clause = clause_at(in ast, list_at(in ast, node.e, ci));
         // The operation's parameter types, then the state's.
         let mut tys: ChunkSeq[u32] = take_vector[u32](inout walk.work.ids);
-        if decl_index != NONE {
+        if let Option::Some(decl_index) = decl_index {
             let decl = effect_decl(in ast, decl_index);
             for j in 0..list_len(in ast, decl.ops) {
                 let op = fn_at(in ast, list_at(in ast, decl.ops, j));
@@ -1216,12 +1223,12 @@ fn handle(in ast: Ast, inout walk: W, expr_id: u32) {
             }
         }
         if has_state {
-            tys.push(state_ty);
+            tys.push(state_ty.unwrap_or(OTHER));
         }
         walk.open();
         for i in 0..list_len(in ast, clause.pats) {
             let ty = u32_at(in tys.as_slice(), i);
-            bind(in ast, inout walk, list_at(in ast, clause.pats, i), ty);
+            bind(in ast, inout walk, list_at(in ast, clause.pats, i), Option::Some(ty));
         }
         return_vector[u32](inout walk.work.ids, sink tys);
         expr(in ast, inout walk, clause.body, false);
@@ -1261,7 +1268,7 @@ fn walk_function(in ast: Ast, inout walk: W, fi: u32) {
     for i in 0..list_len(in ast, func.params) {
         let param = param_at(in ast, list_at(in ast, func.params, i));
         let ty = from_ast(in ast, inout walk, param.ty);
-        walk.push_binding(param.name, ty);
+        walk.push_binding(param.name, Option::Some(ty));
     }
     expr(in ast, inout walk, func.body, false);
     walk.close();

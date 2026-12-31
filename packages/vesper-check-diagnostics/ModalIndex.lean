@@ -595,16 +595,25 @@ theorem column_found {A : Type} (rows : Array A) (name : A → UInt32) (key : UI
   funext i
   exact nameWord_beq _ _
 
+/-- A table word is a row unless it is the word of an empty slot. -/
+theorem row_in_value (word : UInt64) :
+    row_in word = if word = noRow then none else some word := by
+  by_cases empty : word = noRow
+  · subst empty
+    simp [row_in, «$block_row_in_1», noRow, Id.run, pure]
+  · have other : (word == 18446744073709551615) = false := beq_false_of_ne empty
+    simp [row_in, other, empty, Id.run, pure]
+
 /-- What a read of the nominal table answers is what the scan answers. -/
 structure FirstRow (graph : Array UInt64) (key : UInt32) : Prop where
   read : table_row adts aliases names graph 1 key =
-    if (nominal_row adts aliases key).2 then (nominal_row adts aliases key).1 else noRow
+    if (nominal_row adts aliases key).2 then some (nominal_row adts aliases key).1 else none
   live : (nominal_row adts aliases key).2 = true → (nominal_row adts aliases key).1 ≠ noRow
 
 theorem table_read (out : Array UInt64) (key : UInt32) :
     table_row adts aliases names out 1 key =
-      if nameWord key < names then u64_at out (graph_rows adts aliases + names + nameWord key)
-      else noRow := by
+      if nameWord key < names then row_in (u64_at out (graph_rows adts aliases + names + nameWord key))
+      else none := by
   have one : (1 : UInt64) * names = names := UInt64.one_mul names
   by_cases small : nameWord key < names
   · have open_ : ¬ nameWord key ≥ names := by
@@ -723,7 +732,7 @@ theorem index_first_row (graph : Array UInt64)
   have short : (adtNames adts ++ aliasNames aliases).length = adts.size + aliases.size := by
     simp [adtNames, aliasNames]
   have answer : table_row adts aliases names out 1 key =
-      firstIn (adtNames adts ++ aliasNames aliases) (nameWord key) := by
+      row_in (firstIn (adtNames adts ++ aliasNames aliases) (nameWord key)) := by
     rw [table_read adts aliases names out key, rowsWord]
     split
     next small =>
@@ -741,7 +750,7 @@ theorem index_first_row (graph : Array UInt64)
           exact beq_false_of_ne (fun same => large (same ▸ adtNamed row (Array.mem_toList_iff.mp member)))
         · obtain ⟨row, member, rfl⟩ := List.mem_map.mp held
           exact beq_false_of_ne (fun same => large (same ▸ aliasNamed row (Array.mem_toList_iff.mp member)))
-      simp [firstIn, none_]
+      simp [firstIn, none_, row_in_value]
   have index : ∀ j, emittedIndex (nominal_row adts aliases key) = some j →
       (nominal_row adts aliases key).2 = true ∧ (nominal_row adts aliases key).1.toNat = j := by
     intro j found
@@ -759,7 +768,7 @@ theorem index_first_row (graph : Array UInt64)
       next hit => simpa using hit
     refine ⟨?_, fun hit => absurd (miss.symm.trans hit) (by decide)⟩
     rw [answer, miss]
-    simp [firstIn, found]
+    simp [firstIn, found, row_in_value]
   | some j =>
     obtain ⟨hit, value⟩ := index j (scan.trans found)
     have below : j < noRow.toNat := by
@@ -772,7 +781,7 @@ theorem index_first_row (graph : Array UInt64)
       exact (Nat.mod_eq_of_lt (by omega : j < 2^64)).symm
     refine ⟨?_, fun _ => same ▸ row_live j below⟩
     rw [answer, hit, same]
-    simp [firstIn, found]
+    simp [firstIn, found, row_in_value, row_live j below]
 
 end
 end Vesper.ModalCorrespondence.NameIndex
