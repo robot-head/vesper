@@ -50,6 +50,37 @@ program that starts threads or calls a foreign function does not build. The buil
 also refuses recursion, an indirect call and a `main` that needs more than the
 stack.
 
+## The board
+
+A service reaches the image's board through
+[`@vesper-std/board`](../vesper-std/board). `with_board` handles its `Stdio`
+effect with the serial port and its `Clock` effect with a counter: the
+time-stamp counter on x86_64, whose rate it measures against the PIT, the generic
+timer on AArch64 and the `time` register on RISC-V. Standard input is at its end,
+and `sleep_ns` waits on the counter.
+
+```vesper
+use @vesper-std/board::with_board;
+use @vesper-std/io::{IoError, Stdio, println_str};
+
+fn service() -> u64 eff [Stdio, Fail[IoError]] {
+    println_str(in "ready");
+    0
+}
+
+fn main() -> u64 eff [Ffi[VesperBoard]] {
+    handle Fail[IoError] in {
+        with_board(inout || service())
+    } with {
+        return v => v,
+        raise(_error) => 1,
+    }
+}
+```
+
+A bare-metal build links no library. The `vesper-board` link of this package is
+the exception: it names routines that the image itself defines.
+
 ## Modules
 
 | File | Contents |

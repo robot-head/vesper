@@ -31,6 +31,9 @@ const RECURSION: Str = "fn count(n: u64) -> u64 { if n == 0 { 0 } else { count(w
 const DEEP: Str = "fn main() -> u64 {\n    let a = [3u64; 4000];\n    let mut total: u64 = 0;\n    for i in 0..4000 {\n        total = wrapping_add(total, a[i]);\n    }\n    total\n}\n";
 const PARAMETERS: Str = "fn main(count: u64) -> u64 { count }\n";
 
+// A service whose console and clock are the board's.
+const SERVICE_PROGRAM: Str = "use @vesper-std/board::with_board;\nuse @vesper-std/io::{IoError, Stdio, println_str};\nuse @vesper-std/pulse::Clock;\n\nfn service() -> u64 eff [Stdio, Clock, Fail[IoError]] {\n    let started = Clock::now_ns();\n    println_str(in \"ready\");\n    Clock::now_ns() -% started\n}\n\nfn main() -> u64 eff [Ffi[VesperBoard]] {\n    handle Fail[IoError] in {\n        with_board(inout || service())\n    } with {\n        return v => v,\n        raise(_error) => 1,\n    }\n}\n";
+
 // A package that reaches a device's registers through a `.vsys` mapping, and
 // one whose module links a library.
 const PACKAGE_MANIFEST: Str = "[package]\nname = \"@vesper-test/image-registers\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[registers]\"]\n\n[vsys.registers]\npath = \"sys/registers.vsys\"\n";
@@ -269,6 +272,45 @@ fn check_common(inout context: Context, in directory: Str, in target: Str)
     );
 }
 
+// The manifest line that depends on the standard library's `package` in `repo`.
+fn dependency(inout manifest: ChunkSeq[u8], in repo: Str, in package: Str) {
+    let folder = join3(in repo, in "/packages/vesper-std/", in package);
+    manifest.extend(in "\"@vesper-std/".as_bytes());
+    manifest.extend(in package.as_bytes());
+    manifest.extend(in "\" = { version = \"^0.1\", path = '".as_bytes());
+    manifest.extend(in folder.as_bytes());
+    manifest.extend(in "' }\n".as_bytes());
+}
+
+// A package of `SERVICE_PROGRAM`, whose dependencies are this repository's.
+fn service_case(inout context: Context, in directory: Str, in target: Str)
+    eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let stem = join(in "service-", in target);
+    let root = under(in directory, in stem.as_str());
+    create_dir_all(in under(in root.as_str(), in "src").as_str());
+    let mut manifest = ChunkSeq::new[u8]();
+    manifest.extend(
+        in "[package]\nname = \"@vesper-test/image-service\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Fail\", \"Alloc\", \"Ffi[VesperBoard]\"]\n\n[dependencies]\n"
+            .as_bytes()
+    );
+    dependency(inout manifest, in context.repo.as_str(), in "board");
+    dependency(inout manifest, in context.repo.as_str(), in "io");
+    dependency(inout manifest, in context.repo.as_str(), in "pulse");
+    write(in under(in root.as_str(), in "Loom.toml").as_str(), in manifest.as_slice());
+    write(in under(in root.as_str(), in "src/main.ves").as_str(), in SERVICE_PROGRAM.as_bytes());
+    let image = under(in directory, in join(in stem.as_str(), in IMAGE_SUFFIX).as_str());
+    build_case(
+        inout context,
+        in directory,
+        in stem.as_str(),
+        in root.as_str(),
+        in image.as_str(),
+        in target_flags(in target),
+        true,
+        in BUILT,
+    );
+}
+
 pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let scratch = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in scratch.as_str());
@@ -277,6 +319,9 @@ pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[I
     check_common(inout context, in directory, in AARCH64);
     check_common(inout context, in directory, in X86_64);
     check_unikernel(inout context, in directory);
+    service_case(inout context, in directory, in RISCV);
+    service_case(inout context, in directory, in AARCH64);
+    service_case(inout context, in directory, in X86_64);
     image_case(inout context, in directory, in "floats", in FLOATS, in AARCH64, true, in BUILT);
     image_case(inout context, in directory, in "floats", in FLOATS, in X86_64, true, in BUILT);
     image_case(
