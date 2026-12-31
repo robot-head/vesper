@@ -7,7 +7,8 @@ Quarry store. The coordinator relays Chorus RequestVote, AppendEntries and
 reply frames over loopback TCP as 4-byte length-prefixed JSON, and controls
 delivery order and logical time. Each replica syncs its Raft state before
 replying, and a client acknowledgement also requires a durable Quarry
-transaction. It runs on Linux.
+transaction. It runs on Linux. `packages/vesper-tempest-replica-sim` runs the
+same replica code without sockets under Tempest's state-space and chaos tiers.
 
 ```text
 vesper build packages/vesper-tempest-coordinator -o vesper-tempest-coordinator

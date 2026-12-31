@@ -1,0 +1,149 @@
+// One replica of the live swarm with its two disks on the Nightmare model. It
+// runs the node code of the replica binary: the same recovery and the same
+// request handling, with a `NodeLink` handler in place of the socket.
+use @vesper/chorus-durable::{
+    DurableLog,
+    LOG_FILE,
+    nightmare_disk_cut_append,
+    nightmare_disk_of,
+    nightmare_disk_power_cut,
+    open_nightmare,
+    sim_reopen,
+};
+use @vesper-test/tempest-replica::boot::{Booted, boot};
+use @vesper-test/tempest-replica::json::parse_request;
+use @vesper-test/tempest-replica::link::NodeLink;
+use @vesper-test/tempest-replica::node::Node;
+use @vesper-test/tempest-replica::tables::Tables;
+use @vesper-test/tempest-replica::worker::step;
+use @vesper/nightmare::{FsyncEioPolicy, PowerCut, new};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_of_nightmare,
+    nightmare_cut_write,
+    nightmare_open,
+    nightmare_power_cut,
+    nightmare_reopen,
+};
+use @vesper/quarry-store::{StoreLimits, limits_default, store_into_device};
+
+// The size of each disk's model: the pages and files a run can use.
+const MAX_PAGES: u64 = 512;
+const MAX_INODES: u64 = 8;
+// Store limits small enough to open a store for every explored state.
+const POOL_FRAMES: u64 = 8;
+const STORE_PAGES: u64 = 64;
+const LOG_REGION_BYTES: u64 = 65536;
+const GROUP_PAGES: u64 = 8;
+// A cut that keeps no whole sector and this many bytes of the page.
+const FIRST_SECTOR: u8 = 1;
+const TORN_BYTES: u16 = 10;
+
+pub affine struct Member {
+    pub node: Node,
+    pub tables: Tables,
+}
+
+// Which of a member's disks loses power in the middle of its next write.
+pub copy enum Torn {
+    RaftLog,
+    QuarryWal,
+}
+
+fn small_limits() -> StoreLimits {
+    let mut limits = limits_default();
+    limits.pool_frames = POOL_FRAMES;
+    limits.max_pages = STORE_PAGES;
+    limits.log_region_bytes = LOG_REGION_BYTES;
+    limits.max_group_pages = GROUP_PAGES;
+    limits
+}
+
+fn booted(sink raft: DurableLog, sink device: Device, nodes: u64, id: u64) -> Option[Member]
+    eff [Ffi[QuarryOs]] {
+    match boot(sink raft, sink device, small_limits(), nodes, id) {
+        Result::Ok(started) => {
+            let Booted { node, tables, created: _, tail: _ } = started;
+            Option::Some(Member { node, tables })
+        },
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Member `id` of `nodes` on empty disks.
+pub fn start(nodes: u64, id: u64) -> Option[Member] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let log_fs = new(MAX_PAGES, MAX_INODES, FsyncEioPolicy::KeepClean);
+    let opened = match open_nightmare(sink nightmare_disk_of(sink log_fs)) {
+        Result::Ok(opened) => opened,
+        Result::Err(_) => return Option::None,
+    };
+    let store_fs = new(MAX_PAGES, MAX_INODES, FsyncEioPolicy::KeepClean);
+    let (files, names) = nightmare_open(sink store_fs, false);
+    if let Result::Err(_) = names {
+        return Option::None;
+    }
+    booted(sink opened.log, sink device_of_nightmare(sink files), nodes, id)
+}
+
+// Cuts the power of the member's machine and boots it again from what its two
+// disks kept. `None` when it cannot start from them.
+pub fn restart(sink member: Member, nodes: u64, id: u64) -> Option[Member]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let Member { node, tables } = member;
+    let Node { core: _, raft, applied: _ } = node;
+    let Tables { store, reading: _, reader: _ } = tables;
+    let mut log = raft;
+    nightmare_disk_power_cut(inout log.disk.nightmare);
+    if let Result::Err(_) = sim_reopen(inout log) {
+        return Option::None;
+    }
+    let mut down = store_into_device(sink store);
+    nightmare_power_cut(inout down.nightmare);
+    if !nightmare_reopen(inout down.nightmare) {
+        return Option::None;
+    }
+    booted(sink log, sink down, nodes, id)
+}
+
+// The next write to the chosen disk loses power part of the way through.
+pub fn arm_torn_write(
+    inout member.{
+        node.raft.disk.nightmare.cut_append,
+        tables.store.core.dev.nightmare.cut_write
+    }: Member,
+    at: Torn,
+) {
+    let cut = PowerCut::MidApply(FIRST_SECTOR, TORN_BYTES);
+    match at {
+        Torn::RaftLog =>
+            nightmare_disk_cut_append(inout member.node.raft.disk.nightmare, in LOG_FILE, cut),
+        Torn::QuarryWal =>
+            nightmare_cut_write(inout member.tables.store.core.dev.nightmare, FileId::Wal, cut),
+    }
+}
+
+// Hands the member one request and returns its reply. `None` when the request
+// ended the node, as it would end the replica process.
+pub fn ask(inout member.{node, tables}: Member, in request: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let (served, reply) = handle NodeLink state reply = ChunkSeq::new[u8]() in {
+        step(inout member.node, inout member.tables)
+    } with {
+        return (served, reply) => (served, reply),
+        receive(reply, k) => {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in request);
+            k(parse_request(sink bytes), sink reply)
+        },
+        answer(bytes, reply, k) => {
+            let mut next = reply;
+            next.extend(in bytes);
+            k(Result::Ok(true), sink next)
+        },
+    };
+    match served {
+        Result::Ok(_) => Option::Some(reply),
+        Result::Err(_) => Option::None,
+    }
+}

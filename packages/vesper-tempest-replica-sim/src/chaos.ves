@@ -1,0 +1,63 @@
+// The chaos tier. A Crucible choice tape picks each step: a delivery or a
+// client action most of the time, and a fault otherwise.
+use self::world::{Budget, Choice, Disks, Numbered, Seen, Violation, enabled, take, world};
+use @vesper-test/tempest::tape::{ChoiceTape, seeded};
+
+// Out of `PERCENT` steps with a fault open, how many take one.
+const FAULT_PERCENT: u64 = 10;
+const PERCENT: u64 = 100;
+
+pub affine struct Run {
+    pub violation: Option[Violation],
+    pub seen: Seen,
+    pub trace: ChunkSeq[Choice],
+}
+
+fn is_fault(choice: Choice) -> bool {
+    match choice {
+        Choice::Restart(_) | Choice::Tear(_, _) | Choice::Isolate(_) | Choice::Drop(_) => true,
+        Choice::Campaign(_)
+        | Choice::Deliver(_)
+        | Choice::Replicate(_, _)
+        | Choice::Propose(_)
+        | Choice::Heal => false,
+    }
+}
+
+fn pick(inout tape: ChoiceTape, in choices: Slice[Numbered]) -> Option[Numbered] {
+    let mut faults = ChunkSeq::new[Numbered]();
+    let mut rest = ChunkSeq::new[Numbered]();
+    for c in choices {
+        if is_fault(c.choice) {
+            faults.push(c);
+        } else {
+            rest.push(c);
+        }
+    }
+    let fault = tape.draw(PERCENT -% 1, true) < FAULT_PERCENT;
+    let chosen = if (fault && !faults.is_empty()) || rest.is_empty() {
+        faults
+    } else {
+        rest
+    };
+    if chosen.is_empty() {
+        return Option::None;
+    }
+    chosen.try_get(tape.draw(chosen.len() -% 1, true))
+}
+
+pub fn chaos_run(seed: u64, steps: u64, budget: Budget, disks: Disks) -> Run
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let mut tape = seeded(seed);
+    let mut w = world(disks);
+    let mut trace = ChunkSeq::new[Choice]();
+    while trace.len() < steps && w.violation.is_none() {
+        let choices = enabled(in w, budget);
+        let Option::Some(next) = pick(inout tape, in choices.as_slice()) else {
+            break;
+        };
+        take(inout w, next.choice);
+        trace.push(next.choice);
+    }
+    Run { violation: w.violation, seen: w.seen, trace }
+}
