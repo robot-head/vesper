@@ -290,18 +290,18 @@ fn read_func(in p: Program, f: FnRow, inout r#out: Func) {
 }
 
 impl Func {
-    // The pass of parameter `name`, or NONE (not a parameter).
-    fn param_pass(in self, name: u32) -> u64 {
+    // The pass of parameter `name`; none when it is not a parameter.
+    fn param_pass(in self, name: u32) -> Option[u64] {
         for i in 0..self.param_names.len() {
             if u32_at(in self.param_names, i) == name {
-                return u64_at(in self.param_passes, i);
+                return Option::Some(u64_at(in self.param_passes, i));
             }
         }
-        18446744073709551615
+        Option::None
     }
 
     fn is_param(in self, name: u32) -> bool {
-        self.param_pass(name) != 18446744073709551615
+        self.param_pass(name).is_some()
     }
 
     fn captured(in self, name: u32) -> bool {
@@ -313,17 +313,24 @@ impl Func {
         false
     }
 
-    // The type of value `v`, or NONE32.
-    fn value_type(in self, v: u64) -> u32 {
+    // The type of value `v`.
+    fn value_type(in self, v: u64) -> Option[u32] {
         let t = u32_at(in self.value_types, v);
-        if t == 0 { NONE32 } else { t -% 1 }
+        if t == 0 {
+            Option::None
+        } else {
+            Option::Some(t -% 1)
+        }
     }
 
-    // The defining instruction of value `v` (an index into `insts`), or
-    // NONE32.
-    fn def(in self, v: u64) -> u32 {
+    // The defining instruction of value `v` (an index into `insts`).
+    fn def(in self, v: u64) -> Option[u32] {
         let d = u32_at(in self.defs, v);
-        if d == 0 { NONE32 } else { d -% 1 }
+        if d == 0 {
+            Option::None
+        } else {
+            Option::Some(d -% 1)
+        }
     }
 }
 
@@ -577,13 +584,12 @@ impl Dec {
         n.kind == TyKind::Named && self.c.world.lookup(n.name) != NONE32
     }
 
-    // `seq::elem`: the element type of `ChunkSeq[T]` or `Slice[T]`, or
-    // NONE32.
-    fn elem(in self, ty: u32) -> u32 {
+    // `seq::elem`: the element type of `ChunkSeq[T]` or `Slice[T]`.
+    fn elem(in self, ty: u32) -> Option[u32] {
         if self.is_seq(ty) || self.is_slice(ty) {
-            self.c.types.arg(ty, 0)
+            Option::Some(self.c.types.arg(ty, 0))
         } else {
-            NONE32
+            Option::None
         }
     }
 
@@ -849,7 +855,12 @@ impl Dec {
             let name = u32_at(in self.fn_.local_names, i);
             let ty = u32_at(in self.fn_.local_types, i);
             let pass = self.fn_.param_pass(name);
-            let param = pass != 18446744073709551615;
+            let param = pass.is_some();
+            // A parameter the caller still owns.
+            let lent = match pass {
+                Option::Some(mode) => mode != TyPass::Sink,
+                Option::None => false,
+            };
             let kind = if self.is_seq(ty) {
                 D_SEQ
             } else if self.is_string(ty) {
@@ -864,7 +875,7 @@ impl Dec {
             } else {
                 D_NONE
             };
-            if kind == D_NONE || self.fn_.captured(name) || (param && pass != TyPass::Sink) {
+            if kind == D_NONE || self.fn_.captured(name) || lent {
                 continue;
             }
             self.set_plan(name, kind);
@@ -915,11 +926,12 @@ impl Dec {
                         inout self.scratch,
                     );
                     let d = self.fn_.def(v);
-                    let borrow_read = if d == NONE32 {
-                        false
-                    } else {
-                        let di = p.inst(w(d));
-                        di.op == Op::Read && p.op(add(di.a, 2)) != TyPass::Sink
+                    let borrow_read = match d {
+                        Option::Some(defined) => {
+                            let di = p.inst(w(defined));
+                            di.op == Op::Read && p.op(add(di.a, 2)) != TyPass::Sink
+                        },
+                        Option::None => false,
                     };
                     if borrow_read
                         || bool_at(in self.borrowed.as_slice(), v)
@@ -1422,30 +1434,31 @@ impl Dec {
                 let nargs = p.op(inc(inst.a));
                 let source = if recv {
                     if nargs == 0 {
-                        NONE32
+                        Option::None
                     } else {
                         self.fn_.value_type(p.op(add(inst.a, 3)))
                     }
+                } else if inst.ty == NONE32 {
+                    Option::None
                 } else {
-                    inst.ty
+                    Option::Some(inst.ty)
                 };
-                let e = if source == NONE32 {
-                    NONE32
-                } else {
-                    self.elem(source)
+                let e: Option[u32] = match source {
+                    Option::Some(found) => self.elem(found),
+                    Option::None => Option::None,
                 };
                 put(inout o, " elem=");
-                if e == NONE32 {
-                    o.push(45);
-                    put(inout o, " stride=-");
-                } else {
-                    let d = default_type(inout self.c.types, e);
+                if let Option::Some(element) = e {
+                    let d = default_type(inout self.c.types, element);
                     self.write_type(d, inout o);
                     put(inout o, " stride=");
                     match self.stride(d) {
                         Option::Some(s) => push_decimal(inout o, s),
                         Option::None => o.push(45),
                     }
+                } else {
+                    o.push(45);
+                    put(inout o, " stride=-");
                 }
                 o.push(10);
             }
