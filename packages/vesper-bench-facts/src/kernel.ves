@@ -1,15 +1,26 @@
-// `vesper tool-facts bench` up to the build of the kernel
-// (`bench`): the source guards, the first parse error, the scalar profile,
-// the first check error and the native batch plan, each refused in the
-// reference compiler's words, then the library the CLI builds for
-// `vesper bench` to load.
-//
-// The library is the source with one more exported function, the wrapper,
-// which calls the entry and returns its value in the C word the bench tool
-// reads (`NativeKernel::run`): a `u64` or `i64` for an integer, 1 or 0 for a
-// bool, 0 for unit, and the float itself.
-use @vesper/ast::lower::{lower_source};
+// Check the original source and each specialized entry before exporting
+// the library for `vesper bench`. Scalar and byte-input wrappers return
+// a C word or float. Linear batches expose separate entries for staging,
+// consumption and teardown so only consumption falls inside the window.
+use @vesper-std/sugar::guard;
+use @vesper/ast::{Ast, fn_node_at, symbol_eq_bytes};
+use @vesper/ast::benchmark::{
+    CAP_DECL,
+    CAP_TYPE,
+    annotated,
+    benchmark_entry_point,
+    benchmark_signature,
+    byte_input,
+    completion_point,
+    defines,
+    harness_entry,
+    linear_batch,
+};
+use @vesper/ast::lower::lower_source;
+use @vesper/bench-abi::{LINEAR_RESULT, PROGRESS_FIELD};
+use self::linear::{EXPORT, PREPARE, TARGET, TEARDOWN, Split, specialize};
 use @vesper/check-diagnostics::CheckedFields;
+use @vesper/check-layout::{L_PRODUCT, layout_of, layouts_new};
 use @vesper/check-lower-input::{checked_all, lowered_run_source};
 use @vesper/json-doc::json::{put, put_string, put_u64};
 use @vesper/place-ir-lower::lower::L;
@@ -20,7 +31,9 @@ use self::guard::{
     scalar_refusal,
     source_refusal,
 };
+use self::input::{INPUT_DISPATCH, INPUT_TRY, specialize_entry};
 use self::plan::{
+    CYCLIC_CFG,
     PLANNED,
     Plan,
     RESULT_BOOL,
@@ -30,7 +43,9 @@ use self::plan::{
     RESULT_UNIT,
     RESULT_UNSIGNED,
     batch_plan,
+    checked_plan,
     plan_refusal_text,
+    sampled_plan,
 };
 use self::steps::{LoopWork, loop_work};
 
@@ -53,6 +68,12 @@ const KIND: Str = "bench";
 const BATCH_MODULES: u64 = 1;
 const BATCH_COMPILATIONS: u64 = 1;
 const BATCH_ENTRIES: u64 = 1;
+enum BatchRoot: _ {
+    Prepare,
+    Teardown,
+    Body,
+    Count,
+}
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
@@ -68,6 +89,8 @@ pub enum Bench {
 pub struct Kernel {
     // The library's source: the bench source and the wrapper.
     pub library: ChunkSeq[u8],
+    pub batched: bool,
+    pub sampled: bool,
     // The wrapper's exported symbol.
     pub symbol: ChunkSeq[u8],
     // The `batch` object of the answer.
@@ -124,13 +147,33 @@ fn first_diagnostic(in fields: Slice[u8]) -> Bench {
     Bench::BenchError(text)
 }
 
-// The kernel of `entry` in `source`, or why Rust refuses it. `syntax` holds
+// Check the original as well as the derived library. Splitting a call into
+// host entry points must never erase a bad effect row or a linearity error.
+fn check_source(in text: Str) -> Option[Bench] {
+    match checked_all(in text) {
+        CheckedFields::Fields(count, fields) => if count != 0 {
+            return Option::Some(first_diagnostic(in fields.as_slice()));
+        },
+        CheckedFields::Declined(_) => return Option::Some(Bench::BenchDeclined),
+    }
+    Option::None
+}
+
+// The kernel of `entry` in `source` or why it was refused. `syntax` holds
 // the source's parse errors as `syntax_fields` of @vesper/driver-front writes
 // them, empty when it parses.
 pub fn bench_kernel(in source: Slice[u8], in syntax: Slice[u8], in entry: Slice[u8]) -> Bench {
-    let text = match String::from_utf8(in source) {
-        Option::Some(t) => t,
-        Option::None => return Bench::BenchDeclined,
+    bench_kernel_with_input(in source, in syntax, in entry, in "".as_bytes())
+}
+
+pub fn bench_kernel_with_input(
+    in source: Slice[u8],
+    in syntax: Slice[u8],
+    in entry: Slice[u8],
+    in sample: Slice[u8],
+) -> Bench {
+    guard let Option::Some(text) = String::from_utf8(in source) else {
+        return Bench::BenchDeclined;
     };
     match source_refusal(in text.as_str()) {
         Option::Some(code) => return guard_error(code),
@@ -139,7 +182,140 @@ pub fn bench_kernel(in source: Slice[u8], in syntax: Slice[u8], in entry: Slice[
     if !syntax.is_empty() {
         return first_diagnostic(in syntax);
     }
-    let ast = lower_source(in text.as_str()).ast;
+    let parsed = lower_source(in text.as_str());
+    if let Option::Some(bytes) = isolated(in parsed.ast, in source, in entry) {
+        // The complete suite must pass the ownership and effect checks,
+        // even for a branch that is not being measured.
+        if let Option::Some(failure) = check_source(in text.as_str()) {
+            return failure;
+        }
+        guard let Option::Some(one) = String::from_utf8(in bytes.as_slice()) else {
+            return Bench::BenchDeclined;
+        };
+        let selected = lower_source(in one.as_str());
+        if selected.desync != 0 || !selected.p.d.code.is_empty() {
+            return Bench::BenchDeclined;
+        }
+        return select_kernel(in selected.ast, in one.as_str(), in entry, in sample);
+    }
+    select_kernel(in parsed.ast, in text.as_str(), in entry, in sample)
+}
+
+// A library installs a handler for exactly one entry. Keep ordinary
+// callees, declarations and source offsets. Blank only other top-level
+// harness entry spans, which cannot be called from the pure export. A
+// reference to one would fail the second check before lowering.
+fn isolated(in ast: Ast, in source: Slice[u8], in entry: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let mut need_cap = false;
+    for i in 0..ast.fns.len() {
+        let f = fn_node_at(in ast, wrapping_u32(i));
+        if symbol_eq_bytes(in ast, f.name, in entry)
+            || !harness_entry(in ast, f)
+            || !annotated(in ast, f, in source)
+        {
+            continue;
+        }
+        if bytes.is_empty() {
+            bytes.extend(in source);
+        }
+        need_cap = need_cap || linear_batch(in ast, f).is_some();
+        for j in widen_u64(f.start)..widen_u64(f.end) {
+            let _ = bytes.try_set(j, SPACE);
+        }
+    }
+    if bytes.is_empty() {
+        return Option::None;
+    }
+    if need_cap && !defines(in ast, in CAP_TYPE) {
+        put(inout bytes, in "\n");
+        put(inout bytes, in CAP_DECL);
+    }
+    Option::Some(bytes)
+}
+
+const SPACE: u8 = 32;
+
+fn select_kernel(in ast: Ast, in text: Str, in entry: Slice[u8], in sample: Slice[u8]) -> Bench {
+    let source = text.as_bytes();
+    for i in 0..ast.fns.len() {
+        let f = fn_node_at(in ast, wrapping_u32(i));
+        if !symbol_eq_bytes(in ast, f.name, in entry) {
+            continue;
+        }
+        let sampled = byte_input(in ast, f);
+        if sampled && sample.is_empty() {
+            return error(in "a byte-slice benchmark requires --input FILE".as_bytes());
+        }
+        if !sampled && !sample.is_empty() {
+            return error(
+                in "--input requires one borrowed Slice[u8] or AlignedSlice[u8, 64] parameter"
+                    .as_bytes()
+            );
+        }
+        if !sampled && !harness_entry(in ast, f) {
+            // In an annotated suite only this entry must have a scalar
+            // signature. Check every reachable operation in the plan.
+            if annotated(in ast, f, in source)
+                && benchmark_signature(in ast, f)
+                && benchmark_entry_point(in ast, f)
+            {
+                return planned_kernel(in text, in entry, in entry, in "".as_bytes(), false);
+            }
+            break;
+        }
+        if let Option::Some(failure) = check_source(in text) {
+            return failure;
+        }
+        if let Option::Some(spec) = linear_batch(in ast, f) {
+            guard let Option::Some(split) = specialize(in ast, in source, f, spec) else {
+                return error(
+                    in "linear batch requires a fixed-size linear struct with scalar leaves"
+                        .as_bytes()
+                );
+            };
+            return linear_kernel(sink split, in entry);
+        }
+        guard let Option::Some(point) = completion_point(in ast, f) else {
+            return error(
+                in "bench requires a linear batch or a scalar result with at most one unconditional, nonempty causal progress point at completion"
+                    .as_bytes()
+            );
+        };
+        let mut progress = ChunkSeq::new[u8]();
+        guard let Option::Some(bytes) = specialize_entry(
+            in ast,
+            f,
+            in source,
+            in sample,
+            point,
+            inout progress,
+        ) else {
+            return error(
+                in "bench input accepts at most one IsaProfile parameter and one concrete Fail error type"
+                    .as_bytes()
+            );
+        };
+        guard let Option::Some(specialized) = String::from_utf8(in bytes.as_slice()) else {
+            return Bench::BenchDeclined;
+        };
+        if sampled {
+            return planned_kernel(
+                in specialized.as_str(),
+                in entry,
+                in INPUT_DISPATCH.as_bytes(),
+                in progress.as_slice(),
+                true,
+            );
+        }
+        return planned_kernel(
+            in specialized.as_str(),
+            in entry,
+            in entry,
+            in progress.as_slice(),
+            false,
+        );
+    }
     match scalar_refusal(in ast) {
         Option::Some(code) => return guard_error(code),
         Option::None => {},
@@ -148,47 +324,151 @@ pub fn bench_kernel(in source: Slice[u8], in syntax: Slice[u8], in entry: Slice[
         Option::Some(code) => return guard_error(code),
         Option::None => {},
     }
-    match checked_all(in text.as_str()) {
-        CheckedFields::Fields(count, fields) => if count != 0 {
-            return first_diagnostic(in fields.as_slice());
-        },
-        CheckedFields::Declined(_) => return Bench::BenchDeclined,
+    planned_kernel(in text, in entry, in entry, in "".as_bytes(), false)
+}
+
+fn planned_kernel(
+    in text: Str,
+    in entry: Slice[u8],
+    in call: Slice[u8],
+    in progress: Slice[u8],
+    sampled: bool,
+) -> Bench {
+    if let Option::Some(failure) = check_source(in text) {
+        return failure;
     }
     let mut atomic = false;
     let mut declined: u64 = 0;
-    let l: L = match lowered_run_source(in text.as_str(), inout atomic, inout declined) {
-        Option::Some(l) => l,
-        Option::None => return Bench::BenchDeclined,
+    guard let Option::Some(found) = lowered_run_source(in text, inout atomic, inout declined) else {
+        return Bench::BenchDeclined;
     };
-    let mut plan = batch_plan(in l, in entry);
-    if plan.refusal != PLANNED {
-        let mut message = ChunkSeq::new[u8]();
-        plan_refusal_text(in l, in plan, in entry, inout message);
-        return Bench::BenchError(message);
+    let mut l = found;
+    let mut plan = if sampled {
+        sampled_plan(in l, in call)
+    } else {
+        batch_plan(in l, in call)
+    };
+    // Run the checked, closed call on these exact bytes without the
+    // word export's handler. An invalid sample never enters timing.
+    if plan.refusal == PLANNED
+        && sampled
+        && l.ctx.names.lookup(in INPUT_TRY.as_bytes()) != NO_SYMBOL
+    {
+        guard let LoopWork::LoopSteps(_) = loop_work(
+            in text.as_bytes(),
+            in INPUT_TRY.as_bytes(),
+        ) else {
+            return error(in "bench input failed the fallible kernel probe".as_bytes());
+        };
     }
-    if plan.loops {
-        if dispatches_unlike_evaluator(in ast) {
+    if plan.refusal == PLANNED && plan.loops {
+        if dispatches_unlike_evaluator(in lower_source(in text).ast) {
             return error(in UNCHECKED_DISPATCH.as_bytes());
         }
-        match loop_work(in source, in entry) {
+        match loop_work(in text.as_bytes(), in call) {
             LoopWork::LoopSteps(steps) => plan.max_entry_work = steps,
             LoopWork::LoopRefused(message) => return Bench::BenchError(message),
             LoopWork::LoopDeclined => return Bench::BenchDeclined,
         }
     }
+    if plan.refusal != PLANNED {
+        let mut message = ChunkSeq::new[u8]();
+        plan_refusal_text(in l, in plan, in entry, inout message);
+        return Bench::BenchError(message);
+    }
     let wrapper = wrapper_name(in l);
     let mut library = ChunkSeq::new[u8]();
-    library.extend(in source);
-    put_wrapper(inout library, in wrapper.as_slice(), in entry, in plan);
+    library.extend(in text.as_bytes());
+    put_wrapper(inout library, in wrapper.as_slice(), in call, in plan);
+    let symbol = export_symbol(in wrapper.as_slice());
+    Bench::BenchKernel(Kernel {
+        library,
+        batched: false,
+        sampled,
+        symbol,
+        batch: batch_json(in entry, in plan, false, in progress),
+    })
+}
+
+// Check the actual three roots independently. In particular the harness's
+// one reservation cannot enter the consumer's allocation proof. An input
+// depends on its slot, so a probe at a single index cannot bound a cycle.
+fn linear_kernel(sink split: Split, in entry: Slice[u8]) -> Bench {
+    let Split { library, item, words } = split;
+    guard let Option::Some(text) = String::from_utf8(in library.as_slice()) else {
+        return Bench::BenchDeclined;
+    };
+    if let Option::Some(failure) = check_source(in text.as_str()) {
+        return failure;
+    }
+    let mut atomic = false;
+    let mut declined: u64 = 0;
+    guard let Option::Some(found) = lowered_run_source(
+        in text.as_str(),
+        inout atomic,
+        inout declined,
+    ) else {
+        return Bench::BenchDeclined;
+    };
+    let mut l = found;
+    let ticket = l.ctx.names.lookup(in item.as_slice());
+    if ticket == NO_SYMBOL {
+        return Bench::BenchDeclined;
+    }
+    // Cross-check the independently derived slot size against the exact
+    // layout that ChunkSeq uses for this element before lending a buffer.
+    let mut layouts = layouts_new();
+    let ty = l.ctx.types.named0(ticket);
+    let id = layout_of(inout layouts, inout l.ctx.types, inout l.ctx.names, in l.ctx.world, ty);
+    if id == NO_SYMBOL
+        || layouts.node(id).kind != L_PRODUCT
+        || widen_u64(layouts.node(id).size) != words *% WORD_BYTES
+    {
+        return error(in "linear batch slot differs from the native ticket layout".as_bytes());
+    }
+    for root in 0..BatchRoot::Count {
+        let name = if root == BatchRoot::Prepare {
+            PREPARE
+        } else if root == BatchRoot::Teardown {
+            TEARDOWN
+        } else {
+            TARGET
+        };
+        let mut plan = checked_plan(in l, in name.as_bytes(), ticket);
+        if plan.loops {
+            plan.refusal = CYCLIC_CFG;
+        }
+        if plan.refusal != PLANNED {
+            let mut message = ChunkSeq::new[u8]();
+            plan_refusal_text(in l, in plan, in name.as_bytes(), inout message);
+            return Bench::BenchError(message);
+        }
+        if root == BatchRoot::Body {
+            let mut symbol = ChunkSeq::new[u8]();
+            put(inout symbol, in EXPORT);
+            let batch = batch_json(in entry, in plan, true, in "".as_bytes());
+            return Bench::BenchKernel(Kernel {
+                library,
+                batched: true,
+                sampled: false,
+                symbol,
+                batch,
+            });
+        }
+    }
+    Bench::BenchDeclined
+}
+
+fn export_symbol(in entry: Slice[u8]) -> ChunkSeq[u8] {
     let mut symbol = ChunkSeq::new[u8]();
     put(inout symbol, in EXPORT_PREFIX);
     put(inout symbol, in LIBRARY_NAME);
     put(inout symbol, in EXPORT_SEPARATOR);
-    symbol.extend(in wrapper.as_slice());
-    Bench::BenchKernel(Kernel { library, symbol, batch: batch_json(in entry, in plan) })
+    symbol.extend(in entry);
+    symbol
 }
 
-// The wrapper's name: one the source does not use.
+// Choose a wrapper name the input does not use.
 fn wrapper_name(in l: L) -> ChunkSeq[u8] {
     let mut name = ChunkSeq::new[u8]();
     put(inout name, in WRAPPER_NAME);
@@ -242,13 +522,20 @@ fn put_wrapper(
 
 // `{"entries":[{"name":..,"result":..}],"stats":{..}}`, the keys sorted as
 // serde_json writes a `json!` object.
-fn batch_json(in entry: Slice[u8], in plan: Plan) -> ChunkSeq[u8] {
+fn batch_json(
+    in entry: Slice[u8],
+    in plan: Plan,
+    batched: bool,
+    in progress: Slice[u8],
+) -> ChunkSeq[u8] {
     let mut r#out = ChunkSeq::new[u8]();
     put(inout r#out, in "{\"entries\":[{\"name\":");
     put_string(inout r#out, in entry);
     put(inout r#out, in ",\"result\":");
     let class = plan.result.class;
-    if class == RESULT_UNSIGNED {
+    if batched {
+        put_string(inout r#out, in LINEAR_RESULT.as_bytes());
+    } else if class == RESULT_UNSIGNED {
         put(inout r#out, in "{\"unsigned\":");
         put_u64(inout r#out, plan.result.bits);
         put(inout r#out, in "}");
@@ -265,7 +552,14 @@ fn batch_json(in entry: Slice[u8], in plan: Plan) -> ChunkSeq[u8] {
     } else {
         put(inout r#out, in "\"unit\"");
     }
-    put(inout r#out, in "}],\"stats\":{\"compilations\":");
+    put(inout r#out, in "}],\"heap_free\":true,");
+    if !progress.is_empty() {
+        put_string(inout r#out, in PROGRESS_FIELD.as_bytes());
+        put(inout r#out, in ":");
+        put_string(inout r#out, in progress);
+        put(inout r#out, in ",");
+    }
+    put(inout r#out, in "\"stats\":{\"compilations\":");
     put_u64(inout r#out, BATCH_COMPILATIONS);
     put(inout r#out, in ",\"defined_functions\":");
     put_u64(inout r#out, plan.defined_functions);

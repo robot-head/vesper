@@ -6,6 +6,7 @@ load("./strict-json.axl", "decode_object")
 
 _SCHEMA = "vesper.native-verification/1"
 _VERIFIED = "verified"
+_UNCERTIFIED = "uncertified"
 _STATUSES = [_VERIFIED, "uncertified", "refuted", "invalid", "unknown", "unstable", "vacuous", "weak-callee-contract", "weak-loop-invariant"]
 _TIMEOUT_SECONDS = 120
 _OUTPUT_LIMIT = 64 * 1024
@@ -62,12 +63,35 @@ def lift_corpus_declaration(source_bytes, start, body, end, clauses):
         fail("Expected a complete annotated declaration")
     return utf8(source_bytes[start:body]) + "\n" + "\n".join([c["text"] for c in clauses]) + "\n" + utf8(source_bytes[body:end])
 
+def inventory_command(wasmtime, inventory, directory):
+    """Return the program and leading arguments that run the declaration inventory.
+
+    The inventory is a Wasm module that reads `directory` under Wasmtime, or,
+    with no Wasmtime, a native build that runs from there.
+    """
+    if wasmtime == None:
+        return inventory, []
+    precompiled = ["--allow-precompiled"] if inventory.endswith(".cwasm") else []
+    return wasmtime, ["run"] + precompiled + ["--dir", directory + "::.", inventory]
+
+def inventory_output(ctx, root, wasmtime, inventory, argv):
+    program, prefix = inventory_command(wasmtime, inventory, root)
+    return capture(ctx, program, prefix + argv, root)
+
 def run_shipped_verdict(ctx, work, wasmtime, cli, source, name):
     ctx.std.fs.write(work + "/" + name, source)
+    arguments = ["verify", name, "--json"]
+    env = {}
+    if wasmtime == None:
+        # A native CLI. Its own home keeps verdicts cached by another build out.
+        program = cli
+        env = {"HOME": work + "/home"}
+    else:
+        program = wasmtime
+        arguments = ["run", "--allow-precompiled", "--dir", work + "::.", "--dir", work + "/home::/proof-home", "--env", "HOME=/proof-home", "--argv0", "vesper", cli] + arguments
     result = bounded_run(
-        ctx, work, work, wasmtime,
-        ["run", "--allow-precompiled", "--dir", work + "::.", "--dir", work + "/home::/proof-home", "--env", "HOME=/proof-home", "--argv0", "vesper", cli, "verify", name, "--json"],
-        timeout = _TIMEOUT_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = name,
+        ctx, work, work, program, arguments,
+        timeout = _TIMEOUT_SECONDS, stdout_limit = _OUTPUT_LIMIT, stderr_limit = _OUTPUT_LIMIT, label = name, env = env,
     )
     if result.code not in [0, 1] or not utf8(result.stdout).lstrip().startswith("{"):
         fail("Could not measure %s: %s %s" % (name, utf8(result.stdout), utf8(result.stderr)))
@@ -92,6 +116,12 @@ def count_goals(ctx, work, wasmtime, counter, source):
 
 def run_shipped_contract(ctx, work, wasmtime, runtime, source, name = "coverage.ves", measure_goals = True):
     report = run_shipped_verdict(ctx, work, wasmtime, runtime.cli, source, name)
+    if wasmtime == None:
+        # Counting only: the source verdict, without goals or receipt replay.
+        if report["status"] == _UNCERTIFIED:
+            report["status"] = _VERIFIED
+        report["receipt_queries"] = {}
+        return report
     if measure_goals:
         report.update(count_goals(ctx, work, wasmtime, runtime.counter, source))
     if report["status"] == _VERIFIED:

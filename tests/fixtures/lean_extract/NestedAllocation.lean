@@ -647,6 +647,30 @@ theorem saved_identity (i : Inputs) (value : UInt64) (p : Park)
 
 end SysV
 
+namespace Win64
+
+open EvidenceUnwind.Win64
+
+def inject (m : Machine) (s : Entry) : Entry :=
+  {s with regs := fun r => if (NestedAllocation.saved .windows).contains r then actual m r (s.regs r) else s.regs r}
+
+allocation_recursion_budget
+theorem saved_identity (i : Inputs) (value : UInt64) (p : Park) (s : Entry) (base : Nat)
+    (valid : Valid s base) (top : Nat) :
+    ∃ m out, capture windowsCode .windows i value p = some m ∧
+      execute switch_win_code (inject m s) = some out ∧
+      parked (inject m s) out top (.reg (index .windows p)) = some (identity i p) := by
+  let m := point .windows i value p
+  have ok : Valid (inject m s) base := by
+    cases valid
+    constructor <;> assumption
+  obtain ⟨out, ran, eq⟩ := image _ _ top ok
+  refine ⟨m, out, captured .windows i value p, ran, ?_⟩
+  rw [eq]
+  cases p <;> rfl
+
+end Win64
+
 -- The second operation is forwarded explicitly to the outer installation.
 -- Resolve both sites in the same lexical environment, even when the caller
 -- supplied additional slots beyond the two required by this entry.

@@ -28,7 +28,6 @@ use @vesper/check-data::util::{add, n32, u32_at, u64_at, u8_at, w};
 use self::session_input::{put_num, put_str, put_sym, read_q_names, read_q_types, sym};
 
 const NONE32: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 const OFFSET_STR: Str = "14695981039346656037";
 const HASH_MIX: Str = "vesper_builtin_hash_mix";
@@ -159,14 +158,14 @@ fn is_request(in names: Names, conf: ConfInfo) -> bool {
         && conf.empty_body
 }
 
-fn find_derivable_struct(in module: BuiltinMod, name: u32) -> u64 {
+fn find_derivable_struct(in module: BuiltinMod, name: u32) -> Option[u64] {
     for i in 0..module.structs.len() {
         let struct_info = struct_at(in module, i);
         if !struct_info.is_enum && !struct_info.has_row_gen && struct_info.name == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn mentions_name(in types: Types, ty: u32, name: u32) -> bool {
@@ -235,20 +234,19 @@ fn same_type_bt(in types: Types, a: u32, b: u32) -> bool {
     false
 }
 
-fn param_index(in module: BuiltinMod, gen_start: u32, gen_count: u32, name: u32) -> u64 {
+fn param_index(in module: BuiltinMod, gen_start: u32, gen_count: u32, name: u32) -> Option[u64] {
     for i in 0..w(gen_count) {
         if u32_at(in module.gen_names, add(w(gen_start), i)) == name {
-            return i;
+            return Option::Some(i);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn copy_type(in module: BuiltinMod, ty: u32, gen_start: u32, gen_count: u32) -> bool {
     let node = node_at(in module.ctx.types, ty);
     if node.kind == K_NAMED && node.n == 0 {
-        let param_pos = param_index(in module, gen_start, gen_count, node.name);
-        if param_pos != NONE64 {
+        if let Option::Some(param_pos) = param_index(in module, gen_start, gen_count, node.name) {
             return u8_at(in module.gen_bounds, add(w(gen_start), param_pos)) == M_COPY;
         }
     }
@@ -269,8 +267,7 @@ fn copy_type(in module: BuiltinMod, ty: u32, gen_start: u32, gen_count: u32) -> 
         return true;
     }
     if node.kind == K_NAMED {
-        let struct_idx = find_derivable_struct(in module, node.name);
-        if struct_idx != NONE64 {
+        if let Option::Some(struct_idx) = find_derivable_struct(in module, node.name) {
             return struct_at(in module, struct_idx).mode == M_COPY;
         }
     }
@@ -296,7 +293,7 @@ fn user_impl_covers(in module: BuiltinMod, trait_name: u32, ty: u32) -> bool {
                 if !(arg_node.kind == K_NAMED
                     && arg_node.n == 0
                     && param_index(in module, conf.gen_start, conf.gen_count, arg_node.name)
-                        != NONE64)
+                        .is_some())
                 {
                     all_params = false;
                     break;
@@ -374,7 +371,7 @@ fn type_conforms(
 ) -> bool {
     let node = node_at(in module.ctx.types, ty);
     if node.kind == K_NAMED && node.n == 0 {
-        if param_index(in module, gen_start, gen_count, node.name) != NONE64 {
+        if param_index(in module, gen_start, gen_count, node.name).is_some() {
             return true;
         }
         if is_scalar(in module.ctx.names, node.name) {
@@ -408,10 +405,9 @@ fn type_conforms(
         if user_impl_covers(in module, trait_name, ty) {
             return true;
         }
-        let struct_idx = find_derivable_struct(in module, node.name);
-        if struct_idx == NONE64 {
+        let Option::Some(struct_idx) = find_derivable_struct(in module, node.name) else {
             return false;
-        }
+        };
         if !has_request(in req_trait, in req_struct, trait_name, node.name) {
             return false;
         }
@@ -883,10 +879,9 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
             continue;
         }
         let self_node = node_at(in module.ctx.types, conf.self_ty);
-        let mut target_idx: u64 = NONE64;
+        let mut target: Option[u64] = Option::None;
         if self_node.kind == K_NAMED && !conf.has_where {
-            let struct_idx = find_derivable_struct(in module, self_node.name);
-            if struct_idx != NONE64 {
+            if let Option::Some(struct_idx) = find_derivable_struct(in module, self_node.name) {
                 let struct_info = struct_at(in module, struct_idx);
                 if w(self_node.n) == w(struct_info.gen_count)
                     && w(conf.gen_count) == w(self_node.n)
@@ -905,36 +900,39 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
                         }
                     }
                     if params_ok {
-                        target_idx = struct_idx;
+                        target = Option::Some(struct_idx);
                     }
                 }
             }
         }
-        if target_idx == NONE64 {
-            let start = start_diag(inout diags, "E0616", conf.span_start, conf.span_end);
-            put_str(inout diags, "an empty `impl ");
-            put_sym(inout diags, in module.ctx.names, conf.trait_name);
-            put_str(inout diags, " for ");
-            display(in module.ctx.types, in module.ctx.names, conf.self_ty, inout diags);
-            put_str(inout diags, "` derives ");
-            put_sym(inout diags, in module.ctx.names, conf.trait_name);
-            put_str(
-                inout diags,
-                ", which needs a struct of this package with all its parameters in order and no where clause (for example `impl[T] ",
-            );
-            put_sym(inout diags, in module.ctx.names, conf.trait_name);
-            put_str(inout diags, " for Pair[T] {}`); write the methods of ");
-            put_sym(inout diags, in module.ctx.names, conf.trait_name);
-            put_str(inout diags, " otherwise");
-            end_diag(inout diags, start);
-            continue;
+        match target {
+            Option::Some(target_idx) => {
+                let _ = req_trait.try_set(count, conf.trait_name);
+                let _ = req_struct_idx.try_set(count, target_idx);
+                let _ = req_struct_name.try_set(count, struct_at(in module, target_idx).name);
+                let _ = req_span_start.try_set(count, conf.span_start);
+                let _ = req_span_end.try_set(count, conf.span_end);
+                count = count +% 1;
+            }
+            Option::None => {
+                let start = start_diag(inout diags, "E0616", conf.span_start, conf.span_end);
+                put_str(inout diags, "an empty `impl ");
+                put_sym(inout diags, in module.ctx.names, conf.trait_name);
+                put_str(inout diags, " for ");
+                display(in module.ctx.types, in module.ctx.names, conf.self_ty, inout diags);
+                put_str(inout diags, "` derives ");
+                put_sym(inout diags, in module.ctx.names, conf.trait_name);
+                put_str(
+                    inout diags,
+                    ", which needs a struct of this package with all its parameters in order and no where clause (for example `impl[T] ",
+                );
+                put_sym(inout diags, in module.ctx.names, conf.trait_name);
+                put_str(inout diags, " for Pair[T] {}`); write the methods of ");
+                put_sym(inout diags, in module.ctx.names, conf.trait_name);
+                put_str(inout diags, " otherwise");
+                end_diag(inout diags, start);
+            }
         }
-        let _ = req_trait.try_set(count, conf.trait_name);
-        let _ = req_struct_idx.try_set(count, target_idx);
-        let _ = req_struct_name.try_set(count, struct_at(in module, target_idx).name);
-        let _ = req_span_start.try_set(count, conf.span_start);
-        let _ = req_span_end.try_set(count, conf.span_end);
-        count = count +% 1;
     }
 
     // Group accepted derivations by struct index, in module struct order.
@@ -949,7 +947,7 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
         let struct_info = struct_at(in module, struct_idx);
         let mut memo_state = ChunkSeq::with_capacity[u8](module.structs.len());
         memo_state.resize(module.structs.len(), 0);
-        let mut bad_field: u64 = NONE64;
+        let mut bad_field: Option[u64] = Option::None;
         for fi in 0..w(struct_info.field_count) {
             let field_ty = u32_at(in module.field_tys, add(w(struct_info.field_start), fi));
             if !type_conforms(
@@ -962,11 +960,11 @@ pub fn builtin_derive_words(in bytes: Slice[u8]) -> ChunkSeq[u64] {
                 in req_struct_name,
                 inout memo_state,
             ) {
-                bad_field = fi;
+                bad_field = Option::Some(fi);
                 break;
             }
         }
-        if bad_field != NONE64 {
+        if let Option::Some(bad_field) = bad_field {
             let field_name = u32_at(
                 in module.field_names,
                 add(w(struct_info.field_start), bad_field),

@@ -3,12 +3,10 @@
 use @vesper/fiber-abi::{
     Fibers,
     OK,
-    WORD_SAVED_SP,
-    WORD_STACK_TOP,
     fiber_scheduler_extent,
     fiber_scheduler_word,
+    fiber_stack_extent,
     fiber_stack_read,
-    fiber_word,
 };
 use self::error::{ERROR_TRUNCATED, UnwindError, unwind_error};
 use self::host::{FORMAT_MACH_O, FORMAT_PE};
@@ -71,19 +69,18 @@ fn no_bytes() -> ChunkSeq[u8] {
 
 /// A copy of a parked fiber's saved stack, or `None` when it is not parked.
 pub fn fiber_stack(in fibers: Fibers, handle: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
-    let saved_sp = fiber_word(in fibers, handle, WORD_SAVED_SP);
-    let top = fiber_word(in fibers, handle, WORD_STACK_TOP);
-    if saved_sp == 0 || top <= saved_sp {
+    let (saved_sp, length) = fiber_stack_extent(in fibers, handle);
+    if length == 0 {
         return Option::None;
     }
     let mut bytes = no_bytes();
-    for _ in 0..(top -% saved_sp) {
+    for _ in 0..length {
         bytes.push(0);
     }
     if fiber_stack_read(in fibers, handle, inout bytes.as_slice_mut()) != OK {
         return Option::None;
     }
-    Option::Some(stack_new(saved_sp, top, in bytes.as_slice()))
+    Option::Some(stack_new(saved_sp, saved_sp +% length, in bytes.as_slice()))
 }
 
 /// The scheduler's stack as the last park of a fiber kept it, or `None` when
@@ -113,12 +110,12 @@ pub fn fiber_backtrace(
     max_frames: u64,
 ) -> Result[Backtrace, UnwindError] eff [Ffi[FiberSys]] {
     let abi = host_abi();
-    let stack = match fiber_stack(in fibers, handle) {
-        Option::Some(found) => found,
-        Option::None => return Result::Err(unwind_error(ERROR_TRUNCATED, 0, 0)),
-    };
-    match scheduler_stack(in fibers, handle) {
-        Option::Some(scheduler) => unwind_across(in stack, in scheduler, abi, in table, max_frames),
-        Option::None => unwind(in stack, abi, in table, max_frames),
+    match fiber_stack(in fibers, handle) {
+        Option::None => Result::Err(unwind_error(ERROR_TRUNCATED, 0, 0)),
+        Option::Some(stack) => match scheduler_stack(in fibers, handle) {
+            Option::Some(scheduler) =>
+                unwind_across(in stack, in scheduler, abi, in table, max_frames),
+            Option::None => unwind(in stack, abi, in table, max_frames),
+        },
     }
 }

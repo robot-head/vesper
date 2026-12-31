@@ -12,7 +12,7 @@ When migrating an existing script, update its callers and tests to use the repla
 
 Every CI run waits for a manual approval (`docs/ci-platforms.md`, "Manual approval"), except that a push to `main` builds and deploys the website without one. Matt approves runs; Claude may approve the runs of a pull request that is ready to land, and no other run. A run that waits for approval has not passed.
 
-Never start the Platforms workflow by hand, for a pull request or a branch. For same-repository pull requests, `Native and acceptance scripts` in Linux checks dispatches Platforms after acceptance passes if no other Linux job has failed; the plan skips macOS and Windows for documentation-only or host-independent changes. A hand start takes one of the account's 5 macOS runners, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
+Never start the Platforms workflow by hand, for a pull request or a branch. For same-repository pull requests, `Dispatch native checks` in Linux checks starts Platforms after the acceptance, lint and golden replay jobs pass if no other Linux job has failed; the plan skips macOS and Windows for documentation-only or host-independent changes. A hand start takes one of the account's 5 macOS runners, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
 
 # Magic values
 
@@ -21,6 +21,10 @@ Name every magic value. A number or string whose meaning isn't plain where it's 
 # Documentation
 
 Documentation describes the current state only, for human readers. This covers Markdown anywhere in the repository, the manuscript under `docs/manuscript/`, and the website. Write in the present tense about what the code does now. Leave out how it got here: waves, rounds, lanes, ports and migrations, "previously", "no longer" or "now" set against the past, pull request and issue numbers as history, decision dates, run logs and progress reports. Pull request descriptions, commit messages and issues are the record of the work; a link to an open issue that tracks a current gap is fine. When a change makes a document wrong, update the document in the same pull request.
+
+# Vesper authoring
+
+When writing or modifying `.ves` source, load the [Vesper authoring skill](.agents/skills/vesper-authoring/SKILL.md) and the relevant feature recipes. The skill explains how to choose language features, interpret compiler and lint guidance, and verify the result without weakening semantics. It supplements the repository rules in this file.
 
 # Workflow and pull requests
 

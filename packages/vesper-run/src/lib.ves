@@ -63,10 +63,10 @@
 // - 1: the error text (`Runtime::run`'s `Err`);
 // - 2: declined; the text says what the machine does not run yet.
 
-use @vesper/check-data::input::{Reader, read_ctx};
+use @vesper/check-data::input::{Ctx, Reader, ctx_clone_in_heap, read_ctx};
 use @vesper/check-data::types::{TyKind, TyPass};
-use @vesper/check-data::util::{add, put_text_words};
-use @vesper/place-ir::read_program;
+use @vesper/check-data::util::{add, put_text_words, stage2_heap_mark, stage2_heap_reset};
+use @vesper/place-ir::{Program, program_new, read_program};
 use self::foreign::read_libraries;
 use self::machine::{
     M,
@@ -82,13 +82,28 @@ use self::machine::{
     load,
     machine_new,
     observe_begin,
+    observed_history,
     observed_obligations,
     observed_truncated,
     param,
     read_sites,
     scan,
 };
-pub use self::machine::{ASSERTION_FAILED, M, task_assertion};
+use self::observe::begin_chrono;
+pub use self::machine::{
+    ASSERTION_FAILED,
+    M,
+    check_obligations,
+    exchange_task_store,
+    observe_tests,
+    prepare_child,
+    receiver_ready,
+    receiver_wait,
+    simulate_nurseries,
+    take_child_result,
+    task_assertion,
+    uses_task_store,
+};
 pub use self::foreign::{
     ForeignCall,
     LibraryLink,
@@ -97,6 +112,7 @@ pub use self::foreign::{
     buffer_word,
     call_is_indirect,
     call_symbol,
+    call_variadic_word,
     fail_foreign,
     function_name,
     library_is_static,
@@ -122,6 +138,10 @@ pub use self::machine::{
     AT_SWAP,
     AT_APPEND_FORGET,
     AT_APPEND_ITEMS,
+    AT_BOX_CELL,
+    AT_BOX_EXCHANGE,
+    AT_BOX_READ,
+    AT_BOX_VALUE,
     AT_COMPARE_EXCHANGE,
     AT_FETCH_ADD,
     AT_FETCH_SUB,
@@ -152,8 +172,10 @@ pub use self::task::{
     make_tuple,
     name_of,
     push_argument,
+    put_fiber_request,
     put_request,
     put_result,
+    resume_fiber_operation,
     resume_operation,
     set_effects,
     text_value,
@@ -214,12 +236,23 @@ pub const DIVISION_FAULT_NAME: Str = "DivisionByZero";
 // The layout version of `run_words`.
 pub fn format() -> u64 { 2 }
 
-fn loaded_machine(in bytes: Slice[u8]) -> M {
+pub fn loaded_machine(in bytes: Slice[u8]) -> M {
     let mut reader = Reader { pos: 0 };
     let ctx = read_ctx(inout reader, in bytes);
     let program = read_program(inout reader, in bytes, in ctx);
     let fuel = reader.word(in bytes);
     let entry = reader.word(in bytes);
+    start_machine(sink ctx, sink program, fuel, entry, inout reader, in bytes)
+}
+
+fn start_machine(
+    sink ctx: Ctx,
+    sink program: Program,
+    fuel: u64,
+    entry: u64,
+    inout reader: Reader,
+    in bytes: Slice[u8],
+) -> M {
     let mut machine = machine_new(sink ctx, sink program, fuel);
     load(inout machine, entry);
     read_sites(inout machine, inout reader, in bytes);
@@ -278,18 +311,92 @@ pub struct RunOutput {
 }
 
 pub fn evaluate(in bytes: Slice[u8]) -> RunOutput {
+    evaluate_entry(in bytes, false)
+}
+
+pub fn evaluate_test(in bytes: Slice[u8]) -> RunOutput {
+    evaluate_entry(in bytes, true)
+}
+
+// The checked program is read-only during execution. Keep it for the next
+// entry while giving every test a private type context, fuel counter, heap,
+// frames and obligation ledger. Only program data outlives a test.
+pub struct TestModule {
+    ctx: Ctx,
+    program: Program,
+    sites: ChunkSeq[u8],
+}
+
+pub fn prepare_test_module(in bytes: Slice[u8]) -> TestModule {
+    let mut reader = Reader { pos: 0 };
+    let ctx = read_ctx(inout reader, in bytes);
+    let program = read_program(inout reader, in bytes, in ctx);
+    let _fuel = reader.word(in bytes);
+    let _entry = reader.word(in bytes);
+    let mut sites = ChunkSeq::new[u8]();
+    sites.extend(in bytes[reader.pos..bytes.len()]);
+    TestModule { ctx, program, sites }
+}
+
+// Stage 2 can reclaim a case's temporary arena once the reply has been
+// copied outside it. Keep long diagnostics intact until the file reset.
+// Native builds release the private machine through ordinary ownership.
+const TEST_REPLY_RESERVE: u64 = 512;
+
+pub fn evaluate_test_entry(
+    inout module.{program, ctx, sites}: TestModule,
+    entry: u64,
+    fuel: u64,
+) -> RunOutput {
+    let mut reply = ChunkSeq::new[u8]();
+    if stage2_heap_mark() != 0 {
+        reply.reserve(TEST_REPLY_RESERVE);
+    }
+    let program = replace(inout module.program, program_new());
+    let mark = stage2_heap_mark();
+    let ctx = ctx_clone_in_heap(in module.ctx);
+    let mut reader = Reader { pos: 0 };
+    let mut machine = start_machine(
+        sink ctx,
+        sink program,
+        fuel,
+        entry,
+        inout reader,
+        in module.sites.as_slice(),
+    );
+    let status = evaluate_loaded(inout machine, true);
+    module.program = replace(inout machine.program, program_new());
+    if mark != 0 && machine.message.len() <= TEST_REPLY_RESERVE {
+        reply.extend(in machine.message.as_slice());
+        stage2_heap_reset(mark);
+        return RunOutput { status, message: reply };
+    }
+    RunOutput { status, message: machine.message }
+}
+
+fn evaluate_entry(in bytes: Slice[u8], testing: bool) -> RunOutput {
     let mut machine = loaded_machine(in bytes);
+    let status = evaluate_loaded(inout machine, testing);
+    RunOutput { status, message: machine.message }
+}
+
+fn evaluate_loaded(inout machine: M, testing: bool) -> u64 {
+    if testing {
+        self::machine::observe_tests(inout machine);
+    }
     if !machine.declined {
         drive(inout machine);
     }
-    let status = if machine.declined {
+    if testing {
+        self::machine::check_obligations(inout machine);
+    }
+    if machine.declined {
         RUN_DECLINED
     } else if machine.failed {
         RUN_ERROR
     } else {
         RUN_OK
-    };
-    RunOutput { status, message: machine.message }
+    }
 }
 
 pub fn evaluate_args(in bytes: Slice[u8], in args: Slice[Val]) -> RunOutput {
@@ -314,7 +421,18 @@ pub fn evaluate_args(in bytes: Slice[u8], in args: Slice[Val]) -> RunOutput {
     RunOutput { status, message: machine.message }
 }
 
+// A direct evaluator call accepts borrowed arguments only. A generated
+// Arbitrary wrapper instead owns its locals and supplies the declared
+// argument markers, including sink and inout, when calling the property.
 pub fn entry_param_types(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    scalar_parameters(in bytes, true)
+}
+
+pub fn entry_draw_types(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    scalar_parameters(in bytes, false)
+}
+
+fn scalar_parameters(in bytes: Slice[u8], borrowed: bool) -> Option[ChunkSeq[u8]] {
     let mut machine = loaded_machine(in bytes);
     if machine.declined || machine.failed {
         return Option::None;
@@ -323,7 +441,7 @@ pub fn entry_param_types(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
     let mut out_kinds: ChunkSeq[u8] = ChunkSeq::new[u8]();
     for i in 0..f.param_count {
         let p = param(in machine, add(f.param_start, i));
-        if p.pass != widen_u64(TyPass::In) {
+        if borrowed && p.pass != widen_u64(TyPass::In) {
             return Option::None;
         }
         let ik = int_kind(inout machine, p.ty);
@@ -343,18 +461,32 @@ pub fn entry_param_types(in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] {
 
 // `evaluate` with the resource observer on (`observe_begin`): the entry's
 // live obligations as a JSON array and whether the observer stopped
-// tracking at a limit, both meaningful only when the status is `RUN_OK`.
+// tracking at a limit. On a run error, Chrono retains the prefix through
+// the last observed operation. A decline gives no usable history.
 pub struct ObservedOutput {
     status: u64,
     message: ChunkSeq[u8],
     truncated: bool,
     obligations: ChunkSeq[u8],
+    history: ChunkSeq[u8],
 }
 
 pub fn evaluate_observed(in bytes: Slice[u8]) -> ObservedOutput {
+    evaluate_with_observer(in bytes, false)
+}
+
+pub fn evaluate_chrono(in bytes: Slice[u8]) -> ObservedOutput {
+    evaluate_with_observer(in bytes, true)
+}
+
+fn evaluate_with_observer(in bytes: Slice[u8], chrono: bool) -> ObservedOutput {
     let mut machine = loaded_machine(in bytes);
     if !machine.declined {
-        observe_begin(inout machine);
+        if chrono {
+            begin_chrono(inout machine.obs);
+        } else {
+            observe_begin(inout machine);
+        }
     }
     if !machine.declined {
         drive(inout machine);
@@ -371,6 +503,7 @@ pub fn evaluate_observed(in bytes: Slice[u8]) -> ObservedOutput {
         status,
         truncated: observed_truncated(in machine),
         obligations,
+        history: observed_history(in machine),
         message: machine.message,
     }
 }
@@ -505,7 +638,19 @@ pub fn task_path(in machine: M) -> ChunkSeq[u64] {
 // The end of a task that answered STOP_DONE: the entry's end checks, then its
 // result rendered as `evaluate` answers it.
 pub fn task_result(inout machine: M) -> RunOutput {
+    completed_task(inout machine, false)
+}
+
+// A simulated test completes the same resource checks as evaluate_test.
+pub fn task_test_result(inout machine: M) -> RunOutput {
+    completed_task(inout machine, true)
+}
+
+fn completed_task(inout machine: M, testing: bool) -> RunOutput {
     finish_entry(inout machine);
+    if testing {
+        self::machine::check_obligations(inout machine);
+    }
     let status = if machine.declined {
         RUN_DECLINED
     } else if machine.failed {

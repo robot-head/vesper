@@ -1,12 +1,17 @@
-use @vesper-std/env::var;
+use @vesper-std/env::{os, os_windows};
 use @vesper-std/fmt::parse_u64;
-use @vesper-std/fs::{IoError, read_nofollow_limit, write_stderr, write_stdout};
 use @vesper-std/hash::blake3::{blake3, digest_hex};
-use @vesper-std/process::{
-    arg,
+use @vesper-std/io::{
+    Env,
+    Fs,
+    IoError,
+    Process,
+    Stdio,
     capture,
     command,
-    env,
+    command_add_arg as arg,
+    command_env as env,
+    read_nofollow_limit,
     release,
     spawn,
     stdio,
@@ -14,6 +19,10 @@ use @vesper-std/process::{
     stdout_stream,
     success,
     truncated,
+    var,
+    write,
+    write_stderr,
+    write_stdout,
 };
 use @vesper-std/toml::put_u64;
 use @vesper-test/blackbox::absolute_path;
@@ -36,9 +45,11 @@ use @vesper/json-doc::json::{
     unique_field,
 };
 use self::fresh_package::LOOSE_SOURCE;
+use self::measurement_source::for_entry;
 
 const BENCH_BINDING: Str = "ANVIL_ARTIFACT_vesper_bench";
 const FACTS_COMPILER_ENV: Str = "VESPER_COMPILER";
+const SYSTEM_TOOL_PATH: Str = "/usr/bin:/bin";
 const BENCH_SCHEMA: Str = "vesper.bench/1";
 const ZERO: Str = "0";
 const MEASURED_WINDOWS: u64 = 4;
@@ -192,7 +203,7 @@ pub fn verify(
     in entry: Str,
     in scratch: Str,
     options: BenchLimits,
-) -> bool eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+) -> bool eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let bench = match var(in BENCH_BINDING) {
         Option::Some(bench) => bench,
         Option::None => {
@@ -216,10 +227,27 @@ pub fn verify(
     {
         return false;
     }
+    // Bind the report to exactly the file supplied to both benchmark arms.
     let mut digest = String::new();
-    digest_hex(blake3(in opened.bytes.as_slice()), inout digest);
+    match for_entry(in opened.bytes.as_slice(), in entry) {
+        Option::Some(selected) => {
+            let mut isolated = String::new();
+            isolated.push_str(in scratch);
+            isolated.push_str(in "/selected.ves");
+            write(in isolated.as_str(), in selected.as_slice());
+            digest_hex(blake3(in selected.as_slice()), inout digest);
+            source = isolated;
+        },
+        Option::None => digest_hex(blake3(in opened.bytes.as_slice()), inout digest),
+    }
     let mut cmd = command(in bench.as_str());
     env(inout cmd, in FACTS_COMPILER_ENV, in compiler);
+    // The Unix benchmark compiler links its measured image with cc.
+    // Its linker lookup needs a path even when the suite has scrubbed
+    // the parent environment. Never inherit the developer's PATH.
+    if os() != os_windows() {
+        env(inout cmd, in "PATH", in SYSTEM_TOOL_PATH);
+    }
     env(inout cmd, in "TMPDIR", in scratch);
     env(inout cmd, in "TMP", in scratch);
     env(inout cmd, in "TEMP", in scratch);

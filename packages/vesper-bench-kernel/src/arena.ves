@@ -1,0 +1,90 @@
+// A private VirtualArena for the lifetime of one loaded linear arm.
+// The payload occupies one page-rounded, contiguous VM reservation. Its
+// bump cursor is the length of the typed stack in the generated library.
+// It resets to zero only when the consumer and teardown have drained it.
+use @vesper/alloc::VIRTUAL_PAGE;
+use @vesper/bench-abi::{LINE_BYTES, MAX_BATCH_SLOTS, MAX_SLOT_WORDS};
+use @vesper/ffi::PinnedBuf;
+use @vesper/host-memory::{commit_memory, reserve_memory, unmap_memory};
+
+// The native export-ABI/2 sequence header. The only transfer across the
+// dynamic boundary is an exclusive loan. Its data pointer never belongs
+// to the sequence allocator. Stage pushes at most capacity, body and
+// teardown only pop. The header cannot grow, escape or be freed there.
+const LENGTH: u64 = 0;
+const CAPACITY: u64 = 1;
+const DATA: u64 = 2;
+const HEADER_WORDS: u64 = DATA +% 1;
+const WORD_BYTES: u64 = 8;
+
+pub linear struct BatchArena {
+    header: PinnedBuf[u64],
+    capacity: u64,
+    base: u64,
+    bytes: u64,
+}
+
+pub fn empty_batch() -> BatchArena {
+    let data = ChunkSeq::new[u64]();
+    BatchArena { header: PinnedBuf::pin(sink data), capacity: 0, base: 0, bytes: 0 }
+}
+
+pub fn reserve_batch(slots: u64, words: u64) -> Option[BatchArena] eff [Ffi[host_memory]] {
+    if slots == 0 || slots > MAX_BATCH_SLOTS || words == 0 || words > MAX_SLOT_WORDS {
+        return Option::None;
+    }
+    // The two bounds above prove this product fits even at maximum stride.
+    let payload = slots *% words *% WORD_BYTES;
+    let reserved = (payload +% (VIRTUAL_PAGE -% 1)) / VIRTUAL_PAGE *% VIRTUAL_PAGE;
+    let mut descriptor = ChunkSeq::with_capacity[u64](HEADER_WORDS);
+    let base = reserve_memory(reserved)?;
+    if base % LINE_BYTES != 0 || !commit_memory(base, reserved) {
+        unmap_memory(base, reserved);
+        return Option::None;
+    }
+    descriptor.push(0);
+    descriptor.push(slots);
+    descriptor.push(base);
+    Option::Some(BatchArena {
+        header: PinnedBuf::pin(sink descriptor),
+        capacity: slots,
+        base,
+        bytes: reserved,
+    })
+}
+
+// A live ABI stack has a verified header. This counts the actual bump
+// in reserved slot bytes, excluding the header and VM page rounding.
+pub fn used_bytes(in a: BatchArena, ptr: u64, words: u64) -> Option[u64] {
+    let slots = a.header.data.try_get(LENGTH)?;
+    if slots > a.capacity || !valid(in a, ptr, slots) || words == 0 || words > MAX_SLOT_WORDS {
+        return Option::None;
+    }
+    Option::Some(slots *% words *% WORD_BYTES)
+}
+
+pub fn ready(in a: BatchArena, count: u64) -> bool {
+    count > 0 && count <= a.capacity && valid(in a, a.header.address(), 0)
+}
+
+pub fn address(in a: BatchArena) -> u64 {
+    a.header.address()
+}
+
+pub fn valid(in a: BatchArena, ptr: u64, remaining: u64) -> bool {
+    ptr != 0
+        && ptr == a.header.address()
+        && a.header.data.try_get(LENGTH) == Option::Some(remaining)
+        && a.header.data.try_get(CAPACITY) == Option::Some(a.capacity)
+        && a.header.data.try_get(DATA) == Option::Some(a.base)
+}
+
+pub fn release_batch(sink a: BatchArena) -> bool eff [Ffi[host_memory]] {
+    let empty = a.base == 0 || valid(in a, a.header.address(), 0);
+    let BatchArena { header, capacity: _, base, bytes } = a;
+    let _ = header.into_seq();
+    if base != 0 {
+        unmap_memory(base, bytes);
+    }
+    empty
+}

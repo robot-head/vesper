@@ -1,0 +1,282 @@
+// The process-epochs-v1 and wal-frame-v1 models are shared with sim-session.
+// A crash transfers only the victim's outstanding obligations to LostOwner.
+// Recovery starts a new epoch with no authority over those resources.
+use @vesper/sim-session::process::{
+    ProcessTable,
+    process_table_new,
+    process_table_crash,
+    process_table_restart,
+    process_table_epoch,
+    process_table_is_up,
+};
+use @vesper-std/fmt::{parse_u64_radix, write_hex_u64};
+use @vesper-std/sugar::guard;
+use @vesper/sim-session::{
+    WalResult,
+    WalState,
+    wal_recovery_damage,
+    wal_recovery_ok,
+    wal_recovery_records,
+    wal_recovery_valid_bytes,
+    wal_state_append_bytes,
+    wal_state_begin_flush,
+    wal_state_complete_flush,
+    wal_state_crash,
+    wal_state_durable,
+    wal_state_new,
+    wal_state_recover,
+};
+use self::nemesis::CrashChoice;
+
+const PROCESS_OK: u8 = 0;
+const MAX_LOG_RECORDS: u64 = 65536;
+const MAX_LOG_BYTES: u64 = 1048576;
+const HEX_RADIX: u64 = 16;
+// A fixed-width JSON string leaves room for all 64 distinct cut positions.
+const HEX_DIGITS: u64 = 64;
+const QUOTE: u8 = 34;
+const QUOTES: u64 = 2;
+const RECORD_BYTES: u64 = HEX_DIGITS +% QUOTES;
+const SCAN_WORDS: u64 = 3;
+const SCAN_START: u64 = 1;
+const SCAN_LENGTH: u64 = 2;
+
+pub copy struct Owner {
+    pub node: u64,
+    pub epoch: u64,
+    pub resource: u64,
+}
+
+pub copy struct LostOwner {
+    pub owner: Owner,
+    pub crash_ns: u64,
+}
+
+pub struct ObligationLedger {
+    processes: ProcessTable,
+    live: ChunkSeq[Owner],
+    pub lost: ChunkSeq[LostOwner],
+}
+
+pub fn ledger(nodes: u64, max_crashes: u64) -> ObligationLedger {
+    ObligationLedger {
+        processes: process_table_new(nodes, max_crashes),
+        live: ChunkSeq::new[Owner](),
+        lost: ChunkSeq::new[LostOwner](),
+    }
+}
+
+impl ObligationLedger {
+    pub fn current(in self, node: u64) -> Option[u64] {
+        if process_table_is_up(in self.processes, node) {
+            Option::Some(process_table_epoch(in self.processes, node))
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn acquire_owner(inout self.{live, processes}: ObligationLedger, owner: Owner) -> bool {
+        if !process_table_is_up(in self.processes, owner.node)
+            || process_table_epoch(in self.processes, owner.node) != owner.epoch
+        {
+            return false;
+        }
+        for existing in self.live.as_slice() {
+            if existing == owner {
+                return false;
+            }
+        }
+        self.live.push(owner);
+        true
+    }
+
+    pub fn retire_owner(inout self.{live}: ObligationLedger, owner: Owner) -> bool {
+        for i in 0..self.live.len() {
+            if self.live.try_get(i) == Option::Some(owner) {
+                if let Option::Some(last) = self.live.pop() {
+                    if i < self.live.len() {
+                        self.live.try_set(i, last);
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn crash(
+        inout self.{
+            live,
+            lost,
+            processes.crashes,
+            processes.epochs,
+            processes.max_epochs,
+            processes.up
+        }: ObligationLedger,
+        node: u64,
+        now: u64,
+    ) -> bool {
+        let (code, epoch) = process_table_crash(inout self.processes, node);
+        if code != PROCESS_OK {
+            return false;
+        }
+        let mut kept: u64 = 0;
+        for i in 0..self.live.len() {
+            if let Option::Some(owner) = self.live.try_get(i) {
+                if owner.node == node && owner.epoch == epoch {
+                    self.lost.push(LostOwner { owner, crash_ns: now });
+                } else {
+                    self.live.try_set(kept, owner);
+                    kept = kept +% 1;
+                }
+            }
+        }
+        self.live.truncate(kept);
+        true
+    }
+
+    pub fn restart(
+        inout self.{processes.epochs, processes.up}: ObligationLedger,
+        node: u64,
+    ) -> Option[u64] {
+        let (code, epoch) = process_table_restart(inout self.processes, node);
+        if code == PROCESS_OK {
+            Option::Some(epoch)
+        } else {
+            Option::None
+        }
+    }
+
+    pub fn assert_zero_live_epoch_leaks(in self) -> Result[Unit, Owner] {
+        match self.live.try_get(0) {
+            Option::Some(leak) => Result::Err(leak),
+            Option::None => Result::Ok(()),
+        }
+    }
+}
+
+pub struct Recovery {
+    pub records: ChunkSeq[u64],
+    pub torn_bytes: u64,
+    pub damage: u8,
+}
+
+pub fn open_log() -> WalState {
+    let mut w = wal_state_new(MAX_LOG_RECORDS, MAX_LOG_BYTES, RECORD_BYTES);
+    let _ = wal_state_recover(inout w);
+    w
+}
+
+pub fn append(inout log: WalState, value: u64) -> bool {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.push(QUOTE);
+    write_hex_u64(inout bytes, value, HEX_DIGITS);
+    bytes.push(QUOTE);
+    match wal_state_append_bytes(inout log, in bytes.as_slice()) {
+        WalResult::WalOk(_) => true,
+        _ => false,
+    }
+}
+
+pub fn start_flush(inout log: WalState, request: u64) -> bool {
+    match wal_state_begin_flush(inout log, request) {
+        WalResult::WalOk(_) => true,
+        _ => false,
+    }
+}
+
+pub fn finish_flush(inout log: WalState) -> bool {
+    match wal_state_complete_flush(inout log) {
+        WalResult::WalOk(_) => true,
+        _ => false,
+    }
+}
+
+// Only records in a submitted flush can reach the device. Bytes after
+// the last complete checked frame must disappear on recovery.
+pub fn crash_and_recover(inout log: WalState, cut: CrashChoice) -> Option[Recovery] {
+    let _ = wal_state_crash(inout log, widen_u64(cut.persisted_records), widen_u64(cut.torn_bytes));
+    let disk = wal_state_durable(in log);
+    let scan = wal_state_recover(inout log);
+    if !wal_recovery_ok(in scan) {
+        return Option::None;
+    }
+    let triples = wal_recovery_records(in scan);
+    let mut records = ChunkSeq::new[u64]();
+    for i in 0..(triples.len() / SCAN_WORDS) {
+        let base = i *% SCAN_WORDS;
+        let at = triples.try_get(base +% SCAN_START).unwrap_or(0);
+        let len = triples.try_get(base +% SCAN_LENGTH).unwrap_or(0);
+        if len != RECORD_BYTES
+            || disk.try_get(at) != Option::Some(QUOTE)
+            || disk.try_get(at +% len -% 1) != Option::Some(QUOTE)
+        {
+            return Option::None;
+        }
+        let start = at +% 1;
+        guard let Result::Ok(value) = parse_u64_radix(
+            in disk.as_slice()[start..(start +% HEX_DIGITS)],
+            HEX_RADIX,
+        ) else {
+            return Option::None;
+        };
+        records.push(value);
+    }
+    let (damage, _, _) = wal_recovery_damage(in scan);
+    Option::Some(Recovery {
+        records,
+        damage,
+        torn_bytes: disk.len() -% wal_recovery_valid_bytes(in scan),
+    })
+}
+
+test {
+    fn test_crash_loses_only_the_victim_epoch() -> bool {
+        let mut owners = ledger(2, 1);
+        let before = Owner { node: 0, epoch: 0, resource: 7 };
+        let other = Owner { node: 1, epoch: 0, resource: 7 };
+        if !owners.acquire_owner(before)
+            || !owners.acquire_owner(other)
+            || owners.acquire_owner(before)
+            || !owners.crash(0, 15)
+            || owners.crash(0, 16)
+            || owners.retire_owner(before)
+            || owners.restart(0) != Option::Some(1)
+            || owners.acquire_owner(before)
+            || owners.crash(1, 17)
+        {
+            return false;
+        }
+        owners.lost.try_get(0) == Option::Some(LostOwner { owner: before, crash_ns: 15 })
+            && owners.assert_zero_live_epoch_leaks() == Result::Err(other)
+            && owners.retire_owner(other)
+            && owners.assert_zero_live_epoch_leaks() == Result::Ok(())
+    }
+
+    fn test_durable_in_flight_and_volatile_wal_segments() -> bool {
+        let mut log = open_log();
+        if !append(inout log, 1)
+            || !start_flush(inout log, 1)
+            || !finish_flush(inout log)
+            || !append(inout log, 2)
+            || !append(inout log, 3)
+            || !start_flush(inout log, 2)
+            || !append(inout log, 4)
+        {
+            return false;
+        }
+        let cut = CrashChoice { persisted_records: 1, torn_bytes: 64 };
+        guard let Option::Some(first) = crash_and_recover(inout log, cut) else {
+            return false;
+        };
+        guard let Option::Some(next) = crash_and_recover(inout log, cut) else {
+            return false;
+        };
+        first.torn_bytes == 64
+            && first.damage != 0
+            && next.damage == 0
+            && first.records.len() == 2
+            && next.records.len() == 2
+            && next.records.try_get(1) == Option::Some(2)
+    }
+}

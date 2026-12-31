@@ -745,7 +745,8 @@ fn defer_work(
     unit_like.s0 = add(at.s0, UNIT_SPAN_OFFSET);
     unit_like.s1 = unit_like.s0;
     let then = l.ast.exs.len();
-    l.ast.exs.push(block_of(inout l.ast, unit_like, in none, leave));
+    let exit_block = block_of(inout l.ast, unit_like, in none, leave);
+    l.ast.exs.push(exit_block);
     let check = made(inout l, at, UNIT_SPAN_OFFSET, unit, X_IF, finished, then, NONE64);
     // count -= 1; let r = done; done = work
     let step = step_count(inout l, at, cell, SUB_TOKEN);
@@ -768,7 +769,8 @@ fn defer_work(
     round.push(0);
     round.push(apply);
     let around = l.ast.exs.len();
-    l.ast.exs.push(block_of(inout l.ast, unit_like, in round, NONE64));
+    let looped_block = block_of(inout l.ast, unit_like, in round, NONE64);
+    l.ast.exs.push(looped_block);
     let mut repeat = handler;
     repeat.kind = X_LOOP;
     repeat.a = around;
@@ -2370,21 +2372,6 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
     if !calls_itself && !lent && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
     }
-    // A stateful or lending handler is removed, so every perform under it has
-    // to be one the rewrite can retarget.
-    if h.has_state || lent {
-        if holds_value_performing(inout l, from, h.body, effect.name) {
-            return;
-        }
-        for i in 0..reached.len() {
-            if let Option::Some(row) = reached.try_get(i) {
-                let g = l.ast.function(row.function);
-                if holds_value_performing(inout l, g, g.body, effect.name) {
-                    return;
-                }
-            }
-        }
-    }
     // A function that holds a handler is rewritten where it is, so only the
     // calls rewritten here may name it. Any other function that only they name
     // is moved too: an original left behind still names what it calls, which
@@ -2467,6 +2454,22 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         || (unexpanded && !h.has_state && (raised == NONE32 || forwarding));
     if removed && return_reads_body(inout l, from, h) {
         return;
+    }
+    // A stateful or lending handler, and any that is removed, needs every
+    // perform under it to be one the rewrite can retarget. A function value left
+    // behind would find the handler around this one.
+    if h.has_state || lent || removed {
+        if holds_value_performing(inout l, from, h.body, effect.name) {
+            return;
+        }
+        for i in 0..reached.len() {
+            if let Option::Some(row) = reached.try_get(i) {
+                let g = l.ast.function(row.function);
+                if holds_value_performing(inout l, g, g.body, effect.name) {
+                    return;
+                }
+            }
+        }
     }
     let mut values = ChunkSeq::new[Capture]();
     if !clause_captures(inout l, from, h, inout values) {
@@ -2635,9 +2638,11 @@ fn drop_unreached(inout l: L, exports_all: bool) {
 // Rewrites the handlers of the source functions whose handled bodies reach a
 // recursive function.
 // With `exports_all`, a library build, a caller outside the program may name
-// any function, so none is removed.
-pub fn copy_handled_recursion(inout l: L, exports_all: bool) {
-    drop_unreached(inout l, exports_all);
+// any function, so none is removed. With `any_entry`, the evaluator's front,
+// a run may start at any function it is given by name, so none is removed
+// either.
+pub fn copy_handled_recursion(inout l: L, exports_all: bool, any_entry: bool) {
+    drop_unreached(inout l, exports_all || any_entry);
     // A handler whose clause performs another effect goes first: the functions
     // its rewrite writes declare that effect, which the handler of it then
     // reaches. One whose clause performs what another of them handles can only

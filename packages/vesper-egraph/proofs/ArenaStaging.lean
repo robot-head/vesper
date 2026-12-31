@@ -1,10 +1,6 @@
 namespace Resumption.Vesper.Session
 open Transfer ResumeEquations
 
--- Body.copy_buf_bytes and the scalar path use plain, potentially unaligned accesses.
-abbrev plainFlags : UInt32 := 0
-abbrev storeOperands : Nat := 2
-
 theorem Headroom.rebase {b : Builder} {ctx : UInt32} {n : Nat}
     (h : Headroom b ctx n) {v : UInt32} (live : InRange v b.f.vals.size) :
     Headroom b v n :=

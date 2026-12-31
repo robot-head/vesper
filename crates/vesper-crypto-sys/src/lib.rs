@@ -32,7 +32,8 @@
 //!   schedule), [`Hash`] (a running SHA-2 state) and [`pages::Pages`]
 //!   (locked secret memory). Each has exactly one
 //!   finalizer; the key schedules zeroize themselves when freed (the `aes`,
-//!   `polyval`, `poly1305` and `chacha20` `zeroize` features).
+//!   `polyval`, `poly1305`, `chacha20` and `chacha20poly1305` `zeroize`
+//!   features).
 //! - Calls that can fail return a status: [`OK`], [`LENGTH`] (a buffer has
 //!   the wrong length), [`AUTH`] (authentication or verification failed),
 //!   [`FAILED`] (the library failed, or the OS had no randomness) or
@@ -52,13 +53,13 @@ use std::sync::atomic::{AtomicI64, AtomicPtr, Ordering};
 
 use aes::cipher::typenum::Unsigned;
 use aes::cipher::{
-    BlockEncrypt, BlockSizeUser, IvSizeUser, KeyInit, KeyIvInit, KeySizeUser, StreamCipherCore,
-    StreamCipherSeekCore,
+    BlockCipherEncrypt, BlockSizeUser, IvSizeUser, KeyInit, KeyIvInit, KeySizeUser,
+    StreamCipherCore,
 };
-use aes_gcm::aead::AeadInPlace;
+use aes_gcm::aead::AeadInOut;
 use aes_gcm::{Aes128Gcm, Aes256Gcm};
-use chacha20::ChaChaCore;
-use chacha20::cipher::consts::U10;
+use chacha20::variants::Ietf;
+use chacha20::{ChaChaCore, R20};
 use chacha20poly1305::ChaCha20Poly1305;
 use ed25519_dalek::{PUBLIC_KEY_LENGTH, SECRET_KEY_LENGTH, SIGNATURE_LENGTH};
 use hmac::{Hmac, Mac};
@@ -157,9 +158,9 @@ const AES128_KEY_LEN: usize = <aes::Aes128 as KeySizeUser>::KeySize::USIZE;
 const AES256_KEY_LEN: usize = <aes::Aes256 as KeySizeUser>::KeySize::USIZE;
 const AES_BLOCK_LEN: usize = <aes::Aes128 as BlockSizeUser>::BlockSize::USIZE;
 
-/// ChaCha20 (20 rounds, 10 double rounds) block core, and its key, nonce and
+/// ChaCha20 (20 rounds) block core, and its key, nonce and
 /// keystream block lengths (RFC 8439 §2.3).
-type ChaCha20Core = ChaChaCore<U10>;
+type ChaCha20Core = ChaChaCore<R20, Ietf>;
 const CHACHA20_KEY_LEN: usize = <ChaCha20Core as KeySizeUser>::KeySize::USIZE;
 const CHACHA20_NONCE_LEN: usize = <ChaCha20Core as IvSizeUser>::IvSize::USIZE;
 const CHACHA20_BLOCK_LEN: usize = <ChaCha20Core as BlockSizeUser>::BlockSize::USIZE;
@@ -543,6 +544,18 @@ pub unsafe extern "C" fn vcr_hkdf_expand(
 // ---------------------------------------------------------------------------
 // AEADs.
 
+// The key schedules wipe themselves only when the dependencies' `zeroize`
+// features are on, so the build fails if one is dropped.
+const _: () = {
+    const fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<Aes128Gcm>();
+    wiped_on_drop::<Aes256Gcm>();
+    wiped_on_drop::<ChaCha20Poly1305>();
+    wiped_on_drop::<aes::Aes128>();
+    wiped_on_drop::<aes::Aes256>();
+    wiped_on_drop::<ChaCha20Core>();
+};
+
 /// An AEAD key schedule. The AES and ChaCha20 states zeroize on drop
 /// through the dependencies' `zeroize` features.
 #[allow(clippy::large_enum_variant)]
@@ -616,9 +629,9 @@ pub unsafe extern "C" fn vcr_aead_seal(
         let (msg, tag_out) = rest.split_at_mut(m);
         let n = (&nonce).into();
         let tag = match a {
-            Aead::Aes128(k) => k.encrypt_in_place_detached(n, aad, msg),
-            Aead::Aes256(k) => k.encrypt_in_place_detached(n, aad, msg),
-            Aead::ChaCha(k) => k.encrypt_in_place_detached(n, aad, msg),
+            Aead::Aes128(k) => k.encrypt_inout_detached(n, aad, msg.into()),
+            Aead::Aes256(k) => k.encrypt_inout_detached(n, aad, msg.into()),
+            Aead::ChaCha(k) => k.encrypt_inout_detached(n, aad, msg.into()),
         };
         match tag {
             Ok(tag) => {
@@ -665,9 +678,9 @@ pub unsafe extern "C" fn vcr_aead_open(
         let tag: &[u8; TAG_LEN] = (&*tag).try_into().expect("TAG_LEN bytes");
         let n = (&nonce).into();
         let r = match a {
-            Aead::Aes128(k) => k.decrypt_in_place_detached(n, aad, msg, tag.into()),
-            Aead::Aes256(k) => k.decrypt_in_place_detached(n, aad, msg, tag.into()),
-            Aead::ChaCha(k) => k.decrypt_in_place_detached(n, aad, msg, tag.into()),
+            Aead::Aes128(k) => k.decrypt_inout_detached(n, aad, msg.into(), tag.into()),
+            Aead::Aes256(k) => k.decrypt_inout_detached(n, aad, msg.into(), tag.into()),
+            Aead::ChaCha(k) => k.decrypt_inout_detached(n, aad, msg.into(), tag.into()),
         };
         if r.is_ok() { OK } else { AUTH }
     })
@@ -725,7 +738,9 @@ pub unsafe extern "C" fn vcr_aes_encrypt_block(
         if block.len() != AES_BLOCK_LEN {
             return LENGTH;
         }
-        let blk = aes::Block::from_mut_slice(block);
+        let Ok(blk) = <&mut aes::Block>::try_from(block) else {
+            return LENGTH;
+        };
         match b {
             Block::Aes128(k) => k.encrypt_block(blk),
             Block::Aes256(k) => k.encrypt_block(blk),
@@ -769,7 +784,7 @@ pub unsafe extern "C" fn vcr_chacha20_block(
         let mut k = k;
         let mut core = ChaCha20Core::new((&k).into(), (&n).into());
         core.set_block_pos(counter);
-        let mut block = Default::default();
+        let mut block = chacha20::cipher::Block::<ChaCha20Core>::default();
         core.write_keystream_block(&mut block);
         out.copy_from_slice(&block);
         block.as_mut_slice().zeroize();

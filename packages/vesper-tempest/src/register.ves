@@ -1,0 +1,147 @@
+// The register protocol is shared by the state-space adapter, the seeded
+// scheduler and the JSON-stdio server. Ordering the reply before flush is
+// an explicit fault used to check that the harness detects lost updates.
+use self::capture::{
+    ActorEvent,
+    Capture,
+    ChorusNet,
+    Clock,
+    EventKind,
+    KvStoreError,
+    Storage,
+    capture_step,
+};
+use self::objects::Request;
+
+pub copy enum AckPolicy {
+    FlushFirst,
+    AckBeforeWalFlush,
+}
+
+pub fn on_request(inout value: u64, event: ActorEvent, request: Request, policy: AckPolicy)
+    eff [ChorusNet, Storage, Clock, Fail[KvStoreError]] {
+    if event.kind == EventKind::Restarted {
+        value = Storage::last_record();
+        return;
+    }
+    let next = match request {
+        Request::Get => {
+            ChorusNet::reply(value);
+            return;
+        },
+        Request::Write(v) => v,
+        Request::Cas(expected, v) => {
+            if expected != value {
+                Fail::raise(KvStoreError::CasMismatch);
+            }
+            v
+        },
+        _ => {
+            Fail::raise(KvStoreError::TxnConflict);
+        },
+    };
+    Storage::append_record(next);
+    value = next;
+    if policy == AckPolicy::FlushFirst {
+        Storage::flush();
+        ChorusNet::reply(next);
+    } else {
+        ChorusNet::reply(next);
+        Storage::flush();
+    }
+}
+
+enum OperationTag: _ {
+    ReadRegister,
+    SetRegister,
+    CompareAndSet,
+    Invalid,
+}
+
+pub fn invoke_register(
+    initial: u64,
+    event: ActorEvent,
+    now: u64,
+    durable: u64,
+    request: Request,
+    policy: AckPolicy,
+) -> Capture[u64] {
+    let (tag, expected, next): (u64, u64, u64) = match request {
+        Request::Get => (OperationTag::ReadRegister, 0, 0),
+        Request::Write(value) => (OperationTag::SetRegister, 0, value),
+        Request::Cas(from, to) => (OperationTag::CompareAndSet, from, to),
+        _ => (OperationTag::Invalid, 0, 0),
+    };
+    let early = policy == AckPolicy::AckBeforeWalFlush;
+    capture_step[u64, KvStoreError](
+        initial,
+        event,
+        now,
+        durable,
+        |inout value: u64, ev: ActorEvent| {
+            let op = if tag == OperationTag::ReadRegister {
+                Request::Get
+            } else if tag == OperationTag::SetRegister {
+                Request::Write(next)
+            } else if tag == OperationTag::CompareAndSet {
+                Request::Cas(expected, next)
+            } else {
+                Fail::raise(KvStoreError::TxnConflict)
+            };
+            let ack = if early {
+                AckPolicy::AckBeforeWalFlush
+            } else {
+                AckPolicy::FlushFirst
+            };
+            on_request(inout value, ev, op, ack);
+        },
+    )
+}
+
+pub fn dispatch_write(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
+    invoke_register(
+        initial,
+        event,
+        now,
+        durable,
+        Request::Write(event.payload),
+        AckPolicy::FlushFirst,
+    )
+}
+
+pub fn dispatch_early(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
+    invoke_register(
+        initial,
+        event,
+        now,
+        durable,
+        Request::Write(event.payload),
+        AckPolicy::AckBeforeWalFlush,
+    )
+}
+
+use self::capture::OutCmd;
+use self::history::{ERR_PRECONDITION_FAILED, OutcomeKind};
+
+test {
+    fn test_mismatch_cannot_append_or_reply() -> bool {
+        let event = ActorEvent {
+            node: 0,
+            epoch: 1,
+            sender: 0,
+            client: Option::Some(1),
+            kind: EventKind::Message,
+            payload: 0,
+        };
+        let rejected = invoke_register(7, event, 0, 7, Request::Cas(5, 9), AckPolicy::FlushFirst);
+        let updated = invoke_register(7, event, 0, 7, Request::Cas(7, 9), AckPolicy::FlushFirst);
+        rejected.failure == Option::Some(OutcomeKind::DefiniteFail(ERR_PRECONDITION_FAILED))
+            && rejected.commands.is_empty()
+            && rejected.after == 7
+            && updated.failure.is_none()
+            && updated.after == 9
+            && updated.commands.try_get(0) == Option::Some(OutCmd::AppendWal(9))
+            && updated.commands.try_get(1) == Option::Some(OutCmd::FlushWal)
+            && updated.commands.try_get(2) == Option::Some(OutCmd::ReplyToClient(9))
+    }
+}

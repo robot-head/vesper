@@ -8,9 +8,9 @@
 //! ids and evidence identities are unique within their `Fibers` too. A fiber
 //! that is not destroyed keeps its memory.
 //!
-//! A `Fibers` keeps the stacks of its ended fibers, up to `MAX_IDLE_STACKS`
-//! default-size ones at addresses the system chose, zeroed, and gives them to
-//! its next fibers. `fibers_close` releases them.
+//! A `Fibers` caches up to `MAX_IDLE_STACKS` zeroed stacks at addresses
+//! chosen by the system. It keeps the default size unless a worker asks
+//! to cache other reservations. `fibers_close` releases every mapping.
 
 use @vesper/fiber-stack::{
     ADDRESS_IN_USE,
@@ -31,6 +31,7 @@ use @vesper/fiber-stack::{
     scrub,
     stack_guarantee_bytes,
     store,
+    try_copy_out,
     zero,
 };
 use self::{fiber_main, first_frame, park, swap_stacks};
@@ -144,6 +145,9 @@ const AT_EXIT_STATUS: u64 = 152;
 const AT_RESULT: u64 = 160;
 const AT_STACK_BASE: u64 = 168;
 const AT_STACK_LEN: u64 = 176;
+// Stack-local descriptor of the linear places at a compiled park. Zero
+// for an entry with no compiler map. A resume invalidates the descriptor.
+const AT_LIVE_MAP: u64 = 184;
 // `WinFrame.guaranteed` of asm/switch.vasm, from a first frame's stack pointer.
 const AT_FRAME_GUARANTEE: u64 = 8;
 
@@ -158,6 +162,8 @@ const EVIDENCE_HEADER_BYTES: u64 = 16;
 const EVIDENCE_SLOT_BYTES: u64 = 32;
 const AT_EVIDENCE_SLOTS: u64 = 8;
 const AT_SLOT_EFFECT: u64 = 8;
+const AT_SLOT_HANDLER: u64 = 16;
+const AT_SLOT_STATE: u64 = 24;
 
 const PHASE_FREE: u64 = 0;
 const PHASE_CREATED: u64 = 1;
@@ -218,6 +224,16 @@ copy struct Evidence {
     freed: bool,
 }
 
+/// The four words at one lexical depth in the direct fiber ABI. Adjacent
+/// installations of the same effect have different identities.
+pub copy struct EvidenceSlot {
+    pub identity: u64,
+    pub effect_tag: u32,
+    pub depth: u32,
+    pub handler: u64,
+    pub state_ptr: u64,
+}
+
 pub struct Fibers {
     records: ChunkSeq[Record],
     free: ChunkSeq[u64],
@@ -227,7 +243,8 @@ pub struct Fibers {
     identity: u64,
     error: u64,
     abandoned: u64,
-    /// Default-size reservations of ended fibers, zeroed.
+    /// System-placed reservations of ended fibers, zeroed.
+    cache_sizes: bool,
     idle: ChunkSeq[Stack],
 }
 
@@ -240,6 +257,7 @@ pub fn fibers_new() -> Fibers {
         identity: 0,
         error: ERROR_NONE,
         abandoned: 0,
+        cache_sizes: false,
         idle: ChunkSeq::new[Stack](),
     }
 }
@@ -300,7 +318,7 @@ fn read_half(address: u64) -> u64 eff [Ffi[FiberSys]] {
     read_word(address) & HALF_MASK
 }
 
-fn next_serial(inout fibers: Fibers) -> u64 {
+fn next_serial(inout fibers.{serial}: Fibers) -> u64 {
     fibers.serial = fibers.serial +% 1;
     fibers.serial
 }
@@ -354,8 +372,14 @@ fn reserve_stack(plan: Stack, at: u64, page: u64) -> Result[Stack, u64] eff [Ffi
     Result::Ok(Stack { map, map_len: plan.map_len, base, len: plan.len })
 }
 
-// Whether a stack of `len` usable bytes is the default size, the only one kept
-// for a later fiber.
+/// A worker serving different stack sizes can keep any of them. Its
+/// cache has the same fixed capacity and never lends a smaller mapping.
+pub fn worker_fibers() -> Fibers {
+    let mut fibers = fibers_new();
+    fibers.cache_sizes = true;
+    fibers
+}
+
 fn is_default_len(len: u64, page: u64) -> bool {
     match stack_plan(0, page) {
         Result::Ok(plan) => plan.len == len,
@@ -366,7 +390,8 @@ fn is_default_len(len: u64, page: u64) -> bool {
 // The kept stack at `at`, when it has the size `plan` takes. Every other kept
 // stack that overlaps the range `plan` takes there is released, so that the
 // range can be reserved.
-fn claim_range(inout fibers: Fibers, plan: Stack, at: u64) -> Option[Stack] eff [Ffi[FiberSys]] {
+fn claim_range(inout fibers.{idle}: Fibers, plan: Stack, at: u64) -> Option[Stack]
+    eff [Ffi[FiberSys]] {
     let end = at +% plan.map_len;
     let mut kept = ChunkSeq::new[Stack]();
     let mut claimed: Option[Stack] = Option::None;
@@ -388,14 +413,44 @@ fn claim_range(inout fibers: Fibers, plan: Stack, at: u64) -> Option[Stack] eff 
     claimed
 }
 
+// Take the newest idle stack with the requested usable length. A
+// nursery worker can alternate between leaf and non-leaf reservations.
+fn claim_idle(inout fibers.{idle}: Fibers, len: u64) -> Option[Stack] {
+    let mut i = fibers.idle.len();
+    while i != 0 {
+        i = i -% 1;
+        if let Option::Some(stack) = fibers.idle.try_get(i) {
+            if stack.len == len {
+                let Option::Some(last) = fibers.idle.pop() else {
+                    return Option::None;
+                };
+                if i < fibers.idle.len() {
+                    let _ = fibers.idle.try_set(i, last);
+                }
+                return Option::Some(stack);
+            }
+        }
+    }
+    Option::None
+}
+
 // The stack of a new fiber: a kept one that serves `plan` at `at`, or a
 // reservation.
-fn place_stack(inout fibers: Fibers, plan: Stack, at: u64, page: u64) -> Result[Stack, u64]
-    eff [Ffi[FiberSys]] {
+fn place_stack(
+    inout fibers.{idle, serial, cache_sizes}: Fibers,
+    plan: Stack,
+    at: u64,
+    page: u64,
+) -> Result[Stack, u64] eff [Ffi[FiberSys]] {
+    // A stack needs a fresh generation even when it comes from the cache.
+    // Check before removing a stack or reserving a new mapping.
+    if fibers.serial == HALF_MASK {
+        return Result::Err(ERROR_TOO_BIG);
+    }
     let kept = if at != 0 {
         claim_range(inout fibers, plan, at)
-    } else if is_default_len(plan.len, page) {
-        fibers.idle.pop()
+    } else if fibers.cache_sizes || is_default_len(plan.len, page) {
+        claim_idle(inout fibers, plan.len)
     } else {
         Option::None
     };
@@ -411,7 +466,7 @@ pub fn fibers_idle_stacks(in fibers: Fibers) -> u64 {
 }
 
 /// Release the stacks kept for later fibers.
-pub fn fibers_close(inout fibers: Fibers) eff [Ffi[FiberSys]] {
+pub fn fibers_close(inout fibers.{idle}: Fibers) eff [Ffi[FiberSys]] {
     loop {
         match fibers.idle.pop() {
             Option::Some(stack) => release(stack.map, stack.map_len),
@@ -423,7 +478,8 @@ pub fn fibers_close(inout fibers: Fibers) eff [Ffi[FiberSys]] {
 /// An address free to hold a fixed stack of `stack_bytes` (0 is the default
 /// size), or 0. Another mapping may take it before it is used: then making
 /// the fiber fails.
-pub fn fiber_free_fixed_base(inout fibers: Fibers, stack_bytes: u64) -> u64 eff [Ffi[FiberSys]] {
+pub fn fiber_free_fixed_base(inout fibers.{error}: Fibers, stack_bytes: u64) -> u64
+    eff [Ffi[FiberSys]] {
     let page = page_bytes();
     let probe = match stack_plan(stack_bytes, page) {
         Result::Ok(plan) => reserve_stack(plan, 0, page),
@@ -478,8 +534,18 @@ fn release_share(inout fibers: Fibers, index: u64) eff [Ffi[FiberSys]] {
 /// An evidence vector with one parking installation per effect number,
 /// outermost first. Returns its handle, or 0.
 pub fn evidence_new(inout fibers: Fibers, in effects: Slice[u32]) -> u64 eff [Ffi[FiberSys]] {
-    let len = effects.len();
-    if len > HALF_MASK {
+    install(inout fibers, in effects, effects.len())
+}
+
+/// A compiled session numbers its effects from one in lexical order.
+/// Populate the slots directly, without building a second array of tags.
+pub fn evidence_numbered(inout fibers: Fibers, len: u64) -> u64 eff [Ffi[FiberSys]] {
+    let empty = ChunkSeq::new[u32]();
+    install(inout fibers, in empty.as_slice(), len)
+}
+
+fn install(inout fibers: Fibers, in effects: Slice[u32], len: u64) -> u64 eff [Ffi[FiberSys]] {
+    if len > HALF_MASK || len > NONE -% fibers.identity || fibers.serial == HALF_MASK {
         fibers.error = ERROR_TOO_BIG;
         return 0;
     }
@@ -495,7 +561,7 @@ pub fn evidence_new(inout fibers: Fibers, in effects: Slice[u32]) -> u64 eff [Ff
         let slot = slots +% depth *% EVIDENCE_SLOT_BYTES;
         fibers.identity = fibers.identity +% 1;
         write_word(slot, fibers.identity);
-        let effect = widen_u64(effects.try_get(depth).unwrap_or(0));
+        let effect = widen_u64(effects.try_get(depth).unwrap_or(wrapping_u32(depth +% 1)));
         write_word(slot +% AT_SLOT_EFFECT, effect +% depth *% HALF_RANGE);
     }
     let handle = next_serial(inout fibers);
@@ -522,9 +588,97 @@ pub fn evidence_free(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
     OK
 }
 
-fn identity_at(header: u64, depth: u64) -> u64 eff [Ffi[FiberSys]] {
+fn slot_at(header: u64, depth: u64) -> u64 eff [Ffi[FiberSys]] {
     let slots = read_word(header +% AT_EVIDENCE_SLOTS);
-    read_word(slots +% depth *% EVIDENCE_SLOT_BYTES)
+    slots +% depth *% EVIDENCE_SLOT_BYTES
+}
+
+fn identity_at(header: u64, depth: u64) -> u64 eff [Ffi[FiberSys]] {
+    read_word(slot_at(header, depth))
+}
+
+fn read_slot(vector: Evidence, depth: u64) -> Option[EvidenceSlot] eff [Ffi[FiberSys]] {
+    if depth >= vector.len {
+        return Option::None;
+    }
+    let slot = slot_at(vector.header, depth);
+    let tag = read_word(slot +% AT_SLOT_EFFECT);
+    Option::Some(EvidenceSlot {
+        identity: read_word(slot),
+        effect_tag: wrapping_u32(tag),
+        depth: wrapping_u32(tag / HALF_RANGE),
+        handler: read_word(slot +% AT_SLOT_HANDLER),
+        state_ptr: read_word(slot +% AT_SLOT_STATE),
+    })
+}
+
+pub fn evidence_slot(in fibers: Fibers, handle: u64, depth: u64) -> Option[EvidenceSlot]
+    eff [Ffi[FiberSys]] {
+    let Option::Some(index) = evidence_slot_of(in fibers, handle) else {
+        return Option::None;
+    };
+    read_slot(evidence_at(in fibers, index), depth)
+}
+
+/// The fiber keeps the vector alive even after release of its public handle.
+pub fn fiber_evidence_slot(in fibers: Fibers, handle: u64, depth: u64) -> Option[EvidenceSlot]
+    eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase == PHASE_FREE {
+        return Option::None;
+    }
+    read_slot(evidence_at(in fibers, record.evidence), depth)
+}
+
+fn depth_of(vector: Evidence, identity: u64) -> u64 eff [Ffi[FiberSys]] {
+    for depth in 0..vector.len {
+        if identity_at(vector.header, depth) == identity {
+            return depth;
+        }
+    }
+    NONE
+}
+
+/// Reverse lookup by installation identity. An effect tag does not select
+/// between two nested handlers.
+pub fn evidence_depth_of(in fibers: Fibers, handle: u64, identity: u64) -> u64 eff [Ffi[FiberSys]] {
+    let Option::Some(index) = evidence_slot_of(in fibers, handle) else {
+        return NONE;
+    };
+    depth_of(evidence_at(in fibers, index), identity)
+}
+
+/// Install a non-suspending C ABI handler (state, op, argument) -> u64.
+/// The installer owns its state for the full lifetime of the vector,
+/// including every fiber's share. A shared vector is immutable.
+pub fn evidence_install_inline(
+    inout fibers: Fibers,
+    handle: u64,
+    depth: u64,
+    handler: u64,
+    state_ptr: u64,
+) -> u64 eff [Ffi[FiberSys]] {
+    let Option::Some(index) = evidence_slot_of(in fibers, handle) else {
+        return EINVAL;
+    };
+    if handler == 0 || fibers.identity == NONE {
+        return EINVAL;
+    }
+    let vector = evidence_at(in fibers, index);
+    if depth >= vector.len || vector.shares != 1 {
+        return EINVAL;
+    }
+    let slot = slot_at(vector.header, depth);
+    if read_word(slot +% AT_SLOT_HANDLER) != 0 {
+        return EINVAL;
+    }
+    // The parking installation is replaced. Its old identity must not
+    // validate a resume against this installation.
+    fibers.identity = fibers.identity +% 1;
+    write_word(slot, fibers.identity);
+    write_word(slot +% AT_SLOT_STATE, state_ptr);
+    write_word(slot +% AT_SLOT_HANDLER, handler);
+    OK
 }
 
 // ---------------------------------------------------------------- fibers
@@ -673,14 +827,14 @@ pub fn fiber_create(
     handle
 }
 
-// Keep a default-size stack the system placed for a later fiber, its context
-// page and usable bytes zeroed, and release any other.
-fn release_stack(inout fibers: Fibers, record: Record) eff [Ffi[FiberSys]] {
+// Cache a system-placed stack only after scrubbing the entire usable
+// range. A fixed placement always returns to the host.
+fn release_stack(inout fibers.{idle, cache_sizes}: Fibers, record: Record) eff [Ffi[FiberSys]] {
     capture_release(record.ctx);
     let page = page_bytes();
     let keep = !record.fixed
         && fibers.idle.len() < MAX_IDLE_STACKS
-        && is_default_len(record.stack_len, page)
+        && (fibers.cache_sizes || is_default_len(record.stack_len, page))
         && scrub(record.stack_base, record.stack_len);
     if keep {
         // The next fiber writes its context here at once, so the page stays.
@@ -700,8 +854,13 @@ fn release_stack(inout fibers: Fibers, record: Record) eff [Ffi[FiberSys]] {
 
 /// Switch onto the fiber's stack until it parks or exits, answering its park
 /// with `kind`, `value` and `identity`.
-fn run(inout fibers: Fibers, record: Record, kind: u64, value: u64, identity: u64) -> u64
-    eff [Ffi[FiberSys], Ffi[Switch]] {
+fn run(
+    inout fibers.{idle, records, cache_sizes}: Fibers,
+    record: Record,
+    kind: u64,
+    value: u64,
+    identity: u64,
+) -> u64 eff [Ffi[FiberSys], Ffi[Switch]] {
     let ctx = record.ctx;
     write_word(ctx +% AT_RESUME, kind);
     write_word(ctx +% AT_RESUME_VALUE, value);
@@ -799,7 +958,12 @@ pub fn fiber_destroy(inout fibers: Fibers, handle: u64) -> u64 eff [Ffi[FiberSys
         }
         record = record_of(in fibers, handle);
     }
-    if record.phase != PHASE_EXITED {
+    if record.phase == PHASE_PARKED {
+        // A second park during cleanup is abandoned. Its stack must never
+        // enter the reuse pool. No driver may still own this raw fiber.
+        capture_release(record.ctx);
+        release(record.map, record.map_len);
+    } else if record.phase != PHASE_EXITED {
         release_stack(inout fibers, record);
     }
     if record.data != 0 {
@@ -851,6 +1015,30 @@ pub fn fiber_scheduler_word(in fibers: Fibers, handle: u64, offset: u64) -> u64
     captured_word(record.ctx, offset)
 }
 
+/// Read one word of the compiler's stack map while the worker owns the
+/// parked continuation. Word zero counts the payload words. Both ends of
+/// the map must lie in the still-live portion of this fiber's reservation.
+pub fn fiber_live_word(in fibers: Fibers, handle: u64, index: u64) -> u64 eff [Ffi[FiberSys]] {
+    let record = record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return 0;
+    }
+    let base = read_word(record.ctx +% AT_LIVE_MAP);
+    let top = record.stack_base +% record.stack_len;
+    if base < record.stack_base
+        || base < read_word(record.ctx +% AT_SAVED_SP)
+        || base >= top
+        || base % WORD_BYTES != 0
+    {
+        return 0;
+    }
+    let count = read_word(base);
+    if count >= (top -% base) / WORD_BYTES || index > count {
+        return 0;
+    }
+    read_word(base +% index *% WORD_BYTES)
+}
+
 /// One number about a fiber; see the `WORD_*` indices. An unknown handle
 /// answers `NONE` to `WORD_STATE` and 0 to the rest.
 @allow(adhoc_sentinel_protocol, reason = "the C interface's word of no answer")
@@ -891,11 +1079,7 @@ pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[Fi
         if parked {
             let vector = evidence_at(in fibers, record.evidence);
             let identity = read_word(ctx +% AT_PARK_EVIDENCE);
-            for depth in 0..vector.len {
-                if identity_at(vector.header, depth) == identity {
-                    return depth;
-                }
-            }
+            return depth_of(vector, identity);
         }
         NONE
     } else if exited && which == WORD_EXIT_STATUS {
@@ -932,19 +1116,38 @@ pub fn fiber_word(in fibers: Fibers, handle: u64, which: u64) -> u64 eff [Ffi[Fi
     }
 }
 
-/// Copy a parked fiber's saved stack, `[saved_sp, stack top)`, into `buf`,
-/// which must have exactly that length. Returns `OK` or `EINVAL`.
-pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64
-    eff [Ffi[FiberSys]] {
+// A parked stack has a switch frame. A wrapped top is less than the base
+// and therefore cannot pass both bounds.
+fn saved_extent(base: u64, size: u64, saved_sp: u64) -> (u64, u64) {
+    let top = base +% size;
+    if saved_sp == 0 || saved_sp < base || saved_sp >= top {
+        return (0, 0);
+    }
+    (saved_sp, top -% saved_sp)
+}
+
+/// The saved stack pointer and byte length, both zero without a valid park.
+/// Check the range before using the length to allocate a copy.
+pub fn fiber_stack_extent(in fibers: Fibers, handle: u64) -> (u64, u64) eff [Ffi[FiberSys]] {
     let record = record_of(in fibers, handle);
     if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    saved_extent(record.stack_base, record.stack_len, read_word(record.ctx +% AT_SAVED_SP))
+}
+
+/// Copy a parked fiber's saved stack, `[saved_sp, stack top)`, into `buf`,
+/// which must have exactly that length. Only use the bytes on `OK`.
+/// An invalid range or a failed copy returns `EINVAL`.
+pub fn fiber_stack_read(in fibers: Fibers, handle: u64, inout buf: Slice[u8]) -> u64
+    eff [Ffi[FiberSys]] {
+    let (saved_sp, length) = fiber_stack_extent(in fibers, handle);
+    if length == 0 || buf.len() != length {
         return EINVAL;
     }
-    let saved_sp = read_word(record.ctx +% AT_SAVED_SP);
-    if buf.len() != record.stack_base +% record.stack_len -% saved_sp {
+    if !try_copy_out(saved_sp, inout buf) {
         return EINVAL;
     }
-    copy_out(saved_sp, inout buf);
     OK
 }
 
@@ -1105,7 +1308,8 @@ pub fn fiber_data_write(in fibers: Fibers, handle: u64, offset: u64, in bytes: S
 
 // ---------------------------------------------------------------- the entry
 
-/// Park the running fiber on the handler at `depth` with operation `op`.
+/// Perform an operation at `depth`. A one-argument inline installation
+/// answers directly. A parking installation can carry both arguments.
 /// Returns the `RESUME_*` kind it was resumed with, or `NONE` when it cannot
 /// park; the entry then exits with status `EXIT_ABI_VIOLATION`.
 @allow(adhoc_sentinel_protocol, reason = "the C interface's word of no answer")
@@ -1116,7 +1320,25 @@ pub fn entry_park(ctx: u64, depth: u64, op: u64, arg0: u64, arg1: u64) -> u64
     if op > HALF_MASK || depth >= len {
         return NONE;
     }
-    let identity = identity_at(header, depth);
+    let slot = slot_at(header, depth);
+    let identity = read_word(slot);
+    let handler = read_word(slot +% AT_SLOT_HANDLER);
+    if handler != 0 {
+        if arg1 != 0 || read_half(ctx +% AT_STATE) != STATE_RUNNING {
+            return NONE;
+        }
+        let answer = Switch::dispatch_inline(
+            read_word(slot +% AT_SLOT_STATE),
+            wrapping_u32(op),
+            arg0,
+            handler,
+        );
+        write_word(ctx +% AT_RESUME, RESUME_VALUE);
+        write_word(ctx +% AT_RESUME_VALUE, answer);
+        write_word(ctx +% AT_RESUME_EVIDENCE, identity);
+        return RESUME_VALUE;
+    }
+    write_word(ctx +% AT_LIVE_MAP, 0);
     write_word(ctx +% AT_PARK_EVIDENCE, identity);
     write_word(ctx +% AT_PARK_OP, op);
     write_word(ctx +% AT_PARK_ARG0, arg0);

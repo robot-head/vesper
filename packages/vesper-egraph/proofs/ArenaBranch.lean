@@ -493,6 +493,8 @@ theorem branch_registered (d : Fork) (b : Builder) (space : d.Space b) :
   simp only [branchRecorded,branchDest,prior,left,right,trueRow,falseRow]
   rfl
 
+-- Rejection happens before checking the two argument lists or emitting
+-- destinations. Keep those operations abstract on both short paths.
 theorem branch_denied (s : ArithmeticSeeds) (b : Builder) (d : Fork)
     (small : Small b) (h : ¬Ready b) :
     Stable (branchAt s b d) (forkFuel b d) ((),b) := by
@@ -501,11 +503,19 @@ theorem branch_denied (s : ArithmeticSeeds) (b : Builder) (d : Fork)
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+10 := ⟨k-10,by omega⟩
   have rejected : «Builder::ok» b = false := Bool.eq_false_iff.mpr (mt bad.mp h)
-  simp only [branchAt,forkExec,openQ,forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,
+  have denied (check pack push build) :
+      openQ check pack push build b d.condition d.yes d.positive d.no d.negative =
+        ((),b) := by
+    simp only [openQ, rejected, Bool.not_false, ite_true]
+    rfl
+  constructor
+  · rw [branchAt,forkExec]
+    exact denied _ _ _ _
+  simp only [forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,
     «$block_Builder::brif_1$fuel»,«$block_Builder::brif_3$fuel»,«$block_Builder::brif_4$fuel»,
     «$block_Builder::brif_6$fuel»,«$block_Builder::brif_7$fuel»,«$block_Builder::brif_9$fuel»,
     «$block_Builder::brif_10$fuel»,rejected]
-  exact ⟨rfl,rfl⟩
+  rfl
 
 theorem invalid_condition (s : ArithmeticSeeds) (b : Builder) (d : Fork)
     (small : Small b) (ready : Ready b) (bad : ¬ InRange d.condition b.f.vals.size) :
@@ -514,11 +524,20 @@ theorem invalid_condition (s : ArithmeticSeeds) (b : Builder) (d : Fork)
   refine ⟨10,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+10 := ⟨k-10,by omega⟩
-  simp only [branchAt,forkExec,openQ,forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,
+  have invalidValue (check pack push build) :
+      openQ check pack push build b d.condition d.yes d.positive d.no d.negative =
+        ((),(«Builder::valid» b d.condition).2) := by
+    simp only [openQ, no_error _ ready, rejected, valid_frame, Bool.not_false,
+      Bool.not_true, Bool.false_eq_true, ite_true, ite_false]
+    rfl
+  constructor
+  · rw [branchAt,forkExec]
+    exact invalidValue _ _ _ _
+  simp only [forkFuel,«Builder::brif$fuel»,«$block_Builder::brif_0$fuel»,
     «$block_Builder::brif_2$fuel»,«$block_Builder::brif_3$fuel»,«$block_Builder::brif_4$fuel»,
     «$block_Builder::brif_6$fuel»,«$block_Builder::brif_7$fuel»,«$block_Builder::brif_9$fuel»,
     «$block_Builder::brif_10$fuel»,no_error _ ready,rejected,valid_frame]
-  exact ⟨rfl,rfl⟩
+  rfl
 
 def branchDecision (read : UInt32 → UInt64) (t : Builder) : Option Dest :=
   if («Func::inst» t.f t.last).cat != brifCat || «Func::ndests» t.f t.last != 2 then none

@@ -1,0 +1,88 @@
+//! Trace mapping and monotone sampling on Linux and macOS.
+use @vesper/pulse::trace::{
+    CLOCK_MONOTONIC,
+    CREATE_RING,
+    MAP_FAILED,
+    Timespec,
+    access,
+    clock_gettime,
+    close,
+    copy_text,
+    ftruncate,
+    getenv,
+    getpid,
+    trace_mmap,
+    trace_munmap,
+    open,
+    store,
+    strlen,
+};
+use @vesper/ffi::c_str;
+pub use @vesper/pulse::trace::publish;
+const NS_PER_SECOND: u64 = 1_000_000_000;
+const PATH_LIMIT: u64 = 4096;
+const WORD_BYTES: u64 = 8;
+
+pub fn put(address: u64, index: u64, value: u64) eff [Ffi[PulseSys]] {
+    let _ = store(address +% index *% WORD_BYTES, in value, WORD_BYTES);
+}
+
+const USER_READ_WRITE: i64 = 384;
+const PROT_READ_WRITE: i32 = 3;
+const MAP_SHARED: i32 = 1;
+const EXISTS: i32 = 0;
+
+pub fn pid() -> u64 eff [Ffi[PulseSys]] {
+    wrapping_u64(widen_i64(getpid()))
+}
+
+pub fn now_ns() -> u64 eff [Ffi[PulseSys]] {
+    let mut ts = Timespec { tv_sec: 0, tv_nsec: 0 };
+    match clock_gettime(CLOCK_MONOTONIC, inout ts) {
+        Result::Ok(_) => wrapping_u64(ts.tv_sec) *% NS_PER_SECOND +% wrapping_u64(ts.tv_nsec),
+        Result::Err(_) => 0,
+    }
+}
+
+pub fn variable(in key: Str) -> ChunkSeq[u8] eff [Ffi[PulseSys]] {
+    let mut text = ChunkSeq::new[u8]();
+    if let Option::Some(name) = c_str(in key.as_bytes()) {
+        let address = getenv(in name);
+        if address != 0 {
+            let len = strlen(address);
+            if len > 0 && len < PATH_LIMIT {
+                text.resize(len, 0);
+                copy_text(address, inout text.as_slice_mut());
+            }
+        }
+    }
+    text
+}
+
+pub fn exists(in path: Slice[u8]) -> bool eff [Ffi[PulseSys]] {
+    match c_str(in path) {
+        Option::Some(name) => access(in name, EXISTS) == 0,
+        Option::None => false,
+    }
+}
+
+pub fn create(in path: Slice[u8], size: u64) -> u64 eff [Ffi[PulseSys]] {
+    let Option::Some(name) = c_str(in path) else {
+        return 0;
+    };
+    let fd = open(in name, CREATE_RING, USER_READ_WRITE);
+    if fd < 0 {
+        return 0;
+    }
+    if let Result::Err(_) = ftruncate(fd, wrapping_i64(size)) {
+        let _ = close(fd);
+        return 0;
+    }
+    let base = trace_mmap(0, size, PROT_READ_WRITE, MAP_SHARED, fd, 0);
+    let _ = close(fd);
+    if base == MAP_FAILED { 0 } else { base }
+}
+
+pub fn release(address: u64, size: u64) eff [Ffi[PulseSys]] {
+    let _ = trace_munmap(address, size);
+}

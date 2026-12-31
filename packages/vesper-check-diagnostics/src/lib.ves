@@ -78,8 +78,10 @@ use @vesper/ast::{
     symbol_eq,
     symbol_has_prefix,
 };
+use @vesper/ast::benchmark::needs_harness;
 use @vesper/ast::contracts::{
     elaborate as elaborate_contracts,
+    ensure_bench_harness,
     ensure_emit_effect,
     has_contracts,
     needs_emit_effect,
@@ -173,6 +175,7 @@ use @vesper/check-core-typing::exprs::{
     free_typing_garbage,
     frozen_fact,
     index_spans,
+    is_join_handle,
     mode,
     stream_query,
 };
@@ -449,6 +452,7 @@ use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kin
 use @vesper/test-runner::attrs::extract_token_attrs;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
+    builtin_method,
     excludes_method,
     impl_method_shares,
     maybe_ownership_error,
@@ -500,7 +504,14 @@ use self::profiles::{
     vector_method_module,
 };
 use self::projections::projections_of;
-use self::scopes::{SHAPE_ARGS, column_type_args, stray_numeric_type, unscoped_generic};
+use self::scopes::{
+    SCOPE_CALLBACK_ROW,
+    SCOPE_OK,
+    SHAPE_ARGS,
+    column_type_args,
+    stray_numeric_type,
+    unscoped_generic,
+};
 use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::telemetry::telemetry_rows;
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
@@ -522,6 +533,7 @@ use self::unknown_types::{
     unknown_effects_written,
     unknown_names,
 };
+use self::variants::{AmbiguousVariant, ambiguous_variants};
 
 const NONE32: u32 = 4294967295;
 // The type arguments of the region handles (`regions::validate_type`).
@@ -619,7 +631,6 @@ const TYPE_MISMATCH_CODE: Str = "E0200";
 const NOT_CALLABLE_CODE: Str = "E0206";
 const SITE_AND_CALL_ROWS: u64 = 2;
 const UNCONSUMED_MESSAGE_START: Str = "linear value '";
-const UNCONSUMED_MESSAGE_END: Str = "' must be consumed exactly once; destructure it or pass it to a sink parameter";
 const UNCONSUMED_BINDING: Str = "linear binding introduced here";
 const UNCONSUMED_HELP: Str = "Every owned linear binding must be consumed exactly once on every returning path.";
 const FROZEN_CODE: Str = "E0313";
@@ -743,7 +754,7 @@ const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
 const UNPROVED_REFINEMENT: Str = "refinement could not be proved or refuted within the solver's work limit";
 const UNPROVED_SUMMARY: Str = "refinement could not be proved: the checker knows only part of what a loop or an unmodelled operation leaves behind";
-const REASON_SKIPPED: Str = "skipped-function";
+pub const REASON_SKIPPED: Str = "skipped-function";
 const BRAND_MISMATCH_CODE: Str = "E0200";
 const HELD_MESSAGE_HOLDS: Str = "' holds the lent callback '";
 const HELD_MESSAGE_END: Str = "', so it cannot leave this call; call it or read the other fields";
@@ -782,7 +793,8 @@ const REASON_CLEAN: Str = "post-checks";
 const REASON_UNRESOLVED_TYPES: Str = "type-validity: unknown names unavailable";
 const REASON_INVALID_TYPE: Str = "type-validity: unexplained invalid type";
 const REASON_TYPE_BOUNDS: Str = "type-validity: generic bounds";
-const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_ROW: Str = "type-validity: unscoped callback row";
 // A type alias the reference checker rejects (E0221: a cycle, a wrong argument count, a name
 // two declarations share) or that `expand_type_aliases` does not model.
 const REASON_TYPE_ALIAS: Str = "type-alias";
@@ -843,6 +855,7 @@ const REASON_TRACE_TELEMETRY: Str = "trace (the Telemetrable rows cannot be foll
 const REASON_BUILTIN_SPAN: Str = "builtin-span";
 // The code of a derive request that fails (`builtin_traits::derivable`).
 const DERIVE_ERROR_CODE: Str = "E0616";
+const AMBIGUOUS_CODE: Str = "E0113";
 // A destination hole built by hand, or a `fill_ctor` without a constructor.
 const HOLE_ERROR_CODE: Str = "E0413";
 const TRACE_EFFECT: Str = "Trace";
@@ -3391,10 +3404,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             }
         }
     }
+    // A builtin's operands are lent only where the call says so, whatever
+    // functions share its name.
+    let builtin = method && builtin_method(in ck, ex_type(in ck, callee.x), callee.y, ex.n);
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
+        && ((!builtin
+            && method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x)))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -3422,7 +3439,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             continue;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)) {
+            if !builtin
+                && method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x))
+            {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -4344,6 +4363,26 @@ fn unknown_callee_row(in d: Diags) -> bool {
     false
 }
 
+// A handle assignment needs the nursery's full ownership proof. If
+// typing already failed, that proof cannot repair any of the errors
+// in this graph, including errors outside the assignment itself.
+fn typing_before_join_proof(in ck: Ck, in d: Diags, first: u64, length: u64) -> bool {
+    if d.rows.len() <= first || d.unported || diagnostic_past_source(in d, length) {
+        return false;
+    }
+    for i in 0..ck.exs.len() {
+        let ex = ex_at(in ck, i);
+        if ex.kind == E_ASSIGN
+            && ex.y == 0
+            && ck.ex(ex.x).kind == E_NAME
+            && is_join_handle(in ck, ex_type(in ck, ex.x))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether the row's code is `want`.
 fn code_is(in d: Diags, row: Diag, in want: Str) -> bool {
     let bytes = want.as_bytes();
@@ -4799,7 +4838,7 @@ fn report_unwind(inout d.{rels, rows, text}: Diags, in ck: Ck, unwind: FailUnwin
     let ending = if kind == FINDING_FROZEN {
         FROZEN_MESSAGE_END
     } else if kind == FINDING_UNCONSUMED {
-        UNCONSUMED_MESSAGE_END
+        ck.ctx.names.unconsumed_message(unwind.effect)
     } else if kind == FINDING_BRANCH {
         BRANCH_MESSAGE_END
     } else {
@@ -5055,6 +5094,11 @@ fn shell_failure(in refusal: ShellRefusal, inout d.{rels, rows, text}: Diags) ->
 // declines the source (empty when it computed them).
 fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     let parsed = lower_source(in source).ast;
+    let ambiguous = ambiguous_variants(in parsed);
+    if !ambiguous.is_empty() {
+        report_ambiguous_variants(in parsed, in ambiguous.as_slice(), inout d);
+        return ChunkSeq::new[u8]();
+    }
     // A push-style generator the checker can read in place is checked as a
     // package's is. One it cannot read is lowered below and refused there.
     let mut parsed = parsed;
@@ -5075,6 +5119,61 @@ fn checked(in source: Str, inout d: Diags) -> ChunkSeq[u8] {
     match lower_shells(in source, sink parsed) {
         ShellLowering::Lowered(a) => checked_of(in source, in a, true, inout d),
         ShellLowering::Refused(refusal) => shell_failure(in refusal, inout d),
+    }
+}
+
+/// The `E0113` rows of the bare names in `a`, the tree of one source file, that
+/// two of its enums declare. None without such a name. Checking a tree as it
+/// stands does not report them, since a package's tree joins modules that the
+/// loader has already resolved one by one.
+pub fn ambiguity_fields(in a: Ast) -> Option[CheckedFields] {
+    let found = ambiguous_variants(in a);
+    if found.is_empty() {
+        return Option::None;
+    }
+    let mut d = diags_new();
+    report_ambiguous_variants(in a, in found.as_slice(), inout d);
+    Option::Some(fields_of(ChunkSeq::new[u8](), in d))
+}
+
+// One `E0113` row for each bare name that two enums declare.
+fn report_ambiguous_variants(
+    in a: Ast,
+    in found: Slice[AmbiguousVariant],
+    inout d.{rels, rows, text}: Diags,
+) {
+    for i in 0..found.len() {
+        let Option::Some(use_) = found.try_get(i) else {
+            break;
+        };
+        let name = name_text(in a, use_.name);
+        let first = name_text(in a, use_.first);
+        let second = name_text(in a, use_.second);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "'".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "' is a variant of both ".as_bytes());
+        message.extend(in first.as_bytes());
+        message.extend(in " and ".as_bytes());
+        message.extend(in second.as_bytes());
+        let mut row = new_diag(
+            inout d,
+            in AMBIGUOUS_CODE.as_bytes(),
+            in message.as_slice(),
+            widen_u64(use_.start),
+            widen_u64(use_.end),
+        );
+        let mut help = ChunkSeq::new[u8]();
+        help.extend(in "name the enum, as in `".as_bytes());
+        help.extend(in first.as_bytes());
+        help.extend(in "::".as_bytes());
+        help.extend(in name.as_bytes());
+        help.extend(in "`".as_bytes());
+        let (help_a, help_b) = add_text(inout d, in help.as_slice());
+        row.has_help = true;
+        row.help_a = help_a;
+        row.help_b = help_b;
+        d.rows.push(row);
     }
 }
 
@@ -5650,6 +5749,20 @@ pub fn elaborate_aliased(in a: Ast) -> TensorStage {
 // not carry through (it has tensor diagnostics, or items it leaves to the reference checker) is
 // checked as it is, which declines it with the elaborating frontends' reason.
 fn checked_module(in source: Str, in a: Ast, standalone: bool, inout d: Diags) -> ChunkSeq[u8] {
+    if standalone && needs_harness(in a) {
+        let mut prepared = ast_clone_in_heap(in a);
+        ensure_bench_harness(inout prepared);
+        return checked_with_prelude(in source, in prepared, standalone, inout d);
+    }
+    checked_with_prelude(in source, in a, standalone, inout d)
+}
+
+fn checked_with_prelude(
+    in source: Str,
+    in a: Ast,
+    standalone: bool,
+    inout d: Diags,
+) -> ChunkSeq[u8] {
     // Failed substitutions leave the original module intact. Reproduce
     // the failure here before collecting any unrelated type errors.
     if passes_region_argument(in a) {
@@ -7241,7 +7354,8 @@ const TILED_CAPACITY: Str = "TiledSeq::with_capacity";
 const TILED_PUSH: Str = "TiledSeq::push";
 const PUSH_METHOD: Str = "push";
 const REALTIME_EFFECT: Str = "Realtime";
-const MISSING_ALLOC: Str = "E0401";
+const UNHANDLED_EFFECT_CODE: Str = "E0401";
+const CAPABILITY_ESCAPE_CODE: Str = "E0403";
 const TILED_ALLOCATION: Str = "unhandled effect 'Alloc' while growing a heap-backed TiledSeq";
 
 // Comments, string literals and ordinary variable names can contain
@@ -7450,7 +7564,7 @@ fn tiled_growth_forbidden(in source: Str, in a: Ast, inout d.{rels, rows, text}:
             {
                 let row = new_diag(
                     inout d,
-                    in MISSING_ALLOC.as_bytes(),
+                    in UNHANDLED_EFFECT_CODE.as_bytes(),
                     in TILED_ALLOCATION.as_bytes(),
                     w(call.start),
                     w(call.end),
@@ -8823,6 +8937,15 @@ fn lower_vector_calls(
 
 // `a` with the method calls of vectors and masks that a typing run
 // settles written as path calls, or None when there is none.
+// Share the checker's receiver resolution with evaluator lowering.
+// Unrelated methods with the same spelling remain ordinary calls.
+pub fn resolved_vector_methods(in source: Str, in a: Ast) -> Option[Ast] {
+    if !may_call_vector_methods(in a) {
+        return Option::None;
+    }
+    vector_method_scout(in source, in a, false, in a, false)
+}
+
 fn vector_method_scout(
     in source: Str,
     in a: Ast,
@@ -9994,7 +10117,7 @@ fn typed_checks(
             unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
         };
         // A region label the declared sites alone spell is E0797 there.
-        if unscoped && !type_rows {
+        if unscoped != SCOPE_OK && !type_rows {
             match unknown_names(in source, in a, inout ck) {
                 Option::Some((names, sites)) => {
                     bodies = sites;
@@ -10012,13 +10135,26 @@ fn typed_checks(
                 };
             }
         }
-        if unscoped {
+        if unscoped == SCOPE_CALLBACK_ROW {
+            return reason_text(in REASON_UNSCOPED_ROW);
+        }
+        if unscoped != SCOPE_OK {
             return reason_text(in REASON_UNSCOPED_GENERIC);
         }
     }
     let isa_ok = type_rows && invalid_isa_entries(in a) != 0;
     let columns = column_names(in a, inout ck);
-    if d.unhandled || maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
+    if d.unhandled {
+        return reason_text(in REASON_EFFECTS);
+    }
+    if maybe_invalid_rows(inout ck, input_types, type_rows, isa_ok, in columns) {
+        // As for generic bounds above, an invalid operation or callback
+        // can leave an open argument in a row such as Scope[T]. Preserve
+        // the errors from the typed call even when the later row check
+        // cannot establish validity without that call's local bounds.
+        if d.rows.len() > collect_end && !diagnostic_past_source(in d, source.len()) {
+            return ChunkSeq::new[u8]();
+        }
         return reason_text(in REASON_EFFECTS);
     }
     let user = source_params(in ck, in a);
@@ -10052,6 +10188,10 @@ fn typed_checks(
         && !d.unported
         && (!ck.ceiling_refused || !d.rows.is_empty());
     if !ownership.is_empty() && unwinds.is_empty() && !defer_ownership {
+        if typing_before_join_proof(in ck, in d, collect_end, source.len()) {
+            finish_rows(inout d, in ck, in unwinds, in a, false);
+            return ChunkSeq::new[u8]();
+        }
         let mut why = reason_text(in ownership);
         if d.defer_world && declined_expr != NONE32 {
             let ex = ck.ex(declined_expr);
@@ -10176,7 +10316,9 @@ fn typed_checks(
     {
         // The value of an unknown call has no type, so the walk's findings
         // beside that error say nothing: the typing rows answer alone.
-        unwinds = if unknown_callee_row(in d) {
+        unwinds = if unknown_callee_row(in d)
+            || typing_before_join_proof(in ck, in d, collect_end, source.len())
+        {
             ChunkSeq::new[FailUnwind]()
         } else {
             if open_call_types(in ck, in row_starts(in d)) {
@@ -10280,7 +10422,10 @@ fn typed_checks(
     let unported = world_check_reason(in source, in a, in ck);
     // Errors already found are reported: a part of the module the checker
     // cannot vet must not let them through.
-    if !unported.is_empty() && !owning_finding(in ck, in unwinds.as_slice()) {
+    if !unported.is_empty()
+        && !owning_finding(in ck, in unwinds.as_slice())
+        && !effect_finding(in d)
+    {
         // Pact's passes check the module with the trait resolver, which runs
         // no world check; only a module without one is `check_core`'s.
         if !d.defer_world || resolving || second {
@@ -10288,7 +10433,7 @@ fn typed_checks(
         }
         d.world_pending = reason_text(in unported);
     } else if !unported.is_empty() && d.defer_world && !resolving && !second {
-        // An ownership finding stands without the world checks. Their rows
+        // An ownership or effect finding stands without the world checks. Their rows
         // still follow it where they can be produced.
         d.world_pending = reason_text(in unported);
         d.world_optional = true;
@@ -10318,6 +10463,23 @@ fn row_starts(in d.{rows}: Diags) -> ChunkSeq[u64] {
         starts.push(diag_at(in d.rows.as_slice(), i).start);
     }
     starts
+}
+
+// View placement in a dependency cannot repair an ill-formed effect
+// row, supply a missing capability or justify erasing its identity.
+// A suspension that discards a linear obligation is also definitive.
+fn effect_finding(in d: Diags) -> bool {
+    for i in 0..d.rows.len() {
+        let row = diag_at(in d.rows.as_slice(), i);
+        if code_is(in d, row, in CODE_EFFECT)
+            || code_is(in d, row, in UNHANDLED_EFFECT_CODE)
+            || code_is(in d, row, in ABORT_CODE)
+            || code_is(in d, row, in CAPABILITY_ESCAPE_CODE)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the ownership walk found an error that stands whatever the unvetted
@@ -10426,6 +10588,7 @@ fn pass1_ownership_rows(
     if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
         || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
+            != SCOPE_OK
     {
         return false;
     }
@@ -11713,14 +11876,23 @@ test {
     }
 
     fn first_unknown_row(in source: Str, in name: Str) -> bool {
+        unknown_type_span(in source, in name, in name)
+    }
+
+    fn unknown_type_span(in source: Str, in name: Str, in span: Str) -> bool {
         let mut details = diags_new();
         let reason = checked(in source, inout details);
         if !reason.is_empty() || details.rows.len() != 1 {
             return false;
         }
         let row = diag_at(in details.rows.as_slice(), 0);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "unknown type '".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "'".as_bytes());
         details.text.as_slice()[row.code_a..row.code_b].eq(in CODE_UNKNOWN_TYPE.as_bytes())
-            && source.as_bytes()[row.start..row.end].eq(in name.as_bytes())
+            && details.text.as_slice()[row.msg_a..row.msg_b].eq(in message.as_slice())
+            && source.as_bytes()[row.start..row.end].eq(in span.as_bytes())
     }
 
     fn test_let_row_errors_preserve_function_and_signature_order() -> bool {
@@ -11735,6 +11907,25 @@ test {
             && first_unknown_row(
                 in "copy struct Value[T] { inner: T }\nfn first() -> u64 { let x: Value[u64] = Value { inner: 7 }; let y: Value[bad_first] = Value { inner: 8 }; let z: Value[bad_last] = Value { inner: 9 }; 0 }",
                 in "bad_first",
+            )
+    }
+
+    fn test_row_type_preflight_preserves_reports() -> bool {
+        clean_through_ownership(
+            in "copy struct Value[T] { inner: T } fn f(in x: Value[u64]) -> u64 { x.inner }",
+        )
+            && unknown_type_span(in "fn f(x: Missing) -> u64 { 0 }", in "Missing", in "x: Missing")
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } fn f(in x: Value[Value[missing]]) -> u64 { 0 }",
+                in "missing",
+            )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } copy struct Broken { inner: Value[missing] }",
+                in "missing",
+            )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } fn f(in x: Value[missing]) -> u64 { 0 } fn g() -> u64 { handle Fail[e] in { 3u64 } with { return v => v, raise(error, _) => 77u64, } }",
+                in "e",
             )
     }
 

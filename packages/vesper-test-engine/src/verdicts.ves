@@ -1,8 +1,8 @@
-// The verdict cache of `vesper test`: a passing property or `expect_error`
-// verdict is kept under the key of everything it depends on, so the next
+// The verdict cache of `vesper test`: passing deterministic verdicts are
+// kept under the key of everything they depend on, so the next
 // run with the same key answers from the cache (engine `cache`). One file
 // per key in the cache directory @vesper/cli-engine-commands names, holding
-// the verdict's message; a failing verdict is never kept.
+// a checksum and the displayed result or message. Failures are never kept.
 //
 // A key covers: the test's kind, entry, case count, fuel and pins, the code
 // the entry reaches (@vesper/run-input::entry_code_bytes, which has no source
@@ -11,15 +11,19 @@
 // does not carry whether or not it reaches them. `VERDICT_VERSION` changes
 // with any change of the engine that can change an answer.
 
-use @vesper-std/fs::{IoError, create_dir_all_path, replace_path};
-use @vesper-std/hash::blake3::{blake3, digest_hex};
+use @vesper-std/env::os;
+use @vesper-std/fs::{IoError, arch_name, create_dir_all_path, replace_path};
+use @vesper-std/hash::blake3::{blake3, digest_bytes, digest_hex};
 use @vesper/cli-commands::join;
 use @vesper/cli-commands::doc_store::bounded;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/run-input::entry_code_bytes;
 
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const VERDICT_DOMAIN: Str = "vesper.test.verdict";
-const VERDICT_VERSION: u64 = 1;
+const VERDICT_VERSION: u64 = 2;
+const BLAKE3_BYTES: u64 = 32;
 // The longest message a verdict keeps.
 const MAX_VERDICT_BYTES: u64 = 65536;
 
@@ -37,6 +41,8 @@ pub fn cache_off() -> VerdictCache {
 
 pub const VERDICT_PROPERTY: u64 = 1;
 pub const VERDICT_EXPECT_ERROR: u64 = 2;
+pub const VERDICT_UNIT: u64 = 3;
+pub const VERDICT_SIM: u64 = 4;
 
 fn put_word(inout buf: ChunkSeq[u8], value: u64) {
     for i in 0..WORD_BYTES {
@@ -50,6 +56,8 @@ pub fn key_new(kind: u64) -> ChunkSeq[u8] {
     let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
     put_part(inout key, in VERDICT_DOMAIN.as_bytes());
     put_word(inout key, VERDICT_VERSION);
+    put_part(inout key, in arch_name().as_bytes());
+    put_word(inout key, widen_u64(os()));
     put_word(inout key, kind);
     key
 }
@@ -70,28 +78,101 @@ pub fn key_name(in key: Slice[u8]) -> String {
     hex
 }
 
+// Unit and deterministic simulation verdicts carry the same transitive
+// program identity as properties. The simulation spec includes the fault
+// profile and seed. A missing identity deliberately disables reuse.
+pub fn entry_key(
+    in cache: VerdictCache,
+    inout program: L,
+    in entry: Str,
+    kind: u64,
+    fuel: u64,
+    schedules: u64,
+    in spec: Slice[u8],
+) -> String {
+    if cache.dir.is_empty() || cache.declarations.is_empty() || arch_name().is_empty() {
+        return String::new();
+    }
+    let code = entry_code_bytes(inout program, in entry);
+    if code.is_empty() {
+        return String::new();
+    }
+    let mut key = key_new(kind);
+    put_part(inout key, in entry.as_bytes());
+    put_part(inout key, in code.as_slice());
+    put_part(inout key, in cache.declarations.as_slice());
+    put_number(inout key, fuel);
+    put_number(inout key, schedules);
+    put_part(inout key, in spec);
+    key_name(in key.as_slice())
+}
+
+fn checksum(in name: Str, in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    put_part(inout bytes, in name.as_bytes());
+    put_part(inout bytes, in payload);
+    let mut digest = ChunkSeq::new[u8]();
+    digest_bytes(blake3(in bytes.as_slice()), inout digest);
+    digest
+}
+
+fn decode_record(in name: Str, in record: Slice[u8]) -> Option[ChunkSeq[u8]] {
+    if record.len() < BLAKE3_BYTES {
+        return Option::None;
+    }
+    let start = BLAKE3_BYTES;
+    let payload = record[start..record.len()];
+    let check = checksum(in name, in payload);
+    if !record[0..BLAKE3_BYTES].eq(in check.as_slice()) {
+        return Option::None;
+    }
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in payload);
+    Option::Some(message)
+}
+
 // The message of the passing verdict kept under `name`, if any.
 pub fn lookup(in dir: Slice[u8], in name: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    if dir.is_empty() {
+    if dir.is_empty() || name.is_empty() {
         return Option::None;
     }
     let path = join(in dir, in name.as_bytes(), false);
-    bounded(in path.as_slice(), MAX_VERDICT_BYTES)
+    match bounded(in path.as_slice(), MAX_VERDICT_BYTES +% BLAKE3_BYTES) {
+        Option::Some(record) => decode_record(in name, in record.as_slice()),
+        Option::None => Option::None,
+    }
 }
 
 // Keeps `message` as the passing verdict under `name`; a cache that cannot
 // be written is left as it is. `replace_path` publishes the file whole, so an
 // interrupted write leaves nothing a later write trips over.
 pub fn store(in dir: Slice[u8], in name: Str, in message: Slice[u8]) eff [Ffi[StdFs]] {
-    if dir.is_empty() || message.len() > MAX_VERDICT_BYTES {
+    if dir.is_empty() || name.is_empty() || message.len() > MAX_VERDICT_BYTES {
         return;
     }
     let path = join(in dir, in name.as_bytes(), false);
     handle Fail[IoError] in {
         create_dir_all_path(in dir);
-        replace_path(in path.as_slice(), in message);
+        let mut record = checksum(in name, in message);
+        record.extend(in message);
+        replace_path(in path.as_slice(), in record.as_slice());
     } with {
         return v => v,
         raise(_, _) => {},
+    }
+}
+
+test {
+    fn test_verdict_record_rejects_truncation_and_wrong_key() -> bool {
+        let answer = "true".as_bytes();
+        let mut bytes = checksum(in "one", in answer);
+        bytes.extend(in answer);
+        let valid = decode_record(in "one", in bytes.as_slice());
+        let wrong = decode_record(in "two", in bytes.as_slice());
+        let short = decode_record(in "one", in bytes.as_slice()[0..(bytes.len() -% 1)]);
+        match (valid, wrong, short) {
+            (Option::Some(payload), Option::None, Option::None) => payload.as_slice().eq(in answer),
+            _ => false,
+        }
     }
 }

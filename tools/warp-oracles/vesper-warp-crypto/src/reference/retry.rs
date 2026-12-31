@@ -4,7 +4,7 @@
 //! in a heap buffer.
 
 use aes_gcm::Aes128Gcm;
-use aes_gcm::aead::{AeadInPlace, KeyInit};
+use aes_gcm::aead::{AeadInOut, KeyInit};
 
 use crate::{CryptoError, MAX_CID_LEN, TAG_LEN};
 
@@ -36,7 +36,7 @@ pub fn retry_integrity_tag(
     let aad = pseudo_packet(odcid, retry_without_tag)?;
     let aead = Aes128Gcm::new((&RETRY_KEY_V1).into());
     let tag = aead
-        .encrypt_in_place_detached((&RETRY_NONCE_V1).into(), &aad, &mut [])
+        .encrypt_inout_detached((&RETRY_NONCE_V1).into(), &aad, [].as_mut_slice().into())
         .map_err(|_| CryptoError::AuthenticationFailed)?;
     Ok(tag.into())
 }
@@ -56,6 +56,11 @@ pub fn verify_retry_integrity(odcid: &[u8], retry_packet: &[u8]) -> Result<(), C
     let aad = pseudo_packet(odcid, body)?;
     let tag: &[u8; TAG_LEN] = tag.try_into().expect("TAG_LEN slice");
     Aes128Gcm::new((&RETRY_KEY_V1).into())
-        .decrypt_in_place_detached((&RETRY_NONCE_V1).into(), &aad, &mut [], tag.into())
+        .decrypt_inout_detached(
+            (&RETRY_NONCE_V1).into(),
+            &aad,
+            [].as_mut_slice().into(),
+            tag.into(),
+        )
         .map_err(|_| CryptoError::AuthenticationFailed)
 }

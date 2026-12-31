@@ -1,9 +1,12 @@
 // Run a compiler-produced library through the actual BenchImage bindings.
 // Both optimization settings must preserve every return ABI, the run
 // limit, and the measured windows. The image name includes a space.
+use @vesper-std/env::{with_host_env};
 use @vesper-std/bytes::views::find;
-use @vesper-std/env::{os, os_linux, os_macos, var};
-use @vesper-std/fs::{IoError, create_dir_all, write, write_stderr};
+use @vesper-std/env::{os, os_linux, os_macos};
+use @vesper-std/fs::{with_host_fs, with_host_stdio};
+use @vesper-std/io::{Env, Fs, IoError, Process, Stdio, create_dir_all, var, write, write_stderr};
+use @vesper-std/process::with_host_process;
 use @vesper-test/blackbox::{
     CommandSpec,
     Completion,
@@ -32,6 +35,10 @@ const DISABLE_OPT: Str = "--no-opt";
 const LIB: Str = "--lib";
 const LIB_NAME: Str = "--lib-name";
 const LIBRARY: Str = "demo";
+const BATCH_LIBRARY: Str = "bench";
+const LAYOUTS: Str = "--bench-layouts";
+const SYMBOL: Str = "--entry";
+const BATCH_SYMBOL: Str = "vesper_bench_metronome_body";
 const OBJECT: Str = "demo.o";
 const SOURCE: Str = "demo.ves";
 const SHARED: Str = "-shared";
@@ -93,7 +100,11 @@ fn arguments(inout spec.{process}: CommandSpec, action: Action, in parameter: St
             arg(inout spec, in BUILD)
                 && arg(inout spec, in LIB)
                 && arg(inout spec, in LIB_NAME)
-                && arg(inout spec, in LIBRARY)
+                && arg(inout spec, in parameter)
+                && (parameter != BATCH_LIBRARY
+                    || (arg(inout spec, in LAYOUTS)
+                        && arg(inout spec, in SYMBOL)
+                        && arg(inout spec, in BATCH_SYMBOL)))
                 && arg(inout spec, in OUTPUT)
                 && arg(inout spec, in OBJECT)
                 && arg(inout spec, in SOURCE),
@@ -120,7 +131,7 @@ fn arguments(inout spec.{process}: CommandSpec, action: Action, in parameter: St
 }
 
 fn invoke(in program: Str, in dir: Str, in search: Str, action: Action, in parameter: Str) -> bool
-    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    eff [Process, Stdio, Fail[IoError]] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in program, in dir, limits) {
         Result::Ok(value) => value,
@@ -163,15 +174,15 @@ fn options(
     in search: Str,
     in package_path: Str,
     in usage: Str,
-) -> bool eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+) -> bool eff [Process, Stdio, Fail[IoError]] {
     let app = location(in dir, in DRIVER);
     invoke(in compiler, in dir, in search, Action::Tool, in package_path)
         && invoke(in app.as_str(), in dir, in search, Action::Help, in usage)
         && invoke(in app.as_str(), in dir, in search, Action::Invalid, in usage)
 }
 
-fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str, in cc: Str) -> bool
+    eff [Fs, Stdio, Process, Fail[IoError]] {
     if !options(
         in compiler,
         in dir,
@@ -189,10 +200,6 @@ fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str) -> bool
     {
         return false;
     }
-    let cc = match executable_on_path(in CC) {
-        Option::Some(value) => value,
-        Option::None => return false,
-    };
     let link_mode = if os() == os_macos() { DYLIB } else { SHARED };
     let manifest = location(in dir, in MANIFEST);
     let entry = location(in dir, in ENTRY);
@@ -208,8 +215,8 @@ fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str) -> bool
         return false;
     }
     write(in location(in dir, in SOURCE).as_str(), in include_str("data/demo.in").as_bytes());
-    if !invoke(in compiler, in dir, in search, Action::Library, in link_mode)
-        || !invoke(in cc.as_str(), in dir, in search, Action::Link, in link_mode)
+    if !invoke(in compiler, in dir, in search, Action::Library, in LIBRARY)
+        || !invoke(in cc, in dir, in search, Action::Link, in link_mode)
     {
         return false;
     }
@@ -217,26 +224,34 @@ fn exercise(in compiler: Str, in dir: Str, in repo: Str, in search: Str) -> bool
     let program = fill(in include_str("data/driver.in"), in IMAGE_KEY, in image.as_str());
     write(in manifest.as_str(), in kernel.as_slice());
     write(in entry.as_str(), in program.as_slice());
-    invoke(in compiler, in dir, in search, Action::Build(true), in link_mode)
-        && invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
-        && invoke(in compiler, in dir, in search, Action::Build(false), in link_mode)
+    if !invoke(in compiler, in dir, in search, Action::Build(true), in link_mode)
+        || !invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
+        || !invoke(in compiler, in dir, in search, Action::Build(false), in link_mode)
+        || !invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
+    {
+        return false;
+    }
+    // Exercise every entry offset. The loader owns one reservation
+    // through partial consumption, teardown, offset changes and unload.
+    write(in location(in dir, in SOURCE).as_str(), in include_str("data/batch.in").as_bytes());
+    let linear = fill(in include_str("data/linear.in"), in IMAGE_KEY, in image.as_str());
+    write(in entry.as_str(), in linear.as_slice());
+    invoke(in compiler, in dir, in search, Action::Library, in BATCH_LIBRARY)
+        && invoke(in cc, in dir, in search, Action::Link, in link_mode)
+        && invoke(in compiler, in dir, in search, Action::Build(true), in link_mode)
         && invoke(in app.as_str(), in dir, in search, Action::Run, in link_mode)
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn environment() -> Option[(String, String, String, String)] eff [Env, Fs] {
+    Option::Some((var(in COMPILER)?, var(in REPO)?, var(in ARG_PATH)?, executable_on_path(in CC)?))
+}
+
+fn run_on_host() -> u64 eff [Env, Fs, Stdio, Process] {
     if os() != os_linux() && os() != os_macos() {
         return 0;
     }
-    let compiler = match var(in COMPILER) {
-        Option::Some(value) => value,
-        Option::None => return FAILED,
-    };
-    let repo = match var(in REPO) {
-        Option::Some(value) => value,
-        Option::None => return FAILED,
-    };
-    let search = match var(in ARG_PATH) {
-        Option::Some(value) => value,
+    let (compiler, repo, search, cc) = match environment() {
+        Option::Some(values) => values,
         Option::None => return FAILED,
     };
     let scratch = match open(in ROOT) {
@@ -245,7 +260,13 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     };
     let dir = path(in scratch);
     let ok = handle Fail[IoError] in {
-        exercise(in compiler.as_str(), in dir.as_str(), in repo.as_str(), in search.as_str())
+        exercise(
+            in compiler.as_str(),
+            in dir.as_str(),
+            in repo.as_str(),
+            in search.as_str(),
+            in cc.as_str(),
+        )
     } with {
         return v => v,
         raise(_, _) => false,
@@ -254,4 +275,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
         return FAILED;
     }
     0
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    with_host_env(|| with_host_fs(|| with_host_process(|| with_host_stdio(|| run_on_host()))))
 }

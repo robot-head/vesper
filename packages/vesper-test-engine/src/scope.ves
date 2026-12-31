@@ -1,0 +1,233 @@
+// A test-only dependency is not an ambient grant. Check the effect
+// instances written on root functions, even when a dependency did not
+// supply an optional effects list. Local algebraic effects are unrelated
+// to the package's authority.
+
+use @vesper-std/env::{os, os_windows, var};
+use @vesper-std/fs::IoError;
+use @vesper/ast::{
+    Ast,
+    effect_node_at,
+    effects_at,
+    list_at,
+    list_len,
+    none,
+    push_symbol,
+    symbol_eq,
+    type_at,
+    type_name,
+};
+use @vesper/driver-front::host::{HostSession, dh_graph_files, dh_root_files};
+use @vesper/driver-front::test_manifest::{TestScope, admitted, heap_limits, read_scope};
+use @vesper/test-runner::discover::block_ranges;
+use super::evaluate::parse_tests;
+
+const COMPILER_BINDING: Str = "ANVIL_ARTIFACT_vesper";
+pub const INVALID_SANDBOX: Str = "E0115: invalid package test sandbox or capability ceiling";
+
+pub fn scope_for(in root: Slice[u8]) -> Option[TestScope] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let consumer = match var(in COMPILER_BINDING) {
+        Option::Some(binding) => !binding.is_empty(),
+        Option::None => false,
+    };
+    handle Fail[IoError] in {
+        read_scope(in root, os() == os_windows(), consumer)
+    } with {
+        return limits => limits,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn authority(in a: Ast, name: u32) -> bool {
+    for effect in [
+        "Ffi", "Unsafe", "Fs", "Io", "Env", "Process", "Clock", "Net", "Storage",
+        "Scope", "Container", "TestEnv", "TlsGen", "Alloc", "Fail",
+    ] {
+        if symbol_eq(in a, name, in effect) {
+            return true;
+        }
+    }
+    false
+}
+
+fn arguments(inout text: ChunkSeq[u8], in a: Ast, args: u32) {
+    let n = list_len(in a, args);
+    if n > 0 {
+        text.extend(in "[".as_bytes());
+        for k in 0..n {
+            if k != 0 {
+                text.extend(in ",".as_bytes());
+            }
+            let ty = list_at(in a, args, k);
+            let name = type_name(in a, ty);
+            if name != none() {
+                push_symbol(in a, name, inout text);
+                arguments(inout text, in a, type_at(in a, ty).b);
+            }
+        }
+        text.extend(in "]".as_bytes());
+    }
+}
+
+const WORD_BYTES: u64 = 8;
+const RANGE_WORDS: u64 = 2;
+
+fn within_block(in ranges: Slice[u64], at: u64) -> bool {
+    for i in 0..(ranges.len() / RANGE_WORDS) {
+        let offset = i *% RANGE_WORDS;
+        if at >= ranges.try_get(offset).unwrap_or(0)
+            && at < ranges.try_get(offset +% 1).unwrap_or(0)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_root_file(in listing: Slice[u8], in file: Slice[u8]) -> bool {
+    let n = listing.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    for _ in 0..n {
+        let len = listing.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        if listing[at..(at +% len)].eq(in file) {
+            return true;
+        }
+        at = at +% len;
+    }
+    false
+}
+
+fn append_limits(
+    inout limits: ChunkSeq[u64],
+    in source: Slice[u8],
+    offset: u64,
+    library: bool,
+    tests: bool,
+) {
+    let mut start = offset;
+    if library != tests {
+        let ranges = block_ranges(in source);
+        for i in 0..(ranges.len() / RANGE_WORDS) {
+            let at = i *% RANGE_WORDS;
+            let from = offset +% ranges.try_get(at).unwrap_or(0);
+            let to = offset +% ranges.try_get(at +% 1).unwrap_or(0);
+            if library {
+                limits.push(start);
+                limits.push(from);
+            } else {
+                limits.push(from);
+                limits.push(to);
+            }
+            start = to;
+        }
+    }
+    if library {
+        limits.push(start);
+        limits.push(offset +% source.len());
+    }
+}
+
+pub struct ScopeError {
+    pub file: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
+}
+
+fn denied(in file: Slice[u8], sink message: ChunkSeq[u8]) -> ScopeError {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in file);
+    ScopeError { file: path, message }
+}
+
+// Check every root module before dispatch, even when running just one file.
+// Like the compiler's graph checker, use byte offsets in JoinedSource,
+// where each file ends in an extra line feed. The root's grants cannot
+// change the authority of another package in the loaded graph.
+pub fn graph_limits(
+    in scope: TestScope,
+    in session: HostSession,
+) -> Result[ChunkSeq[u64], ScopeError] {
+    let mut ranges = ChunkSeq::new[u64]();
+    let (library, tests) = heap_limits(in scope);
+    if !scope.active && !library && !tests {
+        return Result::Ok(ranges);
+    }
+    let roots = dh_root_files(in session);
+    let files = dh_graph_files(in session);
+    let graph = files.as_slice();
+    let count = graph.try_read_u64_le(0).unwrap_or(0);
+    let mut at = WORD_BYTES;
+    let mut offset: u64 = 0;
+    for _ in 0..count {
+        // The diagnostic base indexes the original file, before expansion.
+        at = at +% WORD_BYTES;
+        let len = graph.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        let file = graph[at..(at +% len)];
+        at = at +% len;
+        let bytes = graph.try_read_u64_le(at).unwrap_or(0);
+        at = at +% WORD_BYTES;
+        if is_root_file(in roots.as_slice(), in file) {
+            let source = graph[at..(at +% bytes)];
+            if scope.active {
+                let text = match String::from_utf8(in source) {
+                    Option::Some(text) => text,
+                    Option::None => {
+                        let mut error = ChunkSeq::new[u8]();
+                        error.extend(in INVALID_SANDBOX.as_bytes());
+                        return Result::Err(denied(in file, sink error));
+                    },
+                };
+                let ast = parse_tests(in text.as_str());
+                if let Option::Some(problem) = violation(in scope, in text.as_str(), in ast) {
+                    return Result::Err(denied(in file, sink problem));
+                }
+            }
+            append_limits(inout ranges, in source, offset, library, tests);
+        }
+        at = at +% bytes;
+        offset = offset +% bytes +% 1;
+    }
+    Result::Ok(ranges)
+}
+
+// A function declaration belongs to the test ceiling only inside a test
+// block. Local effects retain their ordinary lexical handling.
+fn violation(in scope: TestScope, in source: Str, in a: Ast) -> Option[ChunkSeq[u8]] {
+    let blocks = block_ranges(in source.as_bytes());
+    // The module item list omits methods. Walk the function arena to
+    // cover inherent and trait implementations as well as free functions.
+    // A trait requirement with no body performs no operation itself.
+    for index in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(index) {
+            if f.body == none() {
+                continue;
+            }
+            let test_only = within_block(in blocks.as_slice(), widen_u64(f.start));
+            let effects = effects_at(in a, f.effects).instances;
+            for k in 0..list_len(in a, effects) {
+                let effect = effect_node_at(in a, list_at(in a, effects, k));
+                if !authority(in a, effect.name) {
+                    continue;
+                }
+                let mut name = ChunkSeq::new[u8]();
+                push_symbol(in a, effect.name, inout name);
+                arguments(inout name, in a, effect.args);
+                if !admitted(in scope, test_only, in name.as_slice()) {
+                    let mut message = ChunkSeq::new[u8]();
+                    message.extend(in "E0115: ".as_bytes());
+                    push_symbol(in a, f.name, inout message);
+                    message.extend(in " requests ".as_bytes());
+                    message.extend(in name.as_slice());
+                    if test_only {
+                        message.extend(in " outside its test_capability_ceiling".as_bytes());
+                    } else {
+                        message.extend(in " outside the published capability_ceiling".as_bytes());
+                    }
+                    return Option::Some(message);
+                }
+            }
+        }
+    }
+    Option::None
+}

@@ -47,6 +47,8 @@ pub const STATUS_COMPLETED: u64 = 3;
 
 // The only schema version.
 pub const SCHEMA_VERSION: u64 = 1;
+const RUN_INTERVALS: Str = "run_intervals_ns";
+const IDLE_INTERVALS: Str = "idle_intervals_ns";
 
 // The structs of the schema, by id (their order in `trace_schema`).
 const S_SNAPSHOT: u64 = 0;
@@ -54,7 +56,8 @@ const S_FIBER: u64 = 1;
 const S_OBLIGATION: u64 = 2;
 const E_STATUS: u64 = 0;
 
-// One fiber. Its samples are `Snapshot.wakes[wake_start..wake_end]`, its
+// One fiber. Its timing samples are ranges in the snapshot's run, idle
+// and wake vectors. A trace with totals only has empty interval ranges. Its
 // effects the string ranges of `Snapshot.effs` from `eff_start` to `eff_end`
 // (two words each), its obligations `Snapshot.obs[ob_start..ob_end]`.
 pub copy struct Fiber {
@@ -63,6 +66,10 @@ pub copy struct Fiber {
     pub status: u64,
     pub run_ns: u64,
     pub idle_ns: u64,
+    pub run_start: u64,
+    pub run_end: u64,
+    pub idle_start: u64,
+    pub idle_end: u64,
     pub wake_start: u64,
     pub wake_end: u64,
     pub eff_start: u64,
@@ -89,6 +96,8 @@ pub struct Snapshot {
     pub source: ChunkSeq[u8],
     pub observer_truncated: bool,
     pub fibers: ChunkSeq[Fiber],
+    pub runs: ChunkSeq[u64],
+    pub idles: ChunkSeq[u64],
     pub wakes: ChunkSeq[u64],
     pub effs: ChunkSeq[u64],
     pub obs: ChunkSeq[Obligation],
@@ -100,6 +109,8 @@ pub fn snapshot_new() -> Snapshot {
         source: ChunkSeq::new[u8](),
         observer_truncated: false,
         fibers: ChunkSeq::new[Fiber](),
+        runs: ChunkSeq::new[u64](),
+        idles: ChunkSeq::new[u64](),
         wakes: ChunkSeq::new[u64](),
         effs: ChunkSeq::new[u64](),
         obs: ChunkSeq::new[Obligation](),
@@ -127,6 +138,8 @@ fn trace_schema() -> Schema {
     schema_field(inout s, "status", ty_enum(E_STATUS), 0);
     schema_field(inout s, "run_ns", TY_U64, 0);
     schema_field(inout s, "idle_ns", TY_U64, 0);
+    schema_field(inout s, RUN_INTERVALS, ty_seq(TY_U64), FLAG_DEFAULT);
+    schema_field(inout s, IDLE_INTERVALS, ty_seq(TY_U64), FLAG_DEFAULT);
     schema_field(inout s, "wake_to_poll_ns", ty_seq(TY_U64), FLAG_DEFAULT);
     schema_field(inout s, "effect_stack", ty_seq(TY_STRING), FLAG_DEFAULT);
     schema_field(inout s, "obligations", ty_vec(S_OBLIGATION), FLAG_DEFAULT);
@@ -189,7 +202,15 @@ fn read_option(in p: Parsed, inout cursor: u64) -> (bool, u64) {
     (true, read_word(in p, inout cursor))
 }
 
-// `serde_json::from_slice::<TelemetrySnapshot>(bytes)`.
+fn read_samples(in p: Parsed, inout cursor: u64, inout samples: ChunkSeq[u64]) -> u64 {
+    let start = samples.len();
+    let count = read_word(in p, inout cursor);
+    for _ in 0..count {
+        samples.push(read_word(in p, inout cursor));
+    }
+    start
+}
+
 pub fn read_snapshot(in bytes: Slice[u8]) -> Read {
     let schema = trace_schema();
     let p = parse_typed(in bytes, in schema, S_SNAPSHOT);
@@ -220,11 +241,9 @@ pub fn read_snapshot(in bytes: Slice[u8]) -> Read {
         let status = read_word(in p, inout cursor);
         let run_ns = read_word(in p, inout cursor);
         let idle_ns = read_word(in p, inout cursor);
-        let wake_start = result.snapshot.wakes.len();
-        let wake_count = read_word(in p, inout cursor);
-        for _w in 0..wake_count {
-            result.snapshot.wakes.push(read_word(in p, inout cursor));
-        }
+        let run_start = read_samples(in p, inout cursor, inout result.snapshot.runs);
+        let idle_start = read_samples(in p, inout cursor, inout result.snapshot.idles);
+        let wake_start = read_samples(in p, inout cursor, inout result.snapshot.wakes);
         let eff_start = result.snapshot.effs.len();
         let eff_count = read_word(in p, inout cursor);
         for _e in 0..eff_count {
@@ -258,6 +277,10 @@ pub fn read_snapshot(in bytes: Slice[u8]) -> Read {
             status,
             run_ns,
             idle_ns,
+            run_start,
+            run_end: result.snapshot.runs.len(),
+            idle_start,
+            idle_end: result.snapshot.idles.len(),
             wake_start,
             wake_end: result.snapshot.wakes.len(),
             eff_start,
@@ -300,6 +323,16 @@ pub fn write_snapshot(in snap: Snapshot) -> ChunkSeq[u8] {
     w.bytes
 }
 
+fn write_samples(inout w: JsonOut, in name: Str, in samples: Slice[u64]) {
+    key(inout w, in name);
+    begin_array(inout w);
+    for ns in samples {
+        item(inout w);
+        unsigned(inout w, ns);
+    }
+    end_array(inout w);
+}
+
 fn write_fiber(inout w: JsonOut, in snap: Snapshot, f: Fiber) {
     begin_object(inout w);
     key(inout w, "fiber_id");
@@ -312,13 +345,13 @@ fn write_fiber(inout w: JsonOut, in snap: Snapshot, f: Fiber) {
     unsigned(inout w, f.run_ns);
     key(inout w, "idle_ns");
     unsigned(inout w, f.idle_ns);
-    key(inout w, "wake_to_poll_ns");
-    begin_array(inout w);
-    for i in f.wake_start..f.wake_end {
-        item(inout w);
-        unsigned(inout w, at(in snap.wakes, i));
+    if f.run_end > f.run_start {
+        write_samples(inout w, in RUN_INTERVALS, in snap.runs[f.run_start..f.run_end]);
     }
-    end_array(inout w);
+    if f.idle_end > f.idle_start {
+        write_samples(inout w, in IDLE_INTERVALS, in snap.idles[f.idle_start..f.idle_end]);
+    }
+    write_samples(inout w, in "wake_to_poll_ns", in snap.wakes[f.wake_start..f.wake_end]);
     key(inout w, "effect_stack");
     begin_array(inout w);
     let mut e = f.eff_start;

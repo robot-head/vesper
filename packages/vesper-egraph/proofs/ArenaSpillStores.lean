@@ -26,9 +26,7 @@ theorem zero_store (s : ParkSeeds) (b : SessionBuilder) (ptr : Value) (offset : 
   · rw [(lit k (by omega)).1,same,(store k (by omega)).1]
     rfl
   · rw [(lit k (by omega)).2]
-    have eta : ({ raw := (made b ty_i64 0).2.raw, helpers := b.helpers } : SessionBuilder) =
-        (made b ty_i64 0).2 := rfl
-    simp only [Option.bind_eq_bind,Option.bind_some,pure,eta,same,(store k (by omega)).2]
+    simp only [Option.bind_eq_bind,Option.bind_some,pure,same,(store k (by omega)).2]
     rfl
 
 def zeroStores (ptr : Value) : Nat → UInt64 → SessionBuilder → SessionBuilder

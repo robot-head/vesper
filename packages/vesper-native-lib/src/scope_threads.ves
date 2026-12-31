@@ -1,16 +1,13 @@
-// The threads of `Pulse::scope`: the runtime that a scope split by
-// @vesper/cranelift-native's clif_fork.ves calls.
-//
-// `vesper_scope_spawn(entry, ctx)` starts a thread running `entry(ctx)` and
-// answers its handle, or 0 when `SCOPE_THREAD_LIMIT` threads are already
-// running or the system refuses one; the caller then runs the arm itself.
-// `vesper_scope_join(handle)` waits for that thread. Each arm that waits for
-// the other has a thread of its own, so this is not a fixed pool.
-//
+// Compiled scope forks. An executable linked with Pulse first asks its
+// worker group for a guarded fiber. An independent thread also serves
+// programs built without Pulse and forks beyond the idle worker count.
+// A failed spawn returns zero so the parent can execute the arm locally.
+
 // A POSIX thread is asked for `SCOPE_THREAD_STACK_BYTES` of stack: a system's
 // default for a new thread can be far smaller than its main thread's (512 KiB
 // on macOS), and the compiler recurses on these threads.
 
+use @vesper/check-data::names::{SCOPE_RELEASE, SCOPE_SHUTDOWN, SCOPE_SUBMIT, SCOPE_WAIT};
 use @vesper/cranelift-native::api::{
     Builder,
     DataId,
@@ -33,15 +30,24 @@ use @vesper/cranelift-native::api::{
     define_function,
     import_data,
     import_function,
+    import_signature,
+    ins_atomic_cas,
     ins_atomic_rmw,
+    ins_atomic_store,
     ins_brif0,
     ins_call,
+    ins_call_indirect,
+    ins_func_addr,
+    ins_iadd_imm,
     ins_icmp_imm,
     ins_iconst,
+    ins_jump0,
+    ins_load,
     ins_return,
     ins_return1,
     ins_stack_addr,
     ins_stack_load,
+    ins_store,
     ins_symbol_value,
     inst_result,
     linkage_import,
@@ -59,7 +65,13 @@ use @vesper/cranelift-native::api::{
     vals2,
     vals3,
 };
-use @vesper/cranelift-native::clif_fork::{SCOPE_JOIN_SYMBOL, SCOPE_SPAWN_SYMBOL};
+use @vesper/cranelift-native::clif_fork::{
+    SCOPE_BODY_AT,
+    SCOPE_JOIN_SYMBOL,
+    SCOPE_SPAWN_SYMBOL,
+    SCOPE_THREAD_STACK_BYTES,
+    SCOPE_TICKET_AT,
+};
 
 // The most threads scopes run at once. An arm past it runs on its caller, so
 // arms that wait for each other need fewer than this many in flight.
@@ -81,8 +93,6 @@ const WAIT_TIME_AT: u64 = 1;
 const JOIN_PARAMS: u64 = 2;
 const CLOSE_PARAMS: u64 = 1;
 const NO_NARROW: u64 = 64;
-// 8 MiB, the main thread's default stack on Linux and macOS.
-const SCOPE_THREAD_STACK_BYTES: i64 = 8388608;
 // Room for a `pthread_attr_t`: 56 bytes on x86-64 Linux, 64 on macOS and on
 // AArch64 Linux.
 const ATTRIBUTE_BYTES: u64 = 64;
@@ -152,7 +162,7 @@ fn spawn_posix(
     let attr = ins_stack_addr(inout b, ty_i64(), slot, 0);
     let only = vals1(attr);
     let _ = call(inout b, in m, attributes.init, in only.as_slice());
-    let size = ins_iconst(inout b, ty_i64(), SCOPE_THREAD_STACK_BYTES);
+    let size = ins_iconst(inout b, ty_i64(), wrapping_i64(SCOPE_THREAD_STACK_BYTES));
     let sized = vals2(attr, size);
     let _ = call(inout b, in m, attributes.set_stack_size, in sized.as_slice());
     let args = posix_args(handle, attr, entry, ctx);
@@ -184,7 +194,205 @@ fn no_values() -> ChunkSeq[u32] {
     ChunkSeq::new[u32]()
 }
 
-fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
+// The group lives at a stable module address. A gate serializes changes
+// to its lease count. Never hold it while joining an arm, which may
+// submit another job to the same group.
+const GATE_AT: i64 = 8;
+const GROUP_AT: i64 = 16;
+const REGISTERED_AT: i32 = 8;
+const WORKER_STORAGE: u64 = 32;
+const CLEANUP_SYMBOL: Str = "vesper_scope_cleanup";
+const AT_EXIT: Str = "atexit";
+const EXIT_PARAMS: u64 = 1;
+const SCOPE_ADAPTER: Str = "vesper_scope_fiber";
+const SUBMIT_PARAMS: u64 = 4;
+const FINISH_PARAMS: u64 = 1;
+const RELEASE_PARAMS: u64 = 2;
+
+copy struct Hooks {
+    adapter: FuncId,
+    register: FuncId,
+    finish: FuncId,
+    submit: FuncId,
+    wait: FuncId,
+    release: FuncId,
+}
+
+// A single registration keeps idle workers and their scrubbed stacks
+// available to the next nursery. Normal process exit closes and joins
+// the group. In particular no thread survives a program that returns.
+fn exit_handler(inout m: Module, live: DataId) -> Option[FuncId] {
+    let sig = sig_new(inout m, call_conv_default());
+    let finish = declare_function(inout m, in CLEANUP_SYMBOL.as_bytes(), linkage_local(), sig);
+    let shutdown = import_c(inout m, SCOPE_SHUTDOWN, FINISH_PARAMS, NO_NARROW, true);
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    switch_to_block(inout b, entry);
+    let _ = append_block_params_for_function_params(inout b, entry);
+    let (gate, slot) = enter(inout b, in m, live);
+    let args = vals1(slot);
+    let _ = call(inout b, in m, shutdown, in args.as_slice());
+    leave(inout b, gate);
+    ins_return(inout b, in no_values().as_slice());
+    seal_all_blocks(inout b);
+    if define_function(inout m, finish, sink b) {
+        Option::Some(finish)
+    } else {
+        Option::None
+    }
+}
+
+// fiber_main calls entry(fiber, arg). The helper split from the parent
+// takes just the capture record. Its return word is a thread convention,
+// not a fiber exit status.
+fn worker_hooks(inout m: Module, live: DataId) -> Option[Hooks] {
+    let sig = sig_new(inout m, call_conv_default());
+    sig_param(inout m, sig, ty_i64());
+    sig_param(inout m, sig, ty_i64());
+    sig_return(inout m, sig, ty_i64());
+    let adapter = declare_function(inout m, in SCOPE_ADAPTER.as_bytes(), linkage_local(), sig);
+    let arm = sig_new(inout m, call_conv_default());
+    sig_param(inout m, arm, ty_i64());
+    sig_return(inout m, arm, ty_i64());
+    let mut b = match builder_new(in m, sig) {
+        Option::Some(b) => b,
+        Option::None => return Option::None,
+    };
+    let entry = create_block(inout b);
+    switch_to_block(inout b, entry);
+    let _ = append_block_params_for_function_params(inout b, entry);
+    let ctx = block_param(inout b, entry, 1);
+    let body = ins_load(inout b, ty_i64(), mem_trusted(), ctx, SCOPE_BODY_AT);
+    let args = vals1(ctx);
+    let signature = import_signature(inout b, in m, arm);
+    let _ = ins_call_indirect(inout b, signature, body, in args.as_slice());
+    let success = ins_iconst(inout b, ty_i64(), 0);
+    ins_return1(inout b, success);
+    seal_all_blocks(inout b);
+    if !define_function(inout m, adapter, sink b) {
+        return Option::None;
+    }
+    let submit = import_c(inout m, SCOPE_SUBMIT, SUBMIT_PARAMS, NO_NARROW, true);
+    let wait = import_c(inout m, SCOPE_WAIT, FINISH_PARAMS, NO_NARROW, true);
+    let release = import_c(inout m, SCOPE_RELEASE, RELEASE_PARAMS, NO_NARROW, true);
+    let Option::Some(finish) = exit_handler(inout m, live) else {
+        return Option::None;
+    };
+    let register = import_c(inout m, AT_EXIT, EXIT_PARAMS, NO_NARROW, false);
+    Option::Some(Hooks { adapter, submit, wait, release, finish, register })
+}
+
+fn enter(inout b.{raw}: Builder, in m: Module, live: DataId) -> (Value, Value) {
+    let data = import_data(inout b, in m, live);
+    let base = ins_symbol_value(inout b, ty_i64(), data);
+    let gate = ins_iadd_imm(inout b, base, GATE_AT);
+    let slot = ins_iadd_imm(inout b, base, GROUP_AT);
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    let one = ins_iconst(inout b, ty_i64(), 1);
+    let retry = create_block(inout b);
+    let held = create_block(inout b);
+    ins_jump0(inout b, retry);
+    switch_to_block(inout b, retry);
+    let busy = ins_atomic_cas(inout b, mem_trusted(), gate, zero, one);
+    ins_brif0(inout b, busy, retry, held);
+    switch_to_block(inout b, held);
+    (gate, slot)
+}
+
+fn leave(inout b.{raw}: Builder, gate: Value) {
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    ins_atomic_store(inout b, mem_trusted(), zero, gate);
+}
+
+// On acceptance, publish the ticket in the parent's record and return
+// the record itself as the handle. Otherwise continue into thread creation.
+fn submit_arm(
+    inout b.{raw}: Builder,
+    in m: Module,
+    live: DataId,
+    hooks: Hooks,
+    body: Value,
+    ctx: Value,
+) {
+    ins_store(inout b, mem_trusted(), body, ctx, SCOPE_BODY_AT);
+    let target = import_function(inout b, in m, hooks.adapter);
+    let adapter = ins_func_addr(inout b, ty_i64(), target);
+    let (gate, slot) = enter(inout b, in m, live);
+    let register = create_block(inout b);
+    let accepted = create_block(inout b);
+    let submit = create_block(inout b);
+    let failed = create_block(inout b);
+    let fallback = create_block(inout b);
+    let registered = ins_load(inout b, ty_i64(), mem_trusted(), slot, REGISTERED_AT);
+    ins_brif0(inout b, registered, submit, register);
+
+    switch_to_block(inout b, register);
+    let handler = import_function(inout b, in m, hooks.finish);
+    let address = ins_func_addr(inout b, ty_i64(), handler);
+    let setup = vals1(address);
+    let _ = call(inout b, in m, hooks.register, in setup.as_slice());
+    let status = inst_result(inout b, 0);
+    ins_brif0(inout b, status, failed, accepted);
+
+    switch_to_block(inout b, failed);
+    leave(inout b, gate);
+    let zero = ins_iconst(inout b, ty_i64(), 0);
+    ins_store(inout b, mem_trusted(), zero, ctx, SCOPE_TICKET_AT);
+    ins_jump0(inout b, fallback);
+
+    switch_to_block(inout b, accepted);
+    let one = ins_iconst(inout b, ty_i64(), 1);
+    ins_store(inout b, mem_trusted(), one, slot, REGISTERED_AT);
+    ins_jump0(inout b, submit);
+
+    switch_to_block(inout b, submit);
+    let reserve = ins_load(inout b, ty_i64(), mem_trusted(), ctx, SCOPE_TICKET_AT);
+    let mut args = vals3(slot, adapter, ctx);
+    args.push(reserve.id);
+    let _ = call(inout b, in m, hooks.submit, in args.as_slice());
+    let ticket = inst_result(inout b, 0);
+    leave(inout b, gate);
+    ins_store(inout b, mem_trusted(), ticket, ctx, SCOPE_TICKET_AT);
+    let running = create_block(inout b);
+    ins_brif0(inout b, ticket, running, fallback);
+    switch_to_block(inout b, running);
+    ins_return1(inout b, ctx);
+    switch_to_block(inout b, fallback);
+}
+
+fn started_thread(inout b.{raw}: Builder, pooled: bool, ctx: Value, handle: Value) {
+    if pooled {
+        ins_store(inout b, mem_trusted(), handle, ctx, SCOPE_BODY_AT);
+        ins_return1(inout b, ctx);
+    } else {
+        ins_return1(inout b, handle);
+    }
+}
+
+// A nonzero ticket is owned by the worker group. Only the zero case
+// reaches the platform join, with the thread handle read from the record.
+fn join_arm(inout b.{raw}: Builder, in m: Module, live: DataId, hooks: Hooks, ctx: Value) -> Value {
+    let ticket = ins_load(inout b, ty_i64(), mem_trusted(), ctx, SCOPE_TICKET_AT);
+    let wait = create_block(inout b);
+    let fallback = create_block(inout b);
+    ins_brif0(inout b, ticket, wait, fallback);
+    switch_to_block(inout b, wait);
+    let args = vals1(ticket);
+    let _ = call(inout b, in m, hooks.wait, in args.as_slice());
+    let (gate, slot) = enter(inout b, in m, live);
+    let release = vals2(slot, ticket);
+    let _ = call(inout b, in m, hooks.release, in release.as_slice());
+    leave(inout b, gate);
+    let _ = count_live(inout b, in m, live, -1);
+    ins_return(inout b, in no_values().as_slice());
+    switch_to_block(inout b, fallback);
+    ins_load(inout b, ty_i64(), mem_trusted(), ctx, SCOPE_BODY_AT)
+}
+
+fn define_spawn(inout m: Module, live: DataId, windows: bool, hooks: Option[Hooks]) -> bool {
     let sig = sig_new(inout m, call_conv_default());
     sig_param(inout m, sig, ty_i64());
     sig_param(inout m, sig, ty_i64());
@@ -218,6 +426,9 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
     ins_brif0(inout b, fits, room, full);
 
     switch_to_block(inout b, room);
+    if let Option::Some(worker) = hooks {
+        submit_arm(inout b, in m, live, worker, body, ctx);
+    }
     let zero = ins_iconst(inout b, ty_i64(), 0);
     if windows {
         let flags = ins_iconst(inout b, ty_i32(), 0);
@@ -226,7 +437,7 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
         let handle = inst_result(inout b, 0);
         ins_brif0(inout b, handle, started, failed);
         switch_to_block(inout b, started);
-        ins_return1(inout b, handle);
+        started_thread(inout b, hooks.is_some(), ctx, handle);
     } else {
         let slot = create_stack_slot(inout b, wrapping_u32(WORD_BYTES), WORD_ALIGN_SHIFT);
         let address = ins_stack_addr(inout b, ty_i64(), slot, 0);
@@ -239,7 +450,7 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
         }
         switch_to_block(inout b, started);
         let handle = ins_stack_load(inout b, ty_i64(), slot, 0);
-        ins_return1(inout b, handle);
+        started_thread(inout b, hooks.is_some(), ctx, handle);
     }
 
     switch_to_block(inout b, failed);
@@ -254,7 +465,7 @@ fn define_spawn(inout m: Module, live: DataId, windows: bool) -> bool {
     define_function(inout m, id, sink b)
 }
 
-fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
+fn define_join(inout m: Module, live: DataId, windows: bool, hooks: Option[Hooks]) -> bool {
     let sig = sig_new(inout m, call_conv_default());
     sig_param(inout m, sig, ty_i64());
     let id = declare_function(inout m, in SCOPE_JOIN_SYMBOL.as_bytes(), linkage_local(), sig);
@@ -275,7 +486,11 @@ fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
     let entry = create_block(inout b);
     switch_to_block(inout b, entry);
     let _ = append_block_params_for_function_params(inout b, entry);
-    let handle = block_param(inout b, entry, 0);
+    let raw = block_param(inout b, entry, 0);
+    let handle = match hooks {
+        Option::Some(worker) => join_arm(inout b, in m, live, worker, raw),
+        Option::None => raw,
+    };
     let limit = if windows {
         ins_iconst(inout b, ty_i32(), WAIT_FOREVER)
     } else {
@@ -298,7 +513,7 @@ fn define_join(inout m: Module, live: DataId, windows: bool) -> bool {
 
 // Defines the scope runtime when a split declared it. Call once, after every
 // function of the program is declared.
-pub fn define_scope_runtime(inout m: Module, windows: bool) -> bool {
+pub fn define_scope_runtime(inout m: Module, windows: bool, workers: bool) -> bool {
     match module_get_function(in m, in SCOPE_SPAWN_SYMBOL.as_bytes()) {
         Option::None => return true,
         Option::Some(_) => {},
@@ -308,11 +523,19 @@ pub fn define_scope_runtime(inout m: Module, windows: bool) -> bool {
         Option::Some(data) => data,
         Option::None => return false,
     };
-    data_zeroinit(inout data, WORD_BYTES);
+    data_zeroinit(inout data, if workers { WORKER_STORAGE } else { WORD_BYTES });
     // The atomic additions fault on AArch64 at an address off its word.
     data_align(inout data, WORD_BYTES);
     if !define_data(inout m, live, sink data) {
         return false;
     }
-    define_spawn(inout m, live, windows) && define_join(inout m, live, windows)
+    let hooks = if workers {
+        worker_hooks(inout m, live)
+    } else {
+        Option::None
+    };
+    if workers && !hooks.is_some() {
+        return false;
+    }
+    define_spawn(inout m, live, windows, hooks) && define_join(inout m, live, windows, hooks)
 }

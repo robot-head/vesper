@@ -139,7 +139,22 @@ pub fn write_u64_radix(inout r#out: ChunkSeq[u8], x: u64, radix: u64, min_digits
 
 // Append `x` in decimal.
 pub fn write_u64(inout r#out: ChunkSeq[u8], x: u64) {
-    write_u64_radix(inout r#out, x, 10, 1);
+    // Emit two digits per significant step. Constant division avoids
+    // generic radix dispatch and the output never needs reversal.
+    if x >= 100 {
+        let q = x / 100;
+        write_u64(inout r#out, q);
+        let pair = x -% (q *% 100);
+        let tens = pair / 10;
+        r#out.push(digit(tens));
+        r#out.push(digit(pair -% (tens *% 10)));
+    } else {
+        let tens = x / 10;
+        if tens != 0 {
+            r#out.push(digit(tens));
+        }
+        r#out.push(digit(x -% (tens *% 10)));
+    }
 }
 
 // Append `x` in decimal, with a leading `-` when negative.
@@ -157,7 +172,22 @@ pub fn write_i64(inout r#out: ChunkSeq[u8], x: i64) {
 
 // Append `x` as lowercase hexadecimal with at least `min_digits` digits.
 pub fn write_hex_u64(inout r#out: ChunkSeq[u8], x: u64, min_digits: u64) {
-    write_u64_radix(inout r#out, x, 16, min_digits);
+    let significant = if x == 0 {
+        1
+    } else {
+        (widen_u64(64 -% leading_zeros_u64(x)) +% 3) / 4
+    };
+    if min_digits > significant {
+        for _i in 0..(min_digits -% significant) {
+            r#out.push(ASCII_ZERO);
+        }
+    }
+    let mut left = significant;
+    while left != 0 {
+        left = left -% 1;
+        let nibble = wrapping_shr_u64(x, wrapping_u32(left *% 4)) & 15;
+        r#out.push(digit(nibble));
+    }
 }
 
 // Append `true` or `false`.
@@ -211,7 +241,26 @@ pub fn parse_u64_radix(in s: Slice[u8], radix: u64) -> Result[u64, ParseIntError
 
 // Parse all of `s` as a decimal `u64`.
 pub fn parse_u64(in s: Slice[u8]) -> Result[u64, ParseIntError] {
-    parse_u64_radix(in s, 10)
+    if s.is_empty() {
+        return Result::Err(ParseIntError::EmptyInput);
+    }
+    let mut value: u64 = 0;
+    for b in s {
+        let d = b -% ASCII_ZERO;
+        if d > 9 {
+            return Result::Err(ParseIntError::InvalidDigit);
+        }
+        if value > U64_MAX / 10 {
+            return Result::Err(ParseIntError::OutOfRange);
+        }
+        let scaled = value *% 10;
+        let next = scaled +% widen_u64(d);
+        if next < scaled {
+            return Result::Err(ParseIntError::OutOfRange);
+        }
+        value = next;
+    }
+    Result::Ok(value)
 }
 
 // Parse all of `s` as a decimal `i64` with an optional leading `-` or `+`.
@@ -554,5 +603,51 @@ test {
                 parse_u64(in text.as_slice()) == Result::Err(ParseIntError::OutOfRange)
             },
         }
+    }
+}
+
+test {
+    // @case invalid_before_overflow(in "1844674407370955162x")
+    // @case overflow_before_invalid(in "18446744073709551616x")
+    // @case zero_prefixed_max(in "00018446744073709551615")
+    // @case zero_prefixed_overflow(in "00018446744073709551616")
+    // @case multibyte_digit(in "1844674407370955161４")
+    // @case empty(in "")
+    fn test_decimal_matches_generic(in text: Str) -> bool {
+        parse_u64(in text.as_bytes()) == parse_u64_radix(in text.as_bytes(), 10)
+    }
+
+    fn test_specialized_radix_matches_generic() -> bool {
+        let mut x: u64 = 0;
+        let mut a = ChunkSeq::new[u8]();
+        let mut b = ChunkSeq::new[u8]();
+        for i in 0..96 {
+            x = if i == 0 {
+                0
+            } else if i == 1 {
+                U64_MAX
+            } else {
+                x *% 6364136223846793005 +% 1
+            };
+            a.clear();
+            b.clear();
+            a.push(b'!');
+            b.push(b'!');
+            write_u64(inout a, x);
+            write_u64_radix(inout b, x, 10, 1);
+            if !a.as_slice().eq(in b.as_slice())
+                || parse_u64(in a.as_slice()[1..a.len()]) != Result::Ok(x)
+            {
+                return false;
+            }
+            a.clear();
+            b.clear();
+            write_hex_u64(inout a, x, i % 70);
+            write_u64_radix(inout b, x, 16, i % 70);
+            if !a.as_slice().eq(in b.as_slice()) {
+                return false;
+            }
+        }
+        true
     }
 }

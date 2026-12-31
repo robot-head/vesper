@@ -502,4 +502,190 @@ theorem host_import_ceiling_sound (graph : Nat → EffectNode) (summary : Nat �
     rw [hFixed]
     exact effectGraph_callback_reentrant_covered graph summary v cb bit hcb h
 
+/-!
+## Finite summaries of calls and callbacks
+
+Start with no effects, then propagate the masks along both kinds of
+edges. A bit is present after n rounds exactly when a path with at most
+n vertices reaches a declaration of that effect. Erasing cycles gives
+one bound for every bit, even for reentrant calls.
+-/
+
+abbrev EffectGraph := Nat → EffectNode
+
+def DependsOn (g : EffectGraph) (v w : Nat) : Prop :=
+  w ∈ (g v).callees ∨ w ∈ (g v).callbacks
+
+def ClosedOn (g : EffectGraph) (nodes : List Nat) : Prop :=
+  ∀ v ∈ nodes, ∀ w, DependsOn g v w → w ∈ nodes
+
+inductive EffectPath (g : EffectGraph) : Nat → Nat → List Nat → Prop where
+  | here (v : Nat) : EffectPath g v v [v]
+  | step {v w t : Nat} {xs : List Nat} :
+      DependsOn g v w → EffectPath g w t xs → EffectPath g v t (v :: xs)
+
+def propagate (g : EffectGraph) : Nat → Nat → UInt64
+  | 0 => fun _ => 0
+  | n + 1 => effectStep g (propagate g n)
+
+private theorem union_bits (x y bit : UInt64) :
+    hasEffectBit (x ||| y) bit = true ↔
+      hasEffectBit x bit = true ∨ hasEffectBit y bit = true := by
+  simp only [hasEffectBit, bne_iff_ne, Ne, ← UInt64.toBitVec_inj,
+    UInt64.toBitVec_and, UInt64.toBitVec_or, UInt64.toBitVec_zero,
+    BitVec.and_or_distrib_right, BitVec.or_eq_zero_iff]
+  grind
+
+private theorem fold_bits (f : Nat → UInt64) (xs : List Nat) (a bit : UInt64) :
+    hasEffectBit (xs.foldl (fun acc v => acc ||| f v) a) bit = true ↔
+      hasEffectBit a bit = true ∨ ∃ v ∈ xs, hasEffectBit (f v) bit = true := by
+  induction xs generalizing a with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.foldl_cons, ih, union_bits]
+    simp only [List.mem_cons]
+    grind
+
+private theorem step_bits (g : EffectGraph) (f : Nat → UInt64) (v : Nat) (bit : UInt64) :
+    hasEffectBit (effectStep g f v) bit = true ↔
+      hasEffectBit (g v).directMask bit = true ∨
+      ∃ w, DependsOn g v w ∧ hasEffectBit (f w) bit = true := by
+  unfold effectStep
+  simp only [fold_bits, DependsOn]
+  grind
+
+variable {g : EffectGraph} {v w t : Nat} {xs nodes : List Nat}
+
+private theorem EffectPath.nonempty (p : EffectPath g v t xs) : xs ≠ [] := by
+  cases p <;> simp
+
+theorem propagation_paths (g : EffectGraph) (n v : Nat) (bit : UInt64) :
+    hasEffectBit (propagate g n v) bit = true ↔
+      ∃ t xs, EffectPath g v t xs ∧ xs.length ≤ n ∧
+        hasEffectBit (g t).directMask bit = true := by
+  induction n generalizing v with
+  | zero =>
+    simp only [propagate, hasEffectBit, UInt64.zero_and, bne_self_eq_false, Bool.false_eq_true,
+      Nat.le_zero, List.length_eq_zero_iff]
+    exact iff_of_false id fun ⟨_, _, p, empty, _⟩ => p.nonempty empty
+  | succ n ih =>
+    rw [propagate, step_bits]
+    constructor
+    · rintro (direct | ⟨w, edge, child⟩)
+      · exact ⟨v, [v], .here v, by simp, direct⟩
+      obtain ⟨t, xs, path, bound, direct⟩ := (ih w).mp child
+      exact ⟨t, v :: xs, .step edge path, by simpa, direct⟩
+    · rintro ⟨t, xs, path, bound, direct⟩
+      cases path with
+      | here => exact .inl direct
+      | @step _ w _ ys edge tail =>
+        exact .inr ⟨w, edge, (ih w).mpr ⟨t, ys, tail, by simpa using bound, direct⟩⟩
+
+private theorem EffectPath.suffix (p : EffectPath g v t xs) (distinct : xs.Nodup)
+    (mem : w ∈ xs) : ∃ ys, EffectPath g w t ys ∧ ys.Nodup := by
+  induction p with
+  | here v =>
+    obtain rfl := List.mem_singleton.mp mem
+    exact ⟨_, .here _, distinct⟩
+  | step edge path ih =>
+    rcases List.mem_cons.mp mem with rfl | later
+    · exact ⟨_, .step edge path, distinct⟩
+    exact ih (List.nodup_cons.mp distinct).2 later
+
+private theorem EffectPath.simple (p : EffectPath g v t xs) :
+    ∃ ys, EffectPath g v t ys ∧ ys.Nodup := by
+  induction p with
+  | here v => exact ⟨_, .here v, by simp⟩
+  | @step v w t xs edge path ih =>
+    obtain ⟨ys, shorter, distinct⟩ := ih
+    by_cases seen : v ∈ ys
+    · exact shorter.suffix distinct seen
+    exact ⟨_, .step edge shorter, List.nodup_cons.mpr ⟨seen, distinct⟩⟩
+
+private theorem EffectPath.in_graph (p : EffectPath g v t xs)
+    (closed : ClosedOn g nodes) (start : v ∈ nodes) : xs ⊆ nodes := by
+  induction p with
+  | here => simpa
+  | step edge _ ih => exact List.cons_subset.mpr ⟨start, ih (closed _ start _ edge)⟩
+
+theorem effect_summary_exact (closed : ClosedOn g nodes) (start : v ∈ nodes)
+    {n : Nat} (enough : nodes.length ≤ n) (bit : UInt64) :
+    hasEffectBit (propagate g n v) bit = true ↔
+      ∃ t xs, EffectPath g v t xs ∧ hasEffectBit (g t).directMask bit = true := by
+  rw [propagation_paths]
+  constructor
+  · rintro ⟨t, xs, p, _, bit⟩
+    exact ⟨t, xs, p, bit⟩
+  · rintro ⟨t, xs, p, found⟩
+    obtain ⟨ys, simple, distinct⟩ := p.simple
+    have bound := distinct.length_le_of_subset (simple.in_graph closed start)
+    exact ⟨t, ys, simple, Nat.le_trans bound enough, found⟩
+
+private theorem mask_ext (x y : UInt64)
+    (same : ∀ b, hasEffectBit x b = true ↔ hasEffectBit y b = true) : x = y := by
+  have left := same (~~~y)
+  have right := same (~~~x)
+  simp [hasEffectBit, ← UInt64.toBitVec_inj] at left right
+  apply UInt64.toBitVec_inj.mp
+  apply BitVec.eq_of_getElem_eq
+  intro i bound
+  have l := congrArg (fun word : BitVec 64 => word[i]) left
+  have r := congrArg (fun word : BitVec 64 => word[i]) right
+  simp only [BitVec.getElem_and, BitVec.getElem_not, BitVec.getElem_zero] at l r
+  cases a : x.toBitVec[i] <;> cases b : y.toBitVec[i] <;> simp [a, b] at l r ⊢
+
+theorem propagation_fixed (closed : ClosedOn g nodes) (start : v ∈ nodes) :
+    propagate g nodes.length v = effectStep g (propagate g nodes.length) v := by
+  apply mask_ext
+  intro bit
+  change _ ↔ hasEffectBit (propagate g (nodes.length + 1) v) bit = true
+  rw [effect_summary_exact closed start (Nat.le_refl _),
+      effect_summary_exact closed start (Nat.le_succ _)]
+
+/-- The computed masks also fit inside any other fixed point on this graph. -/
+theorem propagation_least (closed : ClosedOn g nodes) (start : v ∈ nodes)
+    (summary : Nat → UInt64)
+    (fixed : ∀ u ∈ nodes, summary u = effectStep g summary u) :
+    withinHostCeiling (propagate g nodes.length v) (summary v) := by
+  intro bit present
+  obtain ⟨t, xs, path, found⟩ := (effect_summary_exact closed start (Nat.le_refl _) bit).mp present
+  clear present
+  induction path with
+  | here v =>
+    rw [fixed v start, step_bits]
+    exact .inl found
+  | @step v w t xs edge tail ih =>
+    rw [fixed v start, step_bits]
+    exact .inr ⟨w, edge, ih (closed v start w edge) found⟩
+
+/-- A host need only compare against the summary at its entry point.
+This is necessary and sufficient for every reachable declaration to
+fit under that host's ceiling. -/
+theorem host_ceiling_iff (closed : ClosedOn g nodes) (start : v ∈ nodes) :
+    withinHostCeiling (propagate g nodes.length v) (g v).hostCeiling ↔
+    ∀ t xs, EffectPath g v t xs → withinHostCeiling (g t).directMask (g v).hostCeiling := by
+  constructor
+  · intro ok t xs path bit set
+    exact ok bit ((effect_summary_exact closed start (Nat.le_refl _) bit).mpr ⟨t, xs, path, set⟩)
+  · intro ok bit set
+    obtain ⟨t, xs, path, found⟩ := (effect_summary_exact closed start (Nat.le_refl _) bit).mp set
+    exact ok t xs path bit found
+
+/-- A refused summary has a concrete explanation in the graph. There
+is a simple route to a direct effect missing at the entry point. -/
+theorem rejected_effect_path (closed : ClosedOn g nodes) (start : v ∈ nodes)
+    (refused : ¬withinHostCeiling (propagate g nodes.length v) (g v).hostCeiling) :
+    ∃ t xs bit, EffectPath g v t xs ∧ xs.Nodup ∧ xs.length ≤ nodes.length ∧
+      hasEffectBit (g t).directMask bit = true ∧ hasEffectBit (g v).hostCeiling bit = false := by
+  apply Classical.byContradiction
+  intro noPath
+  apply refused
+  rw [host_ceiling_iff closed start]
+  intro t xs path bit set
+  obtain ⟨ys, simple, distinct⟩ := path.simple
+  cases allowed : hasEffectBit (g v).hostCeiling bit with
+  | true => rfl
+  | false => exact False.elim (noPath ⟨t, ys, bit, simple, distinct,
+      distinct.length_le_of_subset (simple.in_graph closed start), set, allowed⟩)
+
 end CapabilityEffects

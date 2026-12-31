@@ -1,0 +1,288 @@
+// A cooperative worker runs two continuations. On each request the
+// independently compiled baseline can compete for one dispatch before
+// the candidate runs to its lexical progress point. An outstanding delay
+// parks only that sibling. The worker always has a runnable target.
+//
+// This experiment is separate from the ABBA windows and their counters.
+// Setup, image lookup, residual teardown and statistics stay outside it.
+use @vesper/bench::{CausalErr, ExperimentRun, experiment_run};
+use @vesper-std/process::monotonic_nanos;
+use @vesper/bench-compile::{Compiled, progress_point};
+use @vesper/bench-kernel::{Kernel, finish_window, invoke, select_offset, stage_window};
+use @vesper/bench::plan::code_offsets;
+use @vesper/bench::sensitivity::{
+    CausalWindow,
+    Latency,
+    SPEEDUP_POINTS,
+    Sensitivity,
+    sensitivity,
+    treatment,
+};
+use @vesper/bench::wide::w_i64;
+use @vesper/pulse-causal::{Boundary, worker_shard};
+use @vesper/tool-bench-kit::options::{MAX_CALLS, Options, WINDOWS_PER_EPOCH, layout_count};
+use @vesper/tool-bench-kit::step_report::signed;
+use @vesper/tool-kit::push_decimal;
+use @vesper/tool-kit::json_out::{
+    JsonOut,
+    begin_array,
+    begin_object,
+    end_array,
+    end_object,
+    item,
+    json_out,
+    key,
+    string,
+    string_bytes,
+    unsigned,
+};
+use self::run::MAX_ELAPSED_NANOS;
+use self::timed::Extras;
+
+const TARGET: u64 = 1;
+const SIBLING: u64 = 2;
+const VISITS_PER_REQUEST: u64 = 2;
+const DEFAULT_POINT: Str = "return";
+const SCHEDULE: Str = "pulse_candidate_with_baseline_sibling";
+
+fn measured(elapsed: u64, delay: u64, calls: u64) -> Option[ExperimentRun] {
+    handle Fail[CausalErr] in {
+        Option::Some(experiment_run(elapsed, delay, calls))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn run_window(
+    inout background.{batch, runs, target}: Kernel,
+    inout target.{batch, runs, target}: Kernel,
+    worker: u64,
+    pct: u32,
+    calls: u64,
+    keep: bool,
+    inout samples: ChunkSeq[Latency],
+) -> Option[CausalWindow] eff [Ffi[StdProcess], Ffi[BenchImage]] {
+    let mut shard = match worker_shard(worker, pct) {
+        Result::Ok(s) => s,
+        Result::Err(_) => return Option::None,
+    };
+    let candidate = match shard.activate(TARGET) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return Option::None,
+    };
+    let sibling = match shard.activate(SIBLING) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return Option::None,
+    };
+    let mut siblings: u64 = 0;
+    let begin = monotonic_nanos()?;
+    let mut end = begin;
+    for _i in 0..calls {
+        let arrival = monotonic_nanos()?;
+        let start = match shard.start_progress(candidate, arrival) {
+            Result::Ok(p) => p,
+            Result::Err(_) => return Option::None,
+        };
+        match shard.effect_boundary(sibling, arrival) {
+            Result::Ok(Boundary::Proceed) => {
+                if let Result::Err(_) = invoke(inout background) {
+                    return Option::None;
+                }
+                siblings = siblings +% 1;
+            },
+            Result::Ok(Boundary::Deferred(_)) => (),
+            Result::Err(_) => return Option::None,
+        }
+        let before = monotonic_nanos()?;
+        if before < arrival {
+            return Option::None;
+        }
+        if let Result::Err(_) = invoke(inout target) {
+            return Option::None;
+        }
+        end = monotonic_nanos()?;
+        if end < before {
+            return Option::None;
+        }
+        if let Result::Err(_) = shard.measured_target(candidate, before, end) {
+            return Option::None;
+        }
+        // At the handoff the sibling can start serving its delay. Do
+        // not wait here. The next arrival polls the same continuation.
+        if let Result::Err(_) = shard.effect_boundary(sibling, end) {
+            return Option::None;
+        }
+        let ns = match shard.progress_point(candidate, sink start, end) {
+            Result::Ok(t) => t,
+            Result::Err(_) => return Option::None,
+        };
+        if keep {
+            samples.push(Latency { speedup_pct: pct, ns });
+        }
+    }
+    let counts = shard.counts();
+    if !shard.retire(candidate)
+        || !shard.retire(sibling)
+        || counts.visits != calls
+        || counts.progress != calls
+        || end <= begin
+    {
+        return Option::None;
+    }
+    let run = measured(end -% begin, counts.virtual_delay_ns, counts.progress)?;
+    Option::Some(CausalWindow {
+        speedup_pct: pct,
+        run,
+        siblings,
+        sibling_delay_ns: counts.sibling_delay_ns,
+    })
+}
+
+fn sweep(
+    in o: Options,
+    inout left.{arena, batch, layouts, runs, target, variants}: Kernel,
+    inout right.{arena, batch, layouts, runs, target, variants}: Kernel,
+) -> Option[ChunkSeq[Sensitivity]] eff [Ffi[StdProcess], Ffi[BenchImage]] {
+    let mut samples = ChunkSeq::with_capacity[Latency](o.epochs *% o.iterations *% SPEEDUP_POINTS);
+    let mut windows = ChunkSeq::with_capacity[CausalWindow](o.epochs *% SPEEDUP_POINTS);
+    let offsets = code_offsets(o.layout_seed, layout_count(in o));
+    let mut index: u64 = 0;
+    let origin = monotonic_nanos()?;
+    for epoch in 0..(o.epochs +% o.warmup) {
+        let offset = offsets.try_get(index).unwrap_or(0);
+        index = index +% 1;
+        if index >= offsets.len() {
+            index = 0;
+        }
+        if !select_offset(inout left, offset) || !select_offset(inout right, offset) {
+            return Option::None;
+        }
+        for slot in 0..SPEEDUP_POINTS {
+            let now = monotonic_nanos()?;
+            if now < origin || now -% origin >= MAX_ELAPSED_NANOS {
+                return Option::None;
+            }
+            let keep = epoch >= o.warmup;
+            let pct = treatment(epoch, slot);
+            if !stage_window(inout left, o.iterations) || !stage_window(inout right, o.iterations) {
+                let _ = finish_window(inout left);
+                let _ = finish_window(inout right);
+                return Option::None;
+            }
+            let window = run_window(
+                inout left,
+                inout right,
+                o.pinned_cpu.unwrap_or(0),
+                pct,
+                o.iterations,
+                keep,
+                inout samples,
+            );
+            // A deferred sibling can leave staged obligations, including
+            // on a clock or call failure. Drain both before propagating it.
+            let _ = finish_window(inout left);
+            let remaining = finish_window(inout right);
+            if remaining != 0 {
+                return Option::None;
+            }
+            let value = window?;
+            if keep {
+                windows.push(value);
+            }
+        }
+    }
+    sensitivity(in windows.as_slice(), in samples.as_slice(), o.epochs, o.iterations)
+}
+
+fn field(inout w: JsonOut, in name: Str, value: u64) {
+    key(inout w, in name);
+    unsigned(inout w, value);
+}
+
+fn render(
+    in o: Options,
+    in name: Slice[u8],
+    in curve: Slice[Sensitivity],
+    inout extras.{causal, listing}: Extras,
+) {
+    let mut w = json_out(false);
+    begin_object(inout w);
+    key(inout w, in "schedule");
+    string(inout w, in SCHEDULE);
+    key(inout w, in "target");
+    string_bytes(inout w, in o.entry.as_slice());
+    key(inout w, in "sibling");
+    string_bytes(inout w, in o.baseline_entry.as_slice());
+    key(inout w, in "progress_point");
+    string_bytes(inout w, in name);
+    key(inout w, in "curve");
+    begin_array(inout w);
+    extras.listing.extend(
+        in "\nCausal profile on a Pulse worker with a competing baseline sibling\n".as_bytes()
+    );
+    extras.listing.extend(in "Progress point: ".as_bytes());
+    extras.listing.extend(in name);
+    extras.listing.extend(
+        in "\nVirtual speedup   p99 (ns)   requests/s   period reduction (bp)\n".as_bytes()
+    );
+    for p in curve {
+        item(inout w);
+        begin_object(inout w);
+        field(inout w, in "speedup_pct", widen_u64(p.speedup_pct));
+        field(inout w, in "progress", p.progress);
+        field(inout w, in "sibling_calls", p.siblings);
+        field(inout w, in "elapsed_ns", p.elapsed_ns);
+        field(inout w, in "virtual_delay_ns", p.virtual_delay_ns);
+        field(inout w, in "sibling_delay_ns", p.sibling_delay_ns);
+        field(inout w, in "p99_ns", p.p99_ns);
+        field(inout w, in "throughput_per_second", p.throughput_per_second);
+        key(inout w, in "period_reduction_bp");
+        signed(inout w.bytes, w_i64(p.period_reduction_bp));
+        end_object(inout w);
+        push_decimal(inout extras.listing, widen_u64(p.speedup_pct));
+        extras.listing.extend(in "%\t".as_bytes());
+        push_decimal(inout extras.listing, p.p99_ns);
+        extras.listing.extend(in "\t".as_bytes());
+        push_decimal(inout extras.listing, p.throughput_per_second);
+        extras.listing.extend(in "\t".as_bytes());
+        signed(inout extras.listing, w_i64(p.period_reduction_bp));
+        extras.listing.extend(in "\n".as_bytes());
+    }
+    end_array(inout w);
+    end_object(inout w);
+    extras.causal.extend(in w.bytes.as_slice());
+}
+
+pub fn run_causal(
+    in o: Options,
+    in compiled: Compiled,
+    inout left.{arena, batch, layouts, runs, target, variants}: Kernel,
+    inout right.{arena, batch, layouts, runs, target, variants}: Kernel,
+    inout extras.{causal, listing}: Extras,
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdProcess], Ffi[BenchImage]] {
+    let per_epoch = WINDOWS_PER_EPOCH +% SPEEDUP_POINTS *% VISITS_PER_REQUEST;
+    if (o.epochs +% o.warmup) *% o.iterations *% per_epoch > MAX_CALLS {
+        error.extend(
+            in "causal sweep and paired measurement exceed the total call limit".as_bytes()
+        );
+        return false;
+    }
+    let curve = match sweep(in o, inout left, inout right) {
+        Option::Some(v) => v,
+        Option::None => {
+            error.extend(
+                in "causal sweep did not complete within its time budget with valid progress and clock readings"
+                    .as_bytes()
+            );
+            return false;
+        },
+    };
+    match progress_point(in compiled) {
+        Option::Some(name) => render(in o, in name.as_slice(), in curve.as_slice(), inout extras),
+        Option::None =>
+            render(in o, in DEFAULT_POINT.as_bytes(), in curve.as_slice(), inout extras),
+    }
+    true
+}

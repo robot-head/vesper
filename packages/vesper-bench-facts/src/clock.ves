@@ -1,0 +1,122 @@
+// An SSA evaluation occupies one SimPulse task. Charge the task's
+// measured work at the next scheduler boundary. One fuel unit advances
+// the virtual clock by one tick. A tick has no physical time calibration.
+use @vesper/simpulse::{
+    Ev,
+    Kernel,
+    kernel_finish,
+    kernel_is_complete,
+    kernel_new,
+    kernel_next_task,
+    kernel_now_ns,
+    kernel_out_at,
+    kernel_out_len,
+    kernel_pending_count,
+    kernel_replay,
+    kernel_sleep,
+    kernel_spawn,
+    kernel_unconsumed,
+};
+
+const SCHEDULE_SEED: u64 = 0;
+const OK: u64 = 0;
+
+pub struct Clock {
+    kernel: Kernel,
+    task: u64,
+    recording: bool,
+    events: ChunkSeq[Ev],
+}
+
+fn drain(inout c.{kernel, recording, events}: Clock) {
+    if c.recording {
+        for i in 0..kernel_out_len(in c.kernel) {
+            c.events.push(kernel_out_at(in c.kernel, i));
+        }
+    }
+}
+
+// The first run records every scheduling and timer event. Subsequent
+// repetitions must consume the entire trace with identical virtual time.
+pub fn start(in expected: Slice[Ev]) -> Option[Clock] {
+    let recording = expected.is_empty();
+    let kernel = if recording {
+        kernel_new(SCHEDULE_SEED)
+    } else {
+        kernel_replay(SCHEDULE_SEED, in expected)
+    };
+    let mut c = Clock { kernel, task: 0, recording, events: ChunkSeq::new[Ev]() };
+    let spawned = kernel_spawn(inout c.kernel);
+    if spawned.code != OK || spawned.value == 0 {
+        return Option::None;
+    }
+    c.task = spawned.value;
+    drain(inout c);
+    let running = kernel_next_task(inout c.kernel);
+    if running.code != OK || running.task != c.task || kernel_now_ns(in c.kernel) != 0 {
+        return Option::None;
+    }
+    drain(inout c);
+    Option::Some(c)
+}
+
+pub fn finish(sink c: Clock, cost: u64) -> Option[(u64, ChunkSeq[Ev])] {
+    let mut active = c;
+    let task = active.task;
+    if cost == 0 {
+        return Option::None;
+    }
+    let timer = kernel_sleep(inout active.kernel, task, true, cost);
+    if timer.code != OK {
+        return Option::None;
+    }
+    drain(inout active);
+    let wake = kernel_next_task(inout active.kernel);
+    if wake.code != OK || wake.task != task || wake.wc != timer.value || wake.cancel {
+        return Option::None;
+    }
+    drain(inout active);
+    if kernel_finish(inout active.kernel, task, true).code != OK {
+        return Option::None;
+    }
+    drain(inout active);
+    let elapsed = kernel_now_ns(in active.kernel);
+    if elapsed != cost
+        || !kernel_is_complete(in active.kernel)
+        || kernel_pending_count(in active.kernel) != 0
+        || kernel_unconsumed(in active.kernel) != 0
+    {
+        return Option::None;
+    }
+    Option::Some((elapsed, active.events))
+}
+
+test {
+    fn run_cost(in trace: Slice[Ev], ticks: u64) -> Option[(u64, ChunkSeq[Ev])] {
+        let c = start(in trace)?;
+        finish(sink c, ticks)
+    }
+
+    fn accepted(in trace: Slice[Ev], ticks: u64) -> bool {
+        match run_cost(in trace, ticks) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_clock_replays_only_the_same_cost_and_complete_schedule() -> bool {
+        let empty = ChunkSeq::new[Ev]();
+        let (ticks, trace) = match run_cost(in empty.as_slice(), 37) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        let n = trace.len();
+        if n == 0 || ticks != 37 {
+            return false;
+        }
+        accepted(in trace.as_slice(), 37)
+            && !accepted(in trace.as_slice(), 36)
+            && !accepted(in trace[0..(n -% 1)], 37)
+            && !accepted(in empty.as_slice(), 0)
+    }
+}

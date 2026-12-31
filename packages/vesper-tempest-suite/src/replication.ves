@@ -1,0 +1,324 @@
+// SimChaos keeps the Chorus log and a wal-frame-v1 medium per replica.
+// AppendEntries uses the directed grudge map. Replies may be forwarded
+// through live peers, so an overlapping majority ring still makes progress.
+use @vesper-std/sugar::guard;
+use @vesper-test/tempest::capture::{ActorEvent, EventKind, OutCmd};
+use @vesper-test/tempest::epoch::{append, crash_and_recover, finish_flush, open_log, start_flush};
+use @vesper-test/tempest::generator::strobe;
+use @vesper-test/tempest::nemesis::{CrashChoice, GrudgeTopology, link_allowed};
+use @vesper-test/tempest::objects::Request;
+use @vesper-test/tempest::register::{AckPolicy, invoke_register};
+use @vesper/chorus::replica::{
+    Replica,
+    replica_campaign,
+    replica_committed,
+    replica_elect,
+    replica_last_flag,
+    replica_log_entry,
+    replica_log_len,
+    replica_propose,
+    replica_vote_on,
+};
+use @vesper/chorus::wire::RaftEntry;
+use @vesper/sim-session::WalState;
+use self::quorum::{BARRIER, FIRST_TERM, restore, send_entries};
+
+pub const CHAOS_NODES: u64 = 5;
+const PREPARED: u64 = 0x8000000000000000;
+
+struct Group {
+    primary: u64,
+    leader: Replica,
+    peers: ChunkSeq[Replica],
+    term: u64,
+}
+
+pub struct Replicated {
+    group: Group,
+    prefixes: ChunkSeq[u64],
+    media: ChunkSeq[WalState],
+    entries: ChunkSeq[RaftEntry],
+    offsets: ChunkSeq[i64],
+    pub topology: GrudgeTopology,
+}
+
+fn connects(topology: GrudgeTopology, from: u64, to: u64) -> bool {
+    link_allowed(topology, wrapping_u32(CHAOS_NODES), wrapping_u32(from), wrapping_u32(to))
+}
+
+fn round_trip(topology: GrudgeTopology, from: u64, to: u64) -> bool {
+    if !connects(topology, from, to) {
+        return false;
+    }
+    if connects(topology, to, from) {
+        return true;
+    }
+    for relay in 0..CHAOS_NODES {
+        if connects(topology, to, relay) && connects(topology, relay, from) {
+            return true;
+        }
+    }
+    false
+}
+
+fn election(
+    primary: u64,
+    term: u64,
+    topology: GrudgeTopology,
+    now: u64,
+    in entries: Slice[RaftEntry],
+    in prefixes: Slice[u64],
+) -> Option[Group] {
+    if prefixes.try_get(primary) != Option::Some(entries.len()) {
+        return Option::None;
+    }
+    guard let Option::Some(candidate) = restore(CHAOS_NODES, primary, term -% 1, in entries) else {
+        return Option::None;
+    };
+    let mut leader = candidate;
+    let mut frame = ChunkSeq::new[u8]();
+    if !replica_campaign(inout leader, term, inout frame) {
+        return Option::None;
+    }
+    let mut votes: u64 = 1;
+    let mut peers = ChunkSeq::new[Replica]();
+    for id in 0..CHAOS_NODES {
+        let len = prefixes.try_get(id).unwrap_or(0);
+        guard let Option::Some(restored) = restore(
+            CHAOS_NODES,
+            id,
+            term -% 1,
+            in entries[0..len],
+        ) else {
+            return Option::None;
+        };
+        let mut follower = restored;
+        if id != primary && round_trip(topology, primary, id) {
+            if !replica_vote_on(inout follower, in frame.as_slice()) {
+                return Option::None;
+            }
+            if replica_last_flag(in follower) {
+                votes = votes +% 1;
+            }
+        }
+        peers.push(sink follower);
+    }
+    if !replica_elect(inout leader, votes, now) {
+        return Option::None;
+    }
+    Option::Some(Group { primary, leader, peers, term })
+}
+
+pub fn cluster() -> Option[Replicated] {
+    let mut prefixes = ChunkSeq::new[u64]();
+    prefixes.resize(CHAOS_NODES, 0);
+    let mut offsets = ChunkSeq::new[i64]();
+    offsets.resize(CHAOS_NODES, 0);
+    let mut media = ChunkSeq::new[WalState]();
+    for _ in 0..CHAOS_NODES {
+        media.push(open_log());
+    }
+    let entries = ChunkSeq::new[RaftEntry]();
+    let topology = GrudgeTopology::HealAll;
+    guard let Option::Some(group) = election(
+        0,
+        FIRST_TERM,
+        topology,
+        0,
+        in entries.as_slice(),
+        in prefixes.as_slice(),
+    ) else {
+        return Option::None;
+    };
+    Option::Some(Replicated { group, prefixes, media, entries, offsets, topology })
+}
+
+fn persist(inout disk: WalState, in entries: Slice[RaftEntry], first: u64, request: u64) -> bool {
+    for i in first..entries.len() {
+        guard let Option::Some(entry) = entries.try_get(i) else {
+            return false;
+        };
+        if !append(inout disk, entry.cmd) {
+            return false;
+        }
+    }
+    start_flush(inout disk, request) && finish_flush(inout disk)
+}
+
+impl Replicated {
+    pub fn accepts(in self, node: u64) -> bool {
+        round_trip(self.topology, node, self.group.primary)
+    }
+
+    pub fn local_now(in self, node: u64, now: u64) -> u64 {
+        strobe(now, self.offsets.try_get(node).unwrap_or(0))
+    }
+
+    pub fn strobe_node(inout self.{offsets}: Replicated, node: u64, offset: i64) {
+        self.offsets.try_set(node, offset);
+    }
+
+    fn persist_node(
+        inout self.{media, prefixes, entries}: Replicated,
+        node: u64,
+        request: u64,
+    ) -> bool {
+        let start = self.prefixes.try_get(node).unwrap_or(0);
+        let updated = match self.media.try_get_mut(node) {
+            Option::Some(disk) => persist(inout disk, in self.entries.as_slice(), start, request),
+            Option::None => false,
+        };
+        if !updated {
+            return false;
+        }
+
+        self.prefixes.try_set(node, self.entries.len());
+        true
+    }
+
+    fn replicate(inout self, cmd: u64, now: u64) -> bool {
+        let primary = self.group.primary;
+        let time = self.local_now(primary, now);
+        replica_propose(inout self.group.leader, cmd);
+        self.entries.push(RaftEntry { term: self.group.term, cmd });
+        if !self.persist_node(primary, time) {
+            return false;
+        }
+        for id in 0..CHAOS_NODES {
+            if primary == id || !round_trip(self.topology, primary, id) {
+                continue;
+            }
+            let sent = match self.group.peers.try_get_mut(id) {
+                Option::Some(peer) => send_entries(inout self.group.leader, inout peer, id, time),
+                Option::None => false,
+            };
+            if !sent || !self.persist_node(id, time) {
+                return false;
+            }
+        }
+        replica_committed(in self.group.leader) == self.entries.len()
+    }
+
+    pub fn submit(inout self, node: u64, epoch: u64, cmd: u64, now: u64) -> bool {
+        let event = ActorEvent {
+            node: self.group.primary,
+            sender: node,
+            client: Option::Some(node),
+            epoch,
+            kind: EventKind::Message,
+            payload: cmd,
+        };
+        let captured = invoke_register(
+            self.entries.len(),
+            event,
+            self.local_now(node, now),
+            self.entries.len(),
+            Request::Write(cmd),
+            AckPolicy::FlushFirst,
+        );
+        let mut pending: Option[u64] = Option::None;
+        let mut committed = false;
+        for action in captured.commands.as_slice() {
+            match action {
+                OutCmd::AppendWal(value) => pending = Option::Some(value),
+                OutCmd::FlushWal => {
+                    guard let Option::Some(record) = pending else {
+                        return false;
+                    };
+                    committed = self.replicate(record, now);
+                },
+                OutCmd::ReplyToClient(value) => return committed && value == cmd,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    // Prepare records are intentionally distinguishable from committed
+    // log entries. An interrupted transaction may leave a complete prepare
+    // without a corresponding commit, or a torn final frame.
+    pub fn crash_node(inout self, victim: u64, pending: u64, cut: CrashChoice, now: u64) -> bool {
+        let recovered = match self.media.try_get_mut(victim) {
+            Option::Some(disk) => {
+                if !append(inout disk, PREPARED | pending) || !start_flush(inout disk, now) {
+                    return false;
+                }
+                crash_and_recover(inout disk, cut)
+            },
+            Option::None => Option::None,
+        };
+        guard let Option::Some(scan) = recovered else {
+            return false;
+        };
+
+        let mut count: u64 = 0;
+        for word in scan.records.as_slice() {
+            if (word & PREPARED) == 0 {
+                guard let Option::Some(entry) = self.entries.try_get(count) else {
+                    return false;
+                };
+                if entry.cmd != word {
+                    return false;
+                }
+                count = count +% 1;
+            }
+        }
+        if self.prefixes.try_get(victim) != Option::Some(count) {
+            return false;
+        }
+        self.prefixes.try_set(victim, count);
+        // Elect a surviving, up-to-date replica before the next request.
+        let mut selected = self.group.primary;
+        for i in 1..CHAOS_NODES {
+            let id = (self.group.primary +% i) % CHAOS_NODES;
+            if id != victim && self.prefixes.try_get(id) == Option::Some(self.entries.len()) {
+                selected = id;
+                break;
+            }
+        }
+        guard let Option::Some(group) = election(
+            selected,
+            self.group.term +% 1,
+            self.topology,
+            self.local_now(selected, now),
+            in self.entries.as_slice(),
+            in self.prefixes.as_slice(),
+        ) else {
+            return false;
+        };
+        self.group = group;
+        true
+    }
+
+    pub fn heal(inout self, now: u64) -> bool {
+        self.topology = GrudgeTopology::HealAll;
+        for node in 0..CHAOS_NODES {
+            self.offsets.try_set(node, 0);
+        }
+        if !self.replicate(BARRIER, now) {
+            return false;
+        }
+        for id in 0..CHAOS_NODES {
+            if id == self.group.primary {
+                continue;
+            }
+            if let Option::Some(replica) = self.group.peers.try_get_mut(id) {
+                if replica_log_len(in replica) != self.entries.len() {
+                    return false;
+                }
+                for pos in 0..self.entries.len() {
+                    guard let Option::Some(expected) = self.entries.try_get(pos) else {
+                        return false;
+                    };
+                    let observed = replica_log_entry(in replica, pos);
+                    if observed.term != expected.term || observed.cmd != expected.cmd {
+                        return false;
+                    }
+                }
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+}

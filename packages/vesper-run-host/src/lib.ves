@@ -18,7 +18,7 @@
 // `HostState::evaluate` drives the evaluator: it steps it until it finishes,
 // fails, is declined, or reaches a library's operation.
 
-use @vesper/check-data::util::{add, inc, u64_at, u8_at};
+use @vesper/check-data::util::{add, copy_seq, inc, u64_at, u8_at};
 use @vesper/ffi::c_str;
 use @vesper/run::{
     ForeignCall,
@@ -35,6 +35,8 @@ use @vesper/run::{
     buffer_word,
     call_is_indirect,
     call_symbol,
+    call_variadic_word,
+    check_obligations,
     fail_foreign,
     foreign_message,
     function_name,
@@ -45,6 +47,7 @@ use @vesper/run::{
     library_link_name,
     library_name,
     library_symbols,
+    observe_tests,
     result_is_cstr,
     result_is_cwstr,
     run_foreign,
@@ -57,6 +60,7 @@ use @vesper/vasm::symbols::symbol_named;
 use self::assembly::{Mapping, host_target, install, release};
 use self::sys::os::{
     DARWIN,
+    HOST_ARM,
     RTLD_DEFAULT,
     RTLD_GLOBAL,
     RTLD_NOW,
@@ -167,6 +171,7 @@ pub struct HostState {
     buffers: ChunkSeq[u64],
     search: Strings,
     checked_object_providers: bool,
+    observe_resources: bool,
     sources: ChunkSeq[ChunkSeq[u8]],
     mappings: ChunkSeq[Mapping],
     bindings: Imports,
@@ -182,6 +187,7 @@ pub fn host_new() -> HostState {
         buffers: ChunkSeq::new[u64](),
         search: strings_new(),
         checked_object_providers: false,
+        observe_resources: false,
         sources: ChunkSeq::new[ChunkSeq[u8]](),
         mappings: ChunkSeq::new[Mapping](),
         bindings: no_imports(),
@@ -194,6 +200,12 @@ pub fn host_new() -> HostState {
 pub fn jit_host_new() -> HostState {
     let mut host = host_new();
     host.checked_object_providers = true;
+    host
+}
+
+pub fn checked_test_host() -> HostState {
+    let mut host = jit_host_new();
+    host.observe_resources = true;
     host
 }
 
@@ -239,6 +251,27 @@ fn symbol_address(handle: u64, in name: Slice[u8]) -> u64 eff [Ffi[RunHost]] {
         },
         Option::None => 0,
     }
+}
+
+// Apple arm64 passes every variadic argument on the stack. A call through a
+// function pointer of integer words fills the argument registers first.
+const APPLE_ARGUMENT_REGISTERS: u64 = 8;
+
+// The words to call with: `words`, whose variadic tail starts at `tail`. On
+// Apple arm64 zero words fill the registers the fixed arguments leave, so the
+// tail lands on the stack.
+fn abi_words(in words: Slice[u64], tail: u64) -> ChunkSeq[u64] {
+    let apple = DARWIN != 0 && HOST_ARM != 0;
+    let mut placed = ChunkSeq::new[u64]();
+    for i in 0..words.len() {
+        if apple && i == tail {
+            while placed.len() < APPLE_ARGUMENT_REGISTERS {
+                placed.push(0);
+            }
+        }
+        placed.push(word(in words, i));
+    }
+    placed
 }
 
 // Calls the C function at `symbol` of `handle` (or, for a function pointer's
@@ -907,6 +940,19 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
             },
         }
     }
+    let first: u64 = if indirect { 1 } else { 0 };
+    let tail = call_variadic_word(in call) -% first;
+    if abi_words(in call.words[first..call.words.len()], tail).len() > MAX_WORDS {
+        why.extend(in "run: ".as_bytes());
+        why.extend(in lib_text.as_slice());
+        why.extend(in "::".as_bytes());
+        why.extend(in fun_text.as_slice());
+        why.extend(
+            in " passes more variadic arguments than `vesper run` and `vesper jit` can on this host; build the program with `vesper build`"
+                .as_bytes()
+        );
+        return why;
+    }
     // The buffers' C copies, and the words with their addresses.
     for i in 0..call.buf_starts.len() {
         let address = to_c(
@@ -931,18 +977,16 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
             let _ = call.words.try_set(i, u64_at(in host.buffers, buffer));
         }
     }
-    let mut first: u64 = 0;
     if indirect {
         callee = word(in call.words.as_slice(), 0);
-        first = 1;
     }
-    let count = call.words.len() -% first;
+    let placed = abi_words(in call.words[first..call.words.len()], tail);
     let result = call_words(
-        count,
+        placed.len(),
         handle,
         callee,
         in symbol.as_slice(),
-        in call.words[first..call.words.len()],
+        in placed.as_slice(),
     );
     for i in 0..call.words.len() {
         if buffer_word(in call, i).is_some() {
@@ -1004,6 +1048,47 @@ fn host_call(inout host: HostState, in machine: M, inout call: ForeignCall) -> C
 // How `FfiError` shows a failure of the evaluator or of a host call.
 const ERROR_PREFIX: Str = "Codegen: ";
 
+// The JIT binds the entire library table before any worker can start.
+// Each worker gets the approved addresses and its own argument buffers.
+pub const WORKER_CALLS: bool = true;
+
+impl HostState {
+    pub fn worker(in self) -> HostState {
+        let mut host = jit_host_new();
+        host.symbols = Strings {
+            data: copy_seq[u8](in self.symbols.data),
+            starts: copy_seq[u64](in self.symbols.starts),
+            ends: copy_seq[u64](in self.symbols.ends),
+        };
+        host.addresses = copy_seq[u64](in self.addresses);
+        host
+    }
+
+    pub fn prepare(inout self, inout machine: M) eff [Ffi[RunHost]] {
+        if self.checked_object_providers && !machine.declined && !machine.failed {
+            let why = bind_libraries(inout self, in machine);
+            if !why.is_empty() {
+                fail_foreign(inout machine, in why);
+            }
+        }
+    }
+
+    pub fn respond(inout self, inout machine: M) eff [Ffi[RunHost]] {
+        let mut call = take_foreign_call(inout machine);
+        if machine.failed || machine.declined {
+            return;
+        }
+        if !call.refused && !call.copies {
+            let why = host_call(inout self, in machine, inout call);
+            if !why.is_empty() {
+                fail_foreign(inout machine, in why);
+                return;
+            }
+        }
+        answer_foreign_call(inout machine, in call);
+    }
+}
+
 // Runs the entry of `bytes` (`@vesper/run`'s input) over `libraries` (the
 // descriptors' words), answering every operation of a library through the
 // host: the status and the text of `evaluate`.
@@ -1011,35 +1096,18 @@ impl HostState {
     pub fn evaluate(inout self, in bytes: Slice[u8], in libraries: Slice[u64]) -> RunOutput
         eff [Ffi[RunHost]] {
         let mut machine = begin_foreign(in bytes, in libraries);
-        if self.checked_object_providers && !machine.declined && !machine.failed {
-            let why = bind_libraries(inout self, in machine);
-            if !why.is_empty() {
-                fail_foreign(inout machine, in why);
-            }
+        if self.observe_resources {
+            observe_tests(inout machine);
         }
-        loop {
-            if machine.failed || machine.declined {
+        self.prepare(inout machine);
+        while !machine.failed && !machine.declined {
+            if run_foreign(inout machine) != STOP_CALL {
                 break;
             }
-            let stop = run_foreign(inout machine);
-            if stop != STOP_CALL {
-                break;
-            }
-            let mut call = take_foreign_call(inout machine);
-            if machine.failed || machine.declined {
-                break;
-            }
-            if !call.refused && !call.copies {
-                let why = host_call(inout self, in machine, inout call);
-                if !why.is_empty() {
-                    fail_foreign(inout machine, in why);
-                    break;
-                }
-            }
-            answer_foreign_call(inout machine, in call);
-            if machine.failed || machine.declined {
-                break;
-            }
+            self.respond(inout machine);
+        }
+        if self.observe_resources {
+            check_obligations(inout machine);
         }
         unbind_assembly(inout self);
         let status = if machine.declined {
@@ -1121,6 +1189,20 @@ test {
         match result {
             Option::Some((length, _)) => length == 5,
             Option::None => false,
+        }
+    }
+
+    fn test_a_variadic_tail_goes_on_the_stack_of_apple_arm64() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(1);
+        words.push(2);
+        words.push(3);
+        let placed = abi_words(in words.as_slice(), 2);
+        if DARWIN != 0 && HOST_ARM != 0 {
+            placed.len() == APPLE_ARGUMENT_REGISTERS +% 1
+                && word(in placed.as_slice(), APPLE_ARGUMENT_REGISTERS) == 3
+        } else {
+            placed.len() == 3 && word(in placed.as_slice(), 2) == 3
         }
     }
 

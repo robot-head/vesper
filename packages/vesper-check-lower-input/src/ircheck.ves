@@ -25,7 +25,7 @@ use @vesper/check-core-typing::exprs::{
     LENT_BODY_WORDS,
     actual_arg,
 };
-use @vesper/check-data::names::{Names, OUT_INITIALIZE, PULSE_ARMS, PULSE_SCOPE};
+use @vesper/check-data::names::{BLACK_BOX, Names, OUT_INITIALIZE, PULSE_ARMS, PULSE_SCOPE};
 use @vesper/check-data::types::{TyKind, TyPass, Vars, substitute_row, vars_new};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::effectful_row;
@@ -622,6 +622,37 @@ fn values_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) {
     }
 }
 
+// The words of a `handler_restores` entry before its places: the handle it is
+// filed under and their count.
+const RESTORE_HEAD_WORDS: u64 = 2;
+
+// The places the body of the handle at `handle` assigns: their count, then
+// each root and path.
+fn restores_at(
+    in program: Program,
+    in restores: ChunkSeq[u64],
+    handle: u64,
+    inout r#out: ChunkSeq[u64],
+) {
+    let mut at: u64 = 0;
+    while at < restores.len() {
+        let n = restores.try_get(inc(at)).unwrap_or(0);
+        let first = add(at, RESTORE_HEAD_WORDS);
+        if restores.try_get(at) == Option::Some(handle) {
+            r#out.push(n);
+            for i in 0..n {
+                let place = add(first, i *% PAIR_WORDS);
+                r#out.push(restores.try_get(place).unwrap_or(0));
+                let path = restores.try_get(inc(place)).unwrap_or(0);
+                path_words(in program, path, inout r#out);
+            }
+            return;
+        }
+        at = add(first, n *% PAIR_WORDS);
+    }
+    r#out.push(0);
+}
+
 // Moves (n, then root and path each) after aliases at `pos` (n pairs).
 fn moves_at(in p: Program, pos: u64, inout r#out: ChunkSeq[u64]) {
     let aliases = p.op(pos);
@@ -864,6 +895,9 @@ fn state_action(in l: L, in s: Syms, op: u8, a: u64, fallible: bool) -> bool {
     if fallible {
         return true;
     }
+    if op == Op::Unary {
+        return l.ctx.names.spells(n32(l.program.op(a)), in BLACK_BOX.as_bytes());
+    }
     if op == Op::Binary {
         let o = n32(l.program.op(a));
         return o == s.div || o == s.rem || o == s.shl || o == s.shr;
@@ -896,7 +930,7 @@ fn initializer(in spans: Slice[u64], i: InstRow) -> bool {
 }
 
 fn operands(
-    inout l.{ctx.names, ast, program}: L,
+    inout l.{ctx.names, ast, program, handler_restores}: L,
     world_fns: u64,
     inst: InstRow,
     in spans: ChunkSeq[u64],
@@ -1035,6 +1069,7 @@ fn operands(
         moves_at(in l.program, add(a, HANDLE_ALIASES), inout ops);
         ops.push(l.program.op(a));
         ops.push(l.program.op(add(a, HANDLE_VALUE)));
+        restores_at(in l.program, in l.handler_restores, a, inout ops);
         return IC_HANDLE;
     }
     IC_PLAIN

@@ -1,0 +1,202 @@
+// Split a lexical BenchHarness operation at the ABI boundary. All ticket
+// layouts, moves, pattern matches and user expressions remain in checked
+// Vesper. The host loans an empty, bounded stack for the checked layout.
+use @vesper/ast::{
+    Ast,
+    FnNode,
+    TYPE_NAMED,
+    adt_at,
+    expr_at,
+    field_at,
+    list_at,
+    list_len,
+    none,
+    param_at,
+    push_symbol,
+    type_at,
+    variant_at,
+};
+use @vesper/ast::benchmark::{CAP_DECL, CAP_TYPE, LinearBatch, defines, scalar_type};
+use @vesper/bench-abi::MAX_SLOT_WORDS;
+use @vesper/json-doc::json::{put, put_u64};
+use self::plan::MAX_CALL_DEPTH;
+
+pub const TARGET: Str = "metronome_target";
+pub const PREPARE: Str = "metronome_prepare";
+pub const TEARDOWN: Str = "metronome_teardown";
+pub const PROBE: Str = "metronome_probe";
+pub const EXPORT: Str = "vesper_bench_metronome_body";
+
+pub struct Split {
+    pub library: ChunkSeq[u8],
+    pub item: ChunkSeq[u8],
+    pub words: u64,
+}
+
+fn parameter(in ast: Ast, closure: u32, i: u64, inout dst: ChunkSeq[u8]) {
+    let params = expr_at(in ast, closure).a;
+    let p = param_at(in ast, list_at(in ast, params, i));
+    push_symbol(in ast, p.name, inout dst);
+}
+
+fn expression(in ast: Ast, in source: Slice[u8], closure: u32, inout dst: ChunkSeq[u8]) -> bool {
+    let body = expr_at(in ast, expr_at(in ast, closure).e);
+    let lo = widen_u64(body.start);
+    let hi = widen_u64(body.end);
+    if lo >= hi || hi > source.len() {
+        return false;
+    }
+    dst.extend(in source[lo..hi]);
+    true
+}
+
+// The sequence ABI stores a plain product inline. Each supported scalar
+// occupies one word, even when nested in another linear struct. Build an
+// exhaustive teardown pattern at the same time as counting the words, so
+// a pinned page inside a transaction cannot disappear behind a wildcard.
+fn record(in ast: Ast, ty: u32) -> Option[u32] {
+    let t = type_at(in ast, ty);
+    if t.kind != TYPE_NAMED || list_len(in ast, t.b) != 0 {
+        return Option::None;
+    }
+    for i in 0..ast.adts.len() {
+        let id = wrapping_u32(i);
+        if adt_at(in ast, id).name == t.a {
+            return Option::Some(id);
+        }
+    }
+    Option::None
+}
+
+fn ticket_pattern(
+    in ast: Ast,
+    id: u32,
+    room: u64,
+    depth: u64,
+    inout pattern: ChunkSeq[u8],
+) -> Option[u64] {
+    let item = adt_at(in ast, id);
+    if depth == 0
+        || item.is_enum
+        || item.wire
+        || item.tiled
+        || list_len(in ast, item.generics) != 0
+        || list_len(in ast, item.variants) != 1
+    {
+        return Option::None;
+    }
+    let variant = variant_at(in ast, list_at(in ast, item.variants, 0));
+    let count = list_len(in ast, variant.fields);
+    if !variant.named || count == 0 || count > room {
+        return Option::None;
+    }
+    push_symbol(in ast, item.name, inout pattern);
+    put(inout pattern, in " { ");
+    let mut words: u64 = 0;
+    for i in 0..count {
+        let field = field_at(in ast, list_at(in ast, variant.fields, i));
+        push_symbol(in ast, field.name, inout pattern);
+        put(inout pattern, in ": ");
+        if words >= room {
+            return Option::None;
+        }
+        if scalar_type(in ast, field.ty) {
+            put(inout pattern, in "_");
+            words = words +% 1;
+        } else {
+            let nested = record(in ast, field.ty)?;
+            let used = ticket_pattern(in ast, nested, room -% words, depth -% 1, inout pattern)?;
+            words = words +% used;
+        }
+        put(inout pattern, in ", ");
+    }
+    put(inout pattern, in "}");
+    Option::Some(words)
+}
+
+// An explicit teardown can roll back a staged transaction. The implicit
+// one opens every product down to its scalar fields. Neither path invokes
+// the measured operation to dispose of an unmeasured input.
+pub fn specialize(
+    in ast: Ast,
+    in source: Slice[u8],
+    f: FnNode,
+    spec: LinearBatch,
+) -> Option[Split] {
+    let lo = widen_u64(f.start);
+    let hi = widen_u64(f.end);
+    if lo >= hi || hi > source.len() {
+        return Option::None;
+    }
+    let ticket = adt_at(in ast, spec.item);
+    let mut pattern = ChunkSeq::new[u8]();
+    let words = ticket_pattern(in ast, spec.item, MAX_SLOT_WORDS, MAX_CALL_DEPTH, inout pattern)?;
+    let mut item = ChunkSeq::new[u8]();
+    push_symbol(in ast, ticket.name, inout item);
+    let mut dst = ChunkSeq::new[u8]();
+    dst.extend(in source[0..lo]);
+    put(inout dst, in "\n");
+    dst.extend(in source[hi..source.len()]);
+    put(inout dst, in "\n");
+    if !defines(in ast, in CAP_TYPE) {
+        put(inout dst, in CAP_DECL);
+    }
+    put(inout dst, in "fn metronome_prepare(in ");
+    parameter(in ast, spec.setup, 0, inout dst);
+    put(inout dst, in ": RegionCap, ");
+    parameter(in ast, spec.setup, 1, inout dst);
+    put(inout dst, in ": usize) -> ");
+    dst.extend(in item.as_slice());
+    put(inout dst, in " eff [] { ");
+    if !expression(in ast, in source, spec.setup, inout dst) {
+        return Option::None;
+    }
+    put(inout dst, in " }\nfn metronome_target(sink ");
+    parameter(in ast, spec.body, 0, inout dst);
+    put(inout dst, in ": ");
+    dst.extend(in item.as_slice());
+    put(inout dst, in ") -> u64 eff [] { let _ = black_box(");
+    if !expression(in ast, in source, spec.body, inout dst) {
+        return Option::None;
+    }
+    put(inout dst, in "); 1 }\nfn metronome_teardown(sink ");
+    if spec.teardown == none() {
+        put(inout dst, in "pending: ");
+        dst.extend(in item.as_slice());
+        put(inout dst, in ") eff [] { let ");
+        dst.extend(in pattern.as_slice());
+        put(inout dst, in " = pending;");
+    } else {
+        parameter(in ast, spec.teardown, 0, inout dst);
+        put(inout dst, in ": ");
+        dst.extend(in item.as_slice());
+        put(inout dst, in ") eff [] { ");
+        if !expression(in ast, in source, spec.teardown, inout dst) {
+            return Option::None;
+        }
+    }
+    put(inout dst, in " }\nlinear struct MetronomeBatch { values: ChunkSeq[");
+    dst.extend(in item.as_slice());
+    put(inout dst, in "] }\npub fn metronome_slot_words() -> u64 { ");
+    put_u64(inout dst, words);
+    put(inout dst, in " }\n");
+    // The loader owns the reservation and loans an empty stack with
+    // space for n values. No allocation or reallocation can occur here.
+    put(
+        inout dst,
+        in "pub fn metronome_stage(inout batch: MetronomeBatch, n: u64) {\n    for i in 0..n {\n        let cap0 = RegionCap { capacity: n, used: i };\n        let item = metronome_prepare(in cap0, wrapping_usize(n -% i -% 1));\n        batch.values.push(sink item);\n    }\n}\n",
+    );
+    put(
+        inout dst,
+        in "pub fn metronome_body(inout batch: MetronomeBatch) -> u64 {\n    match batch.values.pop() {\n        Option::Some(t) => metronome_target(sink t),\n        Option::None => 0,\n    }\n}\n",
+    );
+    put(
+        inout dst,
+        in "pub fn metronome_end(inout batch: MetronomeBatch) -> u64 {\n    let n = batch.values.len();\n    loop {\n        match batch.values.pop() {\n            Option::Some(t) => metronome_teardown(sink t),\n            Option::None => break,\n        }\n    }\n    n\n}\n",
+    );
+    put(
+        inout dst,
+        in "fn metronome_probe() {\n    let cap0 = RegionCap { capacity: 1, used: 0 };\n    let item = metronome_prepare(in cap0, 0);\n    let _ = metronome_target(sink item);\n}\n",
+    );
+    Option::Some(Split { library: dst, item, words })
+}

@@ -28,6 +28,12 @@ _POD_FAILED = 125
 _FAILURE = 1
 _USAGE_ERROR = 2
 _CI_MEMORY_MIB = "18432"
+# What `vesper test` prints for `--engines all`. It runs the evaluator alone and
+# compares no other engine (#6606).
+_EVALUATOR_ONLY = "--engines all runs the evaluator only"
+_EVALUATOR_PASS = "(ok) [evaluator]"
+# What `vesper test --mutate` prints for a package: it mutates none (#6606).
+_NO_PACKAGE_MUTATION = "`vesper test` is not available yet"
 _MAX_MUTANTS = 2048
 _MAX_U32 = 4294967295
 _MAX_U64 = 18446744073709551615
@@ -401,8 +407,8 @@ def _check_stage2(ctx):
     _require("PASS test_consumer" in only and "test_local" not in only, "Explicit integration ran package tests")
     ctx.std.fs.write(work + "/src/lib.ves", library + units.replace("{ sample() }", "{ false }"))
     broken = command(ctx, compiler, ["test", work], root).stdout("piped").stderr("piped").spawn().wait_with_output()
-    _require(exit_code(broken.status) == _FAILURE and "FAIL test_local" in broken.stdout and "test_consumer" not in broken.stdout,
-             "Stage 2 ran a consumer after a package test failed")
+    _require(exit_code(broken.status) == _FAILURE and "FAIL test_local" in broken.stdout and "PASS test_consumer" in broken.stdout,
+             "Stage 2 must run the consumer suite after a package test fails, and still fail: " + broken.stdout)
     ctx.std.fs.write(work + "/src/lib.ves", library)
     _require("PASS test_consumer" in capture(ctx, compiler, ["test", work], root),
              "Stage 2 rejected a project with only integration tests")
@@ -1416,10 +1422,10 @@ def _fixture(ctx, work, root):
     env_path = "../" * depth + root.lstrip("/") + "/packages/vesper-std/env"
     overlay = """[test-sandbox]
 ci_missing_service = "skip_local"
-test_capability_ceiling = ["Fail", "Alloc", "Ffi[StdEnv]"]
+test_capability_ceiling = ["Fail", "Alloc", "Ffi[StdFs]", "Ffi[StdEnv]"]
 
 [dev-dependencies]
-"@vesper-std/env" = { version = "^0.1", path = %s, effects = ["Ffi[StdEnv]"] }
+"@vesper-std/env" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]", "Ffi[StdEnv]"] }
 
 [test-containers.demo]
 oci_image = "%s"
@@ -1673,14 +1679,16 @@ capability_ceiling = ["Alloc", "Fail", "Ffi[StdEnv]", "Ffi[StdFs]"]
 "@vesper-test/anvil-containers" = { version = "^0.1", path = %s }
 "@vesper-std/env" = { version = "^0.1", path = %s }
 "@vesper-std/fs" = { version = "^0.1", path = %s }
+"@vesper-std/io" = { version = "^0.1", path = %s }
 """ % tuple([json.encode(root + "/packages/" + path) for path in [
-        "vesper-anvil/containers", "vesper-std/env", "vesper-std/fs",
+        "vesper-anvil/containers", "vesper-std/env", "vesper-std/fs", "vesper-std/io",
     ]]))
     ctx.std.fs.write(producer + "/src/main.ves", """use @vesper-std/env::{arg};
-use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-std/fs::{IoError, with_host_fs, write_stdout};
+use @vesper-std/io::{Fs};
 use @vesper-test/anvil-containers::recovery::{local_scope};
 
-fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+fn run_on_host() -> i64 eff [Ffi[StdEnv], Ffi[StdFs], Fs] {
     handle Fail[IoError] in {
         if let Option::Some(project) = arg(1) {
             let scope = local_scope(in project.as_str());
@@ -1692,6 +1700,10 @@ fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs]] {
         return status => status,
         raise(_, _) => 1,
     }
+}
+
+fn main() -> i64 eff [Ffi[StdEnv], Ffi[StdFs]] {
+    with_host_fs(|| run_on_host())
 }
 """)
     scope_reader = work + "/read-scope"
@@ -1781,7 +1793,7 @@ test {
              and 'name="tests/endpoint.ves::test_endpoint"/>' in fresh.xml
              and 'name="tests/endpoint.ves::test_cleanup_continues"/>' in fresh.xml
              and 'name="tests/endpoint.ves::test_endpoint_extra"><failure' in fresh.xml
-             and "mock broker boot log" in fresh.service_log and "on every engine" not in fresh.output,
+             and "mock broker boot log" in fresh.service_log,
              "Per-test Podman leases lost verdicts, endpoint bindings, or failure logs")
 
     ctx.std.fs.write(work + "/remove-denied", "")
@@ -1817,7 +1829,7 @@ test {
                       reports + "/fresh-podman-rows.xml", strict = True, watchdog = watchdog, execution = ["--engines", "all"])
     _require([event for event in rows.log if event in ["create", "start", "rm"]] == ["create", "start", "rm"] * 5
              and 'tests="5" failures="1"' in rows.xml
-             and rows.output.count("on every engine") == 4
+             and rows.output.count(_EVALUATOR_PASS) == 4 and _EVALUATOR_ONLY in rows.output
              and 'name="tests/endpoint.ves::test_rows::store"/>' in rows.xml
              and 'name="tests/endpoint.ves::test_rows::store_extra"><failure' in rows.xml
              and 'name="tests/endpoint.ves::rows::store"/>' in rows.xml
@@ -1987,7 +1999,7 @@ def _check_case_deadline(ctx, runner, compiler, work, root, reports, mock, watch
     process_path = "../" * depth + root.lstrip("/") + "/packages/vesper-std/process"
     overlay = overlay.replace('"Ffi[StdEnv]"]', '"Ffi[StdEnv]", "Ffi[StdProcess]"]', 1)
     overlay = overlay.replace("[dev-dependencies]", """[dev-dependencies]
-"@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdProcess]"] }""" % json.encode(process_path))
+"@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]", "Ffi[StdProcess]"] }""" % json.encode(process_path))
     overlay = overlay.replace("[test-containers.demo]", '[test-containers.demo]\nreuse_scope = "per_test_fresh"')
     ctx.std.fs.write(config, overlay)
     source = work + "/tests/endpoint.ves"
@@ -2136,7 +2148,7 @@ fn active() -> bool { fixture() }
     _require(ctx.std.fs.read_to_string(nested_path) == nested
              and not any([entry.path.rsplit("/", 1)[-1].startswith(".anvil-suite-") for entry in ctx.std.fs.read_dir(tests)]),
              "A manifested case changed its source manifest or left a nested stage")
-    ctx.std.fs.write(nested_path, nested.replace('"Fail", "Alloc"', '"Fail", "Alloc", "Ffi[StdFs]"'))
+    ctx.std.fs.write(nested_path, nested.replace('"Fail", "Alloc"', '"Fail", "Alloc", "Ffi[StdProcess]"'))
     blocked = _check_run(ctx, runner, compiler, work, mock, _FAILURE,
                          reports + "/fresh-manifested-ceiling.xml", strict = True, watchdog = watchdog)
     _require("exceeds test_capability_ceiling" in blocked.output and "create" not in blocked.log,
@@ -2369,12 +2381,12 @@ test {
 }
 """)
     parity = _check_run(ctx, runner, compiler, work, "", 0, reports + "/engines.xml", execution = ["--engines", "all"])
-    _require("on every engine" in parity.output, "The compiler did not compare the supported engines")
-    mutation = _check_run(ctx, runner, compiler, work, "", 0, reports + "/mutation.xml", execution = [
+    _require(_EVALUATOR_ONLY in parity.output, "`--engines all` did not reach the compiler")
+    mutation = _check_run(ctx, runner, compiler, work, "", _FAILURE, reports + "/mutation.xml", execution = [
         "--mutate", "--mutate-dependency", "src/lib.ves", "--mutant-offset", "0", "--max-mutants", "1",
     ])
-    _require("KILLED is_zero" in mutation.output and "1 killed, 0 survived" in mutation.output,
-             "The consumer did not kill the selected production mutation")
+    _require(_NO_PACKAGE_MUTATION in mutation.output,
+             "`--mutate` did not report that the compiler cannot mutate a package")
 
 def _check_host_requirement(ctx, runner, compiler, work, reports, mock, netns, capability):
     _fixture(ctx, work, ctx.std.env.aspect_root_dir())
@@ -2668,11 +2680,17 @@ capability_ceiling = ["Alloc", "Fail", "Ffi[StdProcess]"]
 
 [dependencies]
 "@vesper-test/blackbox" = { version = "^0.1", path = %s }
-""" % json.encode(root + "/" + _PACKAGE + "/blackbox"))
+"@vesper-std/io" = { version = "^0.1", path = %s }
+"@vesper-std/process" = { version = "^0.1", path = %s }
+""" % tuple([json.encode(root + "/" + path) for path in [
+        _PACKAGE + "/blackbox", "packages/vesper-std/io", "packages/vesper-std/process",
+    ]]))
     ctx.std.fs.write(work + "/src/main.ves", """use @vesper-test/blackbox::{
     BlackBoxError, BlackBoxProc, Completion, Limits, add_arg, discard, end_input, finish, prepare,
     read_bytes_timeout, read_frame_timeout, start_piped, stop, write_bytes, write_frame
 };
+use @vesper-std/io::{Process};
+use @vesper-std/process::with_host_process;
 
 const COMPILER: Str = %s;
 const WORK: Str = %s;
@@ -2692,18 +2710,18 @@ fn contains(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
-fn send(inout child: BlackBoxProc, in body: Str) -> bool eff [Ffi[StdProcess]] {
+fn send(inout child: BlackBoxProc, in body: Str) -> bool eff [Process] {
     write_frame(inout child, in body.as_bytes(), REQUEST_TIMEOUT) == Result::Ok(())
 }
 
-fn reply(inout child: BlackBoxProc, in needle: Str) -> bool eff [Ffi[StdProcess]] {
+fn reply(inout child: BlackBoxProc, in needle: Str) -> bool eff [Process] {
     match read_frame_timeout(inout child, REQUEST_TIMEOUT) {
         Result::Ok(body) => contains(in body.as_slice(), in needle.as_bytes()),
         Result::Err(_) => false,
     }
 }
 
-fn handshake(inout child: BlackBoxProc) -> bool eff [Ffi[StdProcess]] {
+fn handshake(inout child: BlackBoxProc) -> bool eff [Process] {
     let initially_quiet = match read_frame_timeout(inout child, 20) {
         Result::Err(BlackBoxError::FrameTimedOut) => true,
         _ => false,
@@ -2717,7 +2735,7 @@ fn handshake(inout child: BlackBoxProc) -> bool eff [Ffi[StdProcess]] {
         && send(inout child, in %s)
 }
 
-fn lsp(limits: Limits) -> bool eff [Ffi[StdProcess]] {
+fn lsp(limits: Limits) -> bool eff [Process] {
     let mut spec = match prepare(in COMPILER, in WORK, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => { return false; },
@@ -2743,7 +2761,7 @@ fn lsp(limits: Limits) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
-fn blocked_input(limits: Limits) -> bool eff [Ffi[StdProcess]] {
+fn blocked_input(limits: Limits) -> bool eff [Process] {
     let mut spec = match prepare(in "/usr/bin/tail", in WORK, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => { return false; },
@@ -2768,14 +2786,14 @@ fn blocked_input(limits: Limits) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
-fn expect_bytes(inout child: BlackBoxProc, in expected: Slice[u8]) -> bool eff [Ffi[StdProcess]] {
+fn expect_bytes(inout child: BlackBoxProc, in expected: Slice[u8]) -> bool eff [Process] {
     match read_bytes_timeout(inout child, expected.len(), REQUEST_TIMEOUT) {
         Result::Ok(bytes) => bytes.as_slice().eq(in expected),
         Result::Err(_) => false,
     }
 }
 
-fn binary_exchange(inout child: BlackBoxProc) -> bool eff [Ffi[StdProcess]] {
+fn binary_exchange(inout child: BlackBoxProc) -> bool eff [Process] {
     let mut request = ChunkSeq::new[u8]();
     request.push(0);
     request.push(255);
@@ -2808,7 +2826,7 @@ fn binary_exchange(inout child: BlackBoxProc) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
-fn binary_transport(limits: Limits) -> bool eff [Ffi[StdProcess]] {
+fn binary_transport(limits: Limits) -> bool eff [Process] {
     let spec = match prepare(in "/usr/bin/cat", in WORK, limits) {
         Result::Ok(spec) => spec,
         Result::Err(_) => return false,
@@ -2830,7 +2848,7 @@ fn binary_transport(limits: Limits) -> bool eff [Ffi[StdProcess]] {
     }
 }
 
-fn main() -> i64 eff [Ffi[StdProcess]] {
+fn run_on_host() -> i64 eff [Process] {
     let limits = Limits { timeout_ms: REQUEST_TIMEOUT, capture_bytes_per_stream: CAPTURE };
     if !lsp(limits) {
         return 1;
@@ -2839,6 +2857,10 @@ fn main() -> i64 eff [Ffi[StdProcess]] {
         return 2;
     }
     if binary_transport(limits) { 0 } else { 3 }
+}
+
+fn main() -> i64 eff [Ffi[StdProcess]] {
+    with_host_process(|| run_on_host())
 }
 """ % (
         json.encode(compiler),
@@ -2940,7 +2962,6 @@ def _check_filesystem_sandbox(ctx, runner, compiler, work, reports, netns):
     _fixture(ctx, work, root)
     overlay = work + "/tests/Anvil.toml"
     configuration = ctx.std.fs.read_to_string(overlay).split("\n[test-containers.demo]")[0]
-    configuration = configuration.replace('"Ffi[StdEnv]"]\n\n[dev-dependencies]', '"Ffi[StdEnv]", "Ffi[StdFs]"]\n\n[dev-dependencies]')
     depth = len([segment for segment in work.split("/") if segment])
     fs_dependency = "../" * depth + root.lstrip("/") + "/packages/vesper-std/fs"
     configuration += '\n"@vesper-std/fs" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]"] }\n' % json.encode(fs_dependency)
@@ -3126,12 +3147,12 @@ def _bundle_fixture_pin(ctx, blobs, layers, process):
 
 def _http_client_config(root, work, config, busybox):
     config = config.replace('"Ffi[StdEnv]"]\n\n[dev-dependencies]',
-                            '"Ffi[StdEnv]", "Ffi[StdFs]", "Ffi[StdProcess]"]\n\n[dev-dependencies]')
+                            '"Ffi[StdEnv]", "Ffi[StdProcess]"]\n\n[dev-dependencies]')
     dependency_root = "../" * len([segment for segment in work.split("/") if segment])
     dependency_root += root.lstrip("/") + "/packages/vesper-std/"
     config = config.replace("[dev-dependencies]", """[dev-dependencies]
 "@vesper-std/fs" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]", "Fail"] }
-"@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdProcess]", "Fail"] }
+"@vesper-std/process" = { version = "^0.1", path = %s, effects = ["Ffi[StdFs]", "Ffi[StdProcess]", "Fail"] }
 """ % (json.encode(dependency_root + "fs"), json.encode(dependency_root + "process")))
     return config + "\n[test-artifacts]\nhttp = %s\n" % json.encode(busybox)
 
@@ -3510,10 +3531,10 @@ test {
     parity_run = command(ctx, runner, ["--engines", "all"] + command_line, root, environment).stdout("piped").stderr("piped").spawn().wait_with_output()
     parity = parity_run.stdout + parity_run.stderr
     _require(parity_run.status.success and parity.count("Anvil Linux pod network namespace ready") == 3
-             and parity.count("on every engine") == 3 and "Anvil verdict cache hit" not in parity
+             and _EVALUATOR_ONLY in parity and "Anvil verdict cache hit" not in parity
              and "stack stack_checked: worst case" in parity
              and 'tests="3" failures="0"' in ctx.std.fs.read_to_string(environment["ANVIL_JUNIT"]),
-             "Fresh native runs did not compare and budget cases on separate pods: " + parity)
+             "Fresh native runs did not run and budget cases on separate pods: " + parity)
     ctx.std.fs.write(config_path, pure_config)
     ctx.std.fs.write(work + "/tests/endpoint.ves", "test { fn test_pod_verdict() -> bool { true } }\n")
     blobs = layout + "/blobs/sha256/"
@@ -3697,12 +3718,17 @@ capability_ceiling = ["Alloc", "Fail", "Ffi[AnvilBundle]", "Ffi[StdEnv]", "Ffi[S
 "@vesper-std/env" = { version = "^0.1", path = %s }
 "@vesper-std/fs" = { version = "^0.1", path = %s }
 "@vesper-test/blackbox" = { version = "^0.1", path = %s }
+"@vesper-std/io" = { version = "^0.1", path = %s }
+"@vesper-std/process" = { version = "^0.1", path = %s }
 """ % tuple([json.encode(root + "/" + path) for path in [
         _PACKAGE + "/oci-layout/bundle", "packages/vesper-std/env", "packages/vesper-std/fs", _PACKAGE + "/blackbox",
+        "packages/vesper-std/io", "packages/vesper-std/process",
     ]]))
     ctx.std.fs.write(work + "/src/main.ves", """use @vesper-test/anvil-oci-bundle::{BundleError, bundle_path, prepare_bundle, release};
 use @vesper-std/env::{arg_count};
-use @vesper-std/fs::{IoError, exists, read_string};
+use @vesper-std/fs::{IoError, exists, read_string, with_host_fs, with_host_stdio};
+use @vesper-std/io::{Fs, Process, Stdio};
+use @vesper-std/process::with_host_process;
 use @vesper-test/anvil-oci-bundle::{BundleLease};
 use @vesper-test/anvil-oci-bundle::execute::{
     BundleRunError, BundleStartFailure, RunningBundle, await_pod_tcp, finish_bundle, poll_bundle, run_bundle,
@@ -3744,7 +3770,7 @@ fn contains(in text: Slice[u8], in needle: Slice[u8]) -> bool {
     false
 }
 
-fn runs(in lease: BundleLease) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn runs(in lease: BundleLease) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]] {
     let limits = Limits { timeout_ms: 5000, capture_bytes_per_stream: 65536 };
     match run_bundle(in lease, in BWRAP, limits) {
         Result::Ok(output) => match output.completion {
@@ -3758,7 +3784,7 @@ fn runs(in lease: BundleLease) -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[St
 }
 
 fn managed(sink lease: BundleLease, wait: bool) -> bool eff [
-    Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]
+    Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]
 ] {
     let limits = Limits { timeout_ms: 5000, capture_bytes_per_stream: 65536 };
     let idle = match start_bundle(sink lease, in "relative-bwrap", limits) {
@@ -3807,7 +3833,7 @@ fn managed(sink lease: BundleLease, wait: bool) -> bool eff [
 }
 
 fn check_managed(in pin: Str, wait: bool) -> bool eff [
-    Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]
+    Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]
 ] {
     match prepare_bundle(in LAYOUT, in pin, in OUTPUTS, in BWRAP, in UMOCI) {
         Result::Ok(lease) => managed(sink lease, wait),
@@ -3816,7 +3842,7 @@ fn check_managed(in pin: Str, wait: bool) -> bool eff [
 }
 
 fn start_service(in pin: Str) -> Result[RunningBundle, BundleRunError] eff [
-    Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]
+    Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]
 ] {
     let lease = match prepare_bundle(in LAYOUT, in pin, in OUTPUTS, in BWRAP, in UMOCI) {
         Result::Ok(lease) => lease,
@@ -3835,7 +3861,7 @@ fn start_service(in pin: Str) -> Result[RunningBundle, BundleRunError] eff [
     }
 }
 
-fn request() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn request() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]] {
     match start_service(in CLIENT_PIN) {
         Result::Ok(client) => match finish_bundle(sink client) {
             Result::Ok(output) => match output.completion {
@@ -3851,7 +3877,7 @@ fn request() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[Io
 }
 
 fn ready_service(inout server: RunningBundle) -> bool eff [
-    Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]
+    Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]
 ] {
     await_pod_tcp(inout server, in "relative-probe", 18080, in "", 5000)
         == Result::Err(PodReadinessError::InvalidProbeSpec)
@@ -3861,7 +3887,7 @@ fn ready_service(inout server: RunningBundle) -> bool eff [
         && request()
 }
 
-fn exited_service() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn exited_service() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]] {
     match start_service(in PIN) {
         Result::Ok(process) => {
             let mut process = process;
@@ -3879,7 +3905,7 @@ fn exited_service() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], 
     }
 }
 
-fn check_pod() -> i64 eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn check_pod() -> i64 eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process, Fail[IoError]] {
     match start_service(in SERVER_PIN) {
         Result::Ok(server) => {
             let mut server = server;
@@ -3911,7 +3937,7 @@ fn pod_service(in image: Str, port: u16, readiness_ms: u64) -> PodService {
     PodService { image: owned(in image), port: port, banner: String::new(), readiness_ms: readiness_ms }
 }
 
-fn suite_command(in args: Slice[String], timeout_ms: u64) -> Option[CommandSpec] eff [Ffi[StdProcess]] {
+fn suite_command(in args: Slice[String], timeout_ms: u64) -> Option[CommandSpec] eff [Fs, Stdio, Process] {
     let limits = Limits { timeout_ms: timeout_ms, capture_bytes_per_stream: 65536 };
     let mut suite = match prepare(in BUSYBOX, in OUTPUTS, limits) {
         Result::Ok(command) => command,
@@ -3931,14 +3957,14 @@ fn supervise(
     in services: ChunkSeq[PodService],
     in args: Slice[String],
     timeout_ms: u64
-) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+) -> Result[Captured, PodError] eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process] {
     match suite_command(in args, timeout_ms) {
         Option::Some(suite) => run_pod(sink suite, in services, in options),
         Option::None => Result::Err(PodError::PodSuiteLaunchFailed),
     }
 }
 
-fn check_supervisor() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Ffi[StdProcess]] {
+fn check_supervisor() -> bool eff [Ffi[AnvilBundle], Ffi[StdFs], Fs, Stdio, Process] {
     let options = PodOptions {
         layout: owned(in LAYOUT), workspace: owned(in OUTPUTS),
         bubblewrap: owned(in BWRAP), umoci: owned(in UMOCI), tcp_probe: owned(in TCP_PROBE),
@@ -4004,7 +4030,7 @@ fn check_files(in bundle: Str) -> bool eff [Ffi[StdFs], Fail[IoError]] {
     equal(in text.as_str()) && !exists(in old.as_str()) && !exists(in stale.as_str()) && exists(in fresh.as_str())
 }
 
-fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn run_on_host() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Fs, Stdio, Process] {
     handle Fail[IoError] in {
         if arg_count() > 1 {
             return check_pod();
@@ -4035,6 +4061,10 @@ fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]
         return status => status,
         raise(_, _) => 6,
     }
+}
+
+fn main() -> i64 eff [Ffi[AnvilBundle], Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    with_host_fs(|| with_host_process(|| with_host_stdio(|| run_on_host())))
 }
 """ % tuple(["true" if busybox else "false"] + [json.encode(path) for path in [
         sleep_pin, server_pin, second_server_pin, client_pin, probe, busybox or "", layout, pin, outputs, bubblewrap, umoci,

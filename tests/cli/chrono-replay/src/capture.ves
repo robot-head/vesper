@@ -1,6 +1,7 @@
 // The Chrono fixtures are recorded with a 32-byte test key. Exercise
 // both key-file encodings independently of the command-line value.
-use @vesper-std/fs::{IoError, read};
+use self::hardware::hardware_bundle;
+use @vesper-std/io::{Env, Fs, IoError, Process, read};
 use @vesper-test/blackbox::{Captured, Completion};
 use @vesper-test/blackbox::scratch::{ScratchDir, write_file};
 use @vesper-test/cli::capture_program;
@@ -8,7 +9,9 @@ use @vesper-test/cli::capture_program;
 pub const REPLAY: Str = "replay";
 pub const RAW: Str = "key.bin";
 pub const DAP_BUNDLE: Str = "replay-dap.vchrono";
-const BUNDLE: Str = "replay.vchrono";
+pub const HARDWARE: Str = "hardware.vchrono";
+pub const BUNDLE: Str = "replay.vchrono";
+const PIN_SOURCE: Str = "pin.ves";
 const LEAK: Str = "replay-leak.vchrono";
 const ALTERED: Str = "changed.vchrono";
 const TEXT: Str = "key.txt";
@@ -30,6 +33,7 @@ pub struct Target {
 
 pub enum Input {
     Valid,
+    Hardware,
     Missing,
     NoKey,
     WrongKey,
@@ -40,7 +44,7 @@ pub enum Input {
     Leaked,
 }
 
-fn fixture(in target: Target, in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
+fn fixture(in target: Target, in name: Str) -> ChunkSeq[u8] eff [Fs, Fail[IoError]] {
     let mut source = String::new();
     source.push_str(in target.repo.as_str());
     source.push_str(in DIRECTORY);
@@ -48,22 +52,25 @@ fn fixture(in target: Target, in name: Str) -> ChunkSeq[u8] eff [Ffi[StdFs], Fai
     read(in source.as_str())
 }
 
-fn save(in scratch: ScratchDir, in file: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+fn save(in scratch: ScratchDir, in file: Str, in data: Slice[u8]) -> bool eff [Fs] {
     match write_file(in scratch, in file, in data) {
         Result::Ok(_) => true,
         Result::Err(_) => false,
     }
 }
 
-pub fn setup(in target: Target, in scratch: ScratchDir) -> bool eff [Ffi[StdFs], Fail[IoError]] {
+pub fn setup(in target: Target, in scratch: ScratchDir) -> bool eff [Fs, Fail[IoError]] {
+    let hardware = hardware_bundle();
+    if !save(in scratch, in HARDWARE, in hardware.as_slice()) {
+        return false;
+    }
     let mut bundle = fixture(in target, in BUNDLE);
     if !save(in scratch, in BUNDLE, in bundle.as_slice()) {
         return false;
     }
     let at = bundle.len() / MIDDLE_DIVISOR;
-    let byte = match bundle.try_get(at) {
-        Option::Some(b) => b,
-        Option::None => return false,
+    let Option::Some(byte) = bundle.try_get(at) else {
+        return false;
     };
     let mut raw = ChunkSeq::new[u8]();
     raw.resize(KEY_BYTES, KEY_BYTE);
@@ -74,6 +81,7 @@ pub fn setup(in target: Target, in scratch: ScratchDir) -> bool eff [Ffi[StdFs],
         && save(in scratch, in ALTERED, in bundle.as_slice())
         && save(in scratch, in LEAK, in fixture(in target, in LEAK).as_slice())
         && save(in scratch, in DAP_BUNDLE, in fixture(in target, in DAP_BUNDLE).as_slice())
+        && save(in scratch, in PIN_SOURCE, in fixture(in target, in PIN_SOURCE).as_slice())
         && save(in scratch, in RAW, in raw.as_slice())
         && save(in scratch, in TEXT, in hex.as_bytes())
 }
@@ -88,6 +96,7 @@ fn request(input: Input, in flags: Str) -> String {
     arg(inout args, in REPLAY);
     match input {
         Input::Missing => return args,
+        Input::Hardware => arg(inout args, in HARDWARE),
         Input::Altered => arg(inout args, in ALTERED),
         Input::Leaked => arg(inout args, in LEAK),
         _ => arg(inout args, in BUNDLE),
@@ -121,7 +130,7 @@ pub fn run(
     in flags: Str,
     in stdin: Str,
     success: bool,
-) -> Option[Captured] eff [Ffi[StdEnv], Ffi[StdProcess]] {
+) -> Option[Captured] eff [Env, Process] {
     let args = request(input, in flags);
     let output = capture_program(
         in t.compiler.as_str(),

@@ -1767,6 +1767,8 @@ namespace Vesper.FiberLease.SchedulerBridge
 /-! Scheduler arrival and ownership-preservation bridge decoded directly from
     the runtime's `runtime.ves`. -/
 
+-- The embedded runtime text is one list literal, deeper than the default limit.
+set_option maxRecDepth 20000 in
 def schedulerSource : List UInt8 :=
   ves_bytes_cat [
     ("../packages/vesper-pulse-native/src/runtime.ves", "fn add_task(", "/// Schedule a created fiber with the file"),
@@ -1802,9 +1804,11 @@ private noncomputable def tokSchedEnqueue : List (List UInt8) :=
   byte_toks ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
     "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"]
 private noncomputable def tokSchedPollA : List (List UInt8) :=
-  byte_toks ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+  byte_toks ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "claim_reads(inout", "rt,", "inout",
+    "done);", "enqueue(inout", "rt,", "in",
     "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
-    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "if", "admit(inout", "rt,",
+    "event)", "{", "resume_task(inout",
     "rt,", "inout", "driver,", "event);"]
 private noncomputable def tokSchedPollB : List (List UInt8) :=
   byte_toks ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"]
@@ -1842,9 +1846,11 @@ def parseScheduler (src : List UInt8) : Option SchedulerSpec := do
         "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"]
   let pollErrorEnqueuesCompleted :=
     containsSublist t
-      ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+      ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "claim_reads(inout", "rt,", "inout",
+        "done);", "enqueue(inout", "rt,", "in",
         "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
-        "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+        "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "if", "admit(inout",
+        "rt,", "event)", "{", "resume_task(inout",
         "rt,", "inout", "driver,", "event);"] &&
     containsSublist t
       ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"]
@@ -1899,9 +1905,11 @@ private theorem parseScheduler_eq_bytes (src : List UInt8) :
   have h3 : ["rt.ready.push(Event", "{", "task:", "item.task,", "kind:", "EVENT_IO,", "cancelled:",
     "false,", "errno:", "item.errno,", "start,", "len:", "item.len,", "});"] =
     tokSchedEnqueue.map bytesToString := rfl
-  have h4 : ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "enqueue(inout", "rt,", "in",
+  have h4 : ["let", "errno", "=", "driver.poll(block,", "inout", "done);", "claim_reads(inout", "rt,", "inout",
+    "done);", "enqueue(inout", "rt,", "in",
     "done);", "let", "mut", "ran", "=", "false;", "if", "errno", "==", "0", "{", "match",
-    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "resume_task(inout",
+    "pop_ready(inout", "rt)", "{", "Option::Some(event)", "=>", "{", "if", "admit(inout", "rt,",
+    "event)", "{", "resume_task(inout",
     "rt,", "inout", "driver,", "event);"] = tokSchedPollA.map bytesToString := rfl
   have h5 : ["if", "errno", "!=", "0", "{", "Result::Err(errno)", "}"] =
     tokSchedPollB.map bytesToString := rfl

@@ -1,0 +1,269 @@
+// Sequential specifications for the bounded Wing–Gong–Lowe search. Replies
+// distinguish an empty queue or an unlocked lease from the value zero.
+use self::linear::{Completion, LinearVerdict, MAX_WGL_INLINE_OPS, Operation, check};
+use @vesper-std/sugar::guard;
+
+pub copy enum Object {
+    Register(u64),
+    CasRegister(u64),
+    FifoQueue,
+    LeaseLock,
+}
+
+pub copy enum Request {
+    Get,
+    Write(u64),
+    Cas(u64, u64),
+    Enqueue(u64),
+    Dequeue,
+    Acquire(u64, u64),
+    Release(u64),
+    Holder,
+    // Virtual time advances explicitly so expiry is replayable.
+    Advance(u64),
+}
+
+pub copy enum Response {
+    Value(u64),
+    Done,
+    Changed(bool),
+    Empty,
+}
+
+impl Eq for Response {
+    fn eq(in self, in other: Response) -> bool {
+        self == other
+    }
+}
+
+fn accepts(spec: Object, op: Request) -> bool {
+    match spec {
+        Object::Register(_) => match op {
+            Request::Get | Request::Write(_) => true,
+            _ => false,
+        },
+        Object::CasRegister(_) => match op {
+            Request::Get | Request::Write(_) | Request::Cas(_, _) => true,
+            _ => false,
+        },
+        Object::FifoQueue => match op {
+            Request::Enqueue(_) | Request::Dequeue => true,
+            _ => false,
+        },
+        Object::LeaseLock => match op {
+            Request::Acquire(_, _) | Request::Release(_) | Request::Holder | Request::Advance(_) =>
+                true,
+            _ => false,
+        },
+    }
+}
+
+pub fn register_step(state: u64, op: Request) -> (u64, Response) {
+    match op {
+        Request::Write(value) => (value, Response::Done),
+        Request::Cas(expected, value) => {
+            let success = state == expected;
+            (if success { value } else { state }, Response::Changed(success))
+        },
+        _ => (state, Response::Value(state)),
+    }
+}
+
+copy struct Lease {
+    now: u64,
+    holder: u64,
+    expires: u64,
+}
+
+impl Eq for Lease {
+    fn eq(in self, in other: Lease) -> bool {
+        self.now == other.now && self.holder == other.holder && self.expires == other.expires
+    }
+}
+
+fn lease_step(state: Lease, op: Request) -> (Lease, Response) {
+    let mut next = state;
+    let active = state.now < state.expires;
+    let answer = match op {
+        Request::Advance(now) => {
+            if now > state.now {
+                next.now = now;
+            }
+            Response::Done
+        },
+        Request::Acquire(owner, until) => {
+            let granted = !active && until > state.now;
+            if granted {
+                next.holder = owner;
+                next.expires = until;
+            }
+            Response::Changed(granted)
+        },
+        Request::Release(owner) => {
+            let released = active && owner == state.holder;
+            if released {
+                next.expires = state.now;
+            }
+            Response::Changed(released)
+        },
+        _ => if active {
+            Response::Value(state.holder)
+        } else {
+            Response::Empty
+        },
+    };
+    (next, answer)
+}
+
+// No linearization can contain more enqueues than the input bound.
+copy struct Queue {
+    values: [u64; MAX_WGL_INLINE_OPS],
+    count: u64,
+}
+
+fn at(in values: Slice[u64], i: u64) -> u64 {
+    values.try_get(i).unwrap_or(0)
+}
+
+fn put(inout values: Slice[u64], i: u64, v: u64) {
+    values.try_set(i, v);
+}
+
+impl Eq for Queue {
+    fn eq(in self, in other: Queue) -> bool {
+        if self.count != other.count {
+            return false;
+        }
+        for i in 0..self.count {
+            if at(in self.values[0..MAX_WGL_INLINE_OPS], i)
+                != at(in other.values[0..MAX_WGL_INLINE_OPS], i)
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+fn queue_step(state: Queue, op: Request) -> (Queue, Response) {
+    let mut next = state;
+    if let Request::Enqueue(value) = op {
+        put(inout next.values[0..MAX_WGL_INLINE_OPS], state.count, value);
+        next.count = state.count +% 1;
+        return (next, Response::Done);
+    }
+    if state.count == 0 {
+        return (next, Response::Empty);
+    }
+    next.count = state.count -% 1;
+    for i in 0..next.count {
+        put(
+            inout next.values[0..MAX_WGL_INLINE_OPS],
+            i,
+            at(in state.values[0..MAX_WGL_INLINE_OPS], i +% 1),
+        );
+    }
+    (next, Response::Value(state.values[0]))
+}
+
+pub fn verify(
+    spec: Object,
+    in ops: Slice[Operation[Request, Response]],
+    budget: u64,
+) -> LinearVerdict {
+    let mut index: u64 = 0;
+    for call in ops {
+        if !accepts(spec, call.op) {
+            return LinearVerdict::InvalidOperation(index);
+        }
+        index = index +% 1;
+    }
+    match spec {
+        Object::Register(initial) | Object::CasRegister(initial) =>
+            check(in ops, initial, register_step, budget),
+        Object::LeaseLock =>
+            check(in ops, Lease { now: 0, holder: 0, expires: 0 }, lease_step, budget),
+        Object::FifoQueue =>
+            check(in ops, Queue { values: [0; MAX_WGL_INLINE_OPS], count: 0 }, queue_step, budget),
+    }
+}
+
+// The open calls remain in the search after a client times out. Adding a
+// response refines the set of possible linearizations. Each prefix gets its
+// own verdict, including a budget cutoff, which is never treated as success.
+pub struct WglChecker {
+    spec: Object,
+    budget: u64,
+    finished: u128,
+    ops: ChunkSeq[Operation[Request, Response]],
+}
+
+pub fn wgl(spec: Object, budget: u64) -> WglChecker {
+    WglChecker { spec, budget, finished: 0, ops: ChunkSeq::new[Operation[Request, Response]]() }
+}
+
+impl WglChecker {
+    pub fn begin(inout self.{ops, spec}, now: u64, op: Request) -> Option[u64] {
+        let id = self.ops.len();
+        if id >= MAX_WGL_INLINE_OPS || !accepts(self.spec, op) {
+            return Option::None;
+        }
+        self.ops.push(Operation { invoke_ns: now, op, completion: Completion::Open });
+        Option::Some(id)
+    }
+
+    pub fn finish(inout self, id: u64, completion: Completion[Response]) -> LinearVerdict {
+        guard let Option::Some(call) = self.ops.try_get(id) else {
+            return LinearVerdict::InvalidOperation(id);
+        };
+        let mask = wrapping_shl_u128(widen_u128(1), wrapping_u32(id));
+        if (self.finished & mask) != 0 {
+            return LinearVerdict::InvalidOperation(id);
+        }
+        self.finished = self.finished | mask;
+        self.ops.try_set(id, Operation { invoke_ns: call.invoke_ns, op: call.op, completion });
+        self.verdict()
+    }
+
+    pub fn verdict(in self) -> LinearVerdict {
+        verify(self.spec, in self.ops.as_slice(), self.budget)
+    }
+}
+
+test {
+    fn test_pending_cas_can_take_effect_but_cannot_be_reused() -> bool {
+        let mut model = wgl(Object::CasRegister(1), 100);
+        model.begin(0, Request::Cas(1, 2));
+        model.begin(1, Request::Get);
+        let pending = model.finish(1, Completion::Ok(2, Response::Value(2)));
+        let rejected = model.finish(0, Completion::Rejected(3));
+        pending == LinearVerdict::Linearizable
+            && rejected == LinearVerdict::NotLinearizable(0)
+            && model.finish(0, Completion::Open) == LinearVerdict::InvalidOperation(0)
+    }
+
+    // @case fifo(3, true)
+    // @case lifo(4, false)
+    fn test_queue(first: u64, valid: bool) -> bool {
+        let mut model = wgl(Object::FifoQueue, 100);
+        model.begin(0, Request::Enqueue(3));
+        model.finish(0, Completion::Ok(1, Response::Done));
+        model.begin(2, Request::Enqueue(4));
+        model.finish(1, Completion::Ok(3, Response::Done));
+        model.begin(4, Request::Dequeue);
+        (model.finish(2, Completion::Ok(5, Response::Value(first))) == LinearVerdict::Linearizable)
+            == valid
+    }
+
+    fn test_exclusive_lease_and_expiry() -> bool {
+        let mut model = wgl(Object::LeaseLock, 100);
+        model.begin(0, Request::Acquire(0, 8));
+        model.finish(0, Completion::Ok(1, Response::Changed(true)));
+        model.begin(2, Request::Acquire(1, 9));
+        model.finish(1, Completion::Ok(3, Response::Changed(false)));
+        model.begin(4, Request::Advance(8));
+        model.finish(2, Completion::Ok(5, Response::Done));
+        model.begin(6, Request::Holder);
+        model.finish(3, Completion::Ok(7, Response::Empty)) == LinearVerdict::Linearizable
+    }
+}

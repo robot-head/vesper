@@ -28,7 +28,6 @@ use @vesper/lsp-features::members::{
     members_site,
 };
 use @vesper/lsp-features::refs::{
-    NO_TOKEN_INDEX,
     ROLE_DECLARATION,
     Scan,
     TK_COLON,
@@ -211,10 +210,10 @@ pub fn member_search_new(
     let module = module_name(in selection.uri.as_slice());
     let scan = refs_scan(in source.as_str(), in module.as_slice());
     let at = refs_offset(in text, selection.line, selection.character)?;
-    if refs_symbol(in scan, in text, at, in module.as_slice()).is_some() {
+    if let Option::Some(_) = refs_symbol(in scan, in text, at, in module.as_slice()) {
         return Option::None;
     }
-    let token = token_at(in scan, at);
+    let token = token_at(in scan, at)?;
     let site = members_site(in scan, in text, token)?;
     let upper = kind_of(in scan, token) == TK_UPPER;
     if site.kind == SITE_SHORTHAND || (site.kind == SITE_BARE && !upper) {
@@ -305,8 +304,10 @@ fn readable(in scan: Scan, in text: Slice[u8]) -> ChunkSeq[u8] {
         {
             continue;
         }
-        let close = members_closing(in scan, open);
-        if close == NO_TOKEN_INDEX || kind_of(in scan, close +% 1) != TK_COLON {
+        let Option::Some(close) = members_closing(in scan, open) else {
+            continue;
+        };
+        if kind_of(in scan, close +% 1) != TK_COLON {
             continue;
         }
         blank(
@@ -450,6 +451,15 @@ fn projected_path(in scan: Scan, in text: Slice[u8], i: u64, inout first: bool) 
     path
 }
 
+// The brace of the `.{ }` path around token `i`.
+fn projection_open(in scan: Scan, i: u64) -> Option[u64] {
+    let mut open = members_enclosing(in scan, i)?;
+    while !(open > 0 && kind_of(in scan, open -% 1) == TK_DOT) {
+        open = members_enclosing(in scan, open)?;
+    }
+    Option::Some(open)
+}
+
 // Plans what a name inside `.{ }` needs: in a parameter's projection the field
 // belongs to the annotated type; elsewhere the receiver is read as `x.name`.
 fn plan_projection(
@@ -462,17 +472,12 @@ fn plan_projection(
 ) {
     let from = token_start_of(in scan, i);
     let to = at_u64(in scan.end.as_slice(), i);
-    let mut open = members_enclosing(in scan, i);
-    while open != NO_TOKEN_INDEX && !(open > 0 && kind_of(in scan, open -% 1) == TK_DOT) {
-        open = members_enclosing(in scan, open);
-    }
-    if open == NO_TOKEN_INDEX {
+    let Option::Some(open) = projection_open(in scan, i) else {
         return;
-    }
-    let close = members_closing(in scan, open);
-    if close == NO_TOKEN_INDEX {
+    };
+    let Option::Some(close) = members_closing(in scan, open) else {
         return;
-    }
+    };
     let mut first = false;
     let path = projected_path(in scan, in text, i, inout first);
     if kind_of(in scan, close +% 1) == TK_COLON {
@@ -488,15 +493,23 @@ fn plan_projection(
         let target = if self_type {
             members_self_type(in scan, in text, i)
         } else {
-            at
+            Option::Some(at)
         };
         if !first {
             refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
-        } else if target
-            != NO_TOKEN_INDEX
+        } else if let Option::Some(target) = target {
             // A search from here does not know the owner yet.
-        && (job.module == Option::None || may_name_owner(in job, in scan, in text, target)) {
-            ask(inout job, module, normal, token_start_of(in scan, target), ASK_OWNER, from, to);
+            if job.module == Option::None || may_name_owner(in job, in scan, in text, target) {
+                ask(
+                    inout job,
+                    module,
+                    normal,
+                    token_start_of(in scan, target),
+                    ASK_OWNER,
+                    from,
+                    to,
+                );
+            }
         }
         return;
     }
@@ -550,15 +563,17 @@ fn plan_site(
             plan_projection(inout job, module, in scan, in text, normal, i);
         }
     } else if site.kind == SITE_PATH {
-        let q = site.qualifier;
-        if field || q == NO_TOKEN_INDEX {
+        if field {
             return;
         }
+        let Option::Some(q) = site.qualifier else {
+            return;
+        };
         if spells(in scan, in text, q, in "Self".as_bytes()) {
-            let target = members_self_type(in scan, in text, i);
-            if target == NO_TOKEN_INDEX
-                || !spells(in scan, in text, target, in job.owner.as_slice())
-            {
+            let Option::Some(target) = members_self_type(in scan, in text, i) else {
+                return;
+            };
+            if !spells(in scan, in text, target, in job.owner.as_slice()) {
                 return;
             }
             if !method {
@@ -589,28 +604,38 @@ fn plan_site(
         if !field {
             return;
         }
-        let q = if spells(in scan, in text, site.qualifier, in "Self".as_bytes()) {
+        let Option::Some(written) = site.qualifier else {
+            return;
+        };
+        let q = if spells(in scan, in text, written, in "Self".as_bytes()) {
             members_self_type(in scan, in text, i)
         } else {
-            site.qualifier
+            Option::Some(written)
         };
-        if q
-            != NO_TOKEN_INDEX
-            // A search for a dependency's field does not know the owner's name.
-        && (job.module == Option::None || may_name_owner(in job, in scan, in text, q)) {
-            if job.module == Option::None {
-                ask(inout job, module, normal, from, ASK_MEMBER, from, to);
-            } else {
-                ask(inout job, module, normal, token_start_of(in scan, q), ASK_OWNER, from, to);
-            }
+        let Option::Some(q) = q else {
+            return;
+        };
+        // A search for a dependency's field does not know the owner's name.
+        if job.module == Option::None {
+            ask(inout job, module, normal, from, ASK_MEMBER, from, to);
+        } else if may_name_owner(in job, in scan, in text, q) {
+            ask(inout job, module, normal, token_start_of(in scan, q), ASK_OWNER, from, to);
         }
     } else if site.kind == SITE_BARE && variant {
         plan_bare(inout job, module, in scan, in text, normal, i);
     } else if site.kind == SITE_BARE && field && job.module == Option::Some(module) {
         // A refinement of the struct may name its field alone.
-        let decl = token_at(in scan, job.start);
-        let body = members_enclosing(in scan, decl);
-        if body != NO_TOKEN_INDEX && i > body && i < members_closing(in scan, body) {
+        let Option::Some(decl) = token_at(in scan, job.start) else {
+            return;
+        };
+        let Option::Some(body) = members_enclosing(in scan, decl) else {
+            return;
+        };
+        let before_close = match members_closing(in scan, body) {
+            Option::Some(close) => i < close,
+            Option::None => true,
+        };
+        if i > body && before_close {
             refuse(inout job, in UNTOLD, in place(in job, module, from).as_slice());
         }
     }
@@ -720,7 +745,7 @@ fn take_target(
     in text: Slice[u8],
     i: u64,
 ) -> bool {
-    if i == NO_TOKEN_INDEX || !spells(in scan, in text, i, in job.name.as_slice()) {
+    if !spells(in scan, in text, i, in job.name.as_slice()) {
         return false;
     }
     let Option::Some(member) = members_declared(in scan, in text, i) else {
@@ -756,7 +781,9 @@ fn target_in_owner(inout job: MemberSearch, module: u64, start: u64) -> bool {
     let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
         return false;
     };
-    let type_token = token_at(in scan, start);
+    let Option::Some(type_token) = token_at(in scan, start) else {
+        return false;
+    };
     let mut owner = ChunkSeq::new[u8]();
     put_token(inout owner, in scan, in text.as_slice(), type_token);
     let count = module_count(in job);
@@ -873,23 +900,27 @@ pub fn member_search_start(inout job: MemberSearch) {
             plan(inout job);
         }
     } else if site.kind == SITE_ACCESS || site.kind == SITE_PATH {
-        let self_qualified = site.qualifier != NO_TOKEN_INDEX
-            && spells(in scan, in text.as_slice(), site.qualifier, in "Self".as_bytes());
+        let self_qualified = match site.qualifier {
+            Option::Some(q) => spells(in scan, in text.as_slice(), q, in "Self".as_bytes()),
+            Option::None => false,
+        };
         if self_qualified {
-            let q = members_self_type(in scan, in text.as_slice(), job.cursor);
-            if q != NO_TOKEN_INDEX {
+            if let Option::Some(q) = members_self_type(in scan, in text.as_slice(), job.cursor) {
                 ask(inout job, 0, normal, token_start_of(in scan, q), ASK_TARGET_OWNER, from, to);
             }
         } else {
             ask(inout job, 0, normal, from, ASK_TARGET, from, to);
         }
     } else if site.kind == SITE_LABEL {
-        let q = if spells(in scan, in text.as_slice(), site.qualifier, in "Self".as_bytes()) {
+        let Option::Some(written) = site.qualifier else {
+            return;
+        };
+        let q = if spells(in scan, in text.as_slice(), written, in "Self".as_bytes()) {
             members_self_type(in scan, in text.as_slice(), job.cursor)
         } else {
-            site.qualifier
+            Option::Some(written)
         };
-        if q != NO_TOKEN_INDEX {
+        if let Option::Some(q) = q {
             ask(inout job, 0, normal, token_start_of(in scan, q), ASK_TARGET_OWNER, from, to);
         }
     } else if site.kind == SITE_PROJECTION {
@@ -919,17 +950,17 @@ pub fn member_search_query(
     q: u64,
     inout uri: ChunkSeq[u8],
     inout text: ChunkSeq[u8],
-    inout id: u64,
+    inout id: Option[u64],
 ) -> Position {
     let module = job.q_module.try_get(q).unwrap_or(0);
     let held = job.q_text.try_get(q).unwrap_or(0);
-    if held != id {
+    if id != Option::Some(held) {
         uri.truncate(0);
         uri.extend(in copied(in job, module, URI_PART).as_slice());
         let (from, to) = text_of(in job, held);
         text.truncate(0);
         text.extend(in job.texts.as_slice()[from..to]);
-        id = held;
+        id = Option::Some(held);
     }
     Position {
         line: job.q_line.try_get(q).unwrap_or(0),
@@ -957,22 +988,24 @@ fn ask_labelled_field(inout job: MemberSearch, normal: u64, from: u64, to: u64) 
     let Option::Some(scan) = scan_of(in text.as_slice(), in key.as_slice()) else {
         return;
     };
-    let Option::Some(site) = members_site(
-        in scan,
-        in text.as_slice(),
-        token_at(in scan, from),
-    ) else {
+    let Option::Some(token) = token_at(in scan, from) else {
+        return;
+    };
+    let Option::Some(site) = members_site(in scan, in text.as_slice(), token) else {
         return;
     };
     if site.kind != SITE_LABEL && site.kind != SITE_SHORTHAND {
         return;
     }
-    let mut first = site.qualifier;
+    let Option::Some(qualifier) = site.qualifier else {
+        return;
+    };
+    let mut first = qualifier;
     while first >= 2 && kind_of(in scan, first -% 1) == TK_COLON_COLON {
         first = first -% 2;
     }
     let path_from = token_start_of(in scan, first);
-    let path_to = at_u64(in scan.end.as_slice(), site.qualifier);
+    let path_to = at_u64(in scan.end.as_slice(), qualifier);
     let (first_byte, last_byte) = text_of(in job, normal);
     let mut probe = ChunkSeq::new[u8]();
     probe.extend(in job.texts.as_slice()[first_byte..last_byte]);
@@ -1021,9 +1054,10 @@ pub fn member_search_answer(
         if let Option::Some(home) = home {
             let text = copied(in job, home, TEXT_PART);
             if let Option::Some(scan) = scan_of(in text.as_slice(), in key) {
-                let i = token_at(in scan, start);
-                if take_target(inout job, home, in scan, in text.as_slice(), i) {
-                    plan(inout job);
+                if let Option::Some(i) = token_at(in scan, start) {
+                    if take_target(inout job, home, in scan, in text.as_slice(), i) {
+                        plan(inout job);
+                    }
                 }
             }
         } else {
@@ -1056,6 +1090,14 @@ pub fn member_search_answer(
     }
 }
 
+// Whether a `(` follows the bracket that closes the one at `open`.
+fn called_after(in scan: Scan, open: u64) -> bool {
+    match members_closing(in scan, open) {
+        Option::Some(close) => kind_of(in scan, close +% 1) == TK_L_PAREN,
+        Option::None => false,
+    }
+}
+
 // What the member under the cursor is, from how it is written there.
 fn guessed_kind(in job: MemberSearch) -> u64 {
     let text = copied(in job, 0, TEXT_PART);
@@ -1067,8 +1109,7 @@ fn guessed_kind(in job: MemberSearch) -> u64 {
     if kind_of(in scan, job.cursor) == TK_UPPER {
         MEMBER_VARIANT
     } else if next == TK_L_PAREN
-        || (next == TK_L_BRACKET
-            && kind_of(in scan, members_closing(in scan, job.cursor +% 1) +% 1) == TK_L_PAREN)
+        || (next == TK_L_BRACKET && called_after(in scan, job.cursor +% 1))
     {
         MEMBER_METHOD
     } else {
@@ -1301,7 +1342,7 @@ fn members_alone(inout job: MemberSearch) {
     member_search_start(inout job);
     let mut uri = ChunkSeq::new[u8]();
     let mut text = ChunkSeq::new[u8]();
-    let mut id: u64 = 0;
+    let mut id: Option[u64] = Option::None;
     let mut q: u64 = 0;
     while q < member_search_count(in job) {
         let position = member_search_query(in job, q, inout uri, inout text, inout id);

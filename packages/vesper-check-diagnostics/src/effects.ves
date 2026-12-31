@@ -5,17 +5,11 @@
 
 use @vesper/check-core-typing::exprs::{Ck, Inst, effect_decl, fn_index, is_capability_effect};
 use @vesper/check-core-typing::methods::is_qualified;
-use @vesper/check-data::types::{TyKind, TyMode};
+use @vesper/check-data::names::PULSE_SCHEDULER;
+use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u8_at};
-use @vesper/check-data::world::{
-    Bounds,
-    Generic,
-    REGION_GENERIC_BOUND,
-    VECTOR_TYPE_ARGS,
-    bounds_new,
-    mode_of,
-};
-use self::adt_bounds::function_bounds;
+use @vesper/check-data::world::{Generic, REGION_GENERIC_BOUND, VECTOR_TYPE_ARGS};
+use self::adt_bounds::{effect_exceeds, function_bounds};
 
 const TILED_REGION_ARITY: u32 = 2;
 const TILED_REGION_ARG: u64 = 1;
@@ -92,17 +86,9 @@ fn profile_arg(in ck: Ck, arg: u32) -> bool {
 
 // Whether the instance `name[args]` may be invalid: a capability effect
 // with arguments, an `Isa` entry, an unknown effect, a
-// count of arguments other than the effect's generics, or an argument
-// whose mode a bounded (or row) generic may reject. `bounds` holds the
-// generics in scope where the row is written (`generic_bounds` reads an
-// argument's mode in them).
-fn maybe_invalid_instance(
-    in ck: Ck,
-    name: u32,
-    in args: ChunkSeq[u32],
-    modeled: bool,
-    in bounds: Bounds,
-) -> bool {
+// count of arguments other than the effect's generics, or a row generic.
+// Argument modes need the enclosing declaration's bounds.
+fn maybe_invalid_instance(in ck: Ck, name: u32, in args: ChunkSeq[u32], modeled: bool) -> bool {
     // `capability_effects::row_entry`: a capability effect takes no
     // arguments; an `Isa` entry has checks of its own.
     if names_text(in ck, name, ISA_EFFECT) {
@@ -119,25 +105,17 @@ fn maybe_invalid_instance(
         return !modeled;
     }
     if widen_u64(decl.generic_count) != args.len() {
+        // A nursery can pass its uninstantiated Scope marker through
+        // a callback without requesting any typed child.
+        if args.is_empty() && names_text(in ck, name, PULSE_SCHEDULER) {
+            return false;
+        }
         return !(modeled && args.is_empty());
     }
     for j in 0..args.len() {
         let g = generic_at(in ck, widen_u64(decl.generic_start) +% j);
         if g.row {
             return true;
-        }
-        if g.bound < TyMode::Linear {
-            let arg = u32_at(in args, j);
-            let arg_mode = mode_of(
-                in ck.ctx.types,
-                in ck.ctx.names,
-                in ck.ctx.world,
-                arg,
-                in bounds,
-            );
-            if arg_mode != TyMode::Copy {
-                return true;
-            }
         }
     }
     false
@@ -268,7 +246,9 @@ fn sig_rows_with_buffers(
             if isa_ok && names_text(in ck, inst.name, ISA_EFFECT) {
                 continue;
             }
-            if maybe_invalid_instance(in ck, inst.name, in args, checked, in bounds) {
+            if maybe_invalid_instance(in ck, inst.name, in args, checked)
+                || effect_exceeds(in ck, inst.name, in args.as_slice(), in bounds)
+            {
                 return true;
             }
         }
@@ -339,24 +319,11 @@ fn contains(in s: ChunkSeq[u32], v: u32) -> bool {
 }
 
 // Whether the row of a function or row type of the input (its first
-// `input_types` types) may be one `valid_effects` rejects. The interned types
-// lose the scope they are written in: their arguments' modes are read in the
-// checker's bounds as they stand.
+// `input_types` types) may be one `valid_effects` rejects. The walk in
+// adt_bounds checks the modes of nested rows under each enclosing scope.
 fn type_rows(inout ck: Ck, input_types: u64, in columns: ChunkSeq[u32]) -> bool {
-    let bounds = replace(inout ck.bounds, sink bounds_new());
-    let found = type_rows_in(inout ck, input_types, in bounds, in columns);
-    ck.bounds = bounds;
-    found
-}
-
-fn type_rows_in(
-    inout ck: Ck,
-    input_types: u64,
-    in bounds: Bounds,
-    in columns: ChunkSeq[u32],
-) -> bool {
     let mut args = take_vector[u32](inout ck.work.ids);
-    let checked = type_rows_in_with_buffers(in ck, input_types, in bounds, in columns, inout args);
+    let checked = type_rows_in_with_buffers(in ck, input_types, in columns, inout args);
     return_vector[u32](inout ck.work.ids, sink args);
     checked
 }
@@ -364,7 +331,6 @@ fn type_rows_in(
 fn type_rows_in_with_buffers(
     in ck: Ck,
     input_types: u64,
-    in bounds: Bounds,
     in columns: ChunkSeq[u32],
     inout args: ChunkSeq[u32],
 ) -> bool {
@@ -411,7 +377,7 @@ fn type_rows_in_with_buffers(
             for j in 0..widen_u64(eff.n) {
                 args.push(u32_at(in ck.ctx.types.items, widen_u64(eff.a) +% j));
             }
-            if maybe_invalid_instance(in ck, eff.name, in args, false, in bounds) {
+            if maybe_invalid_instance(in ck, eff.name, in args, false) {
                 return true;
             }
         }

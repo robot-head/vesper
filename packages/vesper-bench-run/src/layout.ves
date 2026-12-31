@@ -10,9 +10,9 @@ use @vesper/bench-compile::Compiled;
 use @vesper/layout-runner::{Batch, Outcome as LayoutOutcome, randomize_layouts};
 use @vesper/layout-runner::report::Metric as RunMetric;
 use @vesper/tool-answer::{Span, as_string, member};
-use @vesper/tool-bench-kit::options::{Metric, Options};
+use @vesper/tool-bench-kit::options::{INPUT_MEMBER, Metric, Options, input_document, write_input};
 use @vesper/tool-bench-kit::step_report::signed;
-use @vesper/tool-kit::{Arguments, push_decimal};
+use @vesper/tool-kit::{Arguments, push_decimal, same};
 use @vesper/tool-kit::json_out::{
     JsonOut,
     begin_array,
@@ -29,7 +29,17 @@ use @vesper/tool-kit::json_out::{
 };
 use self::{NEWLINE, Outcome};
 use self::arms::{Timed, measure_arms};
+use self::asm::{ASSEMBLY, CHILD_LISTING};
 use self::canon::{CLOSE_BRACE, canonical_json};
+use self::contract::{
+    Audit,
+    CONTRACT,
+    VECTORIZATION,
+    attach_contract,
+    empty_audit,
+    record_child,
+    write_contract,
+};
 use self::errors::port_error_text;
 use self::pmu::provider_name;
 use self::report::{
@@ -37,10 +47,13 @@ use self::report::{
     decimal_string,
     metric_name,
     metric_unit,
+    shift_text,
     signed_rank_report,
     write_analysis,
     write_pair,
+    write_shift,
 };
+use self::timed::{ALLOCATION_FIELD, EVENTS_FIELD};
 
 const SCHEMA: Str = "vesper.bench/1";
 const TIME_PROVIDER: Str = "std::time::Instant";
@@ -50,10 +63,15 @@ const STATUS_ERROR: Str = "error";
 const GATE_REGRESSION: Str = "benchmark confidence gate detected a regression";
 const GATE_INCONCLUSIVE: Str = "benchmark confidence gate is inconclusive";
 const METHOD: Str = "one aggregate paired sample per randomized child process; exact >=95% median-ratio interval tested against ratio 1";
-const SCOPE: Str = "randomizes heap offset (live block + allocator state), stack padding (real frames) and environment size per process; machine code, function entries and globals are not relocated";
+const SCOPE: Str = "randomized heap, stack and environment per process, with matching code entry offsets per A/B/B/A epoch";
 const ENV_PADDING_VAR: Str = "VESPER_BENCH_LAYOUT_PAD";
 const NO_EXE: Str = "current executable: ";
 const BASELINE_FIELD: Str = "baseline";
+const CAS: Str = "cas";
+const COMMIT: Str = "commit";
+const ARCHIVE: Str = "archive";
+const CODE_LAYOUT: Str = "code_layout";
+const CONFIG: Str = "config";
 const CANDIDATE_FIELD: Str = "candidate";
 const SOURCE_FIELD: Str = "source_blake3";
 const LAYOUT_KEY: Str = ",\"layout\":";
@@ -201,6 +219,14 @@ fn child_outcome(in o: Options, in batch: Batch, inconclusive: bool, inout outco
     outcome.has_failure = true;
 }
 
+// Children are parsed and checked before these evidence objects are copied.
+fn child_member(inout w: JsonOut, in report: Slice[u8], in name: Str) {
+    if let Option::Some(v) = member(in report, in name) {
+        key(inout w, in name);
+        w.bytes.extend(in report[v.start..v.end]);
+    }
+}
+
 fn write_runs(inout w: JsonOut, in o: Options, in batch: Batch) {
     begin_array(inout w);
     for run in 0..batch.samples.len() {
@@ -209,6 +235,12 @@ fn write_runs(inout w: JsonOut, in o: Options, in batch: Batch) {
         let end = batch.ends.try_get(run).unwrap_or(start);
         item(inout w);
         begin_object(inout w);
+        let report = batch.reports[start..end];
+        child_member(inout w, in report, in ALLOCATION_FIELD);
+        child_member(inout w, in report, in CODE_LAYOUT);
+        child_member(inout w, in report, in CONFIG);
+        child_member(inout w, in report, in CONTRACT);
+        child_member(inout w, in report, in EVENTS_FIELD);
         key(inout w, in "plan");
         write_plan(inout w, plan, Option::None);
         key(inout w, in "sample");
@@ -231,6 +263,7 @@ fn write_runs(inout w: JsonOut, in o: Options, in batch: Batch) {
 fn render_complete(
     in o: Options,
     in batch: Batch,
+    contract: Audit,
     survival: SurvivalOut,
     analysis: AnalysisOut,
     inout outcome: Outcome,
@@ -242,8 +275,14 @@ fn render_complete(
     begin_object(inout w);
     key(inout w, in "analysis");
     write_analysis(inout w, in analysis, o.has_threshold, threshold, metric);
-    key(inout w, in "baseline");
+    let first = batch.reports[0..batch.ends.try_get(0).unwrap_or(0)];
+    child_member(inout w, in first, in ASSEMBLY);
+    key(inout w, in BASELINE_FIELD);
     begin_object(inout w);
+    if !o.cas.is_empty() {
+        key(inout w, in CAS);
+        w.bytes.extend(in o.cas.as_slice());
+    }
     key(inout w, in "entry");
     string_bytes(inout w, in o.baseline_entry.as_slice());
     key(inout w, in "path");
@@ -256,6 +295,9 @@ fn render_complete(
     key(inout w, in "path");
     string_bytes(inout w, in o.path.as_slice());
     end_object(inout w);
+    write_contract(inout w, in o, contract);
+    let shift = write_shift(inout w, in batch.samples.as_slice());
+    write_input(inout w, in o);
     key(inout w, in "layout");
     begin_object(inout w);
     key(inout w, in "layouts");
@@ -291,7 +333,7 @@ fn render_complete(
     push_decimal(inout outcome.text, o.layouts);
     put(
         inout outcome.text,
-        in " randomized layouts (heap offset, stack padding, environment size), provider ",
+        in " randomized layouts (code, heap, stack and environment), provider ",
     );
     put(inout outcome.text, in provider_of(in o));
     put(inout outcome.text, in " (");
@@ -305,7 +347,12 @@ fn render_complete(
     if survival.verdict == VERDICT_DOES_NOT_SURVIVE {
         put(inout outcome.text, in " (the difference may be a layout artifact)");
     }
-    put(inout outcome.text, in "\nlayouts move data and stack placement only, not machine code\n");
+    put(
+        inout outcome.text,
+        in "\neach child verifies the linked code offsets before measurement\n",
+    );
+    shift_text(inout outcome.text, shift, metric);
+    attach_contract(inout outcome, contract);
     if o.signed_rank {
         let mut rank_json = json_out(false);
         signed_rank_report(
@@ -322,7 +369,15 @@ fn render_complete(
     string(inout w, in STATUS_LAYOUT);
     key(inout w, in "unit");
     string(inout w, in metric_unit(metric));
+    child_member(inout w, in first, in VECTORIZATION);
     end_object(inout w);
+    if o.asm {
+        if let Option::Some(span) = member(in first, in CHILD_LISTING) {
+            if let Option::Some(listing) = as_string(in first, span) {
+                outcome.text.extend(in listing.as_slice());
+            }
+        }
+    }
     outcome.data.extend(in w.bytes.as_slice());
     if o.has_threshold {
         match analysis.decision {
@@ -367,11 +422,104 @@ fn exe_path(inout exe: ChunkSeq[u8], inout error: ChunkSeq[u8]) -> bool
     found
 }
 
+// A moving branch can point at identical source in a different revision.
+// Cache hits may vary, the resolved revision and archive may not.
+fn same_id(in expected: Slice[u8], in actual: Slice[u8], in name: Str) -> bool {
+    let Option::Some(left) = member(in expected, in name) else {
+        return false;
+    };
+    let Option::Some(right) = member(in actual, in name) else {
+        return false;
+    };
+    same(in expected[left.start..left.end], in actual[right.start..right.end])
+}
+
+fn same_revision(in expected: Slice[u8], in report: Slice[u8]) -> bool {
+    let Option::Some(a) = member(in report, in BASELINE_FIELD) else {
+        return false;
+    };
+    let baseline = report[a.start..a.end];
+    let Option::Some(s) = member(in baseline, in CAS) else {
+        return false;
+    };
+    let actual = baseline[s.start..s.end];
+    same_id(in expected, in actual, in COMMIT) && same_id(in expected, in actual, in ARCHIVE)
+}
+
+// Children open paths independently. Never pool measurements if a source,
+// a git reference or the binary input changed between child processes.
+fn stable_snapshots(
+    in o: Options,
+    in candidate_id: Slice[u8],
+    in batch: Batch,
+    inout contract: Audit,
+) -> bool {
+    let expected = input_document(in o);
+    let mut baseline = ChunkSeq::new[u8]();
+    let mut compiled = ChunkSeq::new[u8]();
+    for run in 0..batch.ends.len() {
+        let start = report_start(in batch, run);
+        let end = batch.ends.try_get(run).unwrap_or(start);
+        let doc = batch.reports[start..end];
+        if (o.has_compare && !same_revision(in o.cas.as_slice(), in doc))
+            || !record_child(inout contract, in o, in doc)
+        {
+            return false;
+        }
+        if o.asm || o.expect_vectorized {
+            // This compact record includes both exact object digests, the
+            // vector counts and the decision from this child's own build.
+            let Option::Some(span) = member(in doc, in VECTORIZATION) else {
+                return false;
+            };
+            let evidence = doc[span.start..span.end];
+            if run == 0 {
+                if o.asm
+                    && (member(in doc, in ASSEMBLY).is_none()
+                        || member(in doc, in CHILD_LISTING).is_none())
+                {
+                    return false;
+                }
+                compiled.extend(in evidence);
+            } else if !same(in compiled.as_slice(), in evidence) {
+                return false;
+            }
+        }
+        match member(in doc, in INPUT_MEMBER) {
+            Option::Some(span) => if !same(in expected.as_slice(), in doc[span.start..span.end]) {
+                return false;
+            },
+            Option::None => if !expected.is_empty() {
+                return false;
+            },
+        }
+        let mut left = json_out(false);
+        child_source(in doc, in BASELINE_FIELD, inout left);
+        if run == 0 {
+            baseline.extend(in left.bytes.as_slice());
+        } else if !same(in baseline.as_slice(), in left.bytes.as_slice()) {
+            return false;
+        }
+        let mut right = json_out(false);
+        child_source(in doc, in CANDIDATE_FIELD, inout right);
+        let mut identity = json_out(false);
+        string_bytes(inout identity, in candidate_id);
+        if !same(in identity.bytes.as_slice(), in right.bytes.as_slice()) {
+            return false;
+        }
+    }
+    true
+}
+
 // The comparison over `o.layouts` child processes. True when it printed a
 // report (which may carry a failure); false when the tool itself failed, with
 // its error in `error`.
-pub fn layout_parent(in o: Options, inout outcome: Outcome, inout error: ChunkSeq[u8]) -> bool
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn layout_parent(
+    in o: Options,
+    in candidate_id: Slice[u8],
+    inout outcome: Outcome,
+    inout error: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let mut exe: ChunkSeq[u8] = ChunkSeq::new[u8]();
     if !exe_path(inout exe, inout error) {
         return false;
@@ -407,7 +555,15 @@ pub fn layout_parent(in o: Options, inout outcome: Outcome, inout error: ChunkSe
     }
     match batch.outcome {
         LayoutOutcome::Complete(survival, analysis) => {
-            render_complete(in o, in batch, survival, analysis, inout outcome);
+            let mut contract = empty_audit(o.contract);
+            if !stable_snapshots(in o, in candidate_id, in batch, inout contract) {
+                put(
+                    inout error,
+                    in "benchmark source, revision, input, object or contract evidence changed between layout runs",
+                );
+                return false;
+            }
+            render_complete(in o, in batch, contract, survival, analysis, inout outcome);
             true
         },
         LayoutOutcome::AnalysisFailure(e) => {
@@ -440,7 +596,15 @@ fn padded(
     inout outcome: Outcome,
     inout error: ChunkSeq[u8],
 ) -> Timed
-    eff [Ffi[BenchImage], Ffi[StdProcess], Ffi[StdFs], Ffi[perf_sys], Ffi[pmc_sys], Ffi[KpcSys]] {
+    eff [
+        Ffi[BenchImage],
+        Ffi[host_memory],
+        Ffi[StdProcess],
+        Ffi[StdFs],
+        Ffi[perf_sys],
+        Ffi[pmc_sys],
+        Ffi[KpcSys]
+    ] {
     if frames == 0 {
         return measure_arms(in o, in base, in cand, in baseline_label, inout outcome, inout error);
     }
@@ -476,6 +640,7 @@ pub fn measure_laid_out(
 ) -> Timed
     eff [
         Ffi[BenchImage],
+        Ffi[host_memory],
         Ffi[StdProcess],
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -505,7 +670,6 @@ pub fn measure_laid_out(
     // The report with `"layout":{...}` as its last member, re-written sorted.
     if !outcome.data.is_empty() {
         let last = outcome.data.len() -% 1;
-        let closing = outcome.data.try_get(last).unwrap_or(CLOSE_BRACE);
         outcome.data.truncate(last);
         put(inout outcome.data, in LAYOUT_KEY);
         outcome.data.extend(in layout.bytes.as_slice());
@@ -513,9 +677,6 @@ pub fn measure_laid_out(
         let mut sorted: ChunkSeq[u8] = ChunkSeq::new[u8]();
         if canonical_json(in outcome.data.as_slice(), inout sorted) {
             outcome.data = sorted;
-        } else {
-            outcome.data.truncate(last);
-            outcome.data.push(closing);
         }
     }
     result
