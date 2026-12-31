@@ -1,0 +1,318 @@
+// The action ids are positions in the sorted canonical world's enabled
+// vector. Replay repeats the rewrite at every hop, including the root.
+use @vesper-std/sugar::guard;
+use self::actor::{ActorClusterSpec, action, apply, enabled, valid};
+use self::capture::{ActorEvent, Capture};
+use self::explore::{Config, ExploreVerdict, Properties, space};
+use self::symmetry::{TempestWorld, arena, canonical};
+
+pub fn check_state_space(
+    in initial: TempestWorld,
+    spec: ActorClusterSpec,
+    config: Config,
+    dispatch: fn(u64, ActorEvent, u64, u64) -> Capture[u64],
+    properties: fn(in TempestWorld) -> Properties,
+) -> ExploreVerdict {
+    let mut memory = arena();
+    let mut search = space[u64](config);
+    guard let Result::Ok(root) = canonical(in initial, spec.symmetry, spec.max_permutations) else {
+        return ExploreVerdict::UnknownLimit;
+    };
+    let mut first = properties(in root.representative);
+    first.always = first.always && valid(in root.representative);
+    search.initial(0, memory.intern(in root), root.fingerprint, first);
+    loop {
+        guard let Option::Some(from) = search.next() else {
+            break;
+        };
+        guard let Option::Some(source) = memory.restore(from.value) else {
+            return ExploreVerdict::UnknownLimit;
+        };
+        guard let Option::Some(choices) = enabled(in source, spec) else {
+            return ExploreVerdict::UnknownLimit;
+        };
+        let mut index: u64 = 0;
+        for choice in choices.as_slice() {
+            guard let Option::Some(restored) = memory.restore(from.value) else {
+                return ExploreVerdict::UnknownLimit;
+            };
+            let mut next = restored;
+            if !apply(inout next, choice, spec.network, dispatch) {
+                return ExploreVerdict::UnknownLimit;
+            }
+            guard let Result::Ok(target) = canonical(
+                in next,
+                spec.symmetry,
+                spec.max_permutations,
+            ) else {
+                return ExploreVerdict::UnknownLimit;
+            };
+            let id = memory.intern(in target);
+            let mut p = properties(in target.representative);
+            p.always = p.always && valid(in target.representative);
+            search.transition(
+                from,
+                action(choice, index, in source, spec.symmetry),
+                id,
+                target.fingerprint,
+                p,
+            );
+            index = index +% 1;
+        }
+    }
+    search.verdict()
+}
+
+pub fn replay_path(
+    in initial: TempestWorld,
+    spec: ActorClusterSpec,
+    in ids: Slice[u64],
+    dispatch: fn(u64, ActorEvent, u64, u64) -> Capture[u64],
+) -> Option[TempestWorld] {
+    guard let Result::Ok(first) = canonical(in initial, spec.symmetry, spec.max_permutations) else {
+        return Option::None;
+    };
+    let mut current = first.representative;
+    for id in ids {
+        guard let Option::Some(steps) = enabled(in current, spec) else {
+            return Option::None;
+        };
+        guard let Option::Some(step) = steps.try_get(id) else {
+            return Option::None;
+        };
+        if !apply(inout current, step, spec.network, dispatch) {
+            return Option::None;
+        }
+        guard let Result::Ok(next) = canonical(
+            in current,
+            spec.symmetry,
+            spec.max_permutations,
+        ) else {
+            return Option::None;
+        };
+        current = next.representative;
+    }
+    Option::Some(current)
+}
+
+use self::actor::{
+    ActorStep,
+    Network,
+    Relation,
+    homogeneous,
+    latest,
+    local,
+    lookup,
+    packet,
+    partition,
+};
+use self::capture::{ChorusNet, EventKind, KvStoreError, Storage, capture_step};
+use self::explore::{Explorer, Limits};
+use self::nemesis::{CrashChoice, GrudgeTopology};
+use self::register::{dispatch_early, dispatch_write};
+use self::symmetry::Atom;
+
+test {
+    fn spec() -> ActorClusterSpec {
+        ActorClusterSpec {
+            network: Network::Ordered,
+            symmetry: true,
+            max_permutations: 8,
+            max_torn_bytes: 1,
+            max_actions: 32,
+        }
+    }
+
+    fn durable(in w: TempestWorld) -> Properties {
+        let replied = lookup(in w, Relation::Receipt, Atom::ClientId(0)).is_some();
+        Properties {
+            always: !replied || latest(in w, Atom::NodeId(0), true) == 7,
+            sometimes: replied,
+            eventually_fair: true,
+        }
+    }
+
+    fn test_replay_captures_the_first_unsafe_perform() -> bool {
+        let mut w = homogeneous(1, 1, 0, 0, 0);
+        packet(inout w, 0, 0, Option::Some(0), 7, Network::Ordered);
+        let config = Config {
+            order: Explorer::Bfs,
+            limits: Limits { max_states: 8, max_depth: 4 },
+            recurrent: true,
+            fair_budget: 64,
+        };
+        guard let ExploreVerdict::Complete(true) = check_state_space(
+            in w,
+            spec(),
+            config,
+            dispatch_write,
+            durable,
+        ) else {
+            return false;
+        };
+        guard let ExploreVerdict::Unsafe(path) = check_state_space(
+            in w,
+            spec(),
+            config,
+            dispatch_early,
+            durable,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(target) = replay_path(
+            in w,
+            spec(),
+            in path.action_ids.as_slice(),
+            dispatch_early,
+        ) else {
+            return false;
+        };
+        let mut invalid = ChunkSeq::new[u64]();
+        invalid.push(1);
+        if let Option::Some(_) = replay_path(in w, spec(), in invalid.as_slice(), dispatch_write) {
+            return false;
+        }
+        !durable(in target).always && path.action_ids.len() == 2
+    }
+
+    // @case fifo(true, 1)
+    // @case unordered(false, 2)
+    fn test_partition_hides_deliveries_until_heal(ordered: bool, count: u64) -> bool {
+        let mut cfg = spec();
+        if !ordered {
+            cfg.network = Network::UnorderedNonDuplicating;
+        }
+        let mut w = homogeneous(2, 1, 0, 0, 0);
+        packet(inout w, 0, 1, Option::Some(0), 2, cfg.network);
+        packet(inout w, 0, 1, Option::Some(0), 1, cfg.network);
+        guard let Option::Some(choices) = enabled(in w, cfg) else {
+            return false;
+        };
+        partition(inout w, GrudgeTopology::Bisect);
+        guard let Option::Some(blocked) = enabled(in w, cfg) else {
+            return false;
+        };
+        for step in blocked.as_slice() {
+            if let ActorStep::Deliver(_) = step {
+                return false;
+            }
+        }
+        guard let Option::Some(heal) = blocked.try_get(0) else {
+            return false;
+        };
+        if !apply(inout w, heal, cfg.network, dispatch_write) {
+            return false;
+        }
+        guard let Option::Some(healed) = enabled(in w, cfg) else {
+            return false;
+        };
+        choices.len() == count && blocked.len() == 2 && healed.len() == count +% 1
+    }
+
+    // @case torn_frame(0, 1, 3)
+    // @case whole_frame(1, 0, 7)
+    fn test_recovery_discards_continuation(
+        persisted_records: u32,
+        torn_bytes: u32,
+        expected: u64,
+    ) -> bool {
+        let mut w = homogeneous(1, 1, 3, 0, 1);
+        packet(inout w, 0, 0, Option::Some(0), 7, Network::Ordered);
+        let cut = CrashChoice { persisted_records, torn_bytes };
+        if !apply(inout w, ActorStep::Deliver(2), Network::Ordered, dispatch_write)
+            || !apply(inout w, ActorStep::Crash(0, cut), Network::Ordered, dispatch_write)
+            || !apply(inout w, ActorStep::RecoverEpoch(0), Network::Ordered, dispatch_write)
+        {
+            return false;
+        }
+        guard let Option::Some(choices) = enabled(in w, spec()) else {
+            return false;
+        };
+        local(in w, 0) == Option::Some(expected)
+            && choices.is_empty()
+            && lookup(in w, Relation::Receipt, Atom::ClientId(0)).is_none()
+    }
+
+    const SPIN: u64 = 1;
+
+    // Answers a client's request and keeps sending itself `SPIN`.
+    fn spin(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
+        capture_step[u64, KvStoreError](
+            initial,
+            event,
+            now,
+            durable,
+            |inout value: u64, ev: ActorEvent| {
+                if ev.payload == SPIN {
+                    ChorusNet::send(ev.node, SPIN);
+                } else {
+                    ChorusNet::reply(ev.payload);
+                }
+            },
+        )
+    }
+
+    fn answered(in w: TempestWorld) -> Properties {
+        let replied = lookup(in w, Relation::Receipt, Atom::ClientId(0)).is_some();
+        Properties { always: true, sometimes: replied, eventually_fair: replied }
+    }
+
+    // With symmetry reduction all deliveries are one class, so delivering the
+    // self-message forever is fair.
+    // @case each_message(false)
+    // @case one_class(true)
+    fn test_a_repeating_message_and_a_waiting_one(symmetry: bool) -> bool {
+        let mut cfg = spec();
+        cfg.symmetry = symmetry;
+        cfg.network = Network::UnorderedNonDuplicating;
+        let mut w = homogeneous(1, 1, 0, 0, 0);
+        packet(inout w, 0, 0, Option::None, SPIN, cfg.network);
+        packet(inout w, 0, 0, Option::Some(0), 7, cfg.network);
+        let config = Config {
+            order: Explorer::Bfs,
+            limits: Limits { max_states: 32, max_depth: 8 },
+            recurrent: true,
+            fair_budget: 256,
+        };
+        match check_state_space(in w, cfg, config, spin, answered) {
+            ExploreVerdict::Complete(_) => !symmetry,
+            ExploreVerdict::FairLasso(_, _) => symmetry,
+            _ => false,
+        }
+    }
+
+    fn acquire(initial: u64, event: ActorEvent, now: u64, durable: u64) -> Capture[u64] {
+        capture_step[u64, KvStoreError](
+            initial,
+            event,
+            now,
+            durable,
+            |inout value: u64, ev: ActorEvent| {
+                if ev.kind == EventKind::Message {
+                    Storage::acquire(ev.payload);
+                    if ev.payload > 0 {
+                        Storage::retire(ev.payload);
+                    }
+                }
+            },
+        )
+    }
+
+    // @case live_leak(0, false)
+    // @case lost_on_crash(1, true)
+    fn test_obligations_cross_only_crashed_epochs(resource: u64, lost: bool) -> bool {
+        let mut w = homogeneous(1, 1, 0, 0, 1);
+        packet(inout w, 0, 0, Option::Some(0), resource, Network::Ordered);
+        if !apply(inout w, ActorStep::Deliver(2), Network::Ordered, acquire) {
+            return false;
+        }
+        if !lost {
+            return !valid(in w);
+        }
+        let cut = CrashChoice { persisted_records: 0, torn_bytes: 0 };
+        apply(inout w, ActorStep::Crash(0, cut), Network::Ordered, acquire)
+            && valid(in w)
+            && lookup(in w, Relation::OwnerLost, Atom::NodeId(0)).is_some()
+            && lookup(in w, Relation::OwnerLive, Atom::NodeId(0)).is_none()
+    }
+}

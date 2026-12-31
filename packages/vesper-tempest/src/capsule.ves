@@ -1,0 +1,230 @@
+// A failing run as a `.vchrono` capsule: the choice tape that replays it and the
+// history it recorded, sealed with the caller's key. The metadata names the
+// scenario and the failure. Each tape word and each 40-byte history record is
+// one flight event, in that order.
+use @vesper/chrono-bundle::bundle::{Bundle, default_limits, open_bundle, push_u64_le, seal_bundle};
+use @vesper/chrono-bundle::redact::RedactionEntry;
+use @vesper/chrono-bundle::ring::{FlightEvent, SnapshotImage};
+use self::history::{EventPhase, HistoryEvent, decode, encode};
+
+// "TEMPEST1" read as a little-endian word.
+const CAPSULE_MAGIC: u64 = 0x31545345504d4554;
+const METADATA_BYTES: u64 = 24;
+const MAGIC_AT: u64 = 0;
+const SCENARIO_AT: u64 = 8;
+const FAILURE_AT: u64 = 16;
+const WORD_BYTES: u64 = 8;
+const FIRST_SEQUENCE: u64 = 1;
+const EFFECT_VALUE: u16 = 1;
+const EFFECT_SCHEDULE: u16 = 2;
+const EFFECT_HISTORY: u16 = 3;
+
+pub struct Capsule {
+    pub scenario: u64,
+    pub failure: u64,
+    pub values: ChunkSeq[u64],
+    pub schedule: ChunkSeq[u64],
+    pub events: ChunkSeq[HistoryEvent],
+}
+
+pub copy enum CapsuleError {
+    // The history's virtual times go backwards.
+    Unordered,
+    // The bundle's own error code: size, authentication or structure.
+    Bundle(u32),
+    // An authentic bundle that holds no Tempest run.
+    NotTempest,
+}
+
+fn word_event(seq: u64, effect: u16, word: u64) -> FlightEvent {
+    let mut payload = ChunkSeq::new[u8]();
+    push_u64_le(inout payload, word);
+    FlightEvent {
+        lamport_seq: seq,
+        fiber_id: 0,
+        time_ns: 0,
+        effect_id: effect,
+        op_tag: 0,
+        digest: false,
+        payload,
+    }
+}
+
+pub fn seal(in capsule: Capsule, in key: Slice[u8]) -> Result[ChunkSeq[u8], CapsuleError] {
+    let mut metadata = ChunkSeq::new[u8]();
+    push_u64_le(inout metadata, CAPSULE_MAGIC);
+    push_u64_le(inout metadata, capsule.scenario);
+    push_u64_le(inout metadata, capsule.failure);
+    let mut records = ChunkSeq::new[FlightEvent]();
+    let mut seq = FIRST_SEQUENCE;
+    for word in capsule.values.as_slice() {
+        records.push(word_event(seq, EFFECT_VALUE, word));
+        seq = seq +% 1;
+    }
+    for word in capsule.schedule.as_slice() {
+        records.push(word_event(seq, EFFECT_SCHEDULE, word));
+        seq = seq +% 1;
+    }
+    let mut time: u64 = 0;
+    for event in capsule.events.as_slice() {
+        if event.virtual_time_ns < time {
+            return Result::Err(CapsuleError::Unordered);
+        }
+        time = event.virtual_time_ns;
+        records.push(FlightEvent {
+            lamport_seq: seq,
+            fiber_id: widen_u64(event.logical_process),
+            time_ns: time,
+            effect_id: EFFECT_HISTORY,
+            op_tag: 0,
+            digest: false,
+            payload: encode(in event),
+        });
+        seq = seq +% 1;
+    }
+    let bundle = Bundle {
+        metadata,
+        first_seq: FIRST_SEQUENCE,
+        next_seq: seq,
+        evicted_records: 0,
+        records,
+        snapshots: ChunkSeq::new[SnapshotImage](),
+        redactions: ChunkSeq::new[RedactionEntry](),
+    };
+    match seal_bundle(in bundle, in key) {
+        Result::Ok(bytes) => Result::Ok(bytes),
+        Result::Err(code) => Result::Err(CapsuleError::Bundle(code)),
+    }
+}
+
+fn word_of(in payload: Slice[u8]) -> Option[u64] {
+    if payload.len() != WORD_BYTES {
+        return Option::None;
+    }
+    payload.try_read_u64_le(0)
+}
+
+fn take_record(
+    inout capsule.{events, schedule, values}: Capsule,
+    effect: u16,
+    in payload: Slice[u8],
+) -> bool {
+    match effect {
+        EFFECT_VALUE => match word_of(in payload) {
+            Option::Some(word) => capsule.values.push(word),
+            Option::None => return false,
+        },
+        EFFECT_SCHEDULE => match word_of(in payload) {
+            Option::Some(word) => capsule.schedule.push(word),
+            Option::None => return false,
+        },
+        EFFECT_HISTORY => match decode(in payload) {
+            Option::Some(event) => capsule.events.push(event),
+            Option::None => return false,
+        },
+        _ => return false,
+    }
+    true
+}
+
+pub fn open(in bytes: Slice[u8], in key: Slice[u8]) -> Result[Capsule, CapsuleError] {
+    let bundle = match open_bundle(in bytes, in key, default_limits()) {
+        Result::Ok(found) => found,
+        Result::Err(code) => return Result::Err(CapsuleError::Bundle(code)),
+    };
+    let header = bundle.metadata.as_slice();
+    if header.len() != METADATA_BYTES
+        || header.try_read_u64_le(MAGIC_AT) != Option::Some(CAPSULE_MAGIC)
+    {
+        return Result::Err(CapsuleError::NotTempest);
+    }
+    let mut capsule = Capsule {
+        scenario: header.try_read_u64_le(SCENARIO_AT).unwrap_or(0),
+        failure: header.try_read_u64_le(FAILURE_AT).unwrap_or(0),
+        values: ChunkSeq::new[u64](),
+        schedule: ChunkSeq::new[u64](),
+        events: ChunkSeq::new[HistoryEvent](),
+    };
+    for record in bundle.records.as_slice() {
+        if !take_record(inout capsule, record.effect_id, in record.payload.as_slice()) {
+            return Result::Err(CapsuleError::NotTempest);
+        }
+    }
+    Result::Ok(capsule)
+}
+
+test {
+    fn sample() -> Capsule {
+        let mut values = ChunkSeq::new[u64]();
+        values.push(3);
+        values.push(9);
+        let mut schedule = ChunkSeq::new[u64]();
+        schedule.push(1);
+        let mut events = ChunkSeq::new[HistoryEvent]();
+        events.push(HistoryEvent {
+            op_index: 0,
+            virtual_time_ns: 5,
+            logical_process: 2,
+            op_kind_tag: 1,
+            phase: EventPhase::Invoke,
+            error_code: 0,
+            target_key_hash: 7,
+            payload_digest: 11,
+        });
+        Capsule { scenario: 4, failure: 8, values, schedule, events }
+    }
+
+    fn key() -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(32, 42);
+        bytes
+    }
+
+    fn test_a_sealed_run_reopens() -> bool {
+        let capsule = sample();
+        let secret = key();
+        let Result::Ok(bytes) = seal(in capsule, in secret.as_slice()) else {
+            return false;
+        };
+        let Result::Ok(found) = open(in bytes.as_slice(), in secret.as_slice()) else {
+            return false;
+        };
+        found.scenario == 4
+            && found.failure == 8
+            && found.values.len() == 2
+            && found.values.try_get(1) == Option::Some(9)
+            && found.schedule.try_get(0) == Option::Some(1)
+            && found.events.try_get(0) == capsule.events.try_get(0)
+    }
+
+    fn test_a_changed_byte_fails_authentication() -> bool {
+        let capsule = sample();
+        let secret = key();
+        let Result::Ok(sealed) = seal(in capsule, in secret.as_slice()) else {
+            return false;
+        };
+        let mut bytes = sealed;
+        let last = bytes.len() -% 1;
+        let byte = bytes.try_get(last).unwrap_or(0);
+        bytes.try_set(last, byte ^ 1);
+        match open(in bytes.as_slice(), in secret.as_slice()) {
+            Result::Err(CapsuleError::Bundle(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn test_time_cannot_go_backwards() -> bool {
+        let mut capsule = sample();
+        let Option::Some(first) = capsule.events.try_get(0) else {
+            return false;
+        };
+        let mut earlier = first;
+        earlier.virtual_time_ns = 1;
+        capsule.events.push(earlier);
+        let secret = key();
+        match seal(in capsule, in secret.as_slice()) {
+            Result::Err(CapsuleError::Unordered) => true,
+            _ => false,
+        }
+    }
+}
