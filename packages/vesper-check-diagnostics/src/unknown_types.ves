@@ -1767,13 +1767,18 @@ fn row_in_type(in a: Ast, in ck: Ck, t: u32) -> u32 {
     if n.kind != TYPE_NAMED {
         return none();
     }
+    let args = list_len(in a, n.b);
+    // A named leaf cannot write a row as an argument. In particular, do not
+    // resolve or allocate the name of every primitive and ordinary field.
+    if args == 0 {
+        return none();
+    }
     let known = ck_name(in a, in ck, n.a);
     let adt = if known == NONE32 {
         NO_ADT
     } else {
         ck.ctx.world.lookup(known)
     };
-    let args = list_len(in a, n.b);
     for i in 0..args {
         let arg = list_at(in a, n.b, i);
         if type_at(in a, arg).kind == TYPE_ROW {
@@ -1868,9 +1873,43 @@ fn unresolved_let_rows(in a: Ast, in ck: Ck) -> ChunkSeq[RowAsType] {
     rows
 }
 
+// Every path to an undeclared row goes through a TYPE_ROW node. Scan the
+// densely stored kinds first; if none exists, no signature, field, statement
+// or handler can report a row written as a type.
+fn has_row_type(in nodes: Slice[TypeNode]) -> bool {
+    for node in nodes {
+        if node.kind == TYPE_ROW {
+            return true;
+        }
+    }
+    false
+}
+
+test {
+    fn test_row_type_preflight_keeps_every_row_candidate() -> bool {
+        let mut nodes = ChunkSeq::new[TypeNode]();
+        if has_row_type(in nodes.as_slice()) {
+            return false;
+        }
+        nodes.resize(4096, TypeNode { kind: TYPE_NAMED, a: 0, b: 0, c: 0, d: 0 });
+        nodes.push(TypeNode { kind: TYPE_FUNCTION, a: 0, b: 0, c: 0, d: 0 });
+        nodes.push(TypeNode { kind: TYPE_TUPLE, a: 0, b: 0, c: 0, d: 0 });
+        if has_row_type(in nodes.as_slice()) {
+            return false;
+        }
+        // Even an unresolved or synthetic row reference forces the full
+        // diagnostic walk; the preflight does not interpret its effects.
+        nodes.push(TypeNode { kind: TYPE_ROW, a: none(), b: 0, c: 0, d: 0 });
+        has_row_type(in nodes.as_slice())
+    }
+}
+
 // The first name a signature, field, `let` annotation or handler head writes
 // as a type argument that names no type.
 pub fn row_as_type_argument(in a: Ast, in ck: Ck) -> Option[RowAsType] {
+    if !has_row_type(in a.types.items.as_slice()) {
+        return Option::None;
+    }
     let dropped = dropped_functions(in a);
     for h in 0..a.exprs.len() {
         let handler = expr_at(in a, wrapping_u32(h));

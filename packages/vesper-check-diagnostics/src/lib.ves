@@ -452,6 +452,7 @@ use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kin
 use @vesper/test-runner::attrs::extract_token_attrs;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
+    builtin_method,
     excludes_method,
     impl_method_shares,
     maybe_ownership_error,
@@ -503,7 +504,14 @@ use self::profiles::{
     vector_method_module,
 };
 use self::projections::projections_of;
-use self::scopes::{SHAPE_ARGS, column_type_args, stray_numeric_type, unscoped_generic};
+use self::scopes::{
+    SCOPE_CALLBACK_ROW,
+    SCOPE_OK,
+    SHAPE_ARGS,
+    column_type_args,
+    stray_numeric_type,
+    unscoped_generic,
+};
 use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::telemetry::telemetry_rows;
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
@@ -746,7 +754,7 @@ const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
 const UNPROVED_REFINEMENT: Str = "refinement could not be proved or refuted within the solver's work limit";
 const UNPROVED_SUMMARY: Str = "refinement could not be proved: the checker knows only part of what a loop or an unmodelled operation leaves behind";
-const REASON_SKIPPED: Str = "skipped-function";
+pub const REASON_SKIPPED: Str = "skipped-function";
 const BRAND_MISMATCH_CODE: Str = "E0200";
 const HELD_MESSAGE_HOLDS: Str = "' holds the lent callback '";
 const HELD_MESSAGE_END: Str = "', so it cannot leave this call; call it or read the other fields";
@@ -785,7 +793,8 @@ const REASON_CLEAN: Str = "post-checks";
 const REASON_UNRESOLVED_TYPES: Str = "type-validity: unknown names unavailable";
 const REASON_INVALID_TYPE: Str = "type-validity: unexplained invalid type";
 const REASON_TYPE_BOUNDS: Str = "type-validity: generic bounds";
-const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_ROW: Str = "type-validity: unscoped callback row";
 // A type alias the reference checker rejects (E0221: a cycle, a wrong argument count, a name
 // two declarations share) or that `expand_type_aliases` does not model.
 const REASON_TYPE_ALIAS: Str = "type-alias";
@@ -3395,10 +3404,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             }
         }
     }
+    // A builtin's operands are lent only where the call says so, whatever
+    // functions share its name.
+    let builtin = method && builtin_method(in ck, ex_type(in ck, callee.x), callee.y, ex.n);
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
+        && ((!builtin
+            && method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x)))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -3426,7 +3439,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             continue;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)) {
+            if !builtin
+                && method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x))
+            {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -10102,7 +10117,7 @@ fn typed_checks(
             unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
         };
         // A region label the declared sites alone spell is E0797 there.
-        if unscoped && !type_rows {
+        if unscoped != SCOPE_OK && !type_rows {
             match unknown_names(in source, in a, inout ck) {
                 Option::Some((names, sites)) => {
                     bodies = sites;
@@ -10120,7 +10135,10 @@ fn typed_checks(
                 };
             }
         }
-        if unscoped {
+        if unscoped == SCOPE_CALLBACK_ROW {
+            return reason_text(in REASON_UNSCOPED_ROW);
+        }
+        if unscoped != SCOPE_OK {
             return reason_text(in REASON_UNSCOPED_GENERIC);
         }
     }
@@ -10570,6 +10588,7 @@ fn pass1_ownership_rows(
     if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
         || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
+            != SCOPE_OK
     {
         return false;
     }
@@ -11857,14 +11876,23 @@ test {
     }
 
     fn first_unknown_row(in source: Str, in name: Str) -> bool {
+        unknown_type_span(in source, in name, in name)
+    }
+
+    fn unknown_type_span(in source: Str, in name: Str, in span: Str) -> bool {
         let mut details = diags_new();
         let reason = checked(in source, inout details);
         if !reason.is_empty() || details.rows.len() != 1 {
             return false;
         }
         let row = diag_at(in details.rows.as_slice(), 0);
+        let mut message = ChunkSeq::new[u8]();
+        message.extend(in "unknown type '".as_bytes());
+        message.extend(in name.as_bytes());
+        message.extend(in "'".as_bytes());
         details.text.as_slice()[row.code_a..row.code_b].eq(in CODE_UNKNOWN_TYPE.as_bytes())
-            && source.as_bytes()[row.start..row.end].eq(in name.as_bytes())
+            && details.text.as_slice()[row.msg_a..row.msg_b].eq(in message.as_slice())
+            && source.as_bytes()[row.start..row.end].eq(in span.as_bytes())
     }
 
     fn test_let_row_errors_preserve_function_and_signature_order() -> bool {
@@ -11879,6 +11907,25 @@ test {
             && first_unknown_row(
                 in "copy struct Value[T] { inner: T }\nfn first() -> u64 { let x: Value[u64] = Value { inner: 7 }; let y: Value[bad_first] = Value { inner: 8 }; let z: Value[bad_last] = Value { inner: 9 }; 0 }",
                 in "bad_first",
+            )
+    }
+
+    fn test_row_type_preflight_preserves_reports() -> bool {
+        clean_through_ownership(
+            in "copy struct Value[T] { inner: T } fn f(in x: Value[u64]) -> u64 { x.inner }",
+        )
+            && unknown_type_span(in "fn f(x: Missing) -> u64 { 0 }", in "Missing", in "x: Missing")
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } fn f(in x: Value[Value[missing]]) -> u64 { 0 }",
+                in "missing",
+            )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } copy struct Broken { inner: Value[missing] }",
+                in "missing",
+            )
+            && first_unknown_row(
+                in "copy struct Value[T] { inner: T } fn f(in x: Value[missing]) -> u64 { 0 } fn g() -> u64 { handle Fail[e] in { 3u64 } with { return v => v, raise(error, _) => 77u64, } }",
+                in "e",
             )
     }
 

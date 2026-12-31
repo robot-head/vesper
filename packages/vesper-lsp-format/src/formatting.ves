@@ -32,6 +32,7 @@ use @vesper/lsp-features::proof_lenses::{lines_of, put_json, put_pos};
 use @vesper/span::{
     ByteSpan,
     Error as SpanError,
+    LINE_WORDS,
     Limits,
     Position,
     Range,
@@ -595,14 +596,23 @@ pub fn range_formatting_answer(
     );
 }
 
-// A position's byte offset in the document, or the span error.
+// The LSP position's byte offset in the document. A character beyond an
+// existing line's UTF-16 length denotes its content end, before CR or LF.
+// Keep the strict span check for invalid lines, split surrogates and budgets.
 fn position_offset(in text: String, in d: Doc, p: Position) -> Result[u64, SpanError] {
-    handle Fail[SpanError] in {
+    let resolved = handle Fail[SpanError] in {
         offset_ok(widen_u64(byte_offset(in text, in d.lines.as_slice(), d.max_work, p)))
     } with {
         return v => v,
         raise(err, resume) => offset_err(err),
+    };
+    if let Result::Err(SpanError::CharacterOutOfBounds) = resolved {
+        let content_end = widen_u64(p.line) *% LINE_WORDS +% 1;
+        if let Option::Some(end) = d.lines.try_get(content_end) {
+            return offset_ok(end);
+        }
     }
+    resolved
 }
 
 fn offset_ok(v: u64) -> Result[u64, SpanError] {
@@ -791,3 +801,87 @@ pub fn edits_new() -> Edits {
 }
 
 pub fn digest_len() -> u64 { DIGEST_BYTES }
+
+test {
+    fn test_position_clamps_at_utf16_content_end() -> bool {
+        let mut text = String::new();
+        text.push_str(in "// 🦀\r\n");
+        let limits = format_index();
+        let Result::Ok(lines) = lines_of(in text.as_str(), in limits) else {
+            return false;
+        };
+        let d = Doc { lines, max_work: limits.max_work };
+        position_offset(in text, in d, Position { line: 0, character: 5 }) == Result::Ok(7)
+            && position_offset(in text, in d, Position { line: 0, character: 999 }) == Result::Ok(7)
+            && position_offset(in text, in d, Position { line: 1, character: 999 }) == Result::Ok(9)
+            && position_offset(in text, in d, Position { line: 0, character: 4 })
+                == Result::Err(SpanError::SurrogateInterior)
+            && position_offset(in text, in d, Position { line: 2, character: 0 })
+                == Result::Err(SpanError::LineOutOfBounds)
+    }
+
+    fn test_position_keeps_work_budget() -> bool {
+        let mut text = String::new();
+        text.push_str(in "hello");
+        let limits = format_index();
+        let Result::Ok(lines) = lines_of(in text.as_str(), in limits) else {
+            return false;
+        };
+        let d = Doc { lines, max_work: narrow_usize(0) };
+        match position_offset(in text, in d, Position { line: 0, character: 999 }) {
+            Result::Err(SpanError::Budget(_)) => true,
+            _ => false,
+        }
+    }
+
+    fn test_range_formatting_clamps_to_same_edits() -> bool {
+        let mut text = String::new();
+        text.push_str(in "struct P { a: u64, b: u64 }\n");
+        let limits = format_index();
+        let mut exact = ChunkSeq::new[u8]();
+        let mut exact_edits = edits_new();
+        range_formatting_answer(
+            inout exact,
+            inout exact_edits,
+            in "untitled:range",
+            1,
+            in text,
+            in limits,
+            0,
+            0,
+            0,
+            27,
+        );
+        let mut clamped = ChunkSeq::new[u8]();
+        let mut clamped_edits = edits_new();
+        range_formatting_answer(
+            inout clamped,
+            inout clamped_edits,
+            in "untitled:range",
+            1,
+            in text,
+            in limits,
+            0,
+            0,
+            0,
+            999,
+        );
+        if exact_edits.ranges.is_empty() || !exact.as_slice().eq(in clamped.as_slice()) {
+            return false;
+        }
+        // Clamping the start does not make a reversed selection acceptable.
+        range_formatting_answer(
+            inout clamped,
+            inout clamped_edits,
+            in "untitled:range",
+            1,
+            in text,
+            in limits,
+            0,
+            999,
+            0,
+            0,
+        );
+        clamped.as_slice().eq(in "E invalid selection: range starts after it ends".as_bytes())
+    }
+}

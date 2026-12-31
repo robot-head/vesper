@@ -25,6 +25,7 @@ const HANDLED_ARMS_MEET: u8 = 7;
 const MATCHING_ARMS_MEET: u8 = 8;
 const LOOPING_ARMS_MEET: u8 = 9;
 const DEEP_ARMS: u8 = 10;
+const SCOPED_SLICE_ACCESS: u8 = 11;
 
 copy struct Pair {
     low: u64,
@@ -219,6 +220,73 @@ fn deep_arms() -> bool {
     a == b && a == descend(DEPTH)
 }
 
+/// Each arm owns just its slice, including when that slice is empty.
+/// Share an atomic rendezvous so serial execution cannot satisfy the check.
+fn scoped_update[T: mod copy](
+    inout part: Slice[T],
+    value: T,
+    invalid: T,
+    in count: Atomic[u64],
+) -> bool {
+    let wrote = part.try_set(0, value);
+    let _ = count.fetch_add(1, MemoryOrder::SeqCst);
+    let met = wait_for(in count, 2);
+    let refused_end = !part.try_set(part.len(), invalid);
+    let refused_overflow = !part.try_set(18446744073709551615, invalid);
+    met
+        && wrote == !part.is_empty()
+        && refused_end
+        && refused_overflow
+        && part.try_get(part.len()) == Option::None
+        && part.try_get(18446744073709551615) == Option::None
+}
+
+fn scoped_words(inout part: Slice[u64], in mid: u64) -> bool {
+    let count = Atomic::new(0u64);
+    let (left, right) = Pulse::scope(
+        || scoped_update(inout part[0..mid], 19u64, 0u64, in count),
+        || scoped_update(inout part[mid..2], 23u64, 0u64, in count),
+    );
+    left && right && count.load(MemoryOrder::SeqCst) == 2
+}
+
+fn scoped_bytes(inout part: Slice[u8], in mid: u64) -> bool {
+    let count = Atomic::new(0u64);
+    let (left, right) = Pulse::scope(
+        || scoped_update(inout part[0..mid], 19u8, 0u8, in count),
+        || scoped_update(inout part[mid..2], 23u8, 0u8, in count),
+    );
+    left && right && count.load(MemoryOrder::SeqCst) == 2
+}
+
+fn scoped_slice_access() -> bool {
+    for mid in 0..3 {
+        let mut words = ChunkSeq::new[u64]();
+        let mut bytes = ChunkSeq::new[u8]();
+        for _ in 0..4 {
+            words.push(99u64);
+            bytes.push(99u8);
+        }
+        if !scoped_words(inout words[1..3], mid) || !scoped_bytes(inout bytes[1..3], mid) {
+            return false;
+        }
+        let first = if mid == 0 { 23 } else { 19 };
+        let second = if mid == 1 { 23 } else { 99 };
+        if words.try_get(0) != Option::Some(99)
+            || words.try_get(3) != Option::Some(99)
+            || words.try_get(1) != Option::Some(first)
+            || words.try_get(2) != Option::Some(second)
+            || bytes.try_get(0) != Option::Some(99)
+            || bytes.try_get(3) != Option::Some(99)
+            || widen_u64(bytes.try_get(1).unwrap_or(0)) != first
+            || widen_u64(bytes.try_get(2).unwrap_or(0)) != second
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn main() -> u8 {
     if !arms_meet() {
         ARMS_MEET
@@ -240,6 +308,8 @@ fn main() -> u8 {
         LOOPING_ARMS_MEET
     } else if !deep_arms() {
         DEEP_ARMS
+    } else if !scoped_slice_access() {
+        SCOPED_SLICE_ACCESS
     } else {
         0
     }
