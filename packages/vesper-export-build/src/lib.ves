@@ -97,6 +97,7 @@ use @vesper/stage2::loader::{
     NativePackage,
     discovered_native_packages,
     discovered_vsys_paths,
+    isolation_required_libraries,
     mount_sys_modules,
     mounted_libraries,
     mounted_links,
@@ -1637,6 +1638,28 @@ fn link_handler(in links: Slice[Link], in library: ChunkSeq[u8]) -> u8 {
     handler
 }
 
+// Sets the isolated tier for each `required` library, a module's descriptor:
+// its link follows the root module's own, so no `direct` line there weakens it.
+fn require_isolation(
+    inout links: ChunkSeq[Link],
+    in required: Slice[ChunkSeq[u8]],
+    in target: Target,
+) {
+    for i in 0..required.len() {
+        let filled = fill_descriptor(in token(in required, i), in target);
+        if let Option::Some(d) = scan_descriptor(in filled) {
+            links.push(
+                Link {
+                    library: d.name,
+                    handler: HANDLER_ISOLATED,
+                    rust: ChunkSeq::new[u8](),
+                    has_rust: false,
+                },
+            );
+        }
+    }
+}
+
 fn tier_of(handler: u8) -> u64 {
     if handler == HANDLER_ISOLATED {
         TIER_ISOLATED
@@ -1758,9 +1781,10 @@ fn foreign_inputs_of(
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
     let mut r#out = ChunkSeq::new[ForeignSource]();
     let dump = directives_text(in source);
-    guard let Option::Some(plain) = plain_directives(in dump) else {
+    guard let Option::Some(parsed) = plain_directives(in dump) else {
         return Option::None;
     };
+    let mut plain = parsed;
     let needs_discovery = match discovered {
         Option::Some(_) => false,
         Option::None => true,
@@ -1784,6 +1808,11 @@ fn foreign_inputs_of(
         Option::Some(graph) => mounted_libraries(in graph),
         Option::None => return Option::None,
     };
+    let required = match discovered {
+        Option::Some(graph) => isolation_required_libraries(in graph),
+        Option::None => return Option::None,
+    };
+    require_isolation(inout plain.links, in required.as_slice(), in target);
     for mi in 0..modules.len() {
         let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
         guard let Option::Some(d) = scan_descriptor(in filled) else {
@@ -2585,9 +2614,10 @@ fn export_plan_input_discovered(
         with_flags.extend(in reuse.instances.as_slice());
         directives_text(in with_flags)
     };
-    guard let Option::Some(plain) = plain_directives(in dump) else {
+    guard let Option::Some(parsed) = plain_directives(in dump) else {
         return declined(DECLINE_DIRECTIVES);
     };
+    let mut plain = parsed;
     let mut imports = ChunkSeq::new[Descriptor]();
     let vsys_paths = match discovery {
         Option::Some(graph) => discovered_vsys_paths(in graph),
@@ -2600,6 +2630,11 @@ fn export_plan_input_discovered(
     if target.abi.is_empty() && (!vsys_paths.is_empty() || !modules.is_empty()) {
         return declined(DECLINE_TARGET);
     }
+    let required = match discovery {
+        Option::Some(graph) => isolation_required_libraries(in graph),
+        Option::None => return declined(DECLINE_LOAD),
+    };
+    require_isolation(inout plain.links, in required.as_slice(), in target);
     for mi in 0..modules.len() {
         let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
         match scan_descriptor(in filled) {

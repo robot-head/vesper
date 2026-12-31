@@ -42,7 +42,6 @@ use @vesper/coma::cfg::{
     JUMP_HEADER_WORDS as JUMP_PREFIX,
 };
 const BRANCH_WORDS: u64 = 3;
-const UNIT: u64 = 18446744073709551615;
 const RETURN_OWNER_WORDS: u64 = 2;
 const CLOSURE_NAME: Str = "$closure_";
 struct Bindings {
@@ -64,7 +63,8 @@ fn bindings() -> Bindings {
 }
 
 copy struct Actual {
-    value: u64,
+    // The value's node or closure; none for a unit.
+    value: Option[u64],
     lent: bool,
 }
 
@@ -108,28 +108,29 @@ fn lookup(in keys: Slice[u64], in values: Slice[u64], key: u64) -> Option[u64] {
 fn read(in env: Bindings, key: u64) -> Option[Actual] {
     for id in env.units {
         if id == key {
-            return Option::Some(Actual { value: UNIT, lent: false });
+            return Option::Some(Actual { value: Option::None, lent: false });
         }
     }
     match lookup(in env.keys.as_slice(), in env.nodes.as_slice(), key) {
-        Option::Some(v) => return Option::Some(Actual { value: v, lent: false }),
+        Option::Some(v) => return Option::Some(Actual { value: Option::Some(v), lent: false }),
         Option::None => {},
     }
     match lookup(in env.lent_keys.as_slice(), in env.lent_values.as_slice(), key) {
-        Option::Some(v) => Option::Some(Actual { value: v, lent: true }),
+        Option::Some(v) => Option::Some(Actual { value: Option::Some(v), lent: true }),
         Option::None => Option::None,
     }
 }
 
 fn bind(inout env: Bindings, key: u64, v: Actual) {
-    if !v.lent && v.value == UNIT {
-        env.units.push(key);
-    } else if v.lent {
-        env.lent_keys.push(key);
-        env.lent_values.push(v.value);
-    } else {
-        env.keys.push(key);
-        env.nodes.push(v.value);
+    match v.value {
+        Option::Some(value) => if v.lent {
+            env.lent_keys.push(key);
+            env.lent_values.push(value);
+        } else {
+            env.keys.push(key);
+            env.nodes.push(value);
+        },
+        Option::None => env.units.push(key),
     }
 }
 
@@ -219,7 +220,7 @@ fn closure(in l: L, inst: InstRow, in env: Bindings, inout w.{closures}: Work) -
                 // lent parameter. The synthetic capture parameter is sink,
                 // but this argument still names the original lent recipe.
                 if (v.lent && l.ctx.types.kind(param.ty) != TyKind::Fn)
-                    || (!v.lent && (v.value == UNIT || !boolean(in l, param.ty)))
+                    || (!v.lent && (v.value.is_none() || !boolean(in l, param.ty)))
                 {
                     return Option::None;
                 }
@@ -230,7 +231,7 @@ fn closure(in l: L, inst: InstRow, in env: Bindings, inout w.{closures}: Work) -
     }
     let id = w.closures.len();
     w.closures.push(Closure { target: fi, captures });
-    Option::Some(Actual { value: id, lent: true })
+    Option::Some(Actual { value: Option::Some(id), lent: true })
 }
 
 fn call(
@@ -312,10 +313,13 @@ fn call(
         nodes.resize(args.len(), 0);
         let mut node_index = 0u64;
         for arg in args {
-            if arg.lent || arg.value == UNIT {
+            if arg.lent {
                 return Option::None;
             }
-            let _ = nodes.try_set(node_index, arg.value);
+            let Option::Some(node) = arg.value else {
+                return Option::None;
+            };
+            let _ = nodes.try_set(node_index, node);
             node_index = node_index +% 1;
         }
         let (truth, falsity) = boolean_constants(inout formula);
@@ -333,7 +337,7 @@ fn call(
         w.obligations.push(Obligation { goal, start: inst.s0, end: inst.s1 });
     }
     match instantiate(in l, fi, in args.as_slice(), inout w, inout formula) {
-        Option::Some(v) => Option::Some(Actual { value: v, lent: false }),
+        Option::Some(v) => Option::Some(Actual { value: Option::Some(v), lent: false }),
         Option::None => Option::None,
     }
 }
@@ -557,7 +561,7 @@ fn block(
                 in env.keys,
                 in env.nodes,
             ) {
-                Option::Some(v) => Option::Some(Actual { value: v, lent: false }),
+                Option::Some(v) => Option::Some(Actual { value: Option::Some(v), lent: false }),
                 Option::None => Option::None,
             }
         };
@@ -661,7 +665,7 @@ pub fn check(
 ) -> u64 {
     let mut args = ChunkSeq::new[Actual]();
     for n in nodes {
-        args.push(Actual { value: n, lent: false });
+        args.push(Actual { value: Option::Some(n), lent: false });
     }
     let mut w = work(budget);
     let Option::Some(value) = instantiate(
@@ -797,7 +801,7 @@ pub fn check_requirements(
             return unlocated(INVALID);
         };
         let _ = nodes.try_set(i, n);
-        args.push(Actual { value: n, lent: false });
+        args.push(Actual { value: Option::Some(n), lent: false });
     }
     let (truth, falsity) = boolean_constants(inout formula);
     let Option::Some(admitted) = table_formula(inout formula, in nodes, pre, truth, falsity) else {

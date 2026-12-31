@@ -3,7 +3,7 @@
 import {
   intBounds, wrapInt, clampInt, mkInt, mkFloat, mkBool, mkUnit, mkChar, mkStr,
   f64ToBits, f64FromBits, rotateLeft, rotateRight, countOnes,
-  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual,
+  someVal, noneVal, okVal, errVal, deepCloneValue, valuesEqual, indexFailure,
 } from './vesper-runtime.js';
 import { allocBox, execRegionMethod } from './vesper-heap.js';
 
@@ -410,6 +410,23 @@ export function tryCallBuiltinPath(tracer, path, argExprs, frame) {
   return undefined;
 }
 
+// `match s.try_get_mut(i)` binds a writable view of the element, so the
+// scrutinee is a place whose `Some` payload writes back into `s`. Returns null
+// when the receiver is not a built-in sequence.
+export function elementLoan(tracer, recvPlace, indexExpr, frame) {
+  const backing = getBackingSlice(recvPlace.get(), tracer);
+  if (!backing) return null;
+  const idx = Number(tracer.evalArgValue(indexExpr, frame, 'val').val);
+  const inRange = idx >= 0 && idx < backing.end - backing.start;
+  return {
+    rootBinding: recvPlace.rootBinding,
+    path: [...(recvPlace.path || []), `[${idx}]`],
+    get: () => inRange ? someVal(backing.items[backing.start + idx]) : noneVal(),
+    set: v => { if (v.variant === 'Some') backing.setItem(idx, v.fields['0']); },
+    markMoved: () => {},
+  };
+}
+
 export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExprs, frame) {
   if (recvVal.tag === 'region_token') {
     const evalArgs = argExprs.map((a, idx) => {
@@ -608,10 +625,17 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
         setItem: (i, v) => { backing.items[i] = v; },
       };
     }
-    if (method === 'try_get') {
+    if (method === 'try_get' || method === 'try_get_mut') {
       const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
       if (idx < 0 || idx >= len) return noneVal();
       return someVal(deepCloneValue(backing.items[backing.start + idx]));
+    }
+    if (method === 'set') {
+      const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
+      const val = tracer.evalArgValue(argExprs[1], frame, 'sink');
+      if (idx < 0 || idx >= len) throw indexFailure();
+      backing.items[backing.start + idx] = deepCloneValue(val);
+      return mkUnit();
     }
     if (method === 'try_set') {
       const idx = Number(tracer.evalArgValue(argExprs[0], frame, 'val').val);
@@ -805,6 +829,12 @@ export function tryCallBuiltinMethod(tracer, recvPlace, recvVal, method, argExpr
     if (method === 'count_ones') {
       return mkInt(BigInt(recvVal.items.filter(x => x.val).length), 'u64');
     }
+  }
+
+  if (recvVal?.tag === 'int') {
+    if (method === 'kib') return mkInt(BigInt(recvVal.val) * 1024n, 'u64');
+    if (method === 'mib') return mkInt(BigInt(recvVal.val) * 1048576n, 'u64');
+    if (method === 'gib') return mkInt(BigInt(recvVal.val) * 1073741824n, 'u64');
   }
 
   return undefined;

@@ -43,6 +43,7 @@ use self::admission::{Admission, MIN_ORIGINAL_CID};
 use self::closing::HandshakeClose;
 use self::crypto_path::CryptoPath;
 use self::flights::complete;
+use self::mux::earlier_deadline;
 use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD, TransportParameterError, params_check_peer};
 use self::receive::{ReceiveError, Receiver};
 use self::recovery::{RecoveryError, recovery_bbr};
@@ -64,7 +65,6 @@ use self::wire::{
 
 const NS_PER_MS: u64 = 1000000;
 const AMPLIFICATION: u64 = 3;
-const NEVER: u64 = 18446744073709551615;
 
 pub copy enum ChannelError {
     ChannelPhase,
@@ -102,7 +102,8 @@ pub struct Channel {
     source: ChunkSeq[u8],
     peer: ChunkSeq[u8],
     token: ChunkSeq[u8],
-    sent_ns: u64,
+    // When the client first sent, once it has.
+    sent_ns: Option[u64],
     deferred: ChunkSeq[Deferred],
     pending: ChunkSeq[u8],
     retry_offset: u64,
@@ -305,7 +306,7 @@ fn channel_init(
         source: copy_id(in source),
         peer: copy_id(in original),
         token: ChunkSeq::new[u8](),
-        sent_ns: NEVER,
+        sent_ns: Option::None,
         deferred: ChunkSeq::new[Deferred](),
         pending: ChunkSeq::new[u8](),
         retry_offset: 0,
@@ -652,7 +653,8 @@ fn packet(
         }
         if !c.validated {
             let amount = bytes.len() *% AMPLIFICATION;
-            if amount <= NEVER -% c.credit {
+            // Credit that would wrap is not counted.
+            if c.credit +% amount >= c.credit {
                 c.credit = c.credit +% amount;
             }
         }
@@ -1078,11 +1080,14 @@ pub fn channel_begin_retry(
     now_ns: u64,
 ) -> RetryKey
     eff [Ffi[Crypto], Fail[CryptoError], Fail[WireError], Fail[RetryError], Fail[ChannelError]] {
+    let Option::Some(sent_ns) = c.sent_ns else {
+        return Fail::raise(ChannelError::ChannelPhase);
+    };
     require(
-        c.progress == Progress::RetryRequested && now_ns >= c.sent_ns && c.sent_ns != NEVER,
+        c.progress == Progress::RetryRequested && now_ns >= sent_ns,
         ChannelError::ChannelPhase,
     );
-    let elapsed_ms = (now_ns -% c.sent_ns) / NS_PER_MS;
+    let elapsed_ms = (now_ns -% sent_ns) / NS_PER_MS;
     let mut second = ChunkSeq::new[u8]();
     let pending = begin(inout tls, in c.initial.frames.crypto.as_slice(), elapsed_ms, inout second);
     if !queue_retry(inout c.path, in second.as_slice()) {
@@ -1305,7 +1310,7 @@ pub fn channel_allows_streams(in c: Channel, in_flight: u64, mtu: u64) -> bool {
     }
     match c.path.recovery.bbr.controller {
         Option::Some(b) =>
-            in_flight <= NEVER -% b.inflight && send_allowed(b.inflight +% in_flight, b.cwnd),
+            b.inflight +% in_flight >= b.inflight && send_allowed(b.inflight +% in_flight, b.cwnd),
         Option::None => {
             let mut cc = c.path.recovery.cc;
             self::congestion::sent(inout cc, in_flight);
@@ -1413,8 +1418,8 @@ pub fn channel_send(
     } else {
         transmit(inout c, in tls, now_ns, inout dst)
     };
-    if !tls.server && n > 0 && c.sent_ns == NEVER {
-        c.sent_ns = now_ns;
+    if !tls.server && n > 0 && c.sent_ns == Option::None {
+        c.sent_ns = Option::Some(now_ns);
     }
     if !c.validated {
         c.credit = c.credit -% n;
@@ -1425,27 +1430,27 @@ pub fn channel_send(
     n
 }
 
-pub fn channel_deadline(in c: Channel) -> u64 {
+pub fn channel_deadline(in c: Channel) -> Option[u64] {
     if c.progress == Progress::ChannelDone {
-        return NEVER;
+        return Option::None;
     }
     if c.progress == Progress::ChannelFailed {
         if c.failure.phase == ConnectionPhase::Terminated {
-            return NEVER;
+            return Option::None;
         }
-        return c.failure.expires_ns;
+        return Option::Some(c.failure.expires_ns);
     }
-    let mut next = NEVER;
+    let mut next: Option[u64] = Option::None;
     if c.path.recovery.state.has_timer {
-        next = c.path.recovery.state.timer_deadline_ns;
+        next = Option::Some(c.path.recovery.state.timer_deadline_ns);
     }
     let first = c.initial.numbers.state;
-    if !c.path.initial.retired && first.has_deadline && first.deadline_ns < next {
-        next = first.deadline_ns;
+    if !c.path.initial.retired && first.has_deadline {
+        next = earlier_deadline(next, Option::Some(first.deadline_ns));
     }
     let later = c.handshake.numbers.state;
-    if later.has_deadline && later.deadline_ns < next {
-        next = later.deadline_ns;
+    if later.has_deadline {
+        next = earlier_deadline(next, Option::Some(later.deadline_ns));
     }
     next
 }

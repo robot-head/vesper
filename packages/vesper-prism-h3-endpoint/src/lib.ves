@@ -125,6 +125,7 @@ use @vesper/warp-tls::channel::{ChannelError, channel_allows_streams, channel_cl
 use @vesper/warp-tls::datagram::TYPE_LEN;
 use @vesper/warp-tls::delivery::BbrStats;
 use @vesper/warp-tls::ids::{RouteError, id};
+use @vesper/warp-tls::mux::earlier_deadline;
 use @vesper/warp-tls::params::TransportParameterError;
 use @vesper/warp-tls::receive::ReceiveError;
 use @vesper/warp-tls::recovery::{RecoveryError, recovery_bbr, recovery_inherit, recovery_stats};
@@ -173,7 +174,6 @@ use @vesper/prism-h3-warp::streams::{
 use @vesper/prism-h3::int::min64;
 
 pub const ORIGINAL_PATH: u64 = 0;
-const NO_DEADLINE: u64 = 18446744073709551615;
 
 pub copy enum CloseReason {
     Active,
@@ -569,10 +569,10 @@ pub fn endpoint_bbr(in e: Endpoint, now_ns: u64) -> Option[BbrStats] {
     recovery_stats(in e.io.path.recovery, now_ns)
 }
 
-pub fn endpoint_deadline(in e: Endpoint) -> u64 {
-    let next = min64(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path));
+pub fn endpoint_deadline(in e: Endpoint) -> Option[u64] {
+    let next = earlier_deadline(packet_deadline(in e.io), route_deadline(in e.route, in e.io.path));
     if e.keys.state.has_previous && e.io.path.life.phase == ConnectionPhase::Connected {
-        min64(next, e.keys.state.previous_deadline)
+        earlier_deadline(next, Option::Some(e.keys.state.previous_deadline))
     } else {
         next
     }
@@ -809,7 +809,7 @@ pub fn endpoint_accept_reset(inout e: Endpoint, in packet: Slice[u8]) -> bool ef
         return false;
     }
     e.io.path.life.phase = ConnectionPhase::Terminated;
-    e.io.path.life.expires_ns = NO_DEADLINE;
+    e.io.path.life.expires_ns = Option::None;
     e.io.path.life.close_pending = false;
     e.reason = CloseReason::StatelessReset;
     true
@@ -1151,7 +1151,7 @@ pub fn scheduled_receive_from(
     let at = channel_receive(inout c, inout tls, inout datagram, now_ns);
     if c.progress == Progress::ChannelFailed && c.failure.phase == ConnectionPhase::PeerDraining {
         e.io.path.life.phase = ConnectionPhase::PeerDraining;
-        e.io.path.life.expires_ns = c.failure.expires_ns;
+        e.io.path.life.expires_ns = Option::Some(c.failure.expires_ns);
         e.io.path.life.close_pending = false;
         e.reason = CloseReason::PeerTransport {
             code: c.failure.code,
@@ -1177,18 +1177,29 @@ pub fn scheduled_receive_from(
     }
 }
 
-pub fn scheduled_deadline(in c: Channel, in e: Endpoint) -> u64 {
+pub fn scheduled_deadline(in c: Channel, in e: Endpoint) -> Option[u64] {
     if e.io.path.life.phase == ConnectionPhase::Connected {
-        min64(channel_deadline(in c), endpoint_deadline(in e))
+        earlier_deadline(channel_deadline(in c), endpoint_deadline(in e))
     } else {
         endpoint_deadline(in e)
+    }
+}
+
+// Whether `a` falls before `b`, where none never does.
+fn sooner(a: Option[u64], b: Option[u64]) -> bool {
+    match a {
+        Option::Some(x) => match b {
+            Option::Some(y) => x < y,
+            Option::None => true,
+        },
+        Option::None => false,
     }
 }
 
 pub fn scheduled_timeout(inout c: Channel, inout e: Endpoint, now_ns: u64) -> TimeoutOut
     eff [Ffi[Crypto], Fail[RecoveryError]] {
     if e.io.path.life.phase == ConnectionPhase::Connected
-        && channel_deadline(in c) < endpoint_deadline(in e)
+        && sooner(channel_deadline(in c), endpoint_deadline(in e))
     {
         return channel_timeout(inout c, now_ns);
     }

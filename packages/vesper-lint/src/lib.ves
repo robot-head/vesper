@@ -23,13 +23,13 @@
 
 use @vesper-std/intern::{Interner, Symbol, interner_new, symbol_from_id};
 use @vesper-std/sort::unstable::sort;
-use @vesper/ast::{EffectNode, EffectsNode, GenericNode, ListRef, TypeNode};
+use @vesper-std/sugar::guard;
+use @vesper/ast::{EffectNode, EffectsNode, GenericNode, ListRef, TypeNode, none};
 use self::policy::parse_policy;
 use self::util::{at, cadd, fail, inc, push_text, put, u32_at, word};
 
 // ---------------------------------------------------------------- common
 
-const NONE: u32 = 4294967295;
 const U64_MAX: u64 = 18446744073709551615;
 // End of input for `at`.
 const EOF: u64 = 256;
@@ -222,8 +222,8 @@ struct Prog {
     params: ChunkSeq[ParamRow],
     acts: ChunkSeq[ActRow],
     fns: ChunkSeq[FnFacts],
-    // The function index of each symbol, NONE for none.
-    fn_of: ChunkSeq[u32],
+    // The function index of each symbol that names a function.
+    fn_of: ChunkSeq[Option[u32]],
 }
 
 // The word stream's cursor.
@@ -235,6 +235,11 @@ fn rd(in w: Slice[u64], inout r: Rd) -> u64 {
     let v = word(in w, r.pos);
     r.pos = inc(r.pos);
     v
+}
+
+// The function that the symbol `name` names.
+fn function_of(in p: Prog, name: u32) -> Option[u32] {
+    p.fn_of.try_get(widen_u64(name)).unwrap_or(Option::None)
 }
 
 fn list_new(inout p.{lists, pool}: Prog, in items: ChunkSeq[u32]) -> u32 {
@@ -254,7 +259,7 @@ fn list_len(in p: Prog, l: u32) -> u64 {
 fn list_at(in p: Prog, l: u32, i: u64) -> u32 {
     match p.lists.try_get(widen_u64(l)) {
         Option::Some(r) => u32_at(in p.pool, widen_u64(r.first) +% i),
-        Option::None => NONE,
+        Option::None => none(),
     }
 }
 
@@ -268,29 +273,36 @@ fn type_at(in p: Prog, t: u32) -> TypeNode {
 fn eff_at(in p: Prog, e: u32) -> EffectNode {
     match p.effs.try_get(widen_u64(e)) {
         Option::Some(n) => n,
-        Option::None => EffectNode { label: NONE, name: NONE, args: 0 },
+        Option::None => EffectNode { label: none(), name: none(), args: 0 },
     }
 }
 
 fn row_at(in p: Prog, r: u32) -> EffectsNode {
     match p.rows.try_get(widen_u64(r)) {
         Option::Some(n) => n,
-        Option::None => EffectsNode { instances: 0, tail: NONE },
+        Option::None => EffectsNode { instances: 0, tail: none() },
     }
 }
 
 fn param_at(in p: Prog, i: u32) -> ParamRow {
     match p.params.try_get(widen_u64(i)) {
         Option::Some(n) => n,
-        Option::None =>
-            ParamRow { name: NONE, pass: 0, projections: 0, ty: NONE, start: 0, end: 0, fields: 0 },
+        Option::None => ParamRow {
+            name: none(),
+            pass: 0,
+            projections: 0,
+            ty: none(),
+            start: 0,
+            end: 0,
+            fields: 0,
+        },
     }
 }
 
 fn act_at(in p: Prog, i: u64) -> ActRow {
     match p.acts.try_get(i) {
         Option::Some(n) => n,
-        Option::None => ActRow { kind: A_OPAQUE, a: NONE, b: 0, pass: 0, moves: false },
+        Option::None => ActRow { kind: A_OPAQUE, a: none(), b: 0, pass: 0, moves: false },
     }
 }
 
@@ -298,7 +310,7 @@ fn fn_at(in p: Prog, i: u64) -> FnFacts {
     match p.fns.try_get(i) {
         Option::Some(f) => f,
         Option::None => FnFacts {
-            name: NONE,
+            name: none(),
             owned: false,
             body: false,
             pinned: false,
@@ -306,7 +318,7 @@ fn fn_at(in p: Prog, i: u64) -> FnFacts {
             end: 0,
             generics: 0,
             params: 0,
-            result: NONE,
+            result: none(),
             effects: 0,
             act_first: 0,
             act_len: 0,
@@ -346,7 +358,7 @@ fn rd_opt_name(
     in blob: Str,
 ) -> u32 {
     if rd(in w, inout r) == 0 {
-        NONE
+        none()
     } else {
         rd_name(in w, inout r, inout p, in blob)
     }
@@ -501,9 +513,9 @@ fn rd_function(in w: Slice[u64], inout r: Rd, inout p: Prog, in blob: Str) {
             let moves = rd(in w, inout r) != 0;
             p.acts.push(ActRow { kind, a: root, b, pass, moves });
         } else if kind == A_ACCESS_BARRIER || kind == A_HANDLE_END {
-            p.acts.push(ActRow { kind, a: NONE, b: 0, pass: 0, moves: false });
+            p.acts.push(ActRow { kind, a: none(), b: 0, pass: 0, moves: false });
         } else {
-            p.acts.push(ActRow { kind: A_OPAQUE, a: NONE, b: 0, pass: 0, moves: false });
+            p.acts.push(ActRow { kind: A_OPAQUE, a: none(), b: 0, pass: 0, moves: false });
         }
     }
     let nf = rd(in w, inout r);
@@ -555,17 +567,17 @@ fn decode(in w: Slice[u64], in blob: Str) -> Prog {
         params: ChunkSeq::new[ParamRow](),
         acts: ChunkSeq::new[ActRow](),
         fns: ChunkSeq::new[FnFacts](),
-        fn_of: ChunkSeq::new[u32](),
+        fn_of: ChunkSeq::new[Option[u32]](),
     };
     let mut r = Rd { pos: 0 };
     let n = rd(in w, inout r);
     for i in 0..n {
         rd_function(in w, inout r, inout p, in blob);
     }
-    p.fn_of.resize(p.names.len(), NONE);
+    p.fn_of.resize(p.names.len(), Option::None);
     for i in 0..p.fns.len() {
         let f = fn_at(in p, i);
-        p.fn_of.try_set(widen_u64(f.name), wrapping_u32(i));
+        p.fn_of.try_set(widen_u64(f.name), Option::Some(wrapping_u32(i)));
     }
     p
 }
@@ -877,7 +889,8 @@ fn substitute(inout p: Prog, t: u32, subs: u32) -> u32 {
 // order, so every call edge can apply its own checked substitutions.
 copy struct Residual {
     mask: u64,
-    reason: u64,
+    // Why the body was skipped, if it was.
+    reason: Option[u64],
 }
 
 struct EffectFrame {
@@ -892,8 +905,8 @@ struct Work {
     used: u64,
     depth: u64,
     residuals: ChunkSeq[Residual],
-    // The symbol that names `ConstTime`, NONE when no effect row does.
-    const_time: u32,
+    // The symbol that names `ConstTime`, if an effect row does.
+    const_time: Option[u32],
 }
 
 // The capability that turns on the secret rules for a body. A caller does not
@@ -901,14 +914,14 @@ struct Work {
 // rules, so it is never reported as unused.
 const CONST_TIME_CAPABILITY: Str = "ConstTime";
 
-fn const_time_symbol(in p: Prog, in blob: Str) -> u32 {
+fn const_time_symbol(in p: Prog, in blob: Str) -> Option[u32] {
     for i in 0..p.effs.len() {
         let name = eff_at(in p, wrapping_u32(i)).name;
         if sym_is(in p, in blob, name, in CONST_TIME_CAPABILITY) {
-            return name;
+            return Option::Some(name);
         }
     }
-    NONE
+    Option::None
 }
 
 fn tick(inout w.{remaining, used}: Work) eff [Fail[LintFail]] {
@@ -919,26 +932,24 @@ fn tick(inout w.{remaining, used}: Work) eff [Fail[LintFail]] {
     w.used = inc(w.used);
 }
 
-// `required`'s result: `reason` is NONE-as-u64 for `Ok(effects)`.
+// `required`'s result: the effects, unless a skip `reason` is set.
 struct Req {
-    reason: u64,
+    reason: Option[u64],
     effects: ChunkSeq[u32],
 }
 
-const OK: u64 = 18446744073709551615;
-
 fn req_err(reason: u64) -> Req {
-    Req { reason, effects: ChunkSeq::new[u32]() }
+    Req { reason: Option::Some(reason), effects: ChunkSeq::new[u32]() }
 }
 
 fn matches_request(in p: Prog, id: u32, request: u32) -> bool {
     let e = eff_at(in p, id);
     let q = eff_at(in p, request);
-    e.name == q.name && types_eq(in p, e.args, q.args) && (q.label == NONE || e.label == q.label)
+    e.name == q.name && types_eq(in p, e.args, q.args) && (q.label == none() || e.label == q.label)
 }
 
-// `resolve`: the last instance of `row` matching `request`, or NONE.
-fn resolve(in p: Prog, row: u32, request: u32) -> u32 {
+// `resolve`: the last instance of `row` matching `request`.
+fn resolve(in p: Prog, row: u32, request: u32) -> Option[u32] {
     let inst = row_at(in p, row).instances;
     let mut i = list_len(in p, inst);
     loop {
@@ -948,10 +959,10 @@ fn resolve(in p: Prog, row: u32, request: u32) -> u32 {
         i = i -% 1;
         let id = list_at(in p, inst, i);
         if matches_request(in p, id, request) {
-            return id;
+            return Option::Some(id);
         }
     }
-    NONE
+    Option::None
 }
 
 // A row entry no operation performs: it tells the compiler how to treat the
@@ -971,7 +982,7 @@ fn labelled_match(in p: Prog, row: u32, request: u32) -> bool {
     let inst = row_at(in p, row).instances;
     for i in 0..list_len(in p, inst) {
         let id = list_at(in p, inst, i);
-        if eff_at(in p, id).label != NONE && matches_request(in p, id, request) {
+        if eff_at(in p, id).label != none() && matches_request(in p, id, request) {
             return true;
         }
     }
@@ -989,9 +1000,11 @@ fn contains_effect(in p: Prog, in list: ChunkSeq[u32], e: u32) -> bool {
 
 fn read_residual(in p: Prog, fi: u64, in w: Work) -> Req {
     let f = fn_at(in p, fi);
-    let r = w.residuals.try_get(fi).unwrap_or(Residual { mask: 0, reason: R_UNRESOLVED_CALLEE });
-    if r.reason != OK {
-        return req_err(r.reason);
+    let r = w.residuals
+        .try_get(fi)
+        .unwrap_or(Residual { mask: 0, reason: Option::Some(R_UNRESOLVED_CALLEE) });
+    if let Option::Some(reason) = r.reason {
+        return req_err(reason);
     }
     let inst = row_at(in p, f.effects).instances;
     let mut effects = ChunkSeq::new[u32]();
@@ -1000,7 +1013,7 @@ fn read_residual(in p: Prog, fi: u64, in w: Work) -> Req {
             effects.push(list_at(in p, inst, i));
         }
     }
-    Req { reason: OK, effects }
+    Req { reason: Option::None, effects }
 }
 
 fn required(
@@ -1011,24 +1024,23 @@ fn required(
     inout w: Work,
 ) -> Req eff [Fail[LintFail]] {
     tick(inout w);
-    let fi = u32_at(in p.fn_of, widen_u64(name));
-    if fi == NONE {
+    guard let Option::Some(fi) = function_of(in p, name) else {
         return req_err(R_UNRESOLVED_CALLEE);
-    }
+    };
     let f = fn_at(in p, widen_u64(fi));
     let row = row_at(in p, f.effects);
     // A closed, empty checked row is already the least possible
     // residual. Calls within that body (e.g. under an Isa guard) cannot
     // add a requirement to callers. Modes and projections still inspect
     // all of its actions. The unchecked wire path must prove its own row.
-    if w.checked && row.tail == NONE && list_len(in p, row.instances) == 0 {
-        return Req { reason: OK, effects: ChunkSeq::new[u32]() };
+    if w.checked && row.tail == none() && list_len(in p, row.instances) == 0 {
+        return Req { reason: Option::None, effects: ChunkSeq::new[u32]() };
     }
     // The unchecked wire path has no checked indirect-call or tail facts. The
     // typed engine records these at the call, including concrete instances
     // from a row substitution. A symbolic tail itself is never removed.
     if w.residuals.is_empty() {
-        if row.tail != NONE {
+        if row.tail != none() {
             return req_err(R_OPEN_ROW);
         }
         for i in 0..list_len(in p, f.generics) {
@@ -1063,7 +1075,7 @@ fn required(
         for i in 0..list_len(in p, row.instances) {
             r#out.push(list_at(in p, row.instances, i));
         }
-        return Req { reason: OK, effects: r#out };
+        return Req { reason: Option::None, effects: r#out };
     }
     if !w.residuals.is_empty() && depth != 0 {
         return read_residual(in p, widen_u64(fi), in w);
@@ -1114,10 +1126,9 @@ fn required_body(
         } else if a.kind == A_PERFORM {
             frame.requested.push(a.a);
         } else if a.kind == A_CALL {
-            let ti = u32_at(in p.fn_of, widen_u64(a.a));
-            if ti == NONE {
+            guard let Option::Some(ti) = function_of(in p, a.a) else {
                 return req_err(R_UNRESOLVED_CALL);
-            }
+            };
             let target = fn_at(in p, widen_u64(ti));
             // Only arguments of explicit effect instances need a type
             // substitution. Region labels, for example, are independent
@@ -1150,7 +1161,7 @@ fn required_body(
             for i in 0..generics {
                 let gname = match p.generics.try_get(widen_u64(list_at(in p, target.generics, i))) {
                     Option::Some(g) => g.name,
-                    Option::None => NONE,
+                    Option::None => none(),
                 };
                 let mut found = false;
                 for j in 0..nsubs {
@@ -1172,8 +1183,8 @@ fn required_body(
                 }
             }
             let callee = required(inout p, a.a, inout seen, inout depth, inout w);
-            if callee.reason != OK {
-                return req_err(callee.reason);
+            if let Option::Some(reason) = callee.reason {
+                return req_err(reason);
             }
             for i in 0..callee.effects.len() {
                 if nsubs == 0 {
@@ -1203,7 +1214,7 @@ fn required_body(
             // Only the protected body is in scope. Filter after substitution
             // so Fail[T] at a call respects the particular handled instance.
             let request = u32_at(in frame.requested, i);
-            if eff_at(in p, request).name == w.const_time {
+            if Option::Some(eff_at(in p, request).name) == w.const_time {
                 continue;
             }
             let mut local = false;
@@ -1217,16 +1228,15 @@ fn required_body(
             if local {
                 continue;
             }
-            let found = resolve(in p, f.effects, request);
-            if found == NONE {
+            guard let Option::Some(found) = resolve(in p, f.effects, request) else {
                 return req_err(R_UNMAPPED);
-            }
+            };
             if !contains_effect(in p, in r#out, found) {
                 r#out.push(found);
             }
             // Which label answers an unlabelled request is not decided here,
             // so every instance that could is needed.
-            if eff_at(in p, request).label == NONE && labelled_match(in p, f.effects, request) {
+            if eff_at(in p, request).label == none() && labelled_match(in p, f.effects, request) {
                 let inst = row_at(in p, f.effects).instances;
                 for n in 0..list_len(in p, inst) {
                     let id = list_at(in p, inst, n);
@@ -1240,12 +1250,12 @@ fn required_body(
     if !frame.handled.is_empty() {
         return req_err(R_UNMAPPED);
     }
-    Req { reason: OK, effects: r#out }
+    Req { reason: Option::None, effects: r#out }
 }
 
 copy struct Caller {
     fi: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 // Least fixed point over checked functions. Every summary grows by at
@@ -1259,14 +1269,14 @@ fn solve_residuals(
     inout pending: ChunkSeq[u64],
     inout budgets: ChunkSeq[u64],
 ) eff [Fail[LintFail]] {
-    let mut heads = ChunkSeq::new[u64]();
+    let mut heads = ChunkSeq::new[Option[u64]]();
     let mut edges = ChunkSeq::new[Caller]();
     pending.clear();
     let mut queued = ChunkSeq::new[bool]();
-    heads.resize(p.fns.len(), U64_MAX);
+    heads.resize(p.fns.len(), Option::None);
     queued.resize(p.fns.len(), false);
     for fi in 0..p.fns.len() {
-        w.residuals.push(Residual { mask: 0, reason: OK });
+        w.residuals.push(Residual { mask: 0, reason: Option::None });
         let f = fn_at(in p, fi);
         if !f.owned || !f.body {
             continue;
@@ -1278,19 +1288,22 @@ fn solve_residuals(
             if a.kind != A_CALL {
                 continue;
             }
-            let target = widen_u64(u32_at(in p.fn_of, widen_u64(a.a)));
-            if target >= p.fns.len() || fn_at(in p, target).pinned {
+            guard let Option::Some(index) = function_of(in p, a.a) else {
+                continue;
+            };
+            let target = widen_u64(index);
+            if fn_at(in p, target).pinned {
                 continue;
             }
-            let next = heads.try_get(target).unwrap_or(U64_MAX);
-            heads.try_set(target, edges.len());
+            let next = heads.try_get(target).unwrap_or(Option::None);
+            heads.try_set(target, Option::Some(edges.len()));
             edges.push(Caller { fi, next });
         }
     }
     while let Option::Some(fi) = pending.pop() {
         queued.try_set(fi, false);
-        let old = w.residuals.try_get(fi).unwrap_or(Residual { mask: 0, reason: OK });
-        if old.reason != OK {
+        let old = w.residuals.try_get(fi).unwrap_or(Residual { mask: 0, reason: Option::None });
+        if old.reason != Option::None {
             continue;
         }
         let f = fn_at(in p, fi);
@@ -1309,12 +1322,15 @@ fn solve_residuals(
                 mask = mask | wrapping_shl_u64(1, wrapping_u32(i));
             }
         }
-        if mask == old.mask && req.reason == OK {
+        if mask == old.mask && req.reason == Option::None {
             continue;
         }
         w.residuals.try_set(fi, Residual { mask, reason: req.reason });
-        let mut edge = heads.try_get(fi).unwrap_or(U64_MAX);
-        while let Option::Some(caller) = edges.try_get(edge) {
+        let mut edge = heads.try_get(fi).unwrap_or(Option::None);
+        while let Option::Some(at_edge) = edge {
+            guard let Option::Some(caller) = edges.try_get(at_edge) else {
+                break;
+            };
             // Charge reverse edges to the caller that owns the call site.
             if !budgets.is_empty() {
                 w.remaining = budgets.try_get(caller.fi).unwrap_or(0);
@@ -1404,7 +1420,7 @@ fn put_type(inout o: ChunkSeq[u8], in p: Prog, in blob: Str, t: u32) {
 
 fn put_effect(inout o: ChunkSeq[u8], in p: Prog, in blob: Str, e: u32) {
     let x = eff_at(in p, e);
-    if x.label != NONE {
+    if x.label != none() {
         put_sym(inout o, in p, in blob, x.label);
         put(inout o, in ": ");
     }
@@ -1972,7 +1988,10 @@ fn analyze_impl(
         } else {
             required(inout p, f.name, inout seen, inout depth, inout w)
         };
-        if req.reason == OK {
+        if let Option::Some(reason) = req.reason {
+            scratch.pending.push(fi);
+            scratch.pending.push(reason);
+        } else {
             let inst = row_at(in p, f.effects).instances;
             for i in 0..list_len(in p, inst) {
                 let e = list_at(in p, inst, i);
@@ -1989,9 +2008,6 @@ fn analyze_impl(
                     nfindings = inc(nfindings);
                 }
             }
-        } else {
-            scratch.pending.push(fi);
-            scratch.pending.push(req.reason);
         }
         projection_findings(
             in p,
@@ -2094,7 +2110,7 @@ pub fn analyze_modes(
         used: 0,
         depth: call_depth,
         residuals: ChunkSeq::new[Residual](),
-        const_time: NONE,
+        const_time: Option::None,
     };
     let mut findings = ChunkSeq::new[u64]();
     findings.push(0);

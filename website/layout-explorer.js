@@ -1,17 +1,17 @@
 // Interactive Vesper Scoped Arena (Region) Byte-Slab & Static Memory Layout Explorer.
 
-function el(tag, className, text) {
+export function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
   if (text !== undefined && text !== null) node.textContent = text;
   return node;
 }
 
-function pill(text, tone = "neutral") {
+export function pill(text, tone = "neutral") {
   return el("span", `dbg-pill dbg-pill-${tone}`, text);
 }
 
-function meta(text) {
+export function meta(text) {
   return el("span", "dbg-meta", text);
 }
 
@@ -34,13 +34,13 @@ function passTone(pm) {
 // Sizes follow `vesper doc` (packages/vesper-doc-engine/src/types.ves). Fields
 // are laid out without padding, every scalar takes a word, and only a `wire
 // struct` packs fields at their own widths.
-const WORD_BYTES = 8;
-const WIDE_BYTES = 16;
-const VIEW_BYTES = 24;
-const CACHE_LINE_BYTES = 64;
+export const WORD_BYTES = 8;
+export const WIDE_BYTES = 16;
+export const VIEW_BYTES = 24;
+export const CACHE_LINE_BYTES = 64;
 
 const WORD_SCALARS = new Set(['bool', 'u8', 'u16', 'u32', 'u64', 'usize', 'i8', 'i16', 'i32', 'i64', 'isize', 'f32', 'f64']);
-const WIDE_SCALARS = new Set(['u128', 'i128']);
+export const WIDE_SCALARS = new Set(['u128', 'i128']);
 const VIEW_TYPES = new Set(['Str', 'String', 'Slice']);
 const HANDLE_TYPES = new Set(['ChunkSeq', 'TiledSeq', 'Atomic']);
 const WIRE_CARRIER_BYTES = { u8: 1, i8: 1, usize: 8, isize: 8, WireFlag8: 1, WireTag16: 2 };
@@ -50,7 +50,7 @@ const WIRE_POINTER = /^[iu]size$/;
 const BITS_PER_BYTE = 8;
 
 // The parts of `a, b, c` that no bracket encloses.
-function splitTopLevel(text) {
+export function splitTopLevel(text) {
   const parts = [];
   let depth = 0;
   let from = 0;
@@ -67,9 +67,20 @@ function splitTopLevel(text) {
   return parts.map(p => p.trim()).filter(Boolean);
 }
 
-function scalarBytes(name) {
+export function scalarBytes(name) {
   if (WIDE_SCALARS.has(name)) return WIDE_BYTES;
   return WORD_SCALARS.has(name) ? WORD_BYTES : null;
+}
+
+// The bytes each element takes in a `ChunkSeq` buffer when narrower than a word.
+export const PACKED_ELEMENT_BYTES = { bool: 1, u8: 1, i8: 1, u16: 2, i16: 2, u32: 4, i32: 4, f32: 4 };
+
+// The `@sentinel_packed` aliases of a program: an `Option` of one takes no tag.
+export function sentinelTypes(source) {
+  const pattern = /@sentinel_packed\s+type\s+(\w+)\s*=\s*\{\s*\w+\s*:\s*(\w+)\s*\|([^}]+)\}/g;
+  return [...source.matchAll(pattern)].map(([, name, base, predicate]) => (
+    { name, base, predicate: predicate.trim(), bytes: scalarBytes(base) ?? WORD_BYTES }
+  ));
 }
 
 // The sum of the sizes, or null when one of them is not known.
@@ -311,13 +322,104 @@ export function renderStructByteBar(layout) {
   return wrap;
 }
 
-export function renderInlineLayoutsPane({ trace, source = "" }) {
-  const d = trace?.declarations || { structs: [], enums: [], quotients: [], functions: [], effects: [], sugars: [], verifyNotes: [] };
-  const body = el("div", "dbg-body");
-  const grid = el("div", "dbg-grid");
+// One cache line of values of a type, each drawn by its parts, under `label`.
+function renderTypeLine(label, size, parts) {
+  const row = el("div", "le-pack-row");
+  const count = Math.max(1, Math.floor(CACHE_LINE_BYTES / size));
+  const left = CACHE_LINE_BYTES - count * size;
+  const caption = el("div", "le-pack-label");
+  caption.append(el("code", "dbg-field-name", label), meta(size > CACHE_LINE_BYTES
+    ? `${size} B each \u00b7 spans ${Math.ceil(size / CACHE_LINE_BYTES)} cache lines`
+    : `${size} B each \u00b7 ${count} per line${left ? `, ${left} B left over` : ""}`));
+  const line = el("div", "le-pack-line");
+  line.style.setProperty("--cache-line-bytes", CACHE_LINE_BYTES);
+  line.setAttribute("role", "img");
+  line.setAttribute("aria-label", `${label}: ${caption.lastChild.textContent}`);
+  for (let i = 0; i < count; i++) {
+    let room = CACHE_LINE_BYTES - i * size;
+    for (const part of parts) {
+      const span = Math.min(part.size, room);
+      if (span <= 0) continue;
+      room -= span;
+      const cell = el("span", `le-pack-elem is-${part.kind} is-instance-${i % 2}`, part.name);
+      cell.style.gridColumn = `span ${span}`;
+      cell.title = `value ${i} \u00b7 ${part.name} (${part.size} B)`;
+      line.append(cell);
+    }
+  }
+  row.append(caption, line);
+  return row;
+}
 
+function structLine(layout) {
+  if (!layout.totalSize) return null;
+  const parts = layout.fields.filter(f => !f.isGhost && f.size).map(f => ({ name: f.name, size: f.size, kind: "value" }));
+  const end = parts.reduce((sum, p) => sum + p.size, 0);
+  if (end < layout.totalSize) parts.push({ name: "pad", size: layout.totalSize - end, kind: "unused" });
+  return renderTypeLine(layout.name, layout.totalSize, parts);
+}
+
+// A tag word, the variant's fields, and what the largest variant leaves unused.
+function variantLines(en, decls, source) {
+  const size = typeBytes(en.name, decls, source);
+  if (size === null || en.reprType) return [];
+  return en.variants.map(v => {
+    const parts = [{ name: "tag", size: WORD_BYTES, kind: "tag" }];
+    v.fields.forEach((f, i) => parts.push({ name: f.name ?? String(i), size: typeBytes(f.ty, decls, source), kind: "value" }));
+    const end = parts.reduce((sum, p) => sum + p.size, 0);
+    if (end < size) parts.push({ name: "unused", size: size - end, kind: "unused" });
+    return renderTypeLine(`${en.name}::${v.name}`, size, parts);
+  });
+}
+
+// The bytes each primitive element takes in a `ChunkSeq` buffer.
+const SEQ_ELEMENT_WIDTHS = [
+  { types: 'u8 \u00b7 i8 \u00b7 bool', bytes: 1 },
+  { types: 'u16 \u00b7 i16', bytes: 2 },
+  { types: 'u32 \u00b7 i32 \u00b7 f32', bytes: 4 },
+  { types: 'u64 \u00b7 i64 \u00b7 f64', bytes: WORD_BYTES },
+];
+// Elements at least this wide have room for their index.
+const INDEXED_ELEMENT_BYTES = 4;
+
+// One cache line of a `ChunkSeq` for each element width.
+function renderSeqPacking() {
+  const card = el("div", "dbg-card");
+  const head = el("div", "dbg-card-head");
+  head.append(
+    el("code", "dbg-fn-name", "ChunkSeq element packing"),
+    el("span", "dbg-meta-right", `one ${CACHE_LINE_BYTES} B cache line per row`),
+  );
+  card.append(head);
+
+  for (const { types, bytes } of SEQ_ELEMENT_WIDTHS) {
+    const count = CACHE_LINE_BYTES / bytes;
+    const row = el("div", "le-pack-row");
+    const label = el("div", "le-pack-label");
+    label.append(el("code", "dbg-field-name", types), meta(`${bytes} B each \u00b7 ${count} per line`));
+    const line = el("div", "le-pack-line");
+    line.style.setProperty("--cache-line-bytes", CACHE_LINE_BYTES);
+    line.setAttribute("role", "img");
+    line.setAttribute("aria-label", `${count} elements of ${bytes} B fill a ${CACHE_LINE_BYTES} B cache line`);
+    for (let i = 0; i < count; i++) {
+      const cell = el("span", `le-pack-elem ${i % 2 === 0 ? "tone-even" : "tone-odd"}`, bytes >= INDEXED_ELEMENT_BYTES ? i : "");
+      cell.style.gridColumn = `span ${bytes}`;
+      cell.title = `element ${i} @ +${i * bytes} B (${bytes} B)`;
+      line.append(cell);
+    }
+    row.append(label, line);
+    card.append(row);
+  }
+  return card;
+}
+
+const NO_DECLARATIONS = { structs: [], enums: [], quotients: [], functions: [], effects: [], sugars: [], verifyNotes: [] };
+
+// How each declared type fills a cache line.
+export function renderTypeLayouts({ trace, source = "" }) {
+  const d = trace?.declarations || NO_DECLARATIONS;
   const left = el("div", "dbg-col");
-  left.append(el("h4", "dbg-col-title", "Byte layouts, cache lines, and niche packing"));
+  left.append(el("h4", "dbg-col-title", "Types in a cache line"));
 
   for (const st of d.structs) {
     const layout = computeStructLayout(st, source, d);
@@ -330,7 +432,9 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     if (layout.isWire) head.append(pill("wire \u00b7 0 pad", "copy"));
     if (st.tiled) head.append(pill(`tiled(${st.tiled})`, "accent"));
     head.append(el("span", "dbg-meta-right", describeLayout(layout)));
-    card.append(head, renderStructByteBar(layout));
+    card.append(head);
+    const line = structLine(layout);
+    if (line) card.append(line);
 
     const list = el("div", "dbg-fields");
     for (const f of layout.fields) {
@@ -368,19 +472,17 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
       r.append(el("code", "dbg-field-val", sig || "unit"));
       list.append(r);
     }
-    card.append(list);
+    card.append(list, ...variantLines(en, d, source));
     left.append(card);
   }
 
-  for (const m of source.matchAll(/@sentinel_packed\s+type\s+(\w+)\s*=\s*\{\s*\w+\s*:\s*(\w+)\s*\|([^}]+)\}/g)) {
-    const [, aliasName, baseTy, pred] = m;
-    const sz = scalarBytes(baseTy) ?? WORD_BYTES;
+  for (const { name, base, predicate, bytes } of sentinelTypes(source)) {
     const card = el("div", "dbg-card");
     const head = el("div", "dbg-card-head");
-    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${aliasName}`), pill(`Option = ${sz} B (saves ${WORD_BYTES} B)`, "copy"));
-    head.append(el("span", "dbg-meta-right", `${Math.floor(CACHE_LINE_BYTES / sz)} / ${CACHE_LINE_BYTES} B L1`));
+    head.append(el("code", "dbg-fn-name", `@sentinel_packed ${name}`), pill(`Option = ${bytes} B (saves ${WORD_BYTES} B)`, "copy"));
     card.append(head);
-    card.append(el("code", "dbg-heap-val", `base ${baseTy} (${sz} B) \u00b7 niche witness (${pred.trim()})`));
+    card.append(el("code", "dbg-heap-val", `base ${base} (${bytes} B) \u00b7 niche witness (${predicate})`));
+    card.append(renderTypeLine(`Option[${name}]`, bytes, [{ name: "value", size: bytes, kind: "value" }]));
     left.append(card);
   }
 
@@ -397,12 +499,15 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     left.append(card);
   }
 
-  if (!left.querySelector(".dbg-card")) {
-    left.append(el("div", "dbg-card dbg-empty", "Primitive and standard-library layouts (ChunkSeq packs u8/i8/bool at 1 B, u16/i16 at 2 B, u32/i32/f32 at 4 B)"));
+  if (!left.querySelector(".dbg-card") || /\bChunkSeq\b/.test(source)) {
+    left.append(renderSeqPacking());
   }
+  return left;
+}
 
+export function renderSignatures({ trace }) {
+  const d = trace?.declarations || NO_DECLARATIONS;
   const right = el("div", "dbg-col");
-  right.append(el("h4", "dbg-col-title", "Modal signatures, projections, and effects"));
 
   for (const fn of d.functions) {
     const card = el("div", "dbg-card");
@@ -451,7 +556,5 @@ export function renderInlineLayoutsPane({ trace, source = "" }) {
     right.append(card);
   }
 
-  grid.append(left, right);
-  body.append(grid);
-  return body;
+  return right;
 }

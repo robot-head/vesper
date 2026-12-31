@@ -12,7 +12,8 @@ function connect(port) {
       const result = await interpret({ source, mode });
       port.postMessage({ ...result, id });
     } catch (error) {
-      const output = error instanceof WebAssembly.RuntimeError
+      // A RangeError is the stack or the memory running out, not a failed start.
+      const output = error instanceof WebAssembly.RuntimeError || error instanceof RangeError
         ? 'The example stopped while checking or running. Try a smaller input.'
         : 'Could not start the Vesper compiler. Try again.';
       port.postMessage({ ok: false, output, id });
