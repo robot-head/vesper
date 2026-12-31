@@ -4249,15 +4249,34 @@ impl Gen {
         let f = self.program.function(fi);
         let ch = self.body_header(f);
         let n = self.program.op(inc(i.a));
-        if !ch.plain || n > ch.params.len() || !self.body_inline_type(ch.result) {
-            let result = default_type(inout self.ctx.types, ch.result);
-            if type_needs_drop(inout self.ctx, result) || contains_box(inout self.ctx, result) {
-                self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
-            }
+        if !ch.plain || n > ch.params.len() {
             return false;
+        }
+        // A result that owns memory moves out of the graph into the caller's
+        // storage, as an inline call's does (`body_inline_call`).
+        let owned = !self.body_inline_type(ch.result);
+        if owned {
+            let result = default_type(inout self.ctx.types, ch.result);
+            if (self.body_lane(result) != LANE_PRODUCT
+                && !self.body_is_sequence(result)
+                && !self.body_is_box(result))
+                || self.body_is_slice(result)
+                || contains_function(inout self.ctx.types, in self.ctx.world, result)
+            {
+                if self.body_owns_memory(result) {
+                    self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
+                }
+                return false;
+            }
         }
         let captured = ch.params.len() -% n;
         for k in 0..ch.params.len() {
+            // A result that owns memory could be a captured value leaving
+            // while the caller's frame still frees it.
+            if owned && k < captured && self.body_owns_memory(n32(u64_at(in ch.pty, k))) {
+                self.why = why_at(why_of(WHY_OWNED_RESULT, 0), widen_u64(i.s0));
+                return false;
+            }
             // A capture may be a function value, its tag (#6716).
             let param_def = default_type(inout self.ctx.types, n32(u64_at(in ch.pty, k)));
             let tag = k < captured && self.ctx.types.node(param_def).kind == TyKind::Fn;
@@ -4315,6 +4334,16 @@ impl Gen {
             if !self.body_operand(in h, inc(at), inout ops) {
                 return false;
             }
+        }
+        // The caller may reserve storage for an aggregate result: prefix the
+        // call index with its size, as `body_inline_call` does.
+        if owned && self.body_lane(ch.result) == LANE_PRODUCT {
+            let size = self.body_product_size(ch.result);
+            if size == 0 || size % WORD_BYTES != 0 {
+                return false;
+            }
+            extra.push(NONE64);
+            extra.push(size);
         }
         extra.push(call);
         builtin_calls.push(call | INLINE_CALL_SLOT);
@@ -5355,6 +5384,11 @@ impl Gen {
             in self.fn_env,
             self.site_inst,
         );
+        // The arms join as one register, so a result that needs the caller's
+        // storage stays refused.
+        if !self.body_inline_type(i.ty) {
+            return false;
+        }
         extra.push(targets.len());
         extra.push(self.body_lane(i.ty));
         let base = self.handle_base;
