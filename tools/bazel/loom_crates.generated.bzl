@@ -66,6 +66,8 @@ LOOM_CRATES = {
                 "//packages/vesper-anvil/blackbox:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/io:package",
+                "//packages/vesper-std/process:package",
             ],
         ),
         struct(

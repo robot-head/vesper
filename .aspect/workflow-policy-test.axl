@@ -9,6 +9,10 @@ _APPROVAL_JOB = "approval"
 _GATE_JOB = "merge-gate"
 _GATE_WORKFLOW = "./.github/workflows/merge-gate.yml"
 _DISPATCH_JOB = "dispatch-platforms"
+_ACCEPTANCE_JOB = "native-and-acceptance-scripts"
+_CACHED_COMPILER_JOBS = ["golden-replays", "package-tests"]
+# The jobs that run acceptance tasks on the prebuilt executables.
+_PREBUILD_JOBS = [_ACCEPTANCE_JOB] + _CACHED_COMPILER_JOBS
 _LINUX_CONTROL_JOBS = [_APPROVAL_JOB, _GATE_JOB, _DISPATCH_JOB]
 _PULL_REQUEST = "github.event_name == 'pull_request'"
 _GATE_CONDITION = "github.event_name != 'pull_request' || needs.merge-gate.result == 'success'"
@@ -150,6 +154,9 @@ def _linux_checks_run_bazel_via_aspect(h):
         "Lean replay": "",
         "Lean replay 2": "",
         "Native and acceptance scripts": "",
+        "Lint": "",
+        "Golden replays": "",
+        "Package tests": "",
     }
     # The job names are the check names that branch protection reads.
     _equal(sorted([job["name"] for job in jobs.values()]), sorted(lanes))
@@ -192,11 +199,14 @@ def _linux_checks_run_bazel_via_aspect(h):
         _equal(job["timeout-minutes"], 360, name)
         # The approval job skips drafts and also runs on a schedule.
         _equal(flow["jobs"][_APPROVAL_JOB]["if"], "${{ !github.event.pull_request.draft }}")
-        _equal(job["needs"], [_APPROVAL_JOB, _GATE_JOB], name)
+        # A job that takes the shipped compiler from the build cache starts
+        # after the job that fills it, and shares its disk cache.
+        cached = key in _CACHED_COMPILER_JOBS
+        _equal(job["needs"], [_APPROVAL_JOB, _GATE_JOB] + ([_ACCEPTANCE_JOB] if cached else []), name)
         checkout = _unique([i for i, step in enumerate(steps) if step.get("uses", "").startswith("actions/checkout@") and "path" not in step["with"]])
         _equal(steps[checkout]["with"]["fetch-depth"], 0, name)
         _equal(steps[checkout + 1]["uses"], "./.github/actions/linux-check", name)
-        _equal(steps[checkout + 1]["with"]["cache-name"], key, name)
+        _equal(steps[checkout + 1]["with"]["cache-name"], _ACCEPTANCE_JOB if cached else key, name)
         _equal(steps[checkout + 1]["with"]["buildbuddy-api-key"], "${{ secrets.BUILDBUDDY_API_KEY }}", name)
         commands = [step["run"] for step in steps if "run" in step]
         _require(all(["\n" not in command for command in commands]), name)
@@ -233,7 +243,7 @@ def _linux_checks_run_bazel_via_aspect(h):
         elif name == "Stage 2 gate tests":
             for task in ("test-wasm-probes", "test-stage2-fixed-point", "test-stage2-runner --seed", "test-native-objects"):
                 _contains("aspect acceptance %s" % task, commands)
-        else:
+        elif name == "Native and acceptance scripts":
             _contains("aspect acceptance test-format-proof", commands)
             for task in ("check-lean-models", "test-certificate-replay", "verify-source-receipt-export", "test-lean-replay"):
                 _absent("aspect ci %s" % task, commands)
@@ -451,14 +461,15 @@ def _merge_gate_guards_pull_request_jobs(h):
             if (path, name) == ("bootstrap-stage1.yml", "stage0-two-seed"):
                 _equal(job["if"], "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'")
                 continue
-            # Direct dependants check the gate, later jobs need one of them.
+            # Direct dependants check the gate, later jobs need only them.
             needs = job["needs"]
-            if type(needs) == "string":
-                _contains(_GATE_JOB, jobs[needs]["needs"], (path, name))
-            else:
-                _contains(_GATE_JOB, needs, (path, name))
+            needs = [needs] if type(needs) == "string" else needs
+            if _GATE_JOB in needs:
                 _contains(_GATE_CONDITION, job["if"], (path, name))
                 _contains("needs.%s.result == 'success'" % needs[0], job["if"], (path, name))
+            else:
+                for need in needs:
+                    _contains(_GATE_JOB, jobs[need]["needs"], (path, name))
 
 def _every_run_waits_for_manual_approval(h):
     approval = h.workflow("ci-approval.yml")
@@ -602,15 +613,32 @@ def _ci_gate_sums_up_every_result_for_branch_protection(h):
     _contains('load("./ci-gate.axl", "GATE_CONTEXT", "RUN_COMPLETED", "RUN_SUCCEEDED", "STATE_SUCCESS")', h.read(".aspect/release-validation.axl"))
 
 _AFTER_PREBUILD = "${{ !cancelled() && steps.prebuild.outcome == 'success' }}"
-_SCHEDULED_AFTER_PREBUILD = "${{ !cancelled() && steps.prebuild.outcome == 'success' && github.event_name == 'schedule' }}"
 
 def _acceptance_checks_run_after_one_fails(h):
-    steps = h.workflow("linux-checks.yml")["jobs"]["native-and-acceptance-scripts"]["steps"]
-    prebuild = [index for index, step in enumerate(steps) if step.get("id") == "prebuild"]
-    _equal(len(prebuild), 1)
-    for step in steps[prebuild[0] + 1:]:
-        only_scheduled = step.get("run", "") == "aspect acceptance test-packages"
-        _equal(step.get("if", ""), _SCHEDULED_AFTER_PREBUILD if only_scheduled else _AFTER_PREBUILD)
+    jobs = h.workflow("linux-checks.yml")["jobs"]
+    for name in _PREBUILD_JOBS:
+        steps = jobs[name]["steps"]
+        prebuild = [index for index, step in enumerate(steps) if step.get("id") == "prebuild"]
+        _equal(len(prebuild), 1)
+        for step in steps[prebuild[0] + 1:]:
+            _equal(step.get("if", ""), _AFTER_PREBUILD)
+
+def _slow_acceptance_work_has_jobs_of_its_own(h):
+    # Each of these takes hours, and GitHub cancels a job after six.
+    jobs = h.workflow("linux-checks.yml")["jobs"]
+    for job, command in (("lint", "aspect acceptance test-lint"),
+                         ("golden-replays", "aspect acceptance test-goldens"),
+                         ("package-tests", "aspect acceptance test-packages")):
+        holders = [name for name, other in jobs.items()
+                   if command in [step.get("run", "") for step in other.get("steps", [])]]
+        _equal(holders, [job])
+    # Every package's tests are too slow for a pull request.
+    _contains("github.event_name == 'schedule'", jobs["package-tests"]["if"])
+    # A job that needs the shipped compiler starts after the one that fills the
+    # build cache, whether or not its checks passed.
+    for name in _CACHED_COMPILER_JOBS:
+        _contains("!cancelled()", jobs[name]["if"])
+        _absent("needs.%s.result" % _ACCEPTANCE_JOB, jobs[name]["if"])
 
 def _native_platform_checks_start_from_the_acceptance_job(h):
     jobs = h.workflow("linux-checks.yml")["jobs"]
@@ -618,7 +646,7 @@ def _native_platform_checks_start_from_the_acceptance_job(h):
     _equal(acceptance["name"], "Native and acceptance scripts")
     _equal(acceptance["steps"][-1]["run"], "aspect ci verify-native-source")
     job = jobs[_DISPATCH_JOB]
-    _equal(job["needs"], "native-and-acceptance-scripts")
+    _equal(job["needs"], ["native-and-acceptance-scripts", "lint", "golden-replays"])
     _equal(job["if"], _PULL_REQUEST + " && github.event.pull_request.head.repo.full_name == github.repository")
     _equal(job["permissions"], {"actions": "write", "contents": "read", "pull-requests": "read"})
     steps = job["steps"]
@@ -950,6 +978,7 @@ def _run(ctx):
         _ci_gate_sums_up_every_result_for_branch_protection,
         _every_run_waits_for_manual_approval,
         _acceptance_checks_run_after_one_fails,
+        _slow_acceptance_work_has_jobs_of_its_own,
         _native_platform_checks_start_from_the_acceptance_job,
         _dedup_retains_distinct_features_and_moves_stdio_checks,
         _release_is_read_only_full_validation_before_ready,

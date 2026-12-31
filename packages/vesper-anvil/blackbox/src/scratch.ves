@@ -1,6 +1,9 @@
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{
+use @vesper-std/fs::with_host_fs;
+use @vesper-std/io::{
+    Fs,
     IoError,
+    Process,
     already_exists,
     canonicalize,
     create_dir_mode,
@@ -11,6 +14,7 @@ use @vesper-std/fs::{
     remove_dir_all,
     symlink_metadata,
 };
+use @vesper-std/process::with_host_process;
 use self::absolute_path;
 
 const RESERVE_ATTEMPTS: u64 = 64;
@@ -48,7 +52,7 @@ fn reservation_prefix(in project: Slice[u8], in prefix: Str, pid: u64) -> ChunkS
 
 /// Atomically reserve a private child directory using a fixed leaf prefix.
 pub fn reserve_directory(in project: Slice[u8], in prefix: Str) -> Option[String]
-    eff [Ffi[StdFs], Fail[IoError]] {
+    eff [Fs, Fail[IoError]] {
     if !valid_leaf(in prefix.as_bytes()) {
         return Option::None;
     }
@@ -84,7 +88,7 @@ pub fn reserve_directory(in project: Slice[u8], in prefix: Str) -> Option[String
 }
 
 /// Allocate a private directory inside a caller-supplied scratch root.
-pub fn open(in parent: Str) -> Result[ScratchDir, ScratchError] eff [Ffi[StdFs]] {
+pub fn open(in parent: Str) -> Result[ScratchDir, ScratchError] eff [Fs] {
     if !absolute_path(in parent.as_bytes()) {
         return Result::Err(ScratchError::InvalidScratchParent);
     }
@@ -136,7 +140,7 @@ pub fn write_file(
     in scratch: ScratchDir,
     in name: Str,
     in data: Slice[u8],
-) -> Result[String, ScratchError] eff [Ffi[StdFs]] {
+) -> Result[String, ScratchError] eff [Fs] {
     if !valid_leaf(in name.as_bytes()) {
         return Result::Err(ScratchError::InvalidScratchLeaf);
     }
@@ -155,7 +159,7 @@ pub fn write_file(
     }
 }
 
-pub fn close(sink scratch: ScratchDir) -> Result[Unit, ScratchError] eff [Ffi[StdFs]] {
+pub fn close(sink scratch: ScratchDir) -> Result[Unit, ScratchError] eff [Fs] {
     let ScratchDir { location } = scratch;
     handle Fail[IoError] in {
         remove_dir_all(in location.as_str());
@@ -172,8 +176,8 @@ pub fn close(sink scratch: ScratchDir) -> Result[Unit, ScratchError] eff [Ffi[St
 /// Run a callback with a scratch directory and remove it on return or I/O failure.
 pub fn with_scratch[R: mod affine](
     in parent: Str,
-    body: fn(in ScratchDir) -> R eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]],
-) -> Result[R, ScratchError] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    body: fn(in ScratchDir) -> R eff [Fs, Process, Fail[IoError]],
+) -> Result[R, ScratchError] eff [Fs, Process] {
     let scratch = match open(in parent) {
         Result::Ok(scratch) => scratch,
         Result::Err(error) => {
@@ -193,11 +197,10 @@ pub fn with_scratch[R: mod affine](
 }
 
 test {
-    use @vesper-std/fs::{exists, invalid_input, read_string};
-    use @vesper-std/fs::walk::{entry_count, list_dir_path};
+    use @vesper-std/io::{exists, invalid_input, read_string};
+    use @vesper-std/io::walk::{entry_count, list_dir_path};
 
-    fn exercise(in scratch: ScratchDir) -> Option[String]
-        eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    fn exercise(in scratch: ScratchDir) -> Option[String] eff [Fs, Process, Fail[IoError]] {
         let name = "diagnostic.ves";
         let source = "fn probe() -> bool { true }";
         let strict_leaf = match write_file(in scratch, in "../escaped.ves", in source.as_bytes()) {
@@ -221,14 +224,20 @@ test {
         }
     }
 
-    fn fail_after_write(in scratch: ScratchDir) -> Unit
-        eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    fn fail_after_write(in scratch: ScratchDir) -> Unit eff [Fs, Process, Fail[IoError]] {
         let _ = write_file(in scratch, in "before-failure", in "retained until cleanup".as_bytes());
         Fail::raise(IoError { kind: invalid_input(), os: 0 })
     }
 
     fn test_scratch_removes_files_after_return_and_io_failure() -> bool
         eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+        with_host_fs(
+            || with_host_process(|| scratch_removes_files_after_return_and_io_failure_on_host())
+        )
+    }
+
+    fn scratch_removes_files_after_return_and_io_failure_on_host() -> bool
+        eff [Fs, Process, Fail[IoError]] {
         let canonical = canonicalize(in ".");
         let root = match String::from_utf8(in canonical.as_slice()) {
             Option::Some(root) => root,
