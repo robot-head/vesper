@@ -11491,11 +11491,11 @@ A handler asks about its client and its time through the response it holds. `res
 <ch-34>
 #chapter-deck[Session Endpoints, RDMA Lifetimes, Protocol Projection, and Quorum Models]
 
-*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects `@choreography` protocols into dual `Session` endpoints. `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
+*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects a `@choreography` protocol into one function for each role (#link(<ch-34-3>)[Section 37.3]). `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
 
 === 37.1 Deadlock-Free Session Typing, RDMA Registration, and Consensus Guarantees
 <ch-34-1>
-`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The WASI macro runs with `macro_emits_effects = []` (#link(<ch-6-4>)[Section 7.4]) and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
+`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The compiler builds the projection in, and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
 
 Chorus types every protocol channel as a `Mode::Linear` `Session[P]` obligation stepping through `Send[Msg, Next]`, `Recv[Msg, Next]`, `Select[L, R]`, `Offer[L, R]`, and `End`. Under Theorem 2 and #link(<ch-4>)[Chapter 4]'s `[T-Let]` Resumption Frame Condition, every channel must reach `End` or transition explicitly onto a fault-recovery handler on transport failure (`NetFail`). Dropped mid-handshake streams and out-of-order replies fail at compile time.
 
@@ -11583,7 +11583,7 @@ linear effect RdmaQp {
 
 === 37.3 Endpoint Projection (`@choreography`) for Zero-Copy Quorum Replication
 <ch-34-3>
-A single `@choreography` block lets Vesper Forge (`@vesper/loom-host`) project synchronized `Leader` and `Follower` functions without global-heap allocation:
+A single `@choreography` function is projected into synchronized `Leader` and `Follower` functions:
 
 ```
 copy struct AppendAck {
@@ -11593,13 +11593,21 @@ copy struct AppendAck {
     accepted: WireFlag8,
 }
 
-// Global choreography: verified mergeable & projected to `Leader` and `Follower` endpoints in <80us!
-@choreography(roles = [Leader, Follower])
+// The transport is an effect: the program declares it and handles it.
+effect ReplicaLink {
+    fn write_ring_va(to: u64, hdr: RaftAppendWireHeader, batch_dma: DmaSlice);
+    fn await_ring_va(from: u64, ring_va: RemoteSlotGrant);
+    fn send_ack(to: u64, ack: AppendAck);
+    fn recv_ack(from: u64) -> AppendAck;
+}
+
+// Lowered to `raft_replicate_slot_leader` and `raft_replicate_slot_follower`.
+@choreography(roles = [Leader, Follower], via = ReplicaLink)
 fn raft_replicate_slot(
     Leader.hdr: RaftAppendWireHeader,
     Leader.batch_dma: DmaSlice,
     Follower.ring_va: RemoteSlotGrant,
-) -> Leader.AppendAck {
+) -> Leader.AppendAck eff [ReplicaLink] {
     // 1. One-sided RDMA WRITE_WITH_IMM delivers payload into Follower's dedicated single-flight slot
     //    and posts a CQ completion fence before Follower snapshots/revokes the Type-2 Memory Window:
     rdma_write_imm Leader.(hdr, batch_dma) -> Follower.ring_va;
@@ -11607,7 +11615,17 @@ fn raft_replicate_slot(
     let Follower.ack: AppendAck = Follower.fence_snapshot_persist_and_ack(sink ring_va);
     comm Follower.ack -> Leader
 }
+```
 
+`@choreography(roles = [..], via = E)` lowers the function once for each role. Role `R`'s function is named `f_r`, takes the `R.` parameters and returns a value only if the result type is `-> R.T`. Every statement of the body names the role that runs it, and each function keeps its own:
+
+- `comm A.x -> B;` calls `E::send_x` in `A` and binds `x` to `E::recv_x` in `B`. Both pass the other role's place in `roles`. As the body's last statement, what `B` receives is its result.
+- `rdma_write_imm A.(x, y) -> B.z;` calls `E::write_z` in `A` and `E::await_z` in `B`.
+- `if A.condition { .. } else { .. }` is a choice that `A` makes. `select A -> B;` at the start of both branches tells `B` which way it went (`E::choose` and `E::chosen`). A role that is not told has to do the same in both branches, or the compiler rejects the choreography.
+
+Any handler of `E` is a transport, so one protocol runs over RDMA, a session, or a scripted test.
+
+```
 // Projected Leader quorum driver combining local WAL write (Section 1.4) + parallel RDMA fan-out:
 fn commit_quorum_batch(
     inout node.{term, commit_index, peers}: RaftLeaderState,

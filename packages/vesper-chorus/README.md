@@ -99,6 +99,7 @@ session duality. The proofs cover the models, not the Vesper packages.
 
 ## Limits
 
-There is no `@choreography` macro. Multi-Paxos keeps its whole log, with no
+The `@choreography` attribute is part of the compiler (manuscript §37.3) and
+does not use this package's session types. Multi-Paxos keeps its whole log, with no
 snapshots, membership change or durable storage. Warp runs on its software NIC,
 and the RDMA model has no hardware behind it.
