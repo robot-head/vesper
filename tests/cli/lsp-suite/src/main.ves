@@ -1037,6 +1037,59 @@ const SHARED_OPEN: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen
 const SHARED_COMPLETION: Str = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/completion\",\"id\":22,\"params\":{\"textDocument\":{\"uri\":\"untitled:shared\"},\"position\":{\"line\":2,\"character\":25}}}";
 const REFUSED_METHOD: Str = "blocked: the receiver is an `in` parameter";
 
+// LSP document versions are signed i32 values. Repeated recovery snapshots
+// must retain the exact version both when opened and after accepted changes.
+const RECOVERY_SIGNED_OPEN: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"untitled:recovery-version","languageId":"vesper","version":-2147483648,"text":"fn main() -> i64 { 0 }\n"}}}"#;
+const RECOVERY_SIGNED_CHANGE_HEAD: Str = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"untitled:recovery-version","version":"#;
+const RECOVERY_SIGNED_CHANGE_TAIL: Str = r#"},"contentChanges":[{"text":"fn main() -> i64 { 0 }\n"}]}}"#;
+const RECOVERY_SIGNED_STATUS: Str = r#"{"jsonrpc":"2.0","id":30,"method":"vesper/recoveryStatus","params":{"textDocument":{"uri":"untitled:recovery-version"}}}"#;
+const RECOVERY_SIGNED_ID: Str = r#""id":30,"#;
+const RECOVERY_VERSION_TAIL: Str = r#","uri":"untitled:recovery-version","version":"#;
+
+fn recovery_version(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in version: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut expected = String::new();
+    expected.push_str(in RECOVERY_VERSION_TAIL);
+    expected.push_str(in version);
+    expected.push_str(in "}}");
+    if write_frame(inout proc, in RECOVERY_SIGNED_STATUS.as_bytes(), DEADLINE_MS)
+        != Result::Ok(())
+    {
+        return false;
+    }
+    loop {
+        let Result::Ok(frame) = read_frame_timeout(inout proc, DEADLINE_MS) else {
+            return false;
+        };
+        if contains(in frame.as_slice(), in RECOVERY_SIGNED_ID) {
+            return contains(in frame.as_slice(), in expected.as_str());
+        }
+    }
+}
+
+fn recovery_change(
+    inout proc.{child, exit_status, stdout_offset}: BlackBoxProc,
+    in version: Str,
+) -> bool eff [Ffi[StdProcess]] {
+    let mut change = String::new();
+    change.push_str(in RECOVERY_SIGNED_CHANGE_HEAD);
+    change.push_str(in version);
+    change.push_str(in RECOVERY_SIGNED_CHANGE_TAIL);
+    write_frame(inout proc, in change.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && recovery_version(inout proc, in version)
+}
+
+fn signed_recovery_versions(inout proc.{child, exit_status, stdout_offset}: BlackBoxProc) -> bool
+    eff [Ffi[StdProcess]] {
+    write_frame(inout proc, in RECOVERY_SIGNED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
+        && recovery_version(inout proc, in "-2147483648")
+        && recovery_change(inout proc, in "-1")
+        && recovery_change(inout proc, in "0")
+        && recovery_change(inout proc, in "2147483647")
+}
+
 const DIGITS: Str = "0123456789";
 const DECIMAL: u64 = 10;
 
@@ -1082,6 +1135,7 @@ fn protocol_requests(inout proc.{child, exit_status, stdout_offset}: BlackBoxPro
     answers(inout proc, in NAMED_INIT, in NAMED_ID)
         && write_frame(inout proc, in IDS_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && answers(inout proc, in NAMED_SYMBOLS, in SYMBOLS_ID)
+        && signed_recovery_versions(inout proc)
         && answers(inout proc, in NEGATIVE_DEFINITION, in NEGATIVE_ID)
         && write_frame(inout proc, in SQUEEZED_OPEN.as_bytes(), DEADLINE_MS) == Result::Ok(())
         && answers(inout proc, in RANGE_FORMAT, in SPLIT_STRUCT)
