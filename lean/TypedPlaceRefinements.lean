@@ -786,3 +786,4 @@ end Vesper.TypedPlaceRefinements
 #print axioms Vesper.TypedPlaceRefinements.dependent_exchange_accurate_and_represented
 #print axioms Vesper.TypedPlaceRefinements.represented_leaves
 #print axioms Vesper.TypedPlaceRefinements.exchange_leaves
+#print axioms Vesper.TypedPlaceRefinements.read_full_local
