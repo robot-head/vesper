@@ -10,6 +10,8 @@ use @vesper/backend-checks::input::{
     MODULE_FILE,
     MODULE_WORDS,
     MODE_EMITTED,
+    STACK_LIMIT_BYTES_AT,
+    STACK_LIMIT_WORDS,
     V_CT,
     V_DF,
     V_RT,
@@ -22,7 +24,7 @@ use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::{Names, names_new};
 use @vesper/check-data::util::{add, n32, packed_text_words, w};
 use @vesper/check-effects::prog::Prog;
-use self::build::{constant_time, det_float, realtime, world_function};
+use self::build::{constant_time, det_float, realtime, stack_limit, world_function};
 use self::capabilities::capture;
 use self::metadata::source_words;
 use self::policy::apply_policy;
@@ -141,6 +143,15 @@ pub fn store_with_policy(in ctx: Cx, in policy: Slice[u8]) -> ChunkSeq[u8] {
         ctx.names
             .put_words(n32(ctx.modules.try_get(add(at, MODULE_FILE)).unwrap_or(0)), inout rows);
     }
+    let limits = ctx.cap_stack_limit.len() / STACK_LIMIT_WORDS;
+    if limits != 0 {
+        rows.push(limits);
+        for k in 0..limits {
+            let at = k *% STACK_LIMIT_WORDS;
+            ctx.names.put_words(n32(ctx.cap_stack_limit.try_get(at).unwrap_or(0)), inout rows);
+            rows.push(ctx.cap_stack_limit.try_get(add(at, STACK_LIMIT_BYTES_AT)).unwrap_or(0));
+        }
+    }
     bytes.resize(add(HEADER_WORDS, rows.len()) *% WORD_BYTES, 0);
     let _ = bytes.try_write_u64_le(0, FORMAT_VERSION);
     let _ = bytes.try_write_u64_le(WORD_BYTES, ctx.mode);
@@ -229,6 +240,7 @@ fn decode(
         cap_det_float,
         cap_realtime,
         cap_reject_unbounded,
+        cap_stack_limit,
         file,
         modules,
         names,
@@ -359,6 +371,18 @@ fn decode(
         ctx.modules.push(base);
         ctx.modules.push(name);
     }
+    // The `@stack_limit` rows follow the modules when the program has any.
+    if cursor.ok && cursor.pos < bytes.len() {
+        let limits = cursor.count(in bytes);
+        for i in 0..limits {
+            let name = cursor.symbol(in bytes, inout ctx.names);
+            let allowed = cursor.word(in bytes);
+            if !cursor.ok {
+                return false;
+            }
+            stack_limit(inout ctx, name, allowed);
+        }
+    }
     cursor.ok
         && cursor.pos == bytes.len()
         && (policy_size == 0 || apply_policy(inout ctx, in section[end..section.len()]))
@@ -373,6 +397,7 @@ pub fn restore(
         cap_det_float,
         cap_realtime,
         cap_reject_unbounded,
+        cap_stack_limit,
         error_text,
         failed,
         file,

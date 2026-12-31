@@ -9788,6 +9788,8 @@ theorem step_conserves_total (op : Op) (s : State) :
 <ch-24-5>
 `@vesper/silicon` (`packages/vesper-silicon`) implements the SVD/Devicetree register model, `@svd_pac` mixed-access (`W1C`/`RC`/`RW`) hazard checks, and the Stage 5 call-graph worst-case stack-depth (WCSD) verifier. Over emitted `MachineFrameInfo` records (`frame_bytes`, direct `callees`, `has_indirect_call`, `suspends_fiber`), memoized depth-first traversal rejects recursion cycles (`UnboundedRecursionInFreestanding`), unannotated indirect calls (`IndirectCallWithoutStackBound`), fiber suspension reachable from `@isr` roots (`SuspensionForbiddenInIsr`), and entry points whose cumulative frame depth plus architecture exception-frame reserve exceeds `@stack_limit`.
 
+`@stack_limit(bytes = N)` on a function has `vesper build` measure that function's worst-case stack depth on the machine code it emits: its frame plus the deepest chain of calls below it. The build fails when the depth exceeds `N`, or has no bound because the chain holds a recursive call, an indirect call or a call with no declared stack bound. Each instance of a generic function is measured, and a function the program never calls has no code to measure. A function expanded into its callers, such as one that performs an operation its caller handles, has no code of its own either, so the build refuses its limit. Native builds for `x86_64` and `aarch64` and bare-metal images check the limit; `vesper check`, `vesper run` and Wasm builds accept the attribute without measuring it. A bare-metal image's trap entry restarts at the top of the stack, so a trap adds nothing below the function it interrupts.
+
 
 == 28. Vesper eBPF: Kernel and XDP Programs with Pre-Flight Checks
 <ch-25>
