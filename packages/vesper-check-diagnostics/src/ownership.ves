@@ -78,6 +78,7 @@ use @vesper/check-data::names::{
     CHECKED_INDEX_MUT,
     GENERATOR_FRAME_PREFIX,
     OUT_STORAGE,
+    PULSE_NURSERY_TYPE,
     SEQUENCE_IS_EMPTY,
     SEQ_LEN,
 };
@@ -1187,6 +1188,39 @@ fn lent_argument_call(in ck: Ck, argument: u32) -> u32 {
 pub fn lent_in_argument(in ck: Ck, argument: u32) -> bool {
     let lent = lent_argument(in ck, argument);
     lent.call != NONE32 && lent.pass == P_IN
+}
+
+const SPAWN_METHOD: Str = "spawn";
+const SPAWN_LOCAL_METHOD: Str = "spawn_local";
+
+// Whether `argument` is the child that `Nursery::spawn` or `spawn_local`
+// runs. The nursery joins it before the body that holds the borrowed places
+// returns, so the child borrows what it captures.
+fn spawned_child(in ck: Ck, argument: u32) -> bool {
+    for i in widen_u64(argument) +% 1..ck.holders_end(argument) {
+        let id = wrapping_u32(i);
+        if ck.ex_kind(id) != E_CALL {
+            continue;
+        }
+        let call = ck.ex(id);
+        for k in 0..widen_u64(call.n) {
+            if arg_at(in ck, widen_u64(call.a) +% k).expr != argument {
+                continue;
+            }
+            let callee = ck.ex(call.x);
+            if callee.kind != E_FIELD
+                || !(is_method(in ck, callee.y, SPAWN_METHOD)
+                    || is_method(in ck, callee.y, SPAWN_LOCAL_METHOD))
+            {
+                return false;
+            }
+            let ty = ex_type(in ck, callee.x);
+            return ty != NONE32
+                && ck.ctx.types.kind(ty) == TyKind::Named
+                && ck.ctx.names.spells(ck.ctx.types.name(ty), in PULSE_NURSERY_TYPE.as_bytes());
+        }
+    }
+    false
 }
 
 // A literal lent to an `in` function parameter borrows the `in` parameters it
@@ -11056,6 +11090,7 @@ pub fn maybe_ownership_error(
                     )
                     && !lent_inout_capture(in ck, in user, in spans, wrapping_u32(i), name)
                     && !lent_in_capture(in ck, in user, in spans, ex.start, lent, name)
+                    && !spawned_child(in ck, wrapping_u32(i))
                     && !refuse_capture(
                         in ck,
                         in user,
