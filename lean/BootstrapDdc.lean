@@ -272,11 +272,42 @@ namespace Release
 
 variable {Key Image Compiler : Type}
 
+theorem perm_erase {α : Type} [DecidableEq α] {a : α} :
+    ∀ {l : List α}, a ∈ l → l.Perm (a :: l.erase a)
+  | [], h => nomatch h
+  | b :: l, h => by
+    by_cases hb : b = a
+    · subst hb
+      rw [List.erase_cons_head]
+    · have mem : a ∈ l := by
+        cases h with
+        | head => exact absurd rfl hb
+        | tail _ h => exact h
+      rw [List.erase_cons_tail (fun same => hb (eq_of_beq same))]
+      exact ((perm_erase mem).cons b).trans (.swap a b _)
+
+/-- The executable permutation test, proved without `Classical.choice`. -/
+theorem isPerm_iff {α : Type} [DecidableEq α] (l₁ l₂ : List α) :
+    l₁.isPerm l₂ = true ↔ l₁.Perm l₂ := by
+  induction l₁ generalizing l₂ with
+  | nil =>
+    cases l₂ with
+    | nil => exact ⟨fun _ => .nil, fun _ => rfl⟩
+    | cons b l₂ => exact ⟨fun h => Bool.noConfusion h, fun h => nomatch h.length_eq⟩
+  | cons a l₁ ih =>
+    simp only [List.isPerm, Bool.and_eq_true, List.contains_iff_mem, ih]
+    constructor
+    · intro ⟨mem, perm⟩
+      exact (perm.cons a).trans (perm_erase mem).symm
+    · intro perm
+      have mem : a ∈ l₂ := perm.mem_iff.mp List.mem_cons_self
+      exact ⟨mem, (perm.trans (perm_erase mem)).cons_inv⟩
+
 /-- One entry per requested product. The order of a report is immaterial. -/
 def compare [DecidableEq Key] [DecidableEq Image]
     (plan : List Key) (files : List (Key × Image))
     (early fixed : Key → Option Image) : Bool :=
-  decide (plan ≠ [] ∧ plan.Nodup ∧ (files.map Prod.fst).Perm plan) &&
+  decide (plan ≠ []) && decide plan.Nodup && (files.map Prod.fst).isPerm plan &&
     files.all fun row =>
       decide (early row.1 = some row.2 ∧ fixed row.1 = some row.2)
 
@@ -286,7 +317,8 @@ theorem compare_iff [DecidableEq Key] [DecidableEq Image]
     compare plan files early fixed = true ↔
       (plan ≠ [] ∧ plan.Nodup ∧ (files.map Prod.fst).Perm plan) ∧
       ∀ row ∈ files, early row.1 = some row.2 ∧ fixed row.1 = some row.2 := by
-  simp only [compare, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true]
+  simp only [compare, Bool.and_eq_true, decide_eq_true_eq, isPerm_iff, List.all_eq_true,
+    and_assoc]
 
 /-- Every planned key has a unique image, even for a reordered report. -/
 theorem coverage [DecidableEq Key] [DecidableEq Image]
@@ -385,6 +417,8 @@ end Vesper.BootstrapDdc
 #print axioms Vesper.BootstrapDdc.attested_obligations
 #print axioms Vesper.BootstrapDdc.two_build_bytes
 #print axioms Vesper.BootstrapDdc.two_build_ddc
+#print axioms Vesper.BootstrapDdc.Release.perm_erase
+#print axioms Vesper.BootstrapDdc.Release.isPerm_iff
 #print axioms Vesper.BootstrapDdc.Release.compare_iff
 #print axioms Vesper.BootstrapDdc.Release.coverage
 #print axioms Vesper.BootstrapDdc.Release.stable
