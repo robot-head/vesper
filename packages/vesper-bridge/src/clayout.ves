@@ -328,13 +328,17 @@ fn word_is(in s: Slice[u8], word: Word, in text: Str) -> bool {
     same_bytes(in s[word.start..word.end], in text.as_bytes())
 }
 
-// The words of `start..end`, split at single spaces.
+// The words of `start..end`, split at single spaces. No accepted probe
+// line has more than FIELD_WORDS words; five words suffice to refuse it.
 fn split_words(in s: Slice[u8], start: u64, end: u64) -> ChunkSeq[Word] {
     let mut words: ChunkSeq[Word] = ChunkSeq::new[Word]();
     let mut from = start;
     for i in start..end {
         if s.try_get(i).unwrap_or(0) == ASCII_SPACE {
             words.push(Word { start: from, end: i });
+            if words.len() > FIELD_WORDS {
+                return words;
+            }
             from = i +% 1;
         }
     }
@@ -500,5 +504,58 @@ pub fn field_path(in fields: FieldPaths, index: u64) -> ChunkSeq[u8] {
             copy_bytes(in arena[row.path_start..row.path_end])
         },
         Option::None => ChunkSeq::new[u8](),
+    }
+}
+
+test {
+    fn test_probe_split_refuses_unbounded_word_metadata() -> bool {
+        let mut spaces = ChunkSeq::new[u8]();
+        spaces.resize(MAX_PROBE_OUTPUT, ASCII_SPACE);
+        let words = split_words(in spaces.as_slice(), 0, spaces.len());
+        words.len() == FIELD_WORDS +% 1
+    }
+
+    fn probe_test_layout() -> WireLayout {
+        WireLayout {
+            arena: ChunkSeq::new[u8](),
+            nodes: ChunkSeq::new[self::layout::Node](),
+            name_start: 0,
+            name_end: 0,
+            size: 16,
+            alignment: 8,
+            first: 0,
+            count: 0,
+        }
+    }
+
+    fn malformed_at(in layout: WireLayout, in out_text: Slice[u8], line: u64) -> bool {
+        let problems = check_c_layout(in layout, in out_text);
+        problems.len() == 1
+            && problems.try_get(0) == Option::Some(CLayoutMismatch::Malformed { line })
+    }
+
+    fn test_probe_word_bound_keeps_single_spaces_and_malformed_line() -> bool {
+        let layout = probe_test_layout();
+        // Exactly four words with an empty field-name word is still parsed
+        // as before; this checker ignores unknown reported fields.
+        let accepted = "vesper-c-layout/1\r\nsize 16\r\nalign 8\r\nfield  0 8\r\n";
+        if !check_c_layout(in layout, in accepted.as_bytes()).is_empty() {
+            return false;
+        }
+        let repeated = "vesper-c-layout/1\nsize  16\nalign 8\n";
+        let extra = "vesper-c-layout/1\nsize 16\nalign 8\nfield a 0 8 extra\n";
+        if !malformed_at(in layout, in repeated.as_bytes(), 2)
+            || !malformed_at(in layout, in extra.as_bytes(), 4)
+        {
+            return false;
+        }
+        let mut spaces = ChunkSeq::new[u8]();
+        spaces.extend(in "vesper-c-layout/1\n".as_bytes());
+        spaces.resize(MAX_PROBE_OUTPUT, ASCII_SPACE);
+        if !malformed_at(in layout, in spaces.as_slice(), 2) {
+            return false;
+        }
+        spaces.push(ASCII_SPACE);
+        malformed_at(in layout, in spaces.as_slice(), WHOLE_OUTPUT)
     }
 }
