@@ -98,6 +98,7 @@ const K_FOREIGN_HANDLER: u8 = 15;
 const K_UNKNOWN_FUNCTION: u8 = 16;
 const K_UNSUPPORTED: u8 = 17;
 const K_CALLBACK_ARGUMENT: u8 = 18;
+const K_CALLBACK_THREAD: u8 = 19;
 
 // The `pass` of a parameter written without a mode.
 const PASS_UNMARKED: u8 = 0;
@@ -1742,11 +1743,9 @@ test {
             BridgeLowered::BridgeModule(_) => DECLINE_NONE,
             BridgeLowered::BridgeDeclined(code) => code,
             BridgeLowered::BridgeRefused(_) => WORKER_REFUSED,
-            BridgeLowered::BridgeRejected(error) =>
-                if error.code.as_bytes().eq(in CODE_CALLBACK_ARGUMENT.as_bytes())
-            {
+            BridgeLowered::BridgeRejected(error) => if error.kind == K_CALLBACK_ARGUMENT {
                 WORKER_E0831
-            } else if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+            } else if error.kind == K_CALLBACK_THREAD {
                 WORKER_E0832
             } else {
                 WORKER_MISTAKE
@@ -1768,7 +1767,7 @@ test {
             in source,
             sink lowered.ast,
         ) {
-            if error.code.as_bytes().eq(in CODE_CALLBACK_THREAD.as_bytes()) {
+            if error.kind == K_CALLBACK_THREAD {
                 for i in error.start..error.end {
                     text.push(source.as_bytes().try_get(i).unwrap_or(0));
                 }
@@ -2084,11 +2083,10 @@ pub enum BridgeLowered {
 }
 
 // A mistake in the module's foreign calls, at `start..end` of the source.
-// `code` is its diagnostic code, or "" where the language gives it none;
-// `kind` names it then.
+// `error_code` gives the diagnostic code of its `kind`, and `error_kind_name`
+// names a kind the language gives no code.
 pub struct BridgeError {
-    pub code: Str,
-    pub kind: Str,
+    pub kind: u8,
     pub message: ChunkSeq[u8],
     pub start: u64,
     pub end: u64,
@@ -2098,8 +2096,20 @@ const CODE_CALLBACK_ARGUMENT: Str = "E0831";
 const CODE_CALLBACK_THREAD: Str = "E0832";
 const CALLBACK_THREAD_MESSAGE: Str = "C may call this kept function on another thread, where per-thread values (`TiledSeq`, regions) do not exist, and the check cannot prove that it reaches none (E0832)";
 
+// The diagnostic code of a kind of mistake, "" where the language gives it
+// none.
+pub fn error_code(kind: u8) -> Str {
+    if kind == K_CALLBACK_ARGUMENT {
+        CODE_CALLBACK_ARGUMENT
+    } else if kind == K_CALLBACK_THREAD {
+        CODE_CALLBACK_THREAD
+    } else {
+        ""
+    }
+}
+
 // The name of a kind of mistake that has no diagnostic code.
-fn error_kind_name(kind: u8) -> Str {
+pub fn error_kind_name(kind: u8) -> Str {
     if kind == K_MALFORMED {
         "MalformedCapability"
     } else if kind == K_UNKNOWN_LIBRARY {
@@ -2123,17 +2133,7 @@ fn error_kind_name(kind: u8) -> Str {
 fn walk_error(in state: S, err: Err) -> BridgeError {
     let mut message = ChunkSeq::new[u8]();
     message.extend(in state.text[state.start(err.msg).. state.end(err.msg)]);
-    BridgeError {
-        code: if err.kind == K_CALLBACK_ARGUMENT {
-            CODE_CALLBACK_ARGUMENT
-        } else {
-            ""
-        },
-        kind: error_kind_name(err.kind),
-        message,
-        start: err.start,
-        end: err.end,
-    }
+    BridgeError { kind: err.kind, message, start: err.start, end: err.end }
 }
 
 // Why a library function named like a carrier read is refused: the checker
@@ -2363,8 +2363,7 @@ pub fn bridge_lower(
         );
         return BridgeLowered::BridgeRejected(
             BridgeError {
-                code: CODE_CALLBACK_THREAD,
-                kind: "",
+                kind: K_CALLBACK_THREAD,
                 message,
                 start: span >> SPAN_HALF_BITS,
                 end: span & SPAN_END_MASK,

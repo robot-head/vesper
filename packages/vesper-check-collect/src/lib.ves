@@ -53,7 +53,10 @@ use @vesper/ast::{
     LIT_STRING,
     MODE_SPEC_TYPE_NAME,
     OPEN_ENUM_WORDS,
+    PROJECTION_TYPE_NAME,
     ParamNode,
+    TYPE_FUNCTION,
+    TYPE_NAMED,
     TYPE_PART_I_EXPR,
     TraitNode,
     TraitRefNode,
@@ -73,7 +76,7 @@ use @vesper/ast::{
     type_at,
     type_name,
 };
-use @vesper/ast::generators::{GeneratorShell, generator_shell, generator_shells};
+use @vesper/ast::generators::{EX_INDEX, GeneratorShell, generator_shell, generator_shells};
 use @vesper/ast::lower::{lower_source, lower_source_tests};
 use @vesper/ast::region_calls::{passes_region_argument, region_instance_shift};
 use @vesper/ast::simd::vector_lane_bits;
@@ -82,6 +85,7 @@ use @vesper/check-data::names::{
     BLACK_BOX,
     CORE_TRAIT_PREFIX,
     GENERATOR_STREAM_PACKAGE,
+    HALF_OPEN_RANGE,
     NODE_ID_NAME,
     REGION_SEQ_NAME,
     region_handle_name,
@@ -2773,6 +2777,129 @@ pub fn typing_declined(in source: Str, in a: Ast) -> bool {
     a.m_bounds.len() > 0 || frontend_syntax(in source, in a, true, false) || has_generator(in a)
 }
 
+// Whether `a` declares a named model (`model Name: Trait for Type`).
+pub fn has_named_model(in a: Ast) -> bool {
+    for i in 0..a.confs.len() {
+        if conf_node(in a, wrapping_u32(i)).model != none() {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether a type of `a` is an associated type projection.
+pub fn has_trait_projection(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind == TYPE_NAMED && name_is(in a, node.a, in PROJECTION_TYPE_NAME) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether a trait of `a` takes an effect row (`trait Name[r: eff]`).
+pub fn has_row_generic_trait(in a: Ast) -> bool {
+    for i in 0..a.traits.len() {
+        if let Option::Some(tr) = a.traits.get(idx_from_raw[TraitNode](wrapping_u32(i))) {
+            for k in 0..list_len(in a, tr.generics) {
+                if generic_node(in a, list_at(in a, tr.generics, k)).row {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a callback type of `a` ends in an effect row (`f: fn() eff [| r]`).
+pub fn has_callback_row(in a: Ast) -> bool {
+    for i in 0..a.types.len() {
+        if let Option::Some(node) = a.types.get(idx_from_raw[TypeNode](wrapping_u32(i))) {
+            if node.kind != TYPE_FUNCTION {
+                continue;
+            }
+            let tail = a.effects
+                .get_or(
+                    idx_from_raw[EffectsNode](node.c),
+                    EffectsNode { instances: 0, tail: none() },
+                )
+                .tail;
+            if tail != none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the function of `a` named `name` takes a type parameter. The
+// ownership walk takes the values of one without a usage bound as linear.
+pub fn takes_type_parameter(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.fns.len() {
+        let Option::Some(f) = a.fns.at(i) else {
+            continue;
+        };
+        let written = name_text(in a, f.name);
+        let text = written.as_bytes();
+        if text.len() != name.len() {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..name.len() {
+            if text.try_get(k) != name.try_get(k) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        for k in 0..list_len(in a, f.generics) {
+            let g = generic_node(in a, list_at(in a, f.generics, k));
+            if !g.row && g.bound != DIM_GENERIC_BOUND {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether `a` slices an array that is itself an element (`m[i][lo..hi]`,
+// `rows[k].regs[lo..hi]`).
+pub fn has_element_slice(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        let e = expr_at(in a, wrapping_u32(i));
+        if e.kind == EX_INDEX && is_interval(in a, e.b) && through_element(in a, e.a) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the expression `id` is the interval `lo..hi` of an index.
+fn is_interval(in a: Ast, id: u32) -> bool {
+    let e = expr_at(in a, id);
+    e.kind == EX_BINARY && name_is(in a, e.a, in HALF_OPEN_RANGE)
+}
+
+// Whether the place `id` is an element, or a field of one.
+fn through_element(in a: Ast, id: u32) -> bool {
+    let mut at = id;
+    for _ in 0..a.exprs.len() {
+        let e = expr_at(in a, at);
+        if e.kind == EX_INDEX {
+            return !is_interval(in a, e.b);
+        }
+        if e.kind != EX_FIELD {
+            break;
+        }
+        at = e.a;
+    }
+    false
+}
+
 // Why `typing_declined` declines `a`, as one of the TYPING_* words below, or
 // TYPING_CLEAN when it does not.
 pub const TYPING_CLEAN: u64 = 0;
@@ -3958,6 +4085,14 @@ fn plain_conformances(
     // `dyn`.
     if confs.is_empty() || a.trait_refs.len() != conformances {
         return Option::None;
+    }
+    // A `dyn` type is looked for by name too: a package's merged module
+    // drops the type node a conformance's parse leaves, so the node of one
+    // `dyn` passes for it in `conformance_names_plain`.
+    for i in 0..heads.len() {
+        if dyn_names_trait(in a, word32(in heads, i)) {
+            return Option::None;
+        }
     }
     for i in 0..confs.len() {
         let x = conf_node(in a, item_node(in a, word32(in confs, i)).node);

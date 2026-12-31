@@ -452,6 +452,7 @@ use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kin
 use @vesper/test-runner::attrs::extract_token_attrs;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
+    builtin_method,
     excludes_method,
     impl_method_shares,
     maybe_ownership_error,
@@ -503,7 +504,14 @@ use self::profiles::{
     vector_method_module,
 };
 use self::projections::projections_of;
-use self::scopes::{SHAPE_ARGS, column_type_args, stray_numeric_type, unscoped_generic};
+use self::scopes::{
+    SCOPE_CALLBACK_ROW,
+    SCOPE_OK,
+    SHAPE_ARGS,
+    column_type_args,
+    stray_numeric_type,
+    unscoped_generic,
+};
 use self::struct_update::{WHY_NONE, struct_update_module, why_text};
 use self::telemetry::telemetry_rows;
 use self::trace::{TRACE_BEACON_ONLY, TRACE_BEACON_TELEMETRABLE, trace_rows};
@@ -746,7 +754,7 @@ const FAILED_REFINEMENT: Str = "refinement does not hold for all inputs";
 const REFINEMENT_LABEL: Str = "required refinement";
 const UNPROVED_REFINEMENT: Str = "refinement could not be proved or refuted within the solver's work limit";
 const UNPROVED_SUMMARY: Str = "refinement could not be proved: the checker knows only part of what a loop or an unmodelled operation leaves behind";
-const REASON_SKIPPED: Str = "skipped-function";
+pub const REASON_SKIPPED: Str = "skipped-function";
 const BRAND_MISMATCH_CODE: Str = "E0200";
 const HELD_MESSAGE_HOLDS: Str = "' holds the lent callback '";
 const HELD_MESSAGE_END: Str = "', so it cannot leave this call; call it or read the other fields";
@@ -785,7 +793,8 @@ const REASON_CLEAN: Str = "post-checks";
 const REASON_UNRESOLVED_TYPES: Str = "type-validity: unknown names unavailable";
 const REASON_INVALID_TYPE: Str = "type-validity: unexplained invalid type";
 const REASON_TYPE_BOUNDS: Str = "type-validity: generic bounds";
-const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_GENERIC: Str = "type-validity: unscoped generic";
+pub const REASON_UNSCOPED_ROW: Str = "type-validity: unscoped callback row";
 // A type alias the reference checker rejects (E0221: a cycle, a wrong argument count, a name
 // two declarations share) or that `expand_type_aliases` does not model.
 const REASON_TYPE_ALIAS: Str = "type-alias";
@@ -3395,10 +3404,14 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             }
         }
     }
+    // A builtin's operands are lent only where the call says so, whatever
+    // functions share its name.
+    let builtin = method && builtin_method(in ck, ex_type(in ck, callee.x), callee.y, ex.n);
     if method
         && !capability
         && possibly_frozen(in ck, in binders, callee.x)
-        && (method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x))
+        && ((!builtin
+            && method_lends_receiver(inout ck, in binders, callee.y, ex_type(in ck, callee.x)))
             || seq_method_may_lend(inout ck, ex, callee)
             || string_method_mutates(in ck, callee))
     {
@@ -3426,7 +3439,9 @@ fn call_borrows_frozen(inout ck: Ck, ex: Ex, in binders: FrozenBinders) -> bool 
             continue;
         }
         if method {
-            if method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x)) {
+            if !builtin
+                && method_param_inout(inout ck, callee.y, i +% 1, ex_type(in ck, callee.x))
+            {
                 return true;
             }
         } else if fn_ty != NONE32 {
@@ -10102,7 +10117,7 @@ fn typed_checks(
             unscoped_generic(inout ck, in source, scan_len, in a, in a, in explained)
         };
         // A region label the declared sites alone spell is E0797 there.
-        if unscoped && !type_rows {
+        if unscoped != SCOPE_OK && !type_rows {
             match unknown_names(in source, in a, inout ck) {
                 Option::Some((names, sites)) => {
                     bodies = sites;
@@ -10120,7 +10135,10 @@ fn typed_checks(
                 };
             }
         }
-        if unscoped {
+        if unscoped == SCOPE_CALLBACK_ROW {
+            return reason_text(in REASON_UNSCOPED_ROW);
+        }
+        if unscoped != SCOPE_OK {
             return reason_text(in REASON_UNSCOPED_GENERIC);
         }
     }
@@ -10570,6 +10588,7 @@ fn pass1_ownership_rows(
     if maybe_invalid_type(inout ck, input_types, numeric_ok, false, in explained)
         || maybe_exceeds_bounds(inout ck, input_types, in generic_names(in ck))
         || unscoped_generic(inout ck, in source, scan_len, in a, in original, in explained)
+            != SCOPE_OK
     {
         return false;
     }
