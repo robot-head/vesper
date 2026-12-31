@@ -337,6 +337,7 @@ function renderSeqPacking() {
     const label = el("div", "le-pack-label");
     label.append(el("code", "dbg-field-name", types), meta(`${bytes} B each \u00b7 ${count} per line`));
     const line = el("div", "le-pack-line");
+    line.style.setProperty("--cache-line-bytes", CACHE_LINE_BYTES);
     line.setAttribute("role", "img");
     line.setAttribute("aria-label", `${count} elements of ${bytes} B fill a ${CACHE_LINE_BYTES} B cache line`);
     for (let i = 0; i < count; i++) {
