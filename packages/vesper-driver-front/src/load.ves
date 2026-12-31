@@ -1894,6 +1894,68 @@ fn add_sys_library(
     l.vsys.push(0);
 }
 
+// Earlier successfully mounted files in this package, identified by their
+// canonical filesystem paths rather than the manifest's spelling.
+struct MountedSysFile {
+    path: ChunkSeq[u8],
+    name: ChunkSeq[u8],
+}
+
+fn duplicate_sys_file(in mounted: ChunkSeq[MountedSysFile], in file: Slice[u8]) -> ChunkSeq[u8] {
+    let mut why = ChunkSeq::new[u8]();
+    for previous in mounted.as_slice() {
+        if eq(in previous.path.as_slice(), in file) {
+            why.extend(in "file already mounted by [".as_bytes());
+            why.extend(in MODULE_FIELD_PREFIX.as_bytes());
+            why.extend(in previous.name.as_slice());
+            why.extend(in "]".as_bytes());
+            break;
+        }
+    }
+    why
+}
+
+fn mounted_sys_file(sink path: ChunkSeq[u8], in name: Slice[u8]) -> MountedSysFile {
+    MountedSysFile { path, name: copy(in name, 0, name.len()) }
+}
+
+test {
+    fn test_duplicate_sys_file_names_first_mount() -> bool {
+        let mut mounted = ChunkSeq::new[MountedSysFile]();
+        let first = "/package/sys/probe.vsys".as_bytes();
+        let other = "/package/sys/other.vsys".as_bytes();
+        let clean = duplicate_sys_file(in mounted, in first).is_empty();
+        mounted.push(mounted_sys_file(copy(in first, 0, first.len()), in "again".as_bytes()));
+        let same = duplicate_sys_file(in mounted, in first);
+        let different = duplicate_sys_file(in mounted, in other).is_empty();
+        mounted.push(mounted_sys_file(copy(in other, 0, other.len()), in "other".as_bytes()));
+        let second = duplicate_sys_file(in mounted, in other);
+        let mut file = new_ld(false, false, ChunkSeq::new[u8](), false);
+        let mut expected = new_ld(false, false, ChunkSeq::new[u8](), false);
+        let shown = "pkg".as_bytes();
+        refused_file(
+            inout file,
+            in shown,
+            in "vsys.probe".as_bytes(),
+            in "sys/probe.vsys".as_bytes(),
+            in same.as_slice(),
+        );
+        manifest_error(
+            inout expected,
+            in shown,
+            INVALID_PACKAGE,
+            in "vsys.probe 'sys/probe.vsys': file already mounted by [vsys.again]".as_bytes(),
+        );
+        clean
+            && different
+            && eq(in same.as_slice(), in "file already mounted by [vsys.again]".as_bytes())
+            && eq(in second.as_slice(), in "file already mounted by [vsys.other]".as_bytes())
+            && file.manifest_errors == 1
+            && eq(in file.manifest_text.as_slice(), in expected.manifest_text.as_slice())
+            && eq(in file.manifest_json.as_slice(), in expected.manifest_json.as_slice())
+    }
+}
+
 // Reads each `[vsys.<name>]` of package `owner` for the selected target,
 // mounts its declarations as `sys::<name>` and keeps the library its
 // functions call.
@@ -1906,6 +1968,7 @@ fn mount_sys_modules(
     in shown: Slice[u8],
     in nshown: Slice[u8],
 ) eff [Ffi[StdFs]] {
+    let mut mounted = ChunkSeq::new[MountedSysFile]();
     for k in 0..m.modules.len() / MODULE_WORDS {
         let at = k *% MODULE_WORDS;
         let name = module_text(in m, at +% WORD_NAME);
@@ -1949,6 +2012,15 @@ fn mount_sys_modules(
             refused_file(inout l, in shown, in field.as_slice(), in ps, in NO_FILE.as_bytes());
             continue;
         }
+        let identity = canonical(inout l, in file.as_slice());
+        if l.failed {
+            return;
+        }
+        let duplicate = duplicate_sys_file(in mounted, in identity.as_slice());
+        if !duplicate.is_empty() {
+            refused_file(inout l, in shown, in field.as_slice(), in ps, in duplicate.as_slice());
+            continue;
+        }
         let text = read_text(inout l, in file.as_slice());
         if l.failed {
             return;
@@ -1989,6 +2061,7 @@ fn mount_sys_modules(
                     refused_file(inout l, in shown, in field.as_slice(), in ps, in why);
                     continue;
                 }
+                mounted.push(mounted_sys_file(sink identity, in name.as_slice()));
                 if mount.library.is_empty() {
                     continue;
                 }
