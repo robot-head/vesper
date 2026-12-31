@@ -1,28 +1,36 @@
 // A call to a helper of the same file is checked by running the helper's body
 // on the arguments. Its source joins the projection of the calling function
-// when the declaration states no precondition, takes words and returns a word
-// or an Option of one.
+// when the declaration states no precondition in any clause, takes words and
+// returns a word or an Option of one.
 use @vesper/front::kinds::{
     k_arrow,
     k_colon,
     k_comma,
+    k_affine,
+    k_at,
+    k_copy,
+    k_effect,
+    k_enum,
     k_eof,
     k_fn,
+    k_impl,
     k_l_brace,
     k_l_bracket,
     k_l_paren,
+    k_linear,
     k_lower,
-    k_match,
+    k_mod,
     k_r_brace,
     k_r_bracket,
     k_r_paren,
     k_semi,
+    k_struct,
 };
 use @vesper/front::lex::{token_end, token_sym, trivia_kind};
 use @vesper/front::util::w32;
 use self::boolean_contract::{Parser, advance, kind, spells, take, take_word, token_spells};
 use self::record_layout::{append, name};
-use self::word_contract::{POST, take_type};
+use self::word_contract::{POST, PRE, take_type};
 use self::word_effects::{EFFECT_ROW, PRIMITIVE_ROW};
 use self::word_option::OPTION;
 
@@ -33,6 +41,70 @@ copy struct HelperSource {
     symbol: u32,
     signature_end: u64,
     body: u64,
+}
+
+// Whether the next token can begin a top-level item, so that the block before
+// it ends a declaration.
+fn starts_item(in p: Parser, in src: Slice[u8]) -> bool {
+    let token = kind(in p);
+    token == k_eof()
+        || token == k_fn()
+        || token == k_struct()
+        || token == k_enum()
+        || token == k_effect()
+        || token == k_impl()
+        || token == k_mod()
+        || token == k_copy()
+        || token == k_affine()
+        || token == k_linear()
+        || token == k_at()
+        || spells(in p, in src, in "pub")
+        || spells(in p, in src, in "use")
+        || spells(in p, in src, in "const")
+        || spells(in p, in src, in "type")
+        || spells(in p, in src, in "trait")
+        || spells(in p, in src, in "test")
+        || spells(in p, in src, in "capability")
+        || spells(in p, in src, in "model")
+        || spells(in p, in src, in "tiled")
+        || spells(in p, in src, in "wire")
+        || spells(in p, in src, in "quotient")
+        || spells(in p, in src, in "ghost")
+        || spells(in p, in src, in "open")
+        || spells(in p, in src, in "gen")
+}
+
+// The clauses after a signature, then the body: the first top-level block that
+// the next item follows. A clause may hold blocks of its own, and more of the
+// clause or the body follows each of those. A precondition in any clause
+// refuses the helper. Returns the body's first token and leaves the parser
+// after the body.
+fn clauses_and_body(inout p: Parser, in src: Slice[u8]) -> Option[u64] {
+    let mut depth = 0u64;
+    let mut block = p.pos;
+    while kind(in p) != k_eof() {
+        let token = kind(in p);
+        // A `fn` or `;` outside a block means this declaration has no body.
+        if depth == 0 && (spells(in p, in src, in PRE) || token == k_fn() || token == k_semi()) {
+            return Option::None;
+        }
+        if token == k_l_brace() {
+            if depth == 0 {
+                block = p.pos;
+            }
+            depth = depth +% 1;
+        } else if token == k_r_brace() {
+            if depth == 0 {
+                return Option::None;
+            }
+            depth = depth -% 1;
+        }
+        advance(inout p);
+        if token == k_r_brace() && depth == 0 && starts_item(in p, in src) {
+            return Option::Some(block);
+        }
+    }
+    Option::None
 }
 
 // `[pub] fn name([in] a: W, ...) -> R`, then postconditions and a body.
@@ -53,7 +125,7 @@ fn header(inout p: Parser, in src: Slice[u8], width: u64, signed: bool) -> Optio
         {
             return Option::None;
         }
-        if !take(inout p, k_comma()) {
+        if !take(inout p, k_comma()) || kind(in p) == k_r_paren() {
             break;
         }
     }
@@ -79,25 +151,8 @@ fn header(inout p: Parser, in src: Slice[u8], width: u64, signed: bool) -> Optio
     if kind(in p) != k_l_brace() && !spells(in p, in src, in POST) {
         return Option::None;
     }
-    while kind(in p) != k_l_brace() && kind(in p) != k_eof() {
-        if take(inout p, k_match()) {
-            if !take(inout p, k_lower()) || !take(inout p, k_l_brace()) {
-                return Option::None;
-            }
-            while kind(in p) != k_r_brace() && kind(in p) != k_eof() {
-                advance(inout p);
-            }
-            if !take(inout p, k_r_brace()) {
-                return Option::None;
-            }
-        } else {
-            advance(inout p);
-        }
-    }
-    if kind(in p) != k_l_brace() {
-        return Option::None;
-    }
-    Option::Some(HelperSource { symbol: function.sym, signature_end, body: p.pos })
+    let body = clauses_and_body(inout p, in src)?;
+    Option::Some(HelperSource { symbol: function.sym, signature_end, body })
 }
 
 // `[Fail[..], ...]`: a helper may abort, which the verification copy admits,
@@ -173,22 +228,7 @@ pub fn include_helpers(
         let start = p.pos;
         if boundary {
             if let Option::Some(helper) = header(inout p, in src, width, signed) {
-                let mut open = 0u64;
-                while kind(in p) != k_eof() {
-                    if kind(in p) == k_l_brace() {
-                        open = open +% 1;
-                    } else if kind(in p) == k_r_brace() {
-                        open = open -% 1;
-                    }
-                    advance(inout p);
-                    if open == 0 {
-                        break;
-                    }
-                }
-                if open == 0
-                    && helper.symbol != own
-                    && calls(in p, in src, helper.symbol, body, after_body)
-                {
+                if helper.symbol != own && calls(in p, in src, helper.symbol, body, after_body) {
                     let first = w32(in p.tokens.start, start);
                     append(inout declarations, in src, first, helper.signature_end);
                     declarations.extend(in PRIMITIVE_ROW.as_bytes());
