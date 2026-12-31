@@ -24,6 +24,7 @@ use @vesper/check-data::util::{
     u64_at,
     w,
 };
+use @vesper/check-data::world::is_copy_type;
 use @vesper/check-layout::{layout_of, layouts_new};
 use @vesper/ir-opt::view::{FnView, fn_view};
 use @vesper/place-ir::{FnRow, InstRow, Program};
@@ -45,6 +46,7 @@ use @vesper/run::machine::{
     PAT_OTHER,
     PAT_PAIR,
     PAT_WILD,
+    SITE_BORROWED,
     SITE_BOX,
     SITE_EFFECT_CALL,
     SITE_ELEMENT_BIND,
@@ -53,6 +55,7 @@ use @vesper/run::machine::{
     SITE_STUB_CALL,
     SITE_TRY,
 };
+use super::{mode_bounds, param_type};
 use super::bindings::{Bindings, empty_bindings};
 use super::replay_sites::closure_body_row;
 use super::tiled_sites::tiled_site_words;
@@ -655,6 +658,29 @@ fn nested(
     inc(w(name))
 }
 
+// Whether the clauses of `h` borrow the capture `name`: a binding whose type
+// is not copy, unless they only read copy fields of it. A clause's parameters
+// give the type and the pass.
+fn capture_borrowed(inout l: L, in rows: ChunkSeq[u32], h: Hd, name: u32) -> bool {
+    for i in 0..inc(h.op_count) {
+        let body = l.ast.ex(l.ast.clause(add(h.return_clause, i)).body);
+        let graph = nested_name(inout l, NK_CLAUSE, body.s0, body.s1);
+        let row = u32_at(in rows, w(graph));
+        if row == 0 {
+            continue;
+        }
+        let f = l.program.function(w(row -% 1));
+        if let Option::Some((ty, pass)) = param_type(in l.program, f, name) {
+            if pass == widen_u64(TyPass::In) {
+                return false;
+            }
+            let bounds = mode_bounds(in l.program, f);
+            return !is_copy_type(in l.ctx.types, in l.ctx.names, in l.ctx.world, ty, in bounds);
+        }
+    }
+    false
+}
+
 fn handle_site(
     inout l: L,
     inst: InstRow,
@@ -706,7 +732,13 @@ fn handle_site(
     s.words.push(if region { region_capacity(in l, h) } else { 0 });
     s.words.push(names.len());
     for i in 0..names.len() {
-        s.words.push(w(u32_at(in names, i)));
+        let name = u32_at(in names, i);
+        let borrowed = if capture_borrowed(inout l, in rows, h, name) {
+            SITE_BORROWED
+        } else {
+            0
+        };
+        s.words.push(add(w(name), borrowed));
     }
     let ret = l.ast.clause(h.return_clause);
     let body = nested(inout l, in rows, NK_BODY, h.body, inout s);
