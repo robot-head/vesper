@@ -10650,9 +10650,33 @@ theorem telemetry_point_json_roundtrip (pt : TelemetryPoint) :
 
 === 33.1 Canonical Non-Malleability, Secret Parsing, and Arrow IPC Guarantees
 <ch-30-1>
-`@wire_grammar` binds parsed views to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) and expresses dependent lengths (such as TLS 1.3 `u24` headers and ASN.1 TLV envelopes) without attaching explicit slice lifetimes to every node. The macro runs in *Forge*'s fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]) and emits branch-coalesced state machines. Parser termination and elimination of redundant bounds checks remain separate proof obligations; macro fuel alone establishes neither.
+`@wire_grammar(canonical = true)` on a `wire struct` (#link(<ch-15-2>)[Section 16.2]) generates its canonical codec. `encoded_byte_len` is the size of the layout, and `serialize_canonical` appends that many bytes to a `ChunkSeq[u8]`. `parse_canonical` reads them from the front of a slice and returns the value with the offset where the next one starts. It returns `WireLayoutError::ShortBuffer` for a slice that is too short, and `WireLayoutError::ConstMismatch { offset }` for a `const` field that does not hold its declared value or a `ZeroPad` byte that is not zero. A wire struct nested in one from another module is marked too.
 
-Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. Grammar enforces *Strong Non-Malleability* on every `@wire_grammar(canonical = true)` format by compiling it into a bijection where `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit.
+```vesper
+@wire_grammar(canonical = true)
+wire struct Frame {
+    const magic: u16be = 51966,
+    kind: u8,
+    pad: ZeroPad[1],
+    length: u32be,
+}
+
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    Frame { kind: 1, pad: (), length: 4 }.serialize_canonical(inout bytes);
+    match Frame::parse_canonical(in bytes.as_slice()) {
+        Result::Ok(parsed) => {
+            let (frame, end) = parsed;
+            if frame.length == 4 && end == 8 { 0 } else { 1 }
+        },
+        Result::Err(_) => 2,
+    }
+}
+```
+
+Three parts of the design are proposed and not built (#link("https://github.com/robot-head/vesper/issues/12205")[issue 12205]): dependent lengths (such as TLS 1.3 `u24` headers and ASN.1 TLV envelopes), parsed views bound to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) without explicit slice lifetimes on every node, and running the generator as a macro in *Forge*'s fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]). Parser termination and elimination of redundant bounds checks remain separate proof obligations; macro fuel alone establishes neither.
+
+Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. The goal for every `@wire_grammar(canonical = true)` format is *Strong Non-Malleability*: `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit over the bytes parsed. The generated parser of a fixed layout refuses every byte that the value does not determine.
 
 Parsing decrypted PKCS\#8 private keys, TLS 1.3 inner plaintexts, or *Vesper Aegis* enclave payloads (#link(<ch-28>)[Chapter 31]) with general-purpose `nom` or `prost` combinators leaks field values and padding lengths through data-dependent branches. The cursors of `@vesper/grammar-secret` read fixed-layout and zero-padded fields as *Vesper Vault* `SecU8`, `SecU32` and `SecU64`: positions and lengths are public, and every step that depends on a value runs in an `eff [ConstTime]` function (#link(<ch-27-2>)[Section 30.2]), where `check` refuses secret-dependent branches and indices.
 
@@ -10798,7 +10822,7 @@ theorem canonical_leb128_2byte_rejects_overlong
 
 === 33.5 Canonical Non-Malleable LEB128 Decoder and Arrow Buffer Verifier (`@vesper/grammar`)
 <ch-30-5>
-`@vesper/grammar` (`packages/vesper-grammar`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for `@wire_grammar(canonical = true)` combinators, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators. `@vesper/grammar-secret` (`packages/vesper-grammar-secret`) has length-bounded cursors over secret buffers: positions and lengths are public, the values read are Vault's `SecU8`, `SecU32` and `SecU64`, and `secret_unpad` strips a zero-padded field by reading every byte, with no branch on a value.
+`@vesper/grammar` (`packages/vesper-grammar`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for its rule tables, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators. `@vesper/grammar-secret` (`packages/vesper-grammar-secret`) has length-bounded cursors over secret buffers: positions and lengths are public, the values read are Vault's `SecU8`, `SecU32` and `SecU64`, and `secret_unpad` strips a zero-padded field by reading every byte, with no branch on a value.
 
 
 == 34. Vesper Beacon: Distributed TraceContext and OTLP-Arrow Telemetry

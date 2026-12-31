@@ -1,0 +1,141 @@
+use self::version::Version;
+
+@wire_grammar(canonical = true)
+wire struct Header {
+    const magic: u16be = 51966,
+    const name: ByteArray[2] = *b"ok",
+    const reserved: ZeroPad[2] = ZeroPad::ZERO,
+    version: Version,
+    length: u32be,
+    offset: i64le,
+    id: ByteArray[3],
+    flags: u8,
+    big: u64le,
+    signed: i8,
+}
+
+const HEADER_BYTES: u64 = 35;
+const NAME_AT: u64 = 2;
+const RESERVED_AT: u64 = 4;
+const PAD_AT: u64 = 7;
+const CHECK_LENGTH: u64 = 1;
+const CHECK_BYTES: u64 = 2;
+const CHECK_PARSE: u64 = 3;
+const CHECK_SHORT: u64 = 4;
+const CHECK_CONSTANT: u64 = 5;
+const CHECK_PADDING: u64 = 6;
+const CHECK_AGAIN: u64 = 7;
+
+fn sample() -> Header {
+    Header {
+        version: Version { major: 2, pad: (), minor: 258 },
+        length: 16909060,
+        offset: -2,
+        id: (7, 8, 9),
+        flags: 5,
+        big: 72623859790382856,
+        signed: -3,
+    }
+}
+
+fn expected() -> [u8; 35] {
+    [
+        202, 254, 111, 107, 0, 0, 2, 0, 1, 2, 1, 2, 3, 4, 254, 255, 255, 255, 255, 255, 255, 255, 7,
+        8, 9, 5, 8, 7, 6, 5, 4, 3, 2, 1, 253,
+    ]
+}
+
+fn written(in header: Header) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    header.serialize_canonical(inout bytes);
+    bytes
+}
+
+fn matches(in bytes: Slice[u8]) -> bool {
+    let want = expected();
+    if bytes.len() != HEADER_BYTES {
+        return false;
+    }
+    for i in 0..HEADER_BYTES {
+        if bytes.try_get(i) != Option::Some(want[i]) {
+            return false;
+        }
+    }
+    true
+}
+
+// The offset at which parsing refuses `bytes`, or their length.
+fn refused_at(in bytes: Slice[u8]) -> u64 {
+    match Header::parse_canonical(in bytes) {
+        Result::Err(WireLayoutError::ConstMismatch { offset }) => offset,
+        Result::Err(_) => 0,
+        Result::Ok(_) => bytes.len(),
+    }
+}
+
+fn changed(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut copy = ChunkSeq::new[u8]();
+    for i in 0..bytes.len() {
+        let b = bytes.try_get(i).unwrap_or(0);
+        copy.push(if i == at { b +% 1 } else { b });
+    }
+    refused_at(in copy.as_slice())
+}
+
+fn main() -> u64 {
+    let header = sample();
+    if header.encoded_byte_len() != HEADER_BYTES {
+        return CHECK_LENGTH;
+    }
+    let mut bytes = written(in header);
+    if !matches(in bytes.as_slice()) {
+        return CHECK_BYTES;
+    }
+    // A byte past the value is not part of it: `end` says where it stops.
+    bytes.push(0);
+    match Header::parse_canonical(in bytes.as_slice()) {
+        Result::Ok(parsed) => {
+            let (got, end) = parsed;
+            let (_, _, last) = got.id;
+            if end != HEADER_BYTES
+                || got.version.minor != 258
+                || got.length != 16909060
+                || got.offset != -2
+                || got.flags != 5
+                || got.big != 72623859790382856
+                || got.signed != -3
+                || last != 9
+                || !matches(in written(in got).as_slice())
+            {
+                return CHECK_PARSE;
+            }
+        },
+        Result::Err(_) => return CHECK_PARSE,
+    }
+    let exact = written(in header);
+    let cut = exact.as_slice();
+    match Header::parse_canonical(in cut[0..(HEADER_BYTES -% 1)]) {
+        Result::Err(WireLayoutError::ShortBuffer { needed, actual }) => {
+            if needed != HEADER_BYTES || actual != HEADER_BYTES -% 1 {
+                return CHECK_SHORT;
+            }
+        },
+        _ => return CHECK_SHORT,
+    }
+    if changed(in exact.as_slice(), 0) != 0 || changed(in exact.as_slice(), NAME_AT) != NAME_AT {
+        return CHECK_CONSTANT;
+    }
+    // A constant `ZeroPad`, and a plain one inside a nested struct of another
+    // module.
+    if changed(in exact.as_slice(), RESERVED_AT) != RESERVED_AT
+        || changed(in exact.as_slice(), PAD_AT) != PAD_AT
+    {
+        return CHECK_PADDING;
+    }
+    let mut twice = written(in header);
+    header.version.serialize_canonical(inout twice);
+    if twice.len() != HEADER_BYTES +% header.version.encoded_byte_len() {
+        return CHECK_AGAIN;
+    }
+    0
+}
