@@ -5,7 +5,7 @@
 // A test that makes a `SimAura` has the `UiThread` effect. `vesper test` runs it
 // under every order that `UiThread::next_event` can deliver the pending events
 // in, and `vesper test --sim-ui` runs those tests alone.
-use self::codes::{Event, Prop, ValueTag, WidgetKind};
+pub use self::builder::{Role, View, button, disable, group, hide, label, row, text_input, view};
 use self::{
     Prepared,
     Query,
@@ -25,6 +25,8 @@ use self::{
     sim_audit,
     sim_focusable,
 };
+use self::builder::{Node, plain, push_node, view_index};
+use self::codes::{Event, Prop};
 use self::recording::{rslot, widget_slot};
 use self::util::{inc, tprop};
 use self::winui::{winui_publish, winui_stage_prepared};
@@ -57,14 +59,6 @@ const LIMIT_TOTAL_TEXT: u64 = 1048576;
 const LIMIT_PATCHES: u64 = 65536;
 // The words of one finding in a WCAG audit answer.
 const AUDIT_WORDS: u64 = 3;
-
-pub copy enum Role {
-    Window,
-    Group,
-    Label,
-    Button,
-    TextInput,
-}
 
 pub copy enum Key {
     Tab,
@@ -112,135 +106,6 @@ pub linear struct CloseDecision {
 // The window a close request belongs to.
 pub fn close_window(in decision: CloseDecision) -> u64 {
     decision.window
-}
-
-copy struct Node {
-    window: u64,
-    key: u64,
-    parent: u64,
-    role: Role,
-    label_start: u64,
-    label_len: u64,
-    value_start: u64,
-    value_len: u64,
-    handler: Option[u64],
-    enabled: bool,
-    hidden: bool,
-}
-
-// The widgets of one window, as the application's view function builds them.
-// Parent 0 is the window itself. A key is nonzero and names one node.
-pub struct View {
-    nodes: ChunkSeq[Node],
-    text: ChunkSeq[u8],
-}
-
-pub fn view() -> View {
-    View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() }
-}
-
-fn add_node(
-    inout v: View,
-    parent: u64,
-    key: u64,
-    role: Role,
-    in label: Slice[u8],
-    in value: Slice[u8],
-    handler: Option[u64],
-) {
-    let label_start = v.text.len();
-    v.text.extend(in label);
-    let value_start = v.text.len();
-    v.text.extend(in value);
-    v.nodes.push(
-        Node {
-            window: 0,
-            key,
-            parent,
-            role,
-            label_start,
-            label_len: label.len(),
-            value_start,
-            value_len: value.len(),
-            handler,
-            enabled: true,
-            hidden: false,
-        },
-    );
-}
-
-pub fn group(inout v: View, parent: u64, key: u64, in name: Str) {
-    let none: Option[u64] = Option::None;
-    add_node(inout v, parent, key, Role::Group, in name.as_bytes(), in "".as_bytes(), none);
-}
-
-pub fn label(inout v: View, parent: u64, key: u64, in text: Str) {
-    let none: Option[u64] = Option::None;
-    add_node(inout v, parent, key, Role::Label, in text.as_bytes(), in "".as_bytes(), none);
-}
-
-pub fn button(inout v: View, parent: u64, key: u64, in name: Str, handler: u64) {
-    add_node(
-        inout v,
-        parent,
-        key,
-        Role::Button,
-        in name.as_bytes(),
-        in "".as_bytes(),
-        Option::Some(handler),
-    );
-}
-
-pub fn text_input(
-    inout v: View,
-    parent: u64,
-    key: u64,
-    in name: Str,
-    in value: Slice[u8],
-    handler: u64,
-) {
-    add_node(
-        inout v,
-        parent,
-        key,
-        Role::TextInput,
-        in name.as_bytes(),
-        in value,
-        Option::Some(handler),
-    );
-}
-
-fn view_index(in v: View, key: u64) -> Option[u64] {
-    for i in 0..v.nodes.len() {
-        if let Option::Some(node) = v.nodes.try_get(i) {
-            if node.key == key {
-                return Option::Some(i);
-            }
-        }
-    }
-    Option::None
-}
-
-// Disables the node and everything under it.
-pub fn disable(inout v: View, key: u64) {
-    if let Option::Some(i) = view_index(in v, key) {
-        if let Option::Some(node) = v.nodes.try_get(i) {
-            let mut changed = node;
-            changed.enabled = false;
-            let _ = v.nodes.try_set(i, changed);
-        }
-    }
-}
-
-// Hides the node and everything under it.
-pub fn hide(inout v: View, key: u64) {
-    if let Option::Some(i) = view_index(in v, key) {
-        if let Option::Some(node) = v.nodes.try_get(i) {
-            let mut changed = node;
-            changed.hidden = true;
-            let _ = v.nodes.try_set(i, changed);
-        }
-    }
 }
 
 // Why the backend refused an update. The mounted tree is unchanged.
@@ -355,87 +220,6 @@ fn node_index(in ui: SimAura, window: u64, key: u64) -> Option[u64] {
     Option::None
 }
 
-fn kind_of(role: Role) -> u64 {
-    match role {
-        Role::Window | Role::Group => WidgetKind::Container,
-        Role::Label => WidgetKind::Text,
-        Role::Button => WidgetKind::Button,
-        Role::TextInput => WidgetKind::Input,
-    }
-}
-
-fn push_property(
-    inout words: ChunkSeq[u64],
-    property: u64,
-    tag: u64,
-    payload: u64,
-    at: u64,
-    len: u64,
-) {
-    words.push(property);
-    words.push(tag);
-    words.push(payload);
-    words.push(at);
-    words.push(len);
-}
-
-// One node of the encoded tree (`view::decode`): its header, its properties,
-// its subscription and its child keys.
-fn push_node(inout words: ChunkSeq[u64], key: u64, in node: Node, in children: Slice[u64]) {
-    words.push(key);
-    words.push(kind_of(node.role));
-    let is_input = node.role == Role::TextInput;
-    // A container has no text property: a window's title and a group's name
-    // are kept by the accessibility tree alone.
-    let named = node.role != Role::Window && node.role != Role::Group;
-    let mut properties: u64 = 0;
-    if named {
-        properties = inc(properties);
-    }
-    if is_input {
-        properties = inc(properties);
-    }
-    if !node.enabled {
-        properties = inc(properties);
-    }
-    if node.hidden {
-        properties = inc(properties);
-    }
-    words.push(properties);
-    words.push(if node.handler.is_some() { 1 } else { 0 });
-    words.push(children.len());
-    if named {
-        push_property(inout words, Prop::Text, ValueTag::Text, 0, node.label_start, node.label_len);
-    }
-    if is_input {
-        push_property(
-            inout words,
-            Prop::Value,
-            ValueTag::Text,
-            0,
-            node.value_start,
-            node.value_len,
-        );
-    }
-    if !node.enabled {
-        push_property(inout words, Prop::Enabled, ValueTag::Bool, 0, 0, 0);
-    }
-    if node.hidden {
-        push_property(inout words, Prop::Visible, ValueTag::Bool, 0, 0, 0);
-    }
-    if let Option::Some(handler) = node.handler {
-        words.push(
-            if is_input {
-                Event::Changed
-            } else {
-                Event::Click
-            }
-        );
-        words.push(handler);
-    }
-    words.extend(in children);
-}
-
 fn child_keys(in ui: SimAura, window: u64, parent: u64) -> ChunkSeq[u64] {
     let mut keys = ChunkSeq::new[u64]();
     for i in 0..ui.nodes.len() {
@@ -446,23 +230,6 @@ fn child_keys(in ui: SimAura, window: u64, parent: u64) -> ChunkSeq[u64] {
         }
     }
     keys
-}
-
-// A window or the desktop, whose names the encoded tree does not carry.
-fn plain(role: Role) -> Node {
-    Node {
-        window: 0,
-        key: 0,
-        parent: 0,
-        role,
-        label_start: 0,
-        label_len: 0,
-        value_start: 0,
-        value_len: 0,
-        handler: Option::None,
-        enabled: true,
-        hidden: false,
-    }
 }
 
 // Commits the desktop with every open window to the backend.

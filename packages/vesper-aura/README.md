@@ -20,6 +20,7 @@ the view's is unchanged.
 | `src/sim.ves` | Simulated focus order, event dispatch and the WCAG audit |
 | `src/slots.ves`, `src/widgets.ves`, `src/codes.ves`, `src/util.ves` | Slot tables, widget kinds, codes shared with the native backends |
 | `src/winui.ves` | The WinUI 3 projection, shown by `examples/kitchen-sink` |
+| `src/builder.ves` | `View`, a keyed tree of stacks, labels, buttons and inputs built by calls, and `encode`, its form as the words every backend reads |
 | `src/sim_ui.ves` | `SimAura`, a simulated desktop behind the `UiThread` effect, for UI tests without a display (manuscript §40.6) |
 
 A test that makes a `SimAura` presses keys, reads accessibility trees and closes

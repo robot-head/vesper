@@ -1,0 +1,333 @@
+// A toolkit-neutral view: a flat keyed tree of stacks, labels, buttons and text
+// inputs, encoded as the tree words every Aura backend reads (view.ves).
+use self::codes::{Event, Prop, ValueTag, WidgetKind};
+use self::util::inc;
+
+// The key of the node that holds a view's top-level widgets.
+const VIEW_ROOT: u64 = 0;
+
+pub copy enum Role {
+    Window,
+    Group,
+    Label,
+    Button,
+    TextInput,
+}
+
+pub copy struct Node {
+    pub window: u64,
+    pub key: u64,
+    pub parent: u64,
+    pub role: Role,
+    pub label_start: u64,
+    pub label_len: u64,
+    pub value_start: u64,
+    pub value_len: u64,
+    pub handler: Option[u64],
+    pub enabled: bool,
+    pub hidden: bool,
+    // A group whose children sit side by side rather than one above another.
+    pub across: bool,
+}
+
+// The widgets of one window, as the application's view function builds them.
+// Parent 0 is the window itself. A key is nonzero and names one node.
+pub struct View {
+    pub nodes: ChunkSeq[Node],
+    pub text: ChunkSeq[u8],
+}
+
+pub fn view() -> View {
+    View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() }
+}
+
+fn add_node(
+    inout v: View,
+    parent: u64,
+    key: u64,
+    role: Role,
+    in label: Slice[u8],
+    in value: Slice[u8],
+    handler: Option[u64],
+) {
+    let label_start = v.text.len();
+    v.text.extend(in label);
+    let value_start = v.text.len();
+    v.text.extend(in value);
+    v.nodes.push(
+        Node {
+            window: 0,
+            key,
+            parent,
+            role,
+            label_start,
+            label_len: label.len(),
+            value_start,
+            value_len: value.len(),
+            handler,
+            enabled: true,
+            hidden: false,
+            across: false,
+        },
+    );
+}
+
+pub fn group(inout v: View, parent: u64, key: u64, in name: Str) {
+    let none: Option[u64] = Option::None;
+    add_node(inout v, parent, key, Role::Group, in name.as_bytes(), in "".as_bytes(), none);
+}
+
+// A group whose children sit side by side.
+pub fn row(inout v: View, parent: u64, key: u64, in name: Str) {
+    group(inout v, parent, key, in name);
+    if let Option::Some(last) = v.nodes.pop() {
+        let mut changed = last;
+        changed.across = true;
+        v.nodes.push(changed);
+    }
+}
+
+pub fn label(inout v: View, parent: u64, key: u64, in text: Str) {
+    let none: Option[u64] = Option::None;
+    add_node(inout v, parent, key, Role::Label, in text.as_bytes(), in "".as_bytes(), none);
+}
+
+pub fn button(inout v: View, parent: u64, key: u64, in name: Str, handler: u64) {
+    add_node(
+        inout v,
+        parent,
+        key,
+        Role::Button,
+        in name.as_bytes(),
+        in "".as_bytes(),
+        Option::Some(handler),
+    );
+}
+
+pub fn text_input(
+    inout v: View,
+    parent: u64,
+    key: u64,
+    in name: Str,
+    in value: Slice[u8],
+    handler: u64,
+) {
+    add_node(
+        inout v,
+        parent,
+        key,
+        Role::TextInput,
+        in name.as_bytes(),
+        in value,
+        Option::Some(handler),
+    );
+}
+
+pub fn view_index(in v: View, key: u64) -> Option[u64] {
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            if node.key == key {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Disables the node and everything under it.
+pub fn disable(inout v: View, key: u64) {
+    if let Option::Some(i) = view_index(in v, key) {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let mut changed = node;
+            changed.enabled = false;
+            let _ = v.nodes.try_set(i, changed);
+        }
+    }
+}
+
+// Hides the node and everything under it.
+pub fn hide(inout v: View, key: u64) {
+    if let Option::Some(i) = view_index(in v, key) {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let mut changed = node;
+            changed.hidden = true;
+            let _ = v.nodes.try_set(i, changed);
+        }
+    }
+}
+
+fn kind_of(role: Role) -> u64 {
+    match role {
+        Role::Window | Role::Group => WidgetKind::Container,
+        Role::Label => WidgetKind::Text,
+        Role::Button => WidgetKind::Button,
+        Role::TextInput => WidgetKind::Input,
+    }
+}
+
+fn push_property(
+    inout words: ChunkSeq[u64],
+    property: u64,
+    tag: u64,
+    payload: u64,
+    at: u64,
+    len: u64,
+) {
+    words.push(property);
+    words.push(tag);
+    words.push(payload);
+    words.push(at);
+    words.push(len);
+}
+
+// One node of the encoded tree (`view::decode`): its header, its properties,
+// its subscription and its child keys.
+pub fn push_node(inout words: ChunkSeq[u64], key: u64, in node: Node, in children: Slice[u64]) {
+    words.push(key);
+    words.push(kind_of(node.role));
+    let is_input = node.role == Role::TextInput;
+    // A container has no text property: a window's title and a group's name
+    // are kept by the accessibility tree alone.
+    let named = node.role != Role::Window && node.role != Role::Group;
+    let mut properties: u64 = 0;
+    if named {
+        properties = inc(properties);
+    }
+    if is_input {
+        properties = inc(properties);
+    }
+    if !node.enabled {
+        properties = inc(properties);
+    }
+    if node.hidden {
+        properties = inc(properties);
+    }
+    words.push(properties);
+    words.push(if node.handler.is_some() { 1 } else { 0 });
+    words.push(children.len());
+    if named {
+        push_property(inout words, Prop::Text, ValueTag::Text, 0, node.label_start, node.label_len);
+    }
+    if is_input {
+        push_property(
+            inout words,
+            Prop::Value,
+            ValueTag::Text,
+            0,
+            node.value_start,
+            node.value_len,
+        );
+    }
+    if !node.enabled {
+        push_property(inout words, Prop::Enabled, ValueTag::Bool, 0, 0, 0);
+    }
+    if node.hidden {
+        push_property(inout words, Prop::Visible, ValueTag::Bool, 0, 0, 0);
+    }
+    if let Option::Some(handler) = node.handler {
+        words.push(
+            if is_input {
+                Event::Changed
+            } else {
+                Event::Click
+            }
+        );
+        words.push(handler);
+    }
+    words.extend(in children);
+}
+
+// A window or the desktop, whose names the encoded tree does not carry.
+pub fn plain(role: Role) -> Node {
+    Node {
+        window: 0,
+        key: 0,
+        parent: 0,
+        role,
+        label_start: 0,
+        label_len: 0,
+        value_start: 0,
+        value_len: 0,
+        handler: Option::None,
+        enabled: true,
+        hidden: false,
+        across: false,
+    }
+}
+
+// A view as the words and text a backend renders, under one root container.
+// `rows` holds the keys of the groups whose children sit side by side, for a
+// backend to arrange; the tree itself does not carry them.
+pub struct Encoded {
+    pub words: ChunkSeq[u64],
+    pub text: ChunkSeq[u8],
+    pub rows: ChunkSeq[u64],
+}
+
+fn keys_under(in v: View, parent: u64) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            if node.parent == parent {
+                keys.push(node.key);
+            }
+        }
+    }
+    keys
+}
+
+pub fn encode(in v: View) -> Encoded {
+    let mut words = ChunkSeq::new[u64]();
+    let mut rows = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in v.text.as_slice());
+    words.push(VIEW_ROOT);
+    words.push(inc(v.nodes.len()));
+    let root = plain(Role::Group);
+    let top = keys_under(in v, VIEW_ROOT);
+    push_node(inout words, VIEW_ROOT, in root, in top.as_slice());
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let children = keys_under(in v, node.key);
+            push_node(inout words, node.key, in node, in children.as_slice());
+            if node.across {
+                rows.push(node.key);
+            }
+        }
+    }
+    Encoded { words, text, rows }
+}
+
+test {
+    use self::{prepared_fault, reconciler_new, reconciler_prepare};
+
+    fn budgets() -> ChunkSeq[u64] {
+        let mut limits = ChunkSeq::new[u64]();
+        for limit in [16, 16, 8, 64, 16, 256, 1024, 64] {
+            limits.push(limit);
+        }
+        limits
+    }
+
+    fn test_a_built_view_is_a_tree_backends_accept() -> bool {
+        let mut v = view();
+        row(inout v, 0, 1, in "Actions");
+        button(inout v, 1, 2, in "Go", 7);
+        group(inout v, 0, 3, in "Form");
+        text_input(inout v, 3, 4, in "Name", in "Ada".as_bytes(), 8);
+        label(inout v, 3, 5, in "Required");
+        disable(inout v, 2);
+        hide(inout v, 5);
+        let tree = encode(in v);
+        let core = reconciler_new(1, in budgets().as_slice());
+        let prepared = reconciler_prepare(
+            in core,
+            true,
+            in tree.words.as_slice(),
+            in tree.text.as_slice(),
+        );
+        prepared_fault(in prepared) == Option::None
+            && tree.rows.len() == 1
+            && tree.rows.try_get(0) == Option::Some(1)
+    }
+}
