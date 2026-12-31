@@ -40,11 +40,11 @@ use @vesper/check-data::util::{
 use @vesper/check-data::world::{Adt, Variant, World, set_by_symbol};
 use @vesper/ebpf::helpers::{Helper, allowed};
 use @vesper/ebpf::insn::{AluOp, Endian, JmpOp, Operand, Size};
-use @vesper/ebpf::program::{ProgramType, RINGBUF_MIN_SIZE};
+use @vesper/ebpf::program::{ProgramType, RINGBUF_MIN_SIZE, xdp_section};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, Program, pattern_end};
 use @vesper/place-ir::codes::{Lit, Op, Pat, Term};
 use self::asm::{Asm, MapRow, asm_new, slot_off};
-use self::extra::{Extra, XEff, XFn, XOp, XParam, XWireField, XWireKind};
+use self::extra::{Extra, XEff, XFn, XOp, XParam, XWire, XWireField, XWireKind};
 use self::loops::{
     BPF_MAX_LOOPS,
     BRANCH_ELSE_WORD,
@@ -184,6 +184,7 @@ const H_DELETE: i32 = 3;
 const H_KTIME: i32 = 5;
 const H_PRANDOM: i32 = 7;
 const H_SMP: i32 = 8;
+const H_TASK: i32 = 35;
 // Every ring buffer helper takes flags, and none are used.
 @allow(adhoc_sentinel_protocol, reason = "the ring buffer helpers' flags argument with no flag set")
 const NO_RINGBUF_FLAGS: i32 = 0;
@@ -396,6 +397,7 @@ pub fn g_new() -> G {
             views: ChunkSeq::new[u32](),
             packet_ctx: 0,
             view_method: 0,
+            kernel_views: ChunkSeq::new[u32](),
         },
         value_count: 0,
         value_types: ChunkSeq::new[u32](),
@@ -731,6 +733,8 @@ pub struct Stands {
     packet_ctx: u32,
     // the context's view method, or 0
     view_method: u32,
+    // the `view_kernel` methods of the `@btf_core` structs
+    kernel_views: ChunkSeq[u32],
 }
 
 fn one_of(in names: Slice[u32], name: u32) -> bool {
@@ -932,6 +936,9 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
     for i in 0..extra.wires.len() {
         if let Option::Some(wire) = extra.wires.try_get(i) {
             backend.stands.views.push(wire.name);
+            if wire.view_method != 0 {
+                backend.stands.kernel_views.push(wire.view_method);
+            }
         }
     }
     let entry = extra.entry;
@@ -1037,7 +1044,9 @@ pub fn analyze(inout backend: G, inout ctx: Ctx, in program: Program, in extra: 
                     continue;
                 }
                 let callee = pos32(in program, inst.a);
-                if callee == extra.view_method {
+                if callee == extra.view_method
+                    || one_of(in backend.stands.kernel_views.as_slice(), callee)
+                {
                     continue;
                 }
                 if ir_index(in backend, callee) != 0 {
@@ -1315,18 +1324,21 @@ fn helper_effect(
             H_SMP
         } else if is(in ctx.names, op.name, "prandom_u32") {
             H_PRANDOM
+        } else if is(in ctx.names, op.name, "get_current_task") {
+            H_TASK
         } else {
             fail(inout backend, R_EFFECT, function, true, op.s0, op.s1);
             txt(inout backend.message, "`Bpf::");
             sym(inout backend.message, in ctx.names, op.name);
             txt(
                 inout backend.message,
-                "` is not a supported helper (ktime_get_ns, smp_processor_id, prandom_u32)",
+                "` is not a supported helper (get_current_task, ktime_get_ns, smp_processor_id, prandom_u32)",
             );
             return false;
         };
         let result_name = type_name(in ctx, op.result);
-        let result_ok = if helper_id == H_KTIME {
+        let wide = helper_id == H_KTIME || helper_id == H_TASK;
+        let result_ok = if wide {
             is(in ctx.names, result_name, "u64")
         } else {
             is(in ctx.names, result_name, "u32")
@@ -1335,7 +1347,7 @@ fn helper_effect(
             bad_signature(inout backend, in ctx, function, decl, op.name);
             txt(inout backend.message, "fn ");
             sym(inout backend.message, in ctx.names, op.name);
-            if helper_id == H_KTIME {
+            if wide {
                 txt(inout backend.message, "() -> u64`");
             } else {
                 txt(inout backend.message, "() -> u32`");
@@ -2220,6 +2232,7 @@ fn calls_of(inout backend: G, in ctx: Ctx, in program: Program, k: u64) -> bool 
             let callee = pos32(in program, inst.a);
             if ir_index(in backend, callee) == 0
                 || callee == backend.stands.view_method
+                || one_of(in backend.stands.kernel_views.as_slice(), callee)
                 || in_tails(in backend, k, inst.dest, tail_start)
             {
                 continue;
@@ -2438,16 +2451,40 @@ pub fn lower(inout backend: G, inout ctx: Ctx, in program: Program, in extra: Ex
         }
     }
     let (worst, worst_path) = chain(in backend, 0);
-    if worst > MAX_STACK {
+    let budget = if extra.stack_budget == 0 {
+        w(MAX_STACK)
+    } else {
+        extra.stack_budget
+    };
+    if w(worst) > budget {
         fail(inout backend, R_STACK, u32_at(in backend.functions, 0), false, 0, 0);
         txt(inout backend.message, "call chain ");
         join_names(inout backend.message, in ctx.names, in backend.functions, in worst_path);
         txt(inout backend.message, " needs ");
         push_decimal(inout backend.message, w(worst));
-        txt(inout backend.message, " stack bytes, over the 512-byte eBPF limit");
+        if budget == w(MAX_STACK) {
+            txt(inout backend.message, " stack bytes, over the 512-byte eBPF limit");
+        } else {
+            txt(inout backend.message, " stack bytes, over the `@xdp_prog` budget of ");
+            push_decimal(inout backend.message, budget);
+        }
         return false;
     }
     let entry = u32_at(in backend.functions, 0);
+    if extra.section != 0 {
+        let mut section: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        ctx.names.write(extra.section, inout section);
+        if !xdp_section(in section.as_slice()) {
+            fail(inout backend, R_ENTRY, entry, false, 0, 0);
+            txt(inout backend.message, "`");
+            backend.message.extend(in section.as_slice());
+            txt(
+                inout backend.message,
+                "` is not an XDP section name: use `xdp`, `xdp.frags`, `xdp/devmap`, `xdp/cpumap`, `xdp.frags/devmap` or `xdp.frags/cpumap`",
+            );
+            return false;
+        }
+    }
     for i in 0..ctx.names.size(entry) {
         let ch = ctx.names.byte(entry, i);
         let alnum = (ch >= 48 && ch <= 57) || (ch >= 65 && ch <= 90) || (ch >= 97 && ch <= 122);
@@ -4249,6 +4286,9 @@ fn call(
     if callee == backend.stands.view_method {
         return view_prefix(inout backend, in ctx, in extra, inst);
     }
+    if one_of(in backend.stands.kernel_views.as_slice(), callee) {
+        return kernel_view(inout backend, in ctx, in program, inst);
+    }
     let eop_pos = eop_index(in backend, callee);
     if eop_pos != 0 {
         return effect_op(inout backend, in ctx, in program, eop_at(in backend, eop_pos -% 1), inst);
@@ -4404,6 +4444,10 @@ fn view_prefix(inout backend: G, in ctx: Ctx, in extra: Extra, inst: InstRow) ->
         Option::Some(inner) => extra.wire(type_name(in ctx, inner)),
         Option::None => Option::None,
     };
+    let found = match found {
+        Option::Some(wire) if wire.kernel == 0 => Option::Some(wire),
+        _ => Option::None,
+    };
     let Option::Some(wire) = found else {
         err_at(inout backend, R_OPERATION, s0, s1);
         txt(inout backend.message, "`view_wire_prefix[W]` takes a `wire struct` W of fixed size");
@@ -4430,6 +4474,120 @@ fn view_prefix(inout backend: G, in ctx: Ctx, in extra: Extra, inst: InstRow) ->
     st_imm(inout backend, dest, 0);
     st_imm(inout backend, inc32(dest), 0);
     asm_err_bind(inout backend, done)
+}
+
+// `W::view_kernel(address)` of a `@btf_core` struct `W`: `Some` view of the
+// kernel struct at `address`, or `None` for a null address. Each field read
+// is a `bpf_probe_read_kernel`, which fails safely on a bad address.
+fn kernel_view(inout backend: G, in ctx: Ctx, in program: Program, inst: InstRow) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    if !ld(inout backend, in ctx, R2, arg_value(in program, inst, 0), 0, s0, s1) {
+        return false;
+    }
+    let none = backend.asm.label();
+    let done = backend.asm.label();
+    backend.asm.jmp_i(JmpOp::Eq, R2, 0, none);
+    st(inout backend, inc32(dest), R2);
+    st_imm(inout backend, dest, 1);
+    backend.asm.ja(done);
+    if !asm_err_bind(inout backend, none) {
+        return false;
+    }
+    st_imm(inout backend, dest, 0);
+    st_imm(inout backend, inc32(dest), 0);
+    asm_err_bind(inout backend, done)
+}
+
+// A read of `root.a.b` where `root` views a kernel struct. The offset of the
+// path is added by one instruction that carries a CO-RE relocation, so the
+// loader puts the running kernel's offset in it.
+fn kernel_field_read(
+    inout backend: G,
+    in ctx: Ctx,
+    in program: Program,
+    in extra: Extra,
+    inst: InstRow,
+    root: XWire,
+    root_slot: u32,
+    path: u64,
+) -> bool {
+    let s0 = inst.s0;
+    let s1 = inst.s1;
+    let mut of = root;
+    let mut offset: u64 = 0;
+    let mut members = ChunkSeq::new[u32]();
+    let mut field = XWireField {
+        name: 0,
+        kind: XWireKind::XFieldBytes,
+        offset: 0,
+        width: 0,
+        big: false,
+        nested: 0,
+    };
+    let depth = program.path(path).n;
+    for k in 0..depth {
+        // A member's index counts the fields the object's BTF describes.
+        let mut member: u32 = 0;
+        let mut found = false;
+        for i in 0..of.field_count {
+            let Option::Some(next) = extra.wire_fields.try_get(add(of.field_start, i)) else {
+                continue;
+            };
+            if next.name == program.path_name(path, k) {
+                field = next;
+                found = true;
+                break;
+            }
+            if next.kind != XWireKind::XFieldBytes {
+                member = inc32(member);
+            }
+        }
+        if !found || field.kind == XWireKind::XFieldBytes {
+            err_at(inout backend, R_OPERATION, s0, s1);
+            txt(
+                inout backend.message,
+                "a `@btf_core` field the program reads is a `u8`, `u16`, `u32`, `u64`, `i64` or another `@btf_core` struct",
+            );
+            return false;
+        }
+        members.push(member);
+        offset = add(offset, field.offset);
+        if field.kind == XWireKind::XFieldNested {
+            if let Option::Some(nested) = extra.wire(field.nested) {
+                of = nested;
+            }
+        }
+    }
+    let mut dest: u32 = 0;
+    let mut ok = true;
+    if !dest_slot(inout backend, in ctx, inst.dest, s0, s1, inout dest, inout ok) {
+        return ok;
+    }
+    let nested = field.kind == XWireKind::XFieldNested;
+    if !nested {
+        // The helper writes the field's bytes, as many as the running kernel's
+        // field has; the rest of the slot is zero.
+        st_imm(inout backend, dest, 0);
+        backend.asm.mov_reg(R1, backend.base);
+        backend.asm.add_i(R1, widen_i32(slot_off(dest)));
+        backend.asm.relocate_field_size(root.name, in members);
+        backend.asm.mov_i(R2, wrapping_i32(wrapping_i64(field.width)));
+    }
+    ld_slot(inout backend, R3, root_slot);
+    backend.asm.relocate_field(root.name, in members);
+    backend.asm.add_i(R3, wrapping_i32(wrapping_i64(offset)));
+    if nested {
+        st(inout backend, dest, R3);
+    } else {
+        backend.asm.call(Helper::ProbeReadKernel);
+    }
+    true
 }
 
 // The field `name` of wire struct `of`.
@@ -4473,6 +4631,21 @@ fn field_read(
         return false;
     }
     let mut of = type_name(in ctx, u32_at(in backend.local_ty, local_pos -% 1));
+    if let Option::Some(view) = extra.wire(of) {
+        if view.kernel != 0 {
+            let root_slot = u32_at(in backend.local_slot, local_pos -% 1);
+            return kernel_field_read(
+                inout backend,
+                in ctx,
+                in program,
+                in extra,
+                inst,
+                view,
+                root_slot,
+                path,
+            );
+        }
+    }
     let mut offset: u64 = 0;
     let mut field = XWireField {
         name: 0,
