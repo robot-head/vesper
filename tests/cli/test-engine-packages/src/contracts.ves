@@ -46,6 +46,8 @@ copy enum Mode {
     Cache,
     LowFuel,
     Json,
+    Tempest,
+    TempestJson,
 }
 
 fn join(in parent: Str, in suffix: Str) -> String {
@@ -102,6 +104,14 @@ fn observe(
             || add_arg(inout command, in "--no-cache") == Result::Ok(()));
     match mode {
         Mode::Unit | Mode::Ledger | Mode::Standalone => {},
+        Mode::Tempest => {
+            valid = valid && add_arg(inout command, in "--tempest") == Result::Ok(());
+        },
+        Mode::TempestJson => {
+            valid = valid
+                && add_arg(inout command, in "--tempest") == Result::Ok(())
+                && add_arg(inout command, in "--json") == Result::Ok(());
+        },
         Mode::BrokenScratch => {
             let file = join(in join(in root, in "/").as_str(), in STANDALONE_FILE);
             valid = valid
@@ -273,6 +283,38 @@ fn strict_units(in compiler: Str, in parent: Str) -> bool eff [Process, Fs, Stdi
     write(in join(in app, in PRODUCTION_FILE).as_str(), in FAILING_UNIT.as_bytes());
     write(in join(in app, in "/tests/api.ves").as_str(), in PASSING_CONSUMER.as_bytes());
     observe(in compiler, in app, Mode::Strict, false, in "FAIL test_unit_gate", in "1 failed")
+}
+
+// `--tempest` runs the marked test alone, and fails a package that marks none.
+const TEMPEST_TESTS: Str = "test {\n    @test(tempest = StateSpace)\n    fn test_marked() -> bool { false }\n    @test(tempest = StateSpace)\n    @case(boundary(7))\n    fn test_cased(value: u64) -> bool { value != 7 }\n    fn test_unmarked() -> bool { true }\n}\n";
+const UNMARKED_TESTS: Str = "test { fn test_unmarked() -> bool { true } }\n";
+
+fn tempest_selection(in compiler: Str, in parent: Str) -> bool
+    eff [Process, Fs, Stdio, Fail[IoError]] {
+    let root = join(in parent, in "/tempest");
+    let app = root.as_str();
+    let source = join(in app, in PRODUCTION_FILE);
+    create_dir_all(in join(in app, in "/src").as_str());
+    write(in join(in app, in "/Loom.toml").as_str(), in PURE.as_bytes());
+    write(in source.as_str(), in TEMPEST_TESTS.as_bytes());
+    let selected = observe(
+        in compiler,
+        in app,
+        Mode::Tempest,
+        false,
+        in "FAIL test_cased::boundary",
+        in "tests: 0 passed, 3 failed",
+    );
+    write(in source.as_str(), in UNMARKED_TESTS.as_bytes());
+    observe(
+        in compiler,
+        in app,
+        Mode::TempestJson,
+        false,
+        in "no `@test(tempest = ...)` tests found in ",
+        in "\"passed\":false",
+    )
+        && selected
 }
 
 const MISSING_DEPENDENCY: Str = "[package]\nname = '@fixture/scope'\nversion = '0.1.0'\nedition = '2026'\nlicense = 'MIT OR Apache-2.0'\ncapability_ceiling = []\n[dependencies]\n\"@fixture/absent\" = {version=\"^0.1\", path=\"../nonexistent\"}\n";
@@ -956,6 +998,9 @@ fn exercise(in compiler: Str, in parent: Str) -> bool eff [Process, Fs, Stdio, F
         passed = false;
     }
     if !consumer_boundary(in compiler, in parent) {
+        passed = false;
+    }
+    if !tempest_selection(in compiler, in parent) {
         passed = false;
     }
     if !library_and_test_effects(in compiler, in app.as_str()) {

@@ -118,6 +118,8 @@ Use `--mutant-offset` and `--max-mutants` to run a window of the zero-based
 mutant indices reported for the same source and test selection.
 Use `--mutate-dependency FILE` to replay a package suite against mutations
 in one dependency source file.
+Use `--tempest` to run only the tests whose `@test` carries a `tempest = ...`
+plan, the mark of a Vesper Tempest harness.
 Use `--no-opt` with `--mutate` to run the unit baseline and mutant replay
 in the evaluator with optimization disabled.
 Anvil's `@test` attributes also work inside a test block, including
