@@ -275,7 +275,7 @@ fn many_function_sections_preserve_indices_on_both_architectures() {
         LAST,
     ]);
     bytes.extend(ENTRY);
-    for (arm, kind) in [(false, 1), (true, u64::from(elf::R_AARCH64_ABS64))] {
+    for (arm, kind) in [(false, 1), (true, u64::from(elf::R_AARCH64_ABS64.0))] {
         let mut request = words.clone();
         request.extend([LAST, 0, 0, kind, 0]);
         let output = if arm {
@@ -367,7 +367,10 @@ fn elf_writer_matches_sections_symbols_and_relocations() {
         assert_eq!(relocations(&candidate, name), relocations(&baseline, name));
     }
     let stack = candidate.section_by_name(".note.GNU-stack").unwrap();
-    assert_eq!(stack.flags(), object::SectionFlags::Elf { sh_flags: 0 });
+    assert!(matches!(
+        stack.flags(),
+        object::SectionFlags::Elf { sh_flags, .. } if sh_flags.0 == 0
+    ));
     assert!(stack.data().unwrap().is_empty());
     assert!(binding::x86_64_elf_object(&words[..words.len() - 1], &bytes).is_empty());
     assert!(binding::x86_64_elf_object(&words, &bytes[..bytes.len() - 1]).is_empty());
@@ -445,7 +448,7 @@ fn aarch64_elf_writer_preserves_arm_relocations() {
         ),
         (RELRO_SECTION, 0, 1, elf::R_AARCH64_ABS64, 3),
     ] {
-        words.extend([section, at, symbol, kind.into(), addend]);
+        words.extend([section, at, symbol, kind.0.into(), addend]);
     }
     let output = binding::aarch64_elf_object(&words, &bytes);
     let file = object::File::parse(output.as_slice()).unwrap();
