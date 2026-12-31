@@ -1,8 +1,12 @@
+use @vesper-std/sugar::guard;
+
 // The last inode and descriptor numbers, which are never handed out.
 const MAX_HANDLE: u64 = 18446744073709551615;
 
 // A deterministic storage model with one directory. Names are caller-assigned
-// identifiers. File handles are invalidated by restart or power loss.
+// identifiers. File handles are invalidated by restart or power loss. Pages
+// are what reaches the disk; a file also has a length in bytes, which a
+// successful sync makes durable.
 pub const PAGE_BYTES: u64 = 4096;
 pub const SECTOR_BYTES: u64 = 512;
 const SECTORS_PER_PAGE: u64 = 8;
@@ -40,6 +44,8 @@ copy struct Inode {
     id: u64,
     visible_len: u64,
     durable_len: u64,
+    // Whether `set_len` changed the length since the last sync.
+    resized: bool,
 }
 
 copy struct Page {
@@ -126,7 +132,7 @@ impl NightmareFs {
         }
         let id = self.next_inode;
         self.next_inode = id +% 1;
-        let inode = Inode { id, visible_len: 0, durable_len: 0 };
+        let inode = Inode { id, visible_len: 0, durable_len: 0, resized: false };
         match slot {
             Option::Some(free) => {
                 self.inodes.try_set(free, Option::Some(inode));
@@ -212,9 +218,8 @@ impl NightmareFs {
     }
 
     pub fn read_byte(in self, fd: u64, offset: u64) -> Option[u8] {
-        let id = match self.descriptor_inode(fd) {
-            Option::Some(id) => id,
-            Option::None => return Option::None,
+        guard let Option::Some(id) = self.descriptor_inode(fd) else {
+            return Option::None;
         };
         let (_, inode) = match self.inode_row(id) {
             Option::Some(found) => found,
@@ -241,9 +246,24 @@ impl NightmareFs {
         mask: u8,
         cut: PowerCut,
     ) -> Result[Unit, StorageError] {
-        let id = match self.descriptor_inode(fd) {
-            Option::Some(id) => id,
-            Option::None => return Result::Err(StorageError::Enoent),
+        if page >= u64::MAX / PAGE_BYTES {
+            return Result::Err(StorageError::InvalidPage);
+        }
+        self.write_page(fd, page, in data, mask, cut, (page +% 1) *% PAGE_BYTES)
+    }
+
+    // One page write that extends the file to `reach` bytes.
+    fn write_page(
+        inout self,
+        fd: u64,
+        page: u64,
+        in data: Slice[u8],
+        mask: u8,
+        cut: PowerCut,
+        reach: u64,
+    ) -> Result[Unit, StorageError] {
+        guard let Option::Some(id) = self.descriptor_inode(fd) else {
+            return Result::Err(StorageError::Enoent);
         };
         let (inode_slot, found) = match self.inode_row(id) {
             Option::Some(found) => found,
@@ -268,14 +288,12 @@ impl NightmareFs {
             _ => (false, mask, 0),
         };
         if selected != 0 || torn != 0 {
-            let slot = match self.allocate_page(id, page) {
-                Option::Some(row) => row,
-                Option::None => return Result::Err(StorageError::Enospc),
+            guard let Option::Some(slot) = self.allocate_page(id, page) else {
+                return Result::Err(StorageError::Enospc);
             };
             let start = slot *% PAGE_BYTES;
-            let end = (page +% 1) *% PAGE_BYTES;
-            if end > inode.visible_len {
-                inode.visible_len = end;
+            if reach > inode.visible_len {
+                inode.visible_len = reach;
             }
             if durable {
                 match cut {
@@ -288,8 +306,8 @@ impl NightmareFs {
                         self.durable.try_copy_from(start, in data[0..torn]);
                     },
                 }
-                if end > inode.durable_len {
-                    inode.durable_len = end;
+                if reach > inode.durable_len {
+                    inode.durable_len = reach;
                 }
                 self.pages.try_set(
                     slot,
@@ -329,16 +347,15 @@ impl NightmareFs {
     }
 
     pub fn fsync(inout self, fd: u64, inject_eio: bool) -> Result[Unit, StorageError] {
-        let id = match self.descriptor_inode(fd) {
-            Option::Some(id) => id,
-            Option::None => return Result::Err(StorageError::Enoent),
+        guard let Option::Some(id) = self.descriptor_inode(fd) else {
+            return Result::Err(StorageError::Enoent);
         };
         let (inode_slot, found) = match self.inode_row(id) {
             Option::Some(found) => found,
             Option::None => return Result::Err(StorageError::Enoent),
         };
         let mut inode = found;
-        let mut dirty = false;
+        let mut dirty = inode.resized;
         let mut index: u64 = 0;
         loop {
             let mut page = match self.pages.try_get(index) {
@@ -368,7 +385,12 @@ impl NightmareFs {
                     page.state = CacheState::CleanDurable;
                     page.on_disk = true;
                     self.pages.try_set(index, Option::Some(page));
-                    let end = (page.index +% 1) *% PAGE_BYTES;
+                    let page_end = (page.index +% 1) *% PAGE_BYTES;
+                    let end = if page_end < inode.visible_len {
+                        page_end
+                    } else {
+                        inode.visible_len
+                    };
                     if end > inode.durable_len {
                         inode.durable_len = end;
                     }
@@ -377,8 +399,165 @@ impl NightmareFs {
             index = index +% 1;
         }
         if dirty && inject_eio {
+            // The new length is dropped along with the dirty pages.
+            inode.resized = false;
+            self.inodes.try_set(inode_slot, Option::Some(inode));
             return Result::Err(StorageError::Eio);
         }
+        if inode.resized {
+            inode.durable_len = inode.visible_len;
+            inode.resized = false;
+        }
+        self.inodes.try_set(inode_slot, Option::Some(inode));
+        Result::Ok(())
+    }
+
+    // The bytes a reader of `name` sees now, `None` for no file.
+    pub fn contents(in self, name: u64) -> Option[ChunkSeq[u8]] {
+        let id = self.dentry(name).visible?;
+        let (_, inode) = self.inode_row(id)?;
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(inode.visible_len, 0);
+        self.copy_out(id, 0, inout bytes);
+        Option::Some(bytes)
+    }
+
+    // Fills `buf` from `offset`. False when the range passes the file's end.
+    pub fn read_at(in self, fd: u64, offset: u64, inout buf: ChunkSeq[u8]) -> bool {
+        let Option::Some(id) = self.descriptor_inode(fd) else {
+            return false;
+        };
+        let Option::Some((_, inode)) = self.inode_row(id) else {
+            return false;
+        };
+        let stop = offset +% buf.len();
+        if stop < offset || stop > inode.visible_len {
+            return false;
+        }
+        self.copy_out(id, offset, inout buf);
+        true
+    }
+
+    // Copies the bytes of the inode `id` from `offset` into `buf`, a page at a
+    // time. A page the file never wrote reads as zeros.
+    fn copy_out(in self, id: u64, offset: u64, inout buf: ChunkSeq[u8]) {
+        let stop = offset +% buf.len();
+        let mut at = offset;
+        while at < stop {
+            let page = at / PAGE_BYTES;
+            let page_start = page *% PAGE_BYTES;
+            let page_end = page_start +% PAGE_BYTES;
+            let until = if stop < page_end { stop } else { page_end };
+            match self.page_slot(id, page) {
+                Option::Some(slot) => {
+                    let from = slot *% PAGE_BYTES +% (at -% page_start);
+                    buf.try_copy_from(at -% offset, in self.visible[from..(from +% (until -% at))]);
+                },
+                Option::None => {
+                    for i in at..until {
+                        buf.try_set(i -% offset, 0);
+                    }
+                },
+            }
+            at = until;
+        }
+    }
+
+    // The length of the file in bytes.
+    pub fn len(in self, fd: u64) -> Option[u64] {
+        let id = self.descriptor_inode(fd)?;
+        let (_, inode) = self.inode_row(id)?;
+        Option::Some(inode.visible_len)
+    }
+
+    // Writes `data` at `offset`, page by page. A power cut meets the first page.
+    pub fn pwrite(
+        inout self,
+        fd: u64,
+        offset: u64,
+        in data: Slice[u8],
+        cut: PowerCut,
+    ) -> Result[Unit, StorageError] {
+        guard let Option::Some(id) = self.descriptor_inode(fd) else {
+            return Result::Err(StorageError::Enoent);
+        };
+        let stop = offset +% data.len();
+        if stop < offset || stop >= u64::MAX - PAGE_BYTES {
+            return Result::Err(StorageError::InvalidPage);
+        }
+        let mut at = offset;
+        let mut pending = cut;
+        while at < stop {
+            let page = at / PAGE_BYTES;
+            let page_start = page *% PAGE_BYTES;
+            let page_end = page_start +% PAGE_BYTES;
+            let until = if stop < page_end { stop } else { page_end };
+            let mut whole = ChunkSeq::new[u8]();
+            whole.resize(PAGE_BYTES, 0);
+            if let Option::Some(slot) = self.page_slot(id, page) {
+                let start = slot *% PAGE_BYTES;
+                whole.try_copy_from(0, in self.visible[start..(start +% PAGE_BYTES)]);
+            }
+            whole.try_copy_from(at -% page_start, in data[(at -% offset)..(until -% offset)]);
+            self.write_page(fd, page, in whole.as_slice(), ALL_SECTORS, pending, until)?;
+            pending = PowerCut::NoCut;
+            at = until;
+        }
+        Result::Ok(())
+    }
+
+    // Cuts or extends the file to `length` bytes. Bytes past a cut read as zero
+    // if the file grows again.
+    pub fn set_len(inout self, fd: u64, length: u64) -> Result[Unit, StorageError] {
+        guard let Option::Some(id) = self.descriptor_inode(fd) else {
+            return Result::Err(StorageError::Enoent);
+        };
+        let (inode_slot, found) = match self.inode_row(id) {
+            Option::Some(found) => found,
+            Option::None => return Result::Err(StorageError::Enoent),
+        };
+        let mut inode = found;
+        if length == inode.visible_len {
+            return Result::Ok(());
+        }
+        let mut index: u64 = 0;
+        loop {
+            let page = match self.pages.try_get(index) {
+                Option::Some(Option::Some(row)) => row,
+                Option::Some(Option::None) => {
+                    index = index +% 1;
+                    continue;
+                },
+                Option::None => break,
+            };
+            let page_start = page.index *% PAGE_BYTES;
+            let page_end = page_start +% PAGE_BYTES;
+            if page.inode == id && page_end > length {
+                let kept = if length > page_start {
+                    length -% page_start
+                } else {
+                    0
+                };
+                let start = index *% PAGE_BYTES;
+                for offset in kept..PAGE_BYTES {
+                    self.visible.try_set(start +% offset, 0);
+                }
+                self.pages.try_set(
+                    index,
+                    Option::Some(
+                        Page {
+                            inode: id,
+                            index: page.index,
+                            state: CacheState::DirtyVolatile,
+                            on_disk: page.on_disk,
+                        },
+                    ),
+                );
+            }
+            index = index +% 1;
+        }
+        inode.visible_len = length;
+        inode.resized = true;
         self.inodes.try_set(inode_slot, Option::Some(inode));
         Result::Ok(())
     }
@@ -431,6 +610,7 @@ impl NightmareFs {
                                     id: inode.id,
                                     visible_len: inode.durable_len,
                                     durable_len: inode.durable_len,
+                                    resized: false,
                                 },
                             ),
                         );
@@ -497,9 +677,8 @@ impl NightmareFs {
         inout self.{descriptors, next_fd},
         inode: Option[u64],
     ) -> Result[u64, StorageError] {
-        let id = match inode {
-            Option::Some(id) => id,
-            Option::None => return Result::Err(StorageError::Enoent),
+        guard let Option::Some(id) = inode else {
+            return Result::Err(StorageError::Enoent);
         };
         if self.next_fd == MAX_HANDLE {
             return Result::Err(StorageError::Enospc);
@@ -867,7 +1046,12 @@ pub fn quarantine(inout fs: NightmareFs, sink token: PoisonedInodeToken) -> Reco
             fs.inodes.try_set(
                 slot,
                 Option::Some(
-                    Inode { id, visible_len: row.durable_len, durable_len: row.durable_len },
+                    Inode {
+                        id,
+                        visible_len: row.durable_len,
+                        durable_len: row.durable_len,
+                        resized: false,
+                    },
                 ),
             );
         }
@@ -925,6 +1109,53 @@ test {
             Result::Ok(fd) => fd,
             Result::Err(_) => 0,
         }
+    }
+
+    fn bytes_of(length: u64, value: u8) -> ChunkSeq[u8] {
+        let mut data = ChunkSeq::new[u8]();
+        data.resize(length, value);
+        data
+    }
+
+    fn test_byte_writes_keep_the_synced_length_through_a_power_cut() -> bool {
+        let mut fs = new(4, 2, FsyncEioPolicy::KeepClean);
+        let name: u64 = 10;
+        let fd = fd_of(fs.create_or_open(name));
+        let first = bytes_of(100, 3);
+        let second = bytes_of(PAGE_BYTES, 9);
+        let synced = fs.fsync_dir(false) == Result::Ok(())
+            && fs.pwrite(fd, 0, in first.as_slice(), PowerCut::NoCut) == Result::Ok(())
+            && fs.fsync(fd, false) == Result::Ok(())
+            && fs.pwrite(fd, 100, in second.as_slice(), PowerCut::NoCut) == Result::Ok(());
+        if !synced || fs.len(fd) != Option::Some(100 +% PAGE_BYTES) {
+            return false;
+        }
+        fs.power_cut();
+        let reopened = fd_of(fs.open(name));
+        fs.len(reopened) == Option::Some(100)
+            && fs.read_byte(reopened, 99) == Option::Some(3u8)
+            && fs.read_byte(reopened, 100) == Option::None
+    }
+
+    fn test_set_len_is_durable_after_a_sync_and_clears_the_cut_bytes() -> bool {
+        let mut fs = new(4, 2, FsyncEioPolicy::KeepClean);
+        let name: u64 = 10;
+        let fd = fd_of(fs.create_or_open(name));
+        let data = bytes_of(200, 7);
+        let cut = fs.fsync_dir(false) == Result::Ok(())
+            && fs.pwrite(fd, 0, in data.as_slice(), PowerCut::NoCut) == Result::Ok(())
+            && fs.fsync(fd, false) == Result::Ok(())
+            && fs.set_len(fd, 50) == Result::Ok(())
+            && fs.fsync(fd, false) == Result::Ok(());
+        if !cut {
+            return false;
+        }
+        fs.power_cut();
+        let reopened = fd_of(fs.open(name));
+        fs.len(reopened) == Option::Some(50)
+            && fs.set_len(reopened, 200) == Result::Ok(())
+            && fs.read_byte(reopened, 49) == Option::Some(7u8)
+            && fs.read_byte(reopened, 50) == Option::Some(0u8)
     }
 
     // A failed sync clears the dirty bit. A warm process sees the new meta

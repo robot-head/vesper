@@ -323,6 +323,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-nexus-wasmtime",
     "packages/vesper-nexus-wit-gen",
     "packages/vesper-nexus-wit-replay",
+    "packages/vesper-nightmare",
     "packages/vesper-optimize",
     "packages/vesper-pact",
     "packages/vesper-parse-words",
