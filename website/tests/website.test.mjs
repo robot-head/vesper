@@ -1,8 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { access, readFile, readdir } from 'node:fs/promises';
 import { posix, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { checkTourWasm } from './check-tour-wasm.mjs';
 import { compareTour } from './compare-tour.mjs';
 import { createInterpreter, evaluate } from '../tour-wasm.js';
@@ -22,6 +24,8 @@ const glossaryFile = 'glossary.html';
 const chapterPageCount = 12;
 const chapterSectionCount = 68;
 const chapterNumberWidth = 2;
+// The call stack of a browser worker, in KiB, with room to spare below it.
+const workerStackKib = 400;
 const chapterFile = number => `docs/chapter-${String(number).padStart(chapterNumberWidth, '0')}.html`;
 const topics = JSON.parse(await readFile(resolve(dist, 'search.json'), 'utf8'));
 const topicByUrl = new Map(topics.map(topic => [topic.url, topic]));
@@ -669,6 +673,23 @@ test('vesper doc library reference covers all ecosystem, systems, and compiler l
 });
 
 test('browser compiler diagnostics and formatting', () => checkTourWasm(dist));
+
+test('Lean extraction fits on a browser worker’s stack', async () => {
+  // Liftoff frames are what a first request runs on, before V8 optimizes.
+  const probe = resolve(root, 'tests/lean-stack.mjs');
+  const { stdout } = await promisify(execFile)(process.execPath, [`--stack-size=${workerStackKib}`, '--liftoff-only', probe, wasm]);
+  assert.equal(stdout, 'ok\n');
+});
+
+test('prose holds no raw TeX math', () => {
+  const rawMath = /\$[^$\s<]([^$<]{0,80}[^$\s<])?\$/;
+  for (const [file, { source }] of pages) {
+    // The API pages quote sugar patterns such as `$x:expr`.
+    if (file === referenceFile || source.includes('<article class="api-article">')) continue;
+    const prose = source.replace(/<(pre|code|math|script|style)\b[\s\S]*?<\/\1>/g, ' ').replace(/<[^>]*>/g, ' ');
+    assert.equal(rawMath.exec(prose)?.[0], undefined, file);
+  }
+});
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));
 
 test('debugger traces every runnable listing to its documented output and inspects check-only listings', async () => {
