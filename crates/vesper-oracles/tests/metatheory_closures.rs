@@ -209,8 +209,16 @@ fn closures_metatheory_compiles_with_only_standard_axioms() {
     );
     assert!(!stdout.contains("sorryAx"), "sorry in the axiom report");
 
-    let mut audited = BTreeSet::new();
+    // Lean wraps long axiom lists; continuation lines start with a space.
+    let mut lines: Vec<String> = Vec::new();
     for line in stdout.lines() {
+        match lines.last_mut() {
+            Some(last) if line.starts_with(' ') => last.push_str(line),
+            _ => lines.push(line.to_string()),
+        }
+    }
+    let mut audited = BTreeSet::new();
+    for line in &lines {
         let Some(rest) = line.strip_prefix('\'') else {
             continue;
         };

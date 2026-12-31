@@ -2,19 +2,17 @@
 // Keep a sorted list of active aliases. The packet hot path is a binary
 // search with no allocation. Only registration, retirement and replacement
 // move entries. Caller-owned connection state uses the same slot and epoch.
-use self::route::Route;
+use self::mux::deadline_due;
 use @vesper/warp::{HdrErr, Parsed, PktType, Sp, header_parse};
 use self::ids::{STRIDE, id};
-use self::mux::NO_DEADLINE;
 use self::params::{MAX_CID_LEN, MIN_UDP_PAYLOAD};
+use self::route::Route;
 
 const MAX_ALIASES: u64 = 262144;
 const WORD_BYTES: u64 = 8;
 const BITS: u64 = 8;
 const PRIMARY_AND_ORIGINAL: u64 = 2;
 const MIN_ORIGINAL: u64 = 8;
-// The last live epoch: a slot released at it is never reused.
-const LAST_EPOCH: u64 = 18446744073709551615;
 
 pub copy struct ListenerSlot {
     index: u64,
@@ -251,8 +249,10 @@ pub fn listener_release(inout t: Listener, owner: ListenerSlot) -> bool {
     }
     cancel(inout t.schedule, owner.index);
     detach(inout t, owner);
-    t.epochs.try_set(owner.index, owner.epoch +% 1);
-    if owner.epoch != LAST_EPOCH {
+    // A slot whose epochs have wrapped is never reused.
+    let next = owner.epoch +% 1;
+    t.epochs.try_set(owner.index, next);
+    if next != 0 {
         t.vacant.try_set(t.free, owner.index);
         t.free = t.free +% 1;
     }
@@ -369,7 +369,7 @@ pub copy struct ListenerWork {
 copy struct Wake {
     owner: ListenerSlot,
     ready: bool,
-    deadline: u64,
+    deadline: Option[u64],
     at: u64,
     order: u64,
 }
@@ -384,7 +384,7 @@ struct Schedule {
 }
 
 fn empty_wake() -> Wake {
-    Wake { owner: empty_slot(), ready: false, deadline: NO_DEADLINE, at: NO_DEADLINE, order: 0 }
+    Wake { owner: empty_slot(), ready: false, deadline: Option::None, at: 0, order: 0 }
 }
 
 fn schedule_new(capacity: u64) -> Schedule {
@@ -463,7 +463,7 @@ fn cancel(inout q: Schedule, index: u64) {
 // Set both inputs atomically. A ready connection can make progress now.
 // A blocked writer should wait for external readiness or its next timer.
 // An already queued immediate turn keeps its place across repeated input.
-pub fn listener_arm(inout t: Listener, owner: ListenerSlot, deadline_ns: u64, ready: bool)
+pub fn listener_arm(inout t: Listener, owner: ListenerSlot, deadline_ns: Option[u64], ready: bool)
     eff [Fail[ListenerError]] {
     if !listener_live(in t, owner) {
         Fail::raise(ListenerError::ExpiredSlot);
@@ -471,15 +471,14 @@ pub fn listener_arm(inout t: Listener, owner: ListenerSlot, deadline_ns: u64, re
     arm(inout t.schedule, owner, deadline_ns, ready);
 }
 
-fn arm(inout q: Schedule, owner: ListenerSlot, deadline: u64, ready: bool) {
-    if !ready && deadline == NO_DEADLINE {
+fn arm(inout q: Schedule, owner: ListenerSlot, deadline: Option[u64], ready: bool) {
+    if !ready && deadline == Option::None {
         cancel(inout q, owner.index);
         return;
     }
-    let at = if ready || deadline < q.now {
-        q.now
-    } else {
-        deadline
+    let at = match deadline {
+        Option::Some(due) => if ready || due < q.now { q.now } else { due },
+        Option::None => q.now,
     };
     let mut wake = Wake { owner, ready, deadline, at, order: q.order };
     let index = match q.positions.try_get(owner.index).unwrap_or(Option::None) {
@@ -503,11 +502,11 @@ fn arm(inout q: Schedule, owner: ListenerSlot, deadline: u64, ready: bool) {
     restore(inout q, index, wake);
 }
 
-pub fn listener_deadline(in t: Listener) -> u64 {
+pub fn listener_deadline(in t: Listener) -> Option[u64] {
     if t.schedule.used == 0 {
-        NO_DEADLINE
+        Option::None
     } else {
-        wake_at(in t.schedule, 0).at
+        Option::Some(wake_at(in t.schedule, 0).at)
     }
 }
 
@@ -536,7 +535,7 @@ fn poll_due(inout t.{schedule}: Listener, now_ns: u64) -> Option[ListenerWork] {
         return Option::None;
     }
     cancel(inout t.schedule, w.owner.index);
-    let timeout = w.deadline != NO_DEADLINE && w.deadline <= now_ns;
+    let timeout = deadline_due(w.deadline, now_ns);
     Option::Some(ListenerWork { owner: w.owner, ready: w.ready, timeout })
 }
 
@@ -561,24 +560,24 @@ test {
             let a = listener_register(inout t, in "a".as_bytes(), in "".as_bytes());
             let b = listener_register(inout t, in "b".as_bytes(), in "".as_bytes());
             let c = listener_register(inout t, in "c".as_bytes(), in "".as_bytes());
-            listener_arm(inout t, a, 30, false);
-            listener_arm(inout t, b, 30, false);
-            listener_arm(inout t, c, 40, false);
-            listener_arm(inout t, c, 10, false);
-            let first = listener_deadline(in t) == 10
+            listener_arm(inout t, a, Option::Some(30), false);
+            listener_arm(inout t, b, Option::Some(30), false);
+            listener_arm(inout t, c, Option::Some(40), false);
+            listener_arm(inout t, c, Option::Some(10), false);
+            let first = listener_deadline(in t) == Option::Some(10)
                 && listener_poll(inout t, 9) == Option::None
                 && next(inout t, c, 10, false, true);
-            listener_arm(inout t, c, NO_DEADLINE, true);
+            listener_arm(inout t, c, Option::None, true);
             let second = next(inout t, c, 30, true, false);
             // Continuously ready C cannot starve A or B at this instant.
-            listener_arm(inout t, c, 29, true);
-            listener_arm(inout t, c, 28, true);
+            listener_arm(inout t, c, Option::Some(29), true);
+            listener_arm(inout t, c, Option::Some(28), true);
             first
                 && second
                 && next(inout t, a, 30, false, true)
                 && next(inout t, b, 30, false, true)
                 && next(inout t, c, 30, true, true)
-                && listener_deadline(in t) == NO_DEADLINE
+                && listener_deadline(in t) == Option::None
                 && listener_poll(inout t, 30) == Option::None
         } with {
             return value => value,
@@ -591,15 +590,16 @@ test {
             let mut t = listener_new(2, 2, 1);
             let a = listener_register(inout t, in "a".as_bytes(), in "".as_bytes());
             let b = listener_register(inout t, in "b".as_bytes(), in "".as_bytes());
-            listener_arm(inout t, a, 20, false);
-            listener_arm(inout t, b, 30, false);
-            listener_arm(inout t, a, 40, false);
-            let changed = listener_deadline(in t) == 30 && listener_release(inout t, b);
+            listener_arm(inout t, a, Option::Some(20), false);
+            listener_arm(inout t, b, Option::Some(30), false);
+            listener_arm(inout t, a, Option::Some(40), false);
+            let changed = listener_deadline(in t) == Option::Some(30)
+                && listener_release(inout t, b);
             let c = listener_register(inout t, in "c".as_bytes(), in "".as_bytes());
-            listener_arm(inout t, c, 50, false);
-            listener_arm(inout t, a, NO_DEADLINE, false);
+            listener_arm(inout t, c, Option::Some(50), false);
+            listener_arm(inout t, a, Option::None, false);
             let stale = handle Fail[ListenerError] in {
-                listener_arm(inout t, b, 5, true);
+                listener_arm(inout t, b, Option::Some(5), true);
                 false
             } with {
                 return value => value,
@@ -618,7 +618,7 @@ test {
                 && backwards
                 && c.index == b.index
                 && c.epoch != b.epoch
-                && listener_deadline(in t) == 50
+                && listener_deadline(in t) == Option::Some(50)
                 && next(inout t, c, 50, false, true)
                 && listener_poll(inout t, 51) == Option::None
         } with {

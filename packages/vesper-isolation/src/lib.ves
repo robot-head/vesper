@@ -86,6 +86,54 @@ pub fn word_outcome(outcome: Result[i64, OsError]) -> (i64, u32) {
     }
 }
 
+// A protected reply lives from the end of the trusted draw to the end of
+// the shadow draw. The owner must unseal it on the same thread.
+pub linear struct ProtectedReply {
+    domain: Domain,
+    region: RegionId,
+    saved: u64,
+    len: u64,
+}
+
+pub fn seal_reply(in bytes: Slice[u8]) -> Option[ProtectedReply] eff [Ffi[isolation_sys]] {
+    let mut domain = match domain_new() {
+        Result::Ok(d) => d,
+        Result::Err(_) => return Option::None,
+    };
+    let region = match add_region(inout domain, bytes.len()) {
+        Result::Ok(id) => id,
+        Result::Err(_) => {
+            domain_close(sink domain);
+            return Option::None;
+        },
+    };
+    if let Result::Err(_) = region_write(in domain, region, 0, in bytes) {
+        domain_close(sink domain);
+        return Option::None;
+    }
+    let saved = match revoke_now(domain_key_raw(in domain), Revoke::RevokeWrite) {
+        Option::Some(value) => value,
+        Option::None => {
+            domain_close(sink domain);
+            return Option::None;
+        },
+    };
+    Option::Some(ProtectedReply { domain, region, saved, len: bytes.len() })
+}
+
+pub fn open_reply(sink reply: ProtectedReply) -> Option[ChunkSeq[u8]] eff [Ffi[isolation_sys]] {
+    let ProtectedReply { domain, region, saved, len } = reply;
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(len, 0);
+    let result = region_read(in domain, region, 0, inout bytes.as_slice_mut());
+    restore_rights(saved);
+    domain_close(sink domain);
+    match result {
+        Result::Ok(_) => Option::Some(bytes),
+        Result::Err(_) => Option::None,
+    }
+}
+
 pub fn int_outcome(outcome: Result[i32, OsError]) -> (i32, u32) {
     match outcome {
         Result::Ok(value) => (value, 0),

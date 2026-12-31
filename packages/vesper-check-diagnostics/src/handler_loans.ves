@@ -119,10 +119,10 @@ struct Replaced {
 const MAX_FIELDS: u64 = 16;
 
 // The name expression that the place `e` starts from when the place is stored
-// in the binding itself, or NONE32: an element of a sequence and the payload
+// in the binding itself: an element of a sequence and the payload
 // of a box lie behind a handle that a copy of the binding shares. A name that
 // a `match` arm binds inside a place stands for that place.
-fn stored_in(in ck: Ck, e: u32) -> u32 {
+fn stored_in(in ck: Ck, e: u32) -> Option[u32] {
     let mut at = e;
     for guard in 0..ck.exs.len() {
         let ex = ck.ex(at);
@@ -131,37 +131,36 @@ fn stored_in(in ck: Ck, e: u32) -> u32 {
         } else if ex.kind == E_INDEX {
             let base = ex_type(in ck, ex.x);
             if base == NONE32 || is_seq_or_slice(in ck, base) {
-                return NONE32;
+                return Option::None;
             }
             at = ex.x;
         } else if ex.kind == E_NAME {
-            let payload_of = matched_place(in ck, ex.x, ex_site(in ck, at));
-            if payload_of == NONE32 {
-                return at;
-            }
+            let Option::Some(payload_of) = matched_place(in ck, ex.x, ex_site(in ck, at)) else {
+                return Option::Some(at);
+            };
             let matched = ex_type(in ck, payload_of);
             if matched == NONE32 || ck.ctx.types.node(matched).name == ck.ctx.world.k.box_ {
-                return NONE32;
+                return Option::None;
             }
             at = payload_of;
         } else {
-            return NONE32;
+            return Option::None;
         }
     }
-    NONE32
+    Option::None
 }
 
-// The place matched by the `match` whose arm binds `root` at `site`, or NONE32
+// The place matched by the `match` whose arm binds `root` at `site`
 // when no arm does. The scrutinee itself when it is no place.
-fn matched_place(in ck: Ck, root: u32, site: u64) -> u32 {
+fn matched_place(in ck: Ck, root: u32, site: u64) -> Option[u32] {
     if site == NONE64 {
-        return NONE32;
+        return Option::None;
     }
     let mut link = ck.first_around(site);
     loop {
         let k = ck.next_around(inout link, site, site);
         if k == NONE32 {
-            return NONE32;
+            return Option::None;
         }
         let around = ck.ex(k);
         if around.kind != E_MATCH || site >= around.end {
@@ -169,11 +168,11 @@ fn matched_place(in ck: Ck, root: u32, site: u64) -> u32 {
         }
         for a in 0..widen_u64(around.n) {
             if pattern_binds_at(in ck, arm_at(in ck, around, a).pat, root, site) {
-                return around.x;
+                return Option::Some(around.x);
             }
         }
     }
-    NONE32
+    Option::None
 }
 
 // The replacement that storing a value in the place `e` makes, if the place
@@ -183,10 +182,7 @@ fn replacement(in ck: Ck, e: u32, callee: u32) -> Option[Replacement] {
     if ty == NONE32 || mode_at(in ck, ty, ck.ex_start(e)) == TyMode::Copy {
         return Option::None;
     }
-    let name = stored_in(in ck, e);
-    if name == NONE32 {
-        return Option::None;
-    }
+    let name = stored_in(in ck, e)?;
     let site = ex_site(in ck, name);
     if site == NONE64 {
         return Option::None;
@@ -195,10 +191,10 @@ fn replacement(in ck: Ck, e: u32, callee: u32) -> Option[Replacement] {
 }
 
 // The parameter `i` of the function `f`, as an index into `Ck::params`.
-fn parameter(in ck: Ck, f: u32, i: u64) -> u32 {
-    if f == NONE32 {
+fn parameter(in ck: Ck, callee: Option[u32], i: u64) -> u32 {
+    let Option::Some(f) = callee else {
         return UNKNOWN_PARAM;
-    }
+    };
     let sig = ck.fsig(f);
     if i >= widen_u64(sig.param_count) || function_body(in ck, sig.name).is_none() {
         return UNKNOWN_PARAM;
@@ -234,7 +230,7 @@ fn replacements(inout ck: Ck, e: u32, inout found: ChunkSeq[Replacement]) {
     }
     let f = called(in ck, ex, callee);
     // A vector store writes elements.
-    if f == NONE32 && callee.kind == E_NAME && is_vector_store(in ck, callee.x) {
+    if f.is_none() && callee.kind == E_NAME && is_vector_store(in ck, callee.x) {
         return;
     }
     if own && receiver_pass(inout ck, e, ex, callee) == P_INOUT {
@@ -254,36 +250,44 @@ fn replacements(inout ck: Ck, e: u32, inout found: ChunkSeq[Replacement]) {
     }
 }
 
-// The function that the call `ex` of `callee` runs, or NONE32 when it is not
+// The function that the call `ex` of `callee` runs, when it is
 // known: a function value, an effect operation or a primitive.
-fn called(in ck: Ck, ex: Ex, callee: Ex) -> u32 {
+fn called(in ck: Ck, ex: Ex, callee: Ex) -> Option[u32] {
     if callee.kind == E_NAME {
         if ex_site(in ck, ex.x) != NONE64 {
-            return NONE32;
+            return Option::None;
         }
         let f = fn_index(in ck, callee.x);
         if f != NONE32 {
-            return f;
+            return Option::Some(f);
         }
     }
     let answered = answered_function(in ck, ex.start, ex.end);
-    if answered != NONE32 || callee.kind != E_FIELD {
-        return answered;
+    if answered != NONE32 {
+        return Option::Some(answered);
     }
-    method_fn(in ck, ex_type(in ck, callee.x), callee.y)
+    if callee.kind != E_FIELD {
+        return Option::None;
+    }
+    let method = method_fn(in ck, ex_type(in ck, callee.x), callee.y);
+    if method == NONE32 {
+        Option::None
+    } else {
+        Option::Some(method)
+    }
 }
 
-// The parameter bound as `root` at `site`, or NONE32.
-fn parameter_at(in ck: Ck, in names: Replaced, root: u32, site: u64) -> u32 {
+// The parameter bound as `root` at `site`.
+fn parameter_at(in ck: Ck, in names: Replaced, root: u32, site: u64) -> Option[u32] {
     let mut entry = names.heads.try_get(widen_u64(root)).unwrap_or(0);
     while entry != 0 {
         let index = entry -% 1;
         if ck.param(widen_u64(index)).start == site {
-            return index;
+            return Option::Some(index);
         }
         entry = names.next.try_get(widen_u64(index)).unwrap_or(0);
     }
-    NONE32
+    Option::None
 }
 
 fn empty_table() -> Replaced {
@@ -399,10 +403,9 @@ fn replaced_params(inout ck: Ck) -> Replaced {
         found.clear();
         replacements(inout ck, e, inout found);
         for one in found.as_slice() {
-            let index = parameter_at(in ck, in table, one.root, one.site);
-            if index == NONE32 {
+            let Option::Some(index) = parameter_at(in ck, in table, one.root, one.site) else {
                 continue;
-            }
+            };
             if one.callee == NONE32 || one.callee == UNKNOWN_PARAM {
                 let _ = place_path(in ck, one, inout path);
                 let _ = add_part(inout table, index, in path);
@@ -440,7 +443,7 @@ fn reads_replaced(in ck: Ck, in proj: Projections, in replaced: ChunkSeq[u32], u
     let read = mention_place(in ck, used);
     let ty = ex_type(in ck, read);
     if ty != NONE32
-        && stored_in(in ck, read) == used
+        && holds(stored_in(in ck, read), used)
         && mode_at(in ck, ty, ck.ex_start(read)) == TyMode::Copy
     {
         return false;
@@ -450,10 +453,9 @@ fn reads_replaced(in ck: Ck, in proj: Projections, in replaced: ChunkSeq[u32], u
     if !paths_overlap(in replaced, in path) {
         return false;
     }
-    let lent = lent_projection(in ck, in proj, read);
-    if lent == NONE64 {
+    let Option::Some(lent) = lent_projection(in ck, in proj, read) else {
         return true;
-    }
+    };
     for k in 0..path_count(in proj, lent) {
         let mut part = no_params();
         part.extend(in path.as_slice());
@@ -465,16 +467,16 @@ fn reads_replaced(in ck: Ck, in proj: Projections, in replaced: ChunkSeq[u32], u
     false
 }
 
-// The projected parameter that a call lends the place `read` to, or NONE64 when
+// The projected parameter that a call lends the place `read` to, if any, when
 // `read` is no argument, or one for a whole parameter.
-fn lent_projection(in ck: Ck, in proj: Projections, read: u32) -> u64 {
+fn lent_projection(in ck: Ck, in proj: Projections, read: u32) -> Option[u64] {
     let start = ck.ex_start(read);
     let end = ck.ex_end(read);
     let mut link = ck.first_around(start);
     loop {
         let k = ck.next_around(inout link, start, end);
         if k == NONE32 {
-            return NONE64;
+            return Option::None;
         }
         let call = ck.ex(k);
         if call.kind != E_CALL {
@@ -498,10 +500,15 @@ fn lent_projection(in ck: Ck, in proj: Projections, read: u32) -> u64 {
         }
         let param = parameter(in ck, called(in ck, call, callee), at);
         if param == UNKNOWN_PARAM {
-            return NONE64;
+            return Option::None;
         }
         let row = ck.param(widen_u64(param));
-        return projected_at(in proj, row.start, row.end);
+        let found = projected_at(in proj, row.start, row.end);
+        return if found == NONE64 {
+            Option::None
+        } else {
+            Option::Some(found)
+        };
     }
 }
 
@@ -791,7 +798,7 @@ fn meanwhile(in ck: Ck, around: Ex, wr: Write, borrow: Borrow) -> bool {
         // clause's to use.
         return writer != NONE64
             && writer != 0
-            && ((borrow.call != NONE32 && operation_of(in ck, ck.ex(borrow.call)) == around.y)
+            && ((borrow.call != NONE32 && holds(operation_of(in ck, ck.ex(borrow.call)), around.y))
                 || (continuation(in ck, around, writer).is_some()
                     && performs_within(in ck, around.y, borrow)));
     }
@@ -955,26 +962,31 @@ fn in_later_statement(in ck: Ck, at: Ex, later: Ex) -> bool {
     }
 }
 
-// The effect whose operation `call` performs, or NONE32.
-fn operation_of(in ck: Ck, call: Ex) -> u32 {
-    let f = called_or_operation(in ck, call);
-    if f == NONE32 {
-        NONE32
-    } else {
-        ck.fsig(f).effect
-    }
+// The effect whose operation `call` performs.
+fn operation_of(in ck: Ck, call: Ex) -> Option[u32] {
+    let f = called_or_operation(in ck, call)?;
+    Option::Some(ck.fsig(f).effect)
 }
 
-// The function or operation that `call` names, or NONE32. An operation is
+fn holds(found: Option[u32], wanted: u32) -> bool {
+    found.is_some() && found.unwrap_or(0) == wanted
+}
+
+// The function or operation that `call` names. An operation is
 // called by its qualified name or on a capability (`k.ask()`).
-fn called_or_operation(in ck: Ck, call: Ex) -> u32 {
+fn called_or_operation(in ck: Ck, call: Ex) -> Option[u32] {
     if let Option::Some(op) = id_at(in ck.labeled_ops, widen_u64(call.x)) {
-        return op;
+        return Option::Some(op);
     }
     let callee = ck.ex(call.x);
     let f = called(in ck, call, callee);
-    if f == NONE32 && callee.kind == E_NAME && ex_site(in ck, call.x) == NONE64 {
-        op_index(in ck, callee.x)
+    if f.is_none() && callee.kind == E_NAME && ex_site(in ck, call.x) == NONE64 {
+        let op = op_index(in ck, callee.x);
+        if op == NONE32 {
+            Option::None
+        } else {
+            Option::Some(op)
+        }
     } else {
         f
     }
@@ -1002,12 +1014,7 @@ fn performs_within(in ck: Ck, effect: u32, borrow: Borrow) -> bool {
 // Whether the call `call` may perform `effect`, itself or through a function
 // value it is given.
 fn performs(in ck: Ck, call: Ex, effect: u32) -> bool {
-    let f = called_or_operation(in ck, call);
-    if f == NONE32 {
-        if row_holds(in ck, ex_type(in ck, call.x), effect) {
-            return true;
-        }
-    } else {
+    if let Option::Some(f) = called_or_operation(in ck, call) {
         let sig = ck.fsig(f);
         if sig.effect == effect {
             return true;
@@ -1019,6 +1026,8 @@ fn performs(in ck: Ck, call: Ex, effect: u32) -> bool {
                 }
             }
         }
+    } else if row_holds(in ck, ex_type(in ck, call.x), effect) {
+        return true;
     }
     for i in 0..widen_u64(call.n) {
         if row_holds(in ck, ex_type(in ck, arg_at(in ck, call, i).expr), effect) {
@@ -1075,7 +1084,7 @@ fn borrows_of(inout ck: Ck) -> ChunkSeq[Borrow] {
                 let own = !builtin_receiver(in ck, ex_type(in ck, callee.x));
                 add_argument(in ck, callee.x, pass, own, e, ex, inout sources, inout borrows);
             }
-            let own = called(in ck, ex, callee) != NONE32 || callee.kind == E_NAME;
+            let own = called(in ck, ex, callee).is_some() || callee.kind == E_NAME;
             for k in 0..widen_u64(ex.n) {
                 let arg = arg_at(in ck, ex, k);
                 let pass = arg_pass(inout ck, ex, k, arg);

@@ -6,6 +6,7 @@
 // A rewritten instruction points at operands appended to the operand pool;
 // `put_program` writes each row's own range, so the old words stay unread.
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, grow_ids, id_at, id_count, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyKind, Types};
 use @vesper/check-data::util::{WorkVectors, add, inc, n32, return_vector, take_vector, u32_at, w};
@@ -175,7 +176,7 @@ fn holds_wide(in t: Types, k: Known, ty: u32) -> bool {
 // `widen`: `declared` with each narrower integer element that `actual`
 // holds as a 128-bit integer replaced by it, or NONE32 when nothing
 // changes.
-fn widen(inout t: Types, k: Known, declared: u32, actual: u32) -> u32 {
+fn widen(inout t: Types, k: Known, declared: u32, actual: u32) -> Option[u32] {
     if t.kind(declared) == TyKind::Tuple
         && t.kind(actual) == TyKind::Tuple
         && t.arity(declared) == t.arity(actual)
@@ -184,32 +185,38 @@ fn widen(inout t: Types, k: Known, declared: u32, actual: u32) -> u32 {
         let mut elems = take_vector[u32](inout t.work.ids);
         for i in 0..t.arity(declared) {
             let d = t.arg(declared, i);
-            let x = widen(inout t, k, d, t.arg(actual, i));
-            if x != NONE32 {
-                any = true;
-                elems.push(x);
-            } else {
-                elems.push(d);
+            match widen(inout t, k, d, t.arg(actual, i)) {
+                Option::Some(x) => {
+                    any = true;
+                    elems.push(x);
+                },
+                Option::None => {
+                    elems.push(d);
+                },
             }
         }
-        let widened = if any { t.tuple(in elems) } else { NONE32 };
+        let widened = if any {
+            Option::Some(t.tuple(in elems))
+        } else {
+            Option::None
+        };
         return_vector[u32](inout t.work.ids, sink elems);
         return widened;
     }
     let integer = t.kind(declared) == TyKind::Lit
         || (t.kind(declared) == TyKind::Named && k.is_integer(t.name(declared)));
     if is_wide(in t, k, actual) && !is_wide(in t, k, declared) && integer {
-        actual
+        Option::Some(actual)
     } else {
-        NONE32
+        Option::None
     }
 }
 
 // One function's value and local types, read from its header and written
 // back by `put_header`.
 struct Typing {
-    // value id -> type, NONE32 when the value has none
-    values: ChunkSeq[u32],
+    // value id -> type, when the value has one
+    values: IdSlots,
     // (name, type) in header order
     local_names: ChunkSeq[u32],
     local_types: ChunkSeq[u32],
@@ -240,17 +247,12 @@ fn read_typing(in p: Program, f: FnRow) -> Typing {
     let values_at = at;
     let nv = p.op(at);
     at = inc(at);
-    let mut values: ChunkSeq[u32] = ChunkSeq::new[u32]();
+    let mut values = empty_ids(0);
     for i in 0..nv {
         let v = p.op(at);
         let ty = n32(p.op(inc(at)));
-        loop {
-            if values.len() > v {
-                break;
-            }
-            values.push(NONE32);
-        }
-        let ok = values.try_set(v, ty);
+        grow_ids(inout values, inc(v));
+        set_id(inout values, v, ty);
         at = add(at, 2);
     }
     let nl = p.op(at);
@@ -265,21 +267,13 @@ fn read_typing(in p: Program, f: FnRow) -> Typing {
     Typing { values, local_names, local_types, values_at }
 }
 
-fn value_type(in ty: Typing, v: u64) -> u32 {
-    match ty.values.try_get(v) {
-        Option::Some(x) => x,
-        Option::None => NONE32,
-    }
+fn value_type(in ty: Typing, v: u64) -> Option[u32] {
+    id_at(in ty.values, v)
 }
 
 fn set_value_type(inout ty.{values}: Typing, v: u64, t: u32) {
-    loop {
-        if ty.values.len() > v {
-            break;
-        }
-        ty.values.push(NONE32);
-    }
-    let ok = ty.values.try_set(v, t);
+    grow_ids(inout ty.values, inc(v));
+    set_id(inout ty.values, v, t);
 }
 
 // The index of local `name`, or the local count.
@@ -302,15 +296,14 @@ fn put_header(inout p: Program, fi: u64, in ty: Typing) {
         p.put(x, tag);
     }
     let mut nv: u64 = 0;
-    for v in 0..ty.values.len() {
-        if u32_at(in ty.values, v) != NONE32 {
+    for v in 0..id_count(in ty.values) {
+        if id_at(in ty.values, v).is_some() {
             nv = inc(nv);
         }
     }
     p.put(nv, Tag::Raw);
-    for v in 0..ty.values.len() {
-        let t = u32_at(in ty.values, v);
-        if t != NONE32 {
+    for v in 0..id_count(in ty.values) {
+        if let Option::Some(t) = id_at(in ty.values, v) {
             p.put(v, Tag::Value);
             p.put(w(t), Tag::Type);
         }
@@ -344,10 +337,10 @@ fn widen_pattern(
         if li == ty.local_names.len() {
             return false;
         }
-        let x = widen(inout t, k, u32_at(in ty.local_types, li), actual);
-        if x == NONE32 {
-            return false;
-        }
+        let x = match widen(inout t, k, u32_at(in ty.local_types, li), actual) {
+            Option::Some(x) => x,
+            Option::None => return false,
+        };
         let ok = ty.local_types.try_set(li, x);
         return true;
     }
@@ -382,10 +375,11 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
     let f = p.function(fi);
     let mut ty = read_typing(in p, f);
     let mut wide = false;
-    for v in 0..ty.values.len() {
-        let x = u32_at(in ty.values, v);
-        if x != NONE32 && holds_wide(in t, k, x) {
-            wide = true;
+    for v in 0..id_count(in ty.values) {
+        if let Option::Some(x) = id_at(in ty.values, v) {
+            if holds_wide(in t, k, x) {
+                wide = true;
+            }
         }
     }
     for i in 0..ty.local_types.len() {
@@ -404,11 +398,10 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
             for i in b.i0..add(b.i0, b.ic) {
                 let inst = p.inst(i);
                 if inst.op == Op::Bind {
-                    let actual = value_type(in ty, p.op(inst.a));
-                    if actual != NONE32
-                        && widen_pattern(inout t, k, in p, inout ty, inc(inst.a), actual)
-                    {
-                        changed = true;
+                    if let Option::Some(actual) = value_type(in ty, p.op(inst.a)) {
+                        if widen_pattern(inout t, k, in p, inout ty, inc(inst.a), actual) {
+                            changed = true;
+                        }
                     }
                     continue;
                 }
@@ -417,7 +410,7 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
                     let li = local_index(in ty, n32(p.op(inst.a)));
                     if li < ty.local_names.len() {
                         let x = widen(inout t, k, u32_at(in ty.local_types, li), inst.ty);
-                        if x != NONE32 {
+                        if let Option::Some(x) = x {
                             let ok = ty.local_types.try_set(li, x);
                             changed = true;
                         }
@@ -431,11 +424,11 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
                 let mut elems = take_vector[u32](inout t.work.ids);
                 for j in 0..n {
                     let x = value_type(in ty, p.op(add(inc(inst.a), j)));
-                    elems.push(if x == NONE32 { t.infer } else { x });
+                    elems.push(x.unwrap_or(t.infer));
                 }
                 let actual = t.tuple(in elems);
                 let x = widen(inout t, k, inst.ty, actual);
-                if x != NONE32 {
+                if let Option::Some(x) = x {
                     let mut row = inst;
                     row.ty = x;
                     set_inst(inout p, i, row);
@@ -455,13 +448,16 @@ fn refine_function(inout p: Program, inout t: Types, k: Known, fi: u64) {
                 for j in 0..n {
                     let param = p.op(add(params_at, j));
                     let arg = p.op(add(add(b.ta, 2), j));
-                    let declared = value_type(in ty, param);
-                    let actual = value_type(in ty, arg);
-                    if declared == NONE32 || actual == NONE32 {
-                        continue;
-                    }
+                    let declared = match value_type(in ty, param) {
+                        Option::Some(declared) => declared,
+                        Option::None => continue,
+                    };
+                    let actual = match value_type(in ty, arg) {
+                        Option::Some(actual) => actual,
+                        Option::None => continue,
+                    };
                     let x = widen(inout t, k, declared, actual);
-                    if x != NONE32 {
+                    if let Option::Some(x) = x {
                         set_value_type(inout ty, param, x);
                         changed = true;
                     }

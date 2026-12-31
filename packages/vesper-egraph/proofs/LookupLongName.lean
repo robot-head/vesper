@@ -115,11 +115,12 @@ theorem lower_settles (base : SpellingPass) (b : Array UInt8) (p n w : UInt64) :
   obtain ⟨d, tile⟩ := spelling_read base b "load_tile_vec".toUTF8.data p
   obtain ⟨e, fuzz⟩ := spelling_read base b "fuzz_prop".toUTF8.data p
   obtain ⟨g, capability⟩ := spelling_read base b "capability".toUTF8.data p
+  obtain ⟨h, shadow⟩ := spelling_read base b "differential_shadow".toUTF8.data p
   apply settles_shift 1
-  refine ⟨max a (max c (max d (max e g))), fun m ge => ?_⟩
+  refine ⟨max a (max c (max d (max e (max g h)))), fun m ge => ?_⟩
   simp only [openLower, «lower_word$fuel», Id.run, pure, test m (by omega), fromBits m (by omega),
-    tile m (by omega), fuzz m (by omega), capability m (by omega), Option.bind_eq_bind,
-    Option.bind_some, ← apply_ite some]
+    tile m (by omega), fuzz m (by omega), capability m (by omega), shadow m (by omega),
+    Option.bind_eq_bind, Option.bind_some, ← apply_ite some]
 
 theorem upper_settles (base : SpellingPass) (b : Array UInt8) (p n w : UInt64) :
     Settles (fun m => «upper_word$fuel» (m := Option) m b p n w)

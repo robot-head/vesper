@@ -294,12 +294,17 @@ theorem adt_node_row (i : UInt64) (inside : i.toNat < adts.size) :
 theorem first_adt_value :
     first_adt adts index.aliases index.count index.graph owner =
       if indexed adts index.aliases index.graph then
-        if table_row adts index.aliases index.count index.graph 1 owner < adts.size.toUInt64 then
-          table_row adts index.aliases index.count index.graph 1 owner
-        else adts.size.toUInt64
+        match table_row adts index.aliases index.count index.graph 1 owner with
+        | some row => if row < adts.size.toUInt64 then row else adts.size.toUInt64
+        | none => adts.size.toUInt64
       else 0 := by
-  cases built : indexed adts index.aliases index.graph <;>
-    simp [first_adt, built, Id.run, pure]
+  cases built : indexed adts index.aliases index.graph
+  · simp [first_adt, built, Id.run, pure]
+  · cases found : table_row adts index.aliases index.count index.graph 1 owner with
+    | none => simp [first_adt, built, found, Id.run, pure]
+    | some row =>
+      by_cases low : row < adts.size.toUInt64 <;>
+        simp [first_adt, built, found, low, Id.run, pure]
 
 theorem first_adt_skips (fits : adts.size < 2 ^ 64) (tables : index.Holds adts) :
     let start := (first_adt adts index.aliases index.count index.graph owner).toNat
@@ -324,13 +329,16 @@ theorem first_adt_skips (fits : adts.size < 2 ^ 64) (tables : index.Holds adts) 
       have absent : ∀ k : Fin adts.size, adts[k].name ≠ owner := by
         intro k same
         exact List.find?_eq_none.mp found k (List.mem_finRange k) (beq_iff_eq.mpr same)
-      have bound : (if table_row adts index.aliases index.count index.graph 1 owner < adts.size.toUInt64
-          then table_row adts index.aliases index.count index.graph 1 owner
-          else adts.size.toUInt64).toNat ≤ adts.size := by
+      have bound : (match table_row adts index.aliases index.count index.graph 1 owner with
+          | some row => if row < adts.size.toUInt64 then row else adts.size.toUInt64
+          | none => adts.size.toUInt64).toNat ≤ adts.size := by
         split
-        next low =>
-          have := UInt64.lt_iff_toNat_lt.mp low
-          omega
+        next =>
+          split
+          next low =>
+            have := UInt64.lt_iff_toNat_lt.mp low
+            omega
+          next => omega
         next => omega
       refine ⟨bound, fun j low => ?_⟩
       obtain ⟨k, _, read⟩ := row j (Nat.lt_of_lt_of_le low bound)
@@ -354,10 +362,11 @@ theorem first_adt_skips (fits : adts.size < 2 ^ 64) (tables : index.Holds adts) 
       have read := held.read
       rw [there] at read
       simp only [↓reduceIte] at read
-      have low : table_row adts index.aliases index.count index.graph 1 owner < adts.size.toUInt64 := by
-        rw [read, UInt64.lt_iff_toNat_lt, scan, width]
+      have low : first_match (fun j => row_matches adts AdtNode.name j owner) 0 adts.size.toUInt64 <
+          adts.size.toUInt64 := by
+        rw [UInt64.lt_iff_toNat_lt, scan, width]
         exact first.isLt
-      rw [ite_eq_left low, read, scan]
+      simp only [read, ite_eq_left low, scan]
       refine ⟨Nat.le_of_lt first.isLt, fun j below => ?_⟩
       obtain ⟨k, under, value⟩ := row j (Nat.lt_trans below first.isLt)
       rw [value]
