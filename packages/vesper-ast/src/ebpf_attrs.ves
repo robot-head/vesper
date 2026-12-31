@@ -1,0 +1,455 @@
+// The eBPF attributes of Chapter 28: `@xdp_prog(...)` on the function of an XDP
+// program, and `@btf_core(...)` on a struct that views a kernel struct. The
+// parser checks their arguments, and `build --target bpf` reads them from the
+// source.
+
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_at,
+    k_block_comment,
+    k_comma,
+    k_comment,
+    k_eof,
+    k_eq,
+    k_fn,
+    k_int,
+    k_l_paren,
+    k_lower,
+    k_r_paren,
+    k_string,
+    k_struct,
+    k_upper,
+    k_whitespace,
+};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
+use @vesper/front::parse::{BTF_ATTRIBUTE, XDP_ATTRIBUTE, integer_word};
+
+// The kernel's stack limit, and the budget of a program that names none.
+pub const MAX_STACK_BUDGET: u64 = 512;
+
+const SECTION_KEY: Str = "section";
+const BUDGET_KEY: Str = "stack_budget_bytes";
+const NAME_KEY: Str = "name";
+const POINTERS_KEY: Str = "pointers";
+const LIST_SEPARATOR: u8 = 44;
+const SPACE: u8 = 32;
+const QUOTE_BYTES: u64 = 1;
+const BACKSLASH: u8 = 92;
+const UNDERSCORE: u8 = 95;
+const UPPER_FIRST: u8 = 65;
+const UPPER_LAST: u8 = 90;
+const LOWER_FIRST: u8 = 97;
+const LOWER_LAST: u8 = 122;
+const DIGIT_FIRST: u8 = 48;
+const DIGIT_LAST: u8 = 57;
+const CASE_GAP: u8 = 32;
+
+const XDP_SHAPE: Str = "`@xdp_prog` takes `section = \"...\"` and `stack_budget_bytes = N`";
+const BTF_SHAPE: Str = "`@btf_core` takes `name = \"...\"` and `pointers = \"...\"`";
+const BAD_POINTERS: Str = "`pointers` lists field names, separated by commas";
+const BAD_SECTION: Str = "a section name is a string without escapes";
+const BAD_BUDGET: Str = "`stack_budget_bytes` is from 1 to 512, the kernel's stack limit";
+const BAD_NAME: Str = "a kernel struct's name is a C identifier";
+const REPEATED_KEY: Str = "an attribute names each argument once";
+
+// A span of source bytes; empty when the argument is not written.
+pub copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+// The arguments of one `@xdp_prog`.
+pub copy struct XdpArguments {
+    // the section name between its quotes
+    section: Span,
+    stack_budget: u64,
+}
+
+// The arguments of one `@btf_core`.
+pub copy struct BtfArguments {
+    // the kernel's struct name between its quotes
+    name: Span,
+    // the fields the kernel declares as pointers, between their quotes
+    pointers: Span,
+}
+
+// A function marked `@xdp_prog`, by where its name is in the source.
+pub copy struct XdpProgram {
+    function: Span,
+    arguments: XdpArguments,
+}
+
+// A struct marked `@btf_core`, by where its name is in the source.
+pub copy struct KernelStruct {
+    declared: Span,
+    arguments: BtfArguments,
+}
+
+copy struct Lexeme {
+    kind: u8,
+    start: u64,
+    end: u64,
+}
+
+fn no_span() -> Span {
+    Span { start: 0, end: 0 }
+}
+
+// The bytes of `source` that `span` covers.
+pub fn spanned(in source: Slice[u8], span: Span) -> Slice[u8] {
+    source[span.start..span.end]
+}
+
+// The tokens of `source` but whitespace and comments.
+fn lexemes(in source: Slice[u8]) -> ChunkSeq[Lexeme] {
+    let mut diagnostics = diags_new();
+    let tokens = lex_raw(in source, inout diagnostics);
+    let mut found = ChunkSeq::new[Lexeme]();
+    for i in 0..token_count(in tokens) {
+        let kind = token_kind(in tokens, i);
+        if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
+            continue;
+        }
+        found.push(Lexeme { kind, start: token_start(in tokens, i), end: token_end(in tokens, i) });
+    }
+    found
+}
+
+fn lexeme(in all: Slice[Lexeme], at: u64) -> Lexeme {
+    all.try_get(at).unwrap_or(Lexeme { kind: k_eof(), start: 0, end: 0 })
+}
+
+fn spells(in source: Slice[u8], token: Lexeme, in word: Str) -> bool {
+    source[token.start..token.end].eq(in word.as_bytes())
+}
+
+// The text of the string token `token` between its quotes, or nothing when it
+// has an escape.
+fn string_text(in source: Slice[u8], token: Lexeme) -> Option[Span] {
+    if token.end < token.start +% QUOTE_BYTES +% QUOTE_BYTES {
+        return Option::None;
+    }
+    let span = Span { start: token.start +% QUOTE_BYTES, end: token.end -% QUOTE_BYTES };
+    for byte in spanned(in source, span) {
+        if byte == BACKSLASH {
+            return Option::None;
+        }
+    }
+    Option::Some(span)
+}
+
+fn upper_byte(byte: u8) -> bool {
+    byte >= UPPER_FIRST && byte <= UPPER_LAST
+}
+
+fn lower_byte(byte: u8) -> bool {
+    byte >= LOWER_FIRST && byte <= LOWER_LAST
+}
+
+fn digit_byte(byte: u8) -> bool {
+    byte >= DIGIT_FIRST && byte <= DIGIT_LAST
+}
+
+fn c_identifier(in text: Slice[u8]) -> bool {
+    if text.is_empty() || digit_byte(text.try_get(0).unwrap_or(0)) {
+        return false;
+    }
+    for byte in text {
+        if !upper_byte(byte) && !lower_byte(byte) && !digit_byte(byte) && byte != UNDERSCORE {
+            return false;
+        }
+    }
+    true
+}
+
+// The arguments of the `@xdp_prog` whose parentheses, if it has any, start at
+// lexeme `at`. The names a loader reads as XDP are `vesper build`'s to check.
+fn xdp_at(in source: Slice[u8], in all: ChunkSeq[Lexeme], at: u64) -> Result[XdpArguments, Str] {
+    let mut found = XdpArguments { section: no_span(), stack_budget: MAX_STACK_BUDGET };
+    if lexeme(in all.as_slice(), at).kind != k_l_paren() {
+        return Result::Ok(found);
+    }
+    let mut next = at +% 1;
+    let mut sectioned = false;
+    let mut budgeted = false;
+    loop {
+        let key = lexeme(in all.as_slice(), next);
+        if key.kind == k_r_paren() {
+            break;
+        }
+        let value = lexeme(in all.as_slice(), next +% 2);
+        if lexeme(in all.as_slice(), next +% 1).kind != k_eq() {
+            return Result::Err(XDP_SHAPE);
+        }
+        if key.kind == k_lower() && spells(in source, key, in SECTION_KEY) {
+            if sectioned {
+                return Result::Err(REPEATED_KEY);
+            }
+            sectioned = true;
+            if value.kind != k_string() {
+                return Result::Err(XDP_SHAPE);
+            }
+            let Option::Some(span) = string_text(in source, value) else {
+                return Result::Err(BAD_SECTION);
+            };
+            found.section = span;
+        } else if key.kind == k_lower() && spells(in source, key, in BUDGET_KEY) {
+            if budgeted {
+                return Result::Err(REPEATED_KEY);
+            }
+            budgeted = true;
+            if value.kind != k_int() {
+                return Result::Err(BAD_BUDGET);
+            }
+            let (fits, bytes) = integer_word(in source, value.start, value.end);
+            if !fits || bytes == 0 || bytes > MAX_STACK_BUDGET {
+                return Result::Err(BAD_BUDGET);
+            }
+            found.stack_budget = bytes;
+        } else {
+            return Result::Err(XDP_SHAPE);
+        }
+        let separator = lexeme(in all.as_slice(), next +% 3);
+        if separator.kind == k_r_paren() {
+            break;
+        }
+        if separator.kind != k_comma() {
+            return Result::Err(XDP_SHAPE);
+        }
+        next = next +% 4;
+    }
+    Result::Ok(found)
+}
+
+fn trimmed(in source: Slice[u8], start: u64, end: u64) -> Span {
+    let mut from = start;
+    let mut to = end;
+    while from < to && source.try_get(from).unwrap_or(0) == SPACE {
+        from = from +% 1;
+    }
+    while to > from && source.try_get(to -% 1).unwrap_or(0) == SPACE {
+        to = to -% 1;
+    }
+    Span { start: from, end: to }
+}
+
+// The names that `list` holds, separated by commas; nothing when one of them is
+// not an identifier.
+pub fn listed_names(in source: Slice[u8], list: Span) -> Option[ChunkSeq[Span]] {
+    let mut names = ChunkSeq::new[Span]();
+    if list.end == list.start {
+        return Option::Some(names);
+    }
+    let mut from = list.start;
+    for at in list.start..(list.end +% 1) {
+        if at < list.end && source.try_get(at).unwrap_or(0) != LIST_SEPARATOR {
+            continue;
+        }
+        let name = trimmed(in source, from, at);
+        if !c_identifier(in spanned(in source, name)) {
+            return Option::None;
+        }
+        names.push(name);
+        from = at +% 1;
+    }
+    Option::Some(names)
+}
+
+// The arguments of the `@btf_core` whose parentheses, if it has any, start at
+// lexeme `at`.
+fn btf_at(in source: Slice[u8], in all: ChunkSeq[Lexeme], at: u64) -> Result[BtfArguments, Str] {
+    let mut found = BtfArguments { name: no_span(), pointers: no_span() };
+    if lexeme(in all.as_slice(), at).kind != k_l_paren() {
+        return Result::Ok(found);
+    }
+    let mut next = at +% 1;
+    let mut named = false;
+    let mut listed = false;
+    loop {
+        let key = lexeme(in all.as_slice(), next);
+        if key.kind == k_r_paren() {
+            break;
+        }
+        let value = lexeme(in all.as_slice(), next +% 2);
+        if key.kind != k_lower()
+            || lexeme(in all.as_slice(), next +% 1).kind != k_eq()
+            || value.kind != k_string()
+        {
+            return Result::Err(BTF_SHAPE);
+        }
+        if spells(in source, key, in NAME_KEY) {
+            if named {
+                return Result::Err(REPEATED_KEY);
+            }
+            named = true;
+            let Option::Some(span) = string_text(in source, value) else {
+                return Result::Err(BAD_NAME);
+            };
+            if !c_identifier(in spanned(in source, span)) {
+                return Result::Err(BAD_NAME);
+            }
+            found.name = span;
+        } else if spells(in source, key, in POINTERS_KEY) {
+            if listed {
+                return Result::Err(REPEATED_KEY);
+            }
+            listed = true;
+            let Option::Some(span) = string_text(in source, value) else {
+                return Result::Err(BAD_POINTERS);
+            };
+            if listed_names(in source, span).is_none() {
+                return Result::Err(BAD_POINTERS);
+            }
+            found.pointers = span;
+        } else {
+            return Result::Err(BTF_SHAPE);
+        }
+        let separator = lexeme(in all.as_slice(), next +% 3);
+        if separator.kind == k_r_paren() {
+            break;
+        }
+        if separator.kind != k_comma() {
+            return Result::Err(BTF_SHAPE);
+        }
+        next = next +% 4;
+    }
+    Result::Ok(found)
+}
+
+// The fields that the `@btf_core` attribute `text` says are pointers, as spans
+// of `text`. An attribute the parser refuses lists none.
+pub fn pointer_names(in text: Slice[u8]) -> ChunkSeq[Span] {
+    let all = lexemes(in text);
+    let arguments: u64 = 2;
+    let Result::Ok(found) = btf_at(in text, in all, arguments) else {
+        return ChunkSeq::new[Span]();
+    };
+    match listed_names(in text, found.pointers) {
+        Option::Some(names) => names,
+        Option::None => ChunkSeq::new[Span](),
+    }
+}
+
+// What is wrong with the arguments of the attribute `text`, written from its
+// `@` to the end of its arguments; nothing when they are right.
+pub fn attribute_problem(in text: Slice[u8]) -> Option[Str] {
+    let all = lexemes(in text);
+    let name = lexeme(in all.as_slice(), 1);
+    let arguments: u64 = 2;
+    if spells(in text, name, in XDP_ATTRIBUTE) {
+        match xdp_at(in text, in all, arguments) {
+            Result::Ok(_) => Option::None,
+            Result::Err(message) => Option::Some(message),
+        }
+    } else {
+        match btf_at(in text, in all, arguments) {
+            Result::Ok(_) => Option::None,
+            Result::Err(message) => Option::Some(message),
+        }
+    }
+}
+
+fn contains(in hay: Slice[u8], in needle: Str) -> bool {
+    let bytes = needle.as_bytes();
+    if bytes.len() > hay.len() {
+        return false;
+    }
+    for at in 0..(hay.len() -% bytes.len() +% 1) {
+        if hay[at..(at +% bytes.len())].eq(in bytes) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether the tokens at `at` are `@name`.
+fn attribute_at(in source: Slice[u8], in all: ChunkSeq[Lexeme], at: u64, in name: Str) -> bool {
+    let sign = lexeme(in all.as_slice(), at);
+    let word = lexeme(in all.as_slice(), at +% 1);
+    sign.kind == k_at() && word.start == sign.end && spells(in source, word, in name)
+}
+
+// The name after the first `keyword` from `at` on.
+fn declared_after(in all: ChunkSeq[Lexeme], at: u64, keyword: u8) -> Option[Span] {
+    for i in at..all.len() {
+        if lexeme(in all.as_slice(), i).kind == keyword {
+            let name = lexeme(in all.as_slice(), i +% 1);
+            if name.kind != k_lower() && name.kind != k_upper() {
+                return Option::None;
+            }
+            return Option::Some(Span { start: name.start, end: name.end });
+        }
+    }
+    Option::None
+}
+
+// The functions of `source` marked `@xdp_prog`, in source order. An attribute
+// the parser refuses is left out.
+pub fn xdp_programs(in source: Slice[u8]) -> ChunkSeq[XdpProgram] {
+    let mut found = ChunkSeq::new[XdpProgram]();
+    if !contains(in source, in XDP_ATTRIBUTE) {
+        return found;
+    }
+    let all = lexemes(in source);
+    for i in 0..all.len() {
+        if !attribute_at(in source, in all, i, in XDP_ATTRIBUTE) {
+            continue;
+        }
+        let Result::Ok(arguments) = xdp_at(in source, in all, i +% 2) else {
+            continue;
+        };
+        if let Option::Some(function) = declared_after(in all, i +% 2, k_fn()) {
+            found.push(XdpProgram { function, arguments });
+        }
+    }
+    found
+}
+
+// The structs of `source` marked `@btf_core`, in source order.
+pub fn kernel_structs(in source: Slice[u8]) -> ChunkSeq[KernelStruct] {
+    let mut found = ChunkSeq::new[KernelStruct]();
+    if !contains(in source, in BTF_ATTRIBUTE) {
+        return found;
+    }
+    let all = lexemes(in source);
+    for i in 0..all.len() {
+        if !attribute_at(in source, in all, i, in BTF_ATTRIBUTE) {
+            continue;
+        }
+        let Result::Ok(arguments) = btf_at(in source, in all, i +% 2) else {
+            continue;
+        };
+        if let Option::Some(declared) = declared_after(in all, i +% 2, k_struct()) {
+            found.push(KernelStruct { declared, arguments });
+        }
+    }
+    found
+}
+
+// Appends the kernel's name for the struct `declared`: the `name` argument, or
+// the declared name in snake case, as `TaskStruct` is `task_struct`.
+pub fn push_kernel_name(inout r#out: ChunkSeq[u8], in source: Slice[u8], row: KernelStruct) {
+    if row.arguments.name.end != row.arguments.name.start {
+        r#out.extend(in spanned(in source, row.arguments.name));
+        return;
+    }
+    let declared = spanned(in source, row.declared);
+    for i in 0..declared.len() {
+        let byte = declared.try_get(i).unwrap_or(0);
+        if !upper_byte(byte) {
+            r#out.push(byte);
+            continue;
+        }
+        if i > 0 {
+            let before = declared.try_get(i -% 1).unwrap_or(0);
+            let after = declared.try_get(i +% 1).unwrap_or(0);
+            if lower_byte(before)
+                || digit_byte(before)
+                || (upper_byte(before) && lower_byte(after))
+            {
+                r#out.push(UNDERSCORE);
+            }
+        }
+        r#out.push(byte +% CASE_GAP);
+    }
+}
