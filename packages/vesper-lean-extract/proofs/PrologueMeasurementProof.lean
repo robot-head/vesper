@@ -175,10 +175,12 @@ theorem x86_negative32 (k : Nat) (m : Measured) (i base : UInt64) (code : Array 
 def measuredWords (m : Measured) : Array UInt64 :=
   #[m.call_push,m.frame_record,m.clobber,m.sp_sub]
 
+def replayFuel : Nat := 3000
+
 def observe (arm : Bool) (bs : Array UInt8) : Option (Array UInt64) := do
-  let code ← «pack$fuel» (m := Option) 3000 bs
-  let m ← if arm then «measure_aarch64$fuel» (m := Option) 3000 code 0 bs.size.toUInt64
-    else «measure_x86_64$fuel» (m := Option) 3000 code 0 bs.size.toUInt64
+  let code ← «pack$fuel» (m := Option) replayFuel bs
+  let m ← if arm then «measure_aarch64$fuel» (m := Option) replayFuel code 0 bs.size.toUInt64
+    else «measure_x86_64$fuel» (m := Option) replayFuel code 0 bs.size.toUInt64
   pure (measuredWords m)
 
 def xelf_leafObs := observe false #[0x48,0x83,0xec,0x28,0x31,0xc0]
