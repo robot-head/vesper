@@ -10817,7 +10817,7 @@ In Rust's `tracing` crate, spans rely on synchronous `Drop` guards that cannot d
 
 Beacon stores the 24-byte `SpanContext` (`trace_id_hi`, `trace_id_lo`, `span_id`, and `trace_flags`) inside Vesper Pulse's pinned `EvidenceVector` (`r15` on `x86_64`, `x28` on AArch64, #link(<ch-14-5>)[Section 15.5]) so trace context never depends on thread-local `RefCell` globals that break across work-stealing fiber migrations. Child fibers spawned inside `Pulse::scope` inherit the parent trace context in one register copy.
 
-Conventional OpenTelemetry SDKs allocate `Vec<KeyValue>` and boxed strings on the global heap per span or log event, which drives tail-latency spikes under load. Beacon writes spans, structured logs, and trace-linked exemplars straight into core-local, cache-aligned Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) ring buffers whose hot columns match Apache Arrow IPC buffers for direct OTLP-Arrow export.
+Conventional OpenTelemetry SDKs allocate `Vec<KeyValue>` and boxed strings on the global heap per span or log event, which drives tail-latency spikes under load. Beacon records finished spans in caller-owned rings, one of which is a Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) with a column per hot field (#link(<ch-31-3>)[Section 34.3]), and records latencies in core-local histograms with exemplar span ids.
 
 Pairing Vesper Bridge `wire struct` views (#link(<ch-15-2>)[Section 16.2]) with Vesper Vector `eff [Isa[P]]` nibble lookups (#link(<ch-13>)[Chapter 14]), Beacon parses and formats 55-byte W3C `traceparent` headers and Kafka trace headers in \~3 nanoseconds without `unsafe`. Latency metrics aggregate into core-local logarithmic sub-bucket histograms (`ShardHistogram`) mutated through disjoint `inout shard.{telemetry}` projections (`[T-CallProj]`) without atomic CAS contention.
 
@@ -10881,53 +10881,153 @@ fn parse_w3c_traceparent[P: IsaProfile](
 
 === 34.3 Columnar `AoSoA` Ring Buffers and Zero-Copy OTLP-Arrow (`OTAP`) Export
 <ch-31-3>
-Vesper Forge's WASI `@span_schema` macro assigns each call site a compile-time `schema_id` and writes fixed-width columns directly into a core-local 16-wide `AoSoA` ring buffer mapped in Hardware Domain 1 (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]), without heap-allocating attribute maps:
+`@span_schema` is the schema id of its call site, a `u32` that the compiler computes from the module's source and the site's position in it. Two sites of a module have different ids, no site has the id `0`, and every build of the same source gives the same ones; an edit to the module changes them. `@vesper/beacon` keeps finished spans in `TiledSeq[SpanTileRow]` columns, 16 spans to a tile, without heap-allocating attribute maps. The caller sizes the columns once, `tile_ring_push` and `tile_ring_row` write and read them as a ring, `ring_pop_front` removes what has been read, and `schema_and_status` packs the id with the span's status. Mapping the ring into Hardware Domain 1 (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]) is proposed and not built (#link("https://github.com/robot-head/vesper/issues/12167")[issue 12167]).
 
-```
-// 16-span cache-aligned AoSoA tile: hot timing and trace columns match OTLP-Arrow column buffers!
-tiled(16) copy struct SpanTileRow {
-    hot trace_id_hi: u64,
-    hot trace_id_lo: u64,
-    hot span_id: u64,
-    hot parent_span_id: u64,
-    hot start_unix_ns: u64,
-    hot duration_ns: u64,
-    hot schema_and_status: u64,
-    hot primary_attr_u64: u64,
-    cold error_summary: InlineStr[64],
+The program below handles `Trace` for one broker append at a time and records the spans in the columns. It runs as `tests/executable/span-columns`.
+
+```vesper
+use @vesper/beacon::{
+    FinishError,
+    SpanTileRow,
+    ring_new,
+    schema_and_status,
+    tile_ring_push,
+    tile_ring_row,
+    tile_schema_id,
+    tile_status,
+};
+
+const STATUS_OK: u8 = 0;
+const STATUS_ERROR: u8 = 1;
+const ROWS: u64 = 16;
+const CHECK_SLOT: u64 = 1;
+const CHECK_STATUS: u64 = 2;
+const CHECK_SCHEMA: u64 = 3;
+const CHECK_RING: u64 = 4;
+const CHECK_PUSH: u64 = 5;
+
+// What the handler saw of the one span an append starts.
+copy struct Finished {
+    schema_id: u32,
+    status: u8,
+    attr: u64,
 }
 
-// Zero-Global-Heap instrumented broker append:
-fn append_instrumented_batch(
-    inout broker.{index, telemetry}: BrokerShard,
-    in raw_traceparent: ByteSlice,
-    sink batch: RecordBatch,
-) -> Result[CommitReceipt, WalError] eff [Trace, Storage, Clock, Isa[Avx2], Fail[WalError]] {
-    let parent_ctx = parse_w3c_traceparent[Avx2](in raw_traceparent)
-        .unwrap_or_else(|_| Trace::current_ctx());
+fn wal_append(slot: u64) -> u64 eff [Trace] {
+    let span = Trace::start_span(@span_schema, "krabka.wal.append");
+    Trace::emit_ok(sink span, slot);
+    slot
+}
 
-    handle Trace with_parent(parent_ctx) in {
-        let span: ActiveSpan = Trace::start_span(0x1042, "krabka.wal.append");
+fn wal_reject(code: u32) -> u64 eff [Trace] {
+    let span = Trace::start_span(@span_schema, "krabka.wal.reject");
+    Trace::emit_err(sink span, code, "wal_fsync_failed");
+    0
+}
 
-        // Note: An unguarded `?` here is statically rejected by `[T-Let]` because `span` is linear!
-        match write_and_fsync_batch(inout broker.index, sink batch) {
-            Ok(receipt) => {
-                let elapsed_ns = Clock::now_ns().wrapping_sub(span.start_mono_ns);
-                broker.telemetry.append_latency.record_exemplar(elapsed_ns, span.ctx.span_id);
-                Trace::emit_ok(sink span, receipt.wal_slot);
-                Ok(receipt)
+fn finished(schema_id: u32, status: u8, attr: u64) -> Finished {
+    Finished { schema_id, status, attr }
+}
+
+// Runs one append, keeping what its span carried.
+fn traced(ok: bool, value: u64) -> Finished {
+    let ctx = SpanContext { trace_id_hi: 1, trace_id_lo: 2, span_id: 3, flags: 1 };
+    handle Trace state seen = finished(0, 0, 0) in {
+        if ok { wal_append(value) } else { wal_reject(9) }
+    } with {
+        return (_, seen) => seen,
+        current_ctx(seen, resume) => resume(ctx, seen),
+        start_span(schema, _, seen, resume) => resume(
+            ActiveSpan { ctx, parent_span_id: 0, start_mono_ns: 0, schema_id: schema },
+            seen,
+        ),
+        start_child(parent, schema, _, seen, resume) => resume(
+            ActiveSpan {
+                ctx: parent,
+                parent_span_id: parent.span_id,
+                start_mono_ns: 0,
+                schema_id: schema,
+            },
+            seen,
+        ),
+        emit_ok(span, attr, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_OK, attr))
+        },
+        emit_err(span, code, _, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_ERROR, widen_u64(code)))
+        },
+        emit_attr(span, _, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_OK, 0))
+        },
+    }
+}
+
+fn row(in span: Finished) -> SpanTileRow {
+    SpanTileRow {
+        trace_id_hi: 1,
+        trace_id_lo: 2,
+        span_id: 3,
+        parent_span_id: 0,
+        start_unix_ns: 0,
+        duration_ns: 0,
+        schema_and_status: schema_and_status(span.schema_id, span.status),
+        primary_attr_u64: span.attr,
+        trace_flags: 1,
+    }
+}
+
+fn record() -> u64 eff [Fail[FinishError]] {
+    let appended = traced(true, 41);
+    let rejected = traced(false, 0);
+    let again = traced(true, 42);
+
+    // The columns are sized once; recording a span allocates nothing.
+    let mut rows = TiledSeq::new[SpanTileRow]();
+    for _ in 0..ROWS {
+        rows.push(row(in appended));
+    }
+    let mut ring = ring_new();
+    tile_ring_push(inout rows, inout ring, row(in appended));
+    tile_ring_push(inout rows, inout ring, row(in rejected));
+
+    let first = tile_ring_row(in rows, ring, 0);
+    let second = tile_ring_row(in rows, ring, 1);
+    match (first, second) {
+        (Option::Some(a), Option::Some(b)) => {
+            if a.primary_attr_u64 != 41 || b.primary_attr_u64 != 9 {
+                return CHECK_SLOT;
             }
-            Err(wal_err) => {
-                broker.telemetry.append_errors += 1;
-                Trace::emit_err(sink span, wal_err.code(), "wal_fsync_failed");
-                Fail::raise(wal_err)
+            if tile_status(a.schema_and_status) != STATUS_OK
+                || tile_status(b.schema_and_status) != STATUS_ERROR
+            {
+                return CHECK_STATUS;
             }
-        }
+            // One id per call site, the same every time it runs.
+            if tile_schema_id(a.schema_and_status) == tile_schema_id(b.schema_and_status)
+                || again.schema_id != appended.schema_id
+            {
+                return CHECK_SCHEMA;
+            }
+            0
+        },
+        _ => CHECK_RING,
+    }
+}
+
+fn main() -> u64 {
+    handle Fail[FinishError] in {
+        record()
+    } with {
+        return status => status,
+        raise(_, _) => CHECK_PUSH,
     }
 }
 ```
 
-When a 16-row `SpanTileRow` block fills on a worker shard, a background Vesper Pulse `io_uring` fiber flushes the contiguous column pages through `packages/vesper-beacon-arrow` directly into an OTLP-Arrow gRPC/HTTP2 frame over *Prism* (`IORING_OP_SEND_ZC`), without touching global heap memory or stalling foreground request fibers.
+Nothing flushes a filled tile by itself. The Arrow exporter of `packages/vesper-beacon-arrow` reads the `SpanRow` ring of `span_finish`; sending the columns from a background Vesper Pulse fiber over `io_uring` into an OTLP-Arrow frame over *Prism* (`IORING_OP_SEND_ZC`) is proposed (#link("https://github.com/robot-head/vesper/issues/12167")[issue 12167]).
 
 === 34.4 Compile-Time PII Redaction and Lean 4 Non-Interference Proofs
 <ch-31-4>
