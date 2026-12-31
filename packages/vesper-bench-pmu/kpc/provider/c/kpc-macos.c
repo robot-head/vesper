@@ -203,7 +203,8 @@ int32_t vesper_kpc_monotonic_nanos(uint64_t *out_nanos)
         return KPC_ERR;
     }
     struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+    /* CLOCK_MONOTONIC counts in whole microseconds on macOS. */
+    if (clock_gettime(CLOCK_UPTIME_RAW, &ts) != 0) {
         return KPC_ERR;
     }
     *out_nanos = (uint64_t)ts.tv_sec * KPC_NANOS_PER_SECOND + (uint64_t)ts.tv_nsec;

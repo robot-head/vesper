@@ -416,13 +416,16 @@ static void finish(struct domain *d) {
     active = 0;
 }
 
-/* Each binding provides ARGS(first, next). The argument list is expanded
- * into typed declarations, frame fields, initializers and the C call. */
+/* Each binding provides ARGS(first, next, hidden). The argument list is
+ * expanded into typed declarations, frame fields, initializers and the C
+ * call. A hidden entry, never the first, is the length of a lent slice: the
+ * gate takes it, and C does not. */
 #define FIELD(T,n,init) T n;
 #define PARAM(T,n,init) T n
 #define NEXT_PARAM(T,n,init) , T n
 #define ARG(T,n,init) f->n
 #define NEXT_ARG(T,n,init) , f->n
+#define NO_ARG(T,n,init)
 #define INIT(T,n,init) init
 #define VALUE(n) f->n = n;
 #define LOAN(n,count,width,access) struct loan l_##n; \
@@ -432,16 +435,16 @@ static void finish(struct domain *d) {
 #define RETURN_VALUE(T) T value = f->result; finish(&d); return value;
 #define RETURN_VOID(T) finish(&d);
 #define GATE(id,real,mask,ret,slot,save,done) \
-    extern ret id##_target(ARGS(PARAM,NEXT_PARAM)) __asm__(#real); \
-    struct id##_frame { slot result; ARGS(FIELD,FIELD) }; \
+    extern ret id##_target(ARGS(PARAM,NEXT_PARAM,NO_ARG)) __asm__(#real); \
+    struct id##_frame { slot result; ARGS(FIELD,FIELD,FIELD) }; \
     static void id##_invoke(void *ptr) { \
         struct id##_frame *f = ptr; (void)f; \
-        save id##_target(ARGS(ARG,NEXT_ARG)); \
+        save id##_target(ARGS(ARG,NEXT_ARG,NO_ARG)); \
     } \
-    ret id(ARGS(PARAM,NEXT_PARAM)) { \
+    ret id(ARGS(PARAM,NEXT_PARAM,NEXT_PARAM)) { \
         struct domain d; \
         struct id##_frame *f = begin(&d, mask, sizeof *f); (void)f; \
-        ARGS(INIT,INIT) \
+        ARGS(INIT,INIT,INIT) \
         run_gate(&d, id##_invoke); \
         done(ret) \
     }
