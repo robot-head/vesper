@@ -62,7 +62,7 @@ use @vesper/check-data::util::{
     u8_at,
     w,
 };
-use @vesper/check-data::world::{Adt, bounds_new, constructor, is_copy_type};
+use @vesper/check-data::world::{Adt, World, bounds_new, constructor, is_copy_type};
 use @vesper/check-layout::{Layouts, layout_of, layouts_new};
 use @vesper/ffi-lowering::{S, s_new};
 use @vesper/place-ir::{BlockRow, FnRow, InstRow, PATTERN_HEAD_WORDS, Program, pattern_end};
@@ -240,7 +240,6 @@ use self::wide::{
 };
 
 pub const NONE32: u32 = 4294967295;
-pub const NONE64: u64 = 18446744073709551615;
 
 // Value tags beyond the integer kinds 0..=7.
 pub const T_BOOL: u8 = 8;
@@ -307,7 +306,12 @@ const SATURATING_PREFIX: Str = "saturating_";
 // `fma` is the one intrinsic of three operands: a call with no callee.
 const FMA_NAME: Str = "fma";
 const FMA_ARGUMENTS: u64 = 3;
+// The high word of a negative 64-bit value's 128-bit pattern.
+const NEGATIVE_HIGH_WORD: u64 = 18446744073709551615;
 const CALL_FMA: u64 = 18446744073709551614;
+// The `aux` word of a `Call` that no function index answers: its site says what
+// runs, an effect operation or a vtable stub.
+const CALL_AT_SITE: u64 = 18446744073709551615;
 const FK_F32: u64 = 0;
 const FK_F64: u64 = 1;
 const FLOAT_KINDS: u64 = 2;
@@ -468,7 +472,7 @@ pub copy struct Fi {
     first_block: u64,
     reached: bool,
     // Link in the pending stack while scanning reachable functions.
-    pending_next: u64,
+    pending_next: Option[u64],
     // The effects row type (`Row`), or 0 when it has none.
     effects: u32,
     // For a closure body, handled block or handler clause: the function it
@@ -508,6 +512,9 @@ pub copy struct Ev {
     alias: u64,
     // The `$label:` key (label + 1) this entry also answers to, or 0.
     label_alias: u64,
+    // A label a program writes: the entry names no handler yet, and each call
+    // of the value binds the one with `label_alias`.
+    at_call: bool,
 }
 
 // The effect an evidence entry answers to by name or instance key.
@@ -545,10 +552,6 @@ fn same_effect(left: EvEffect, right: EvEffect) -> bool {
     }
 }
 
-// The `site` of an evidence entry for a label a program writes: it names no
-// handler yet, and each call of the value binds the one with `label_alias`.
-const EV_AT_CALL: u64 = NONE64;
-
 // A bound function value: function `callee` and its evidence.
 pub copy struct Bd {
     callee: u32,
@@ -571,18 +574,40 @@ pub copy struct Cl {
     ev_count: u64,
 }
 
+// Where a sequence lives.
+pub copy enum SqStore {
+    // Its elements are in `seq_items`.
+    InItems,
+    // As `InItems`, bounded by this region buffer.
+    InRegion(u64),
+    // A RegionSeq[_, Unit] of this region buffer: a logical length and no
+    // `seq_items` range.
+    UnitsInRegion(u64),
+}
+
 // A sequence: its elements `seq_items[at..at + len]`, with room for `cap`.
 pub copy struct Sq {
-    buffer: u64,
+    store: SqStore,
     at: u64,
     len: u64,
     cap: u64,
 }
 
 impl Sq {
-    // A RegionSeq[_, Unit] has a logical length and no seq_items range.
     pub fn units(self) -> bool {
-        self.at == NONE64
+        match self.store {
+            SqStore::UnitsInRegion(_) => true,
+            _ => false,
+        }
+    }
+
+    // The region buffer that bounds it.
+    pub fn region_buffer(self) -> Option[u64] {
+        match self.store {
+            SqStore::InItems => Option::None,
+            SqStore::InRegion(buffer) => Option::Some(buffer),
+            SqStore::UnitsInRegion(buffer) => Option::Some(buffer),
+        }
     }
 }
 
@@ -656,9 +681,9 @@ pub struct M {
     ctx: Ctx,
     program: Program,
     fuel: u64,
-    entry: u64,
+    entry: Option[u64],
     // Optional, task-local function reached only by a failed assertion.
-    assertion_failure: u64,
+    assertion_failure: Option[u64],
     fns: ChunkSeq[Fi],
     params: ChunkSeq[Pm],
     // symbol -> function index + 1
@@ -886,8 +911,17 @@ pub fn undef() -> Val {
     Val { tag: T_UNDEF, payload: 0, sym: 0 }
 }
 
+// The payload of the unit tuple, which has no record in the heap.
+const UNIT_PAYLOAD: u64 = 18446744073709551615;
+
+// Whether an aggregate's payload names no heap record: the value is unit.
+@allow(adhoc_sentinel_protocol, reason = "the payload is a word of the value")
+pub fn has_no_record(payload: u64) -> bool {
+    payload == UNIT_PAYLOAD
+}
+
 pub fn unit() -> Val {
-    Val { tag: T_TUPLE, payload: NONE64, sym: 0 }
+    Val { tag: T_TUPLE, payload: UNIT_PAYLOAD, sym: 0 }
 }
 
 pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
@@ -895,8 +929,8 @@ pub fn machine_new(sink ctx: Ctx, sink program: Program, fuel: u64) -> M {
         ctx,
         program,
         fuel,
-        entry: NONE64,
-        assertion_failure: NONE64,
+        entry: Option::None,
+        assertion_failure: Option::None,
         fns: ChunkSeq::new[Fi](),
         params: ChunkSeq::new[Pm](),
         fn_of: ChunkSeq::new[u32](),
@@ -1249,6 +1283,7 @@ pub fn site_word(in machine: M, at: u64) -> u64 {
 
 // What the run machine says of an instruction whose site `scan` should have
 // found or declined.
+const NO_ENTRY: Str = "the run machine has no entry function";
 const NO_SITE: Str = "the run machine has no site for this operation";
 const VTABLE_LACKS_SLOT: Str = "a vtable lacks a slot";
 
@@ -1264,6 +1299,32 @@ fn is_other_pattern(word: u64) -> bool {
 @allow(adhoc_sentinel_protocol, reason = "ELEMENT_VIEW_OTHER is a word of the site table")
 fn is_other_view(word: u64) -> bool {
     word == ELEMENT_VIEW_OTHER
+}
+
+// Whether a `Call`'s `aux` word is `CALL_AT_SITE`.
+@allow(adhoc_sentinel_protocol, reason = "CALL_AT_SITE is a word of the aux table")
+pub fn is_call_at_site(word: u64) -> bool {
+    word == CALL_AT_SITE
+}
+
+// What `constructor` answers when no constructor has the name.
+const UNKNOWN_CONSTRUCTOR: u64 = 18446744073709551615;
+
+// `constructor`'s answer as an option.
+@allow(adhoc_sentinel_protocol, reason = "constructor answers all ones for no constructor")
+pub fn find_constructor(in world: World, qualifier: u32, short: u32) -> Option[u64] {
+    let found = constructor(in world, qualifier, short);
+    if found == UNKNOWN_CONSTRUCTOR {
+        Option::None
+    } else {
+        Option::Some(found)
+    }
+}
+
+// Whether `hi` is the high word of a sign-extended negative value.
+@allow(adhoc_sentinel_protocol, reason = "all ones is the sign extension of the value")
+fn sign_extends(hi: u64) -> bool {
+    hi == NEGATIVE_HIGH_WORD
 }
 
 // Whether a box site's vtable word is `BOX_UNRESOLVED`.
@@ -1550,7 +1611,7 @@ fn link_nested(inout machine.{fns}: M, child: u64, parent: u64, handled: u64) {
     }
 }
 
-fn scan_handle(inout machine: M, at: u64, owner: u64, inout work: u64) {
+fn scan_handle(inout machine: M, at: u64, owner: u64, inout work: Option[u64]) {
     if (site_word(in machine, add(at, HS_FLAGS)) & FLAG_INIT_COERCE) != 0 {
         decline(inout machine, "a typed state initializer", NONE32);
         return;
@@ -1916,17 +1977,17 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
     machine.stack.truncate(found);
     let tail = handle_tail(in machine, handler.func_index);
     let mut clause_at = add(tail, HT_OPS);
-    let mut clause = NONE64;
+    let mut found_clause: Option[u64] = Option::None;
     for j in 0..site_word(in machine, add(tail, HT_OP_COUNT)) {
-        if clause == NONE64 && site_word(in machine, add(clause_at, CL_OP)) == w(op_name) {
-            clause = clause_at;
+        if found_clause.is_none() && site_word(in machine, add(clause_at, CL_OP)) == w(op_name) {
+            found_clause = Option::Some(clause_at);
         }
         clause_at = clause_end(in machine, clause_at);
     }
-    if clause == NONE64 {
+    guard let Option::Some(clause) = found_clause else {
         fail(inout machine, "handler lacks operation");
         return;
-    }
+    };
     // The arguments, the state, then the continuation.
     let pat_count = site_word(in machine, add(clause, CL_PAT_COUNT));
     let arg_count = machine.arg_vals.len();
@@ -1991,8 +2052,8 @@ fn perform(inout machine: M, effect: u32, op_name: u32, key: u64, label: u64) {
 // names either a surviving cell, a snapshot cell or an element view.
 copy struct ClausePlace {
     arg: u64,
-    cell: u64,
-    born: u64,
+    cell: Option[u64],
+    born: Option[u64],
     elem_val: Val,
     seg_start: u64,
     seg_count: u64,
@@ -2010,8 +2071,8 @@ fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces
         if u64_at(in machine.arg_passes, j) != PASS_INOUT {
             continue;
         }
-        let mut cell = NONE64;
-        let mut born = NONE64;
+        let mut cell: Option[u64] = Option::None;
+        let mut born: Option[u64] = Option::None;
         let mut elem_val = undef();
         let seg_start = segs.len();
         let root = u64_at(in machine.arg_roots, j);
@@ -2019,9 +2080,9 @@ fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces
             if let Option::Some(bound_index) = binding(in machine, n32(root -% 1)) {
                 let env_entry = entry(in machine, bound_index);
                 if env_entry.cell >= cell_base {
-                    born = add(cont_cells, env_entry.cell -% cell_base);
+                    born = Option::Some(add(cont_cells, env_entry.cell -% cell_base));
                 } else {
-                    cell = env_entry.cell;
+                    cell = Option::Some(env_entry.cell);
                 }
                 for k in 0..env_entry.seg_count {
                     segs.push(u32_at(in machine.segs, add(env_entry.seg_start, k)));
@@ -2036,7 +2097,7 @@ fn clause_places(in machine: M, cell_base: u64, cont_cells: u64) -> ClausePlaces
                 }
             }
         }
-        if cell == NONE64 && born == NONE64 {
+        if cell.is_none() && born.is_none() {
             let ArgElem::ViewElement(elem) = arg_elem_at(in machine.arg_elems, j) else {
                 continue;
             };
@@ -2062,19 +2123,22 @@ fn bind_clause_place(
     in segs: Slice[u32],
     serial: u64,
 ) {
-    let mut cell = place.cell;
-    if place.born != NONE64 {
+    let cell = if let Option::Some(born) = place.born {
         // The clause's place starts as the snapshot's cell; a resume
         // copies the clause's writes back into the snapshot.
-        cell = machine.cells.len();
-        machine.cells.push(val_at(in machine.k_cells, place.born));
+        let fresh = machine.cells.len();
+        machine.cells.push(val_at(in machine.k_cells, born));
         machine.k_writebacks.push(serial);
-        machine.k_writebacks.push(place.born);
-        machine.k_writebacks.push(cell);
-    } else if cell == NONE64 {
-        cell = machine.cells.len();
+        machine.k_writebacks.push(born);
+        machine.k_writebacks.push(fresh);
+        fresh
+    } else if let Option::Some(held) = place.cell {
+        held
+    } else {
+        let fresh = machine.cells.len();
         machine.cells.push(place.elem_val);
-    }
+        fresh
+    };
     let seg_start = machine.segs.len();
     let seg_count = place.seg_count;
     machine.segs.extend(in segs[place.seg_start..add(place.seg_start, seg_count)]);
@@ -2700,7 +2764,7 @@ fn ctor_of(in machine: M, sym: u32) -> Option[u32] {
             return Option::None;
         }
     }
-    if constructor(in machine.ctx.world, qualifier, short_sym) == NONE64 {
+    if find_constructor(in machine.ctx.world, qualifier, short_sym).is_none() {
         Option::None
     } else {
         Option::Some(short_sym)
@@ -3275,87 +3339,87 @@ fn unary_code(in machine: M, sym: u32) -> u64 {
     }
     let text_start = machine.ctx.names.start(sym);
     let text_end = machine.ctx.names.end(sym);
-    let mut family = NONE64;
+    let mut family: Option[u64] = Option::None;
     let mut kind_at = text_start;
     if has_prefix(in machine, sym, "widen_") {
-        family = C_WIDEN;
+        family = Option::Some(C_WIDEN);
         kind_at = add(text_start, 6);
     } else if has_prefix(in machine, sym, "narrow_") {
-        family = C_NARROW;
+        family = Option::Some(C_NARROW);
         kind_at = add(text_start, 7);
     } else if has_prefix(in machine, sym, "wrapping_") {
-        family = C_WRAPPING;
+        family = Option::Some(C_WRAPPING);
         kind_at = add(text_start, 9);
     } else if has_prefix(in machine, sym, SATURATING_CAST_PREFIX) {
-        family = C_SATURATING;
+        family = Option::Some(C_SATURATING);
         kind_at = add(text_start, SATURATING_CAST_PREFIX.len());
     } else if has_prefix(in machine, sym, SATURATING_PREFIX) {
         // `saturating_k` of a float.
-        family = C_SATURATING;
+        family = Option::Some(C_SATURATING);
         kind_at = add(text_start, SATURATING_PREFIX.len());
     }
-    if family == NONE64 {
+    guard let Option::Some(conversion) = family else {
         return 0;
-    }
+    };
     guard let Option::Some(kind) = kind_named(in machine, kind_at, text_end) else {
         return 0;
     };
-    add(add(U_CONV, family *% CONV_STRIDE), widen_u64(kind))
+    add(add(U_CONV, conversion *% CONV_STRIDE), widen_u64(kind))
 }
 
 // The float conversions, bit reinterpretations and unary math intrinsics
 // (`float_conversion`, `bits_intrinsic`): U_FLOAT + operation * 2 + kind,
 // or 0.
 fn float_unary_code(in machine: M, sym: u32) -> u64 {
-    let mut op = NONE64;
-    let mut kind = NONE64;
+    let mut op: Option[u64] = Option::None;
+    let mut kind = FK_F32;
     if spells(in machine, sym, "widen_f32") {
-        op = FC_WIDEN;
+        op = Option::Some(FC_WIDEN);
         kind = FK_F32;
     } else if spells(in machine, sym, "widen_f64") {
-        op = FC_WIDEN;
+        op = Option::Some(FC_WIDEN);
         kind = FK_F64;
     } else if spells(in machine, sym, "nearest_f32") {
-        op = FC_NEAREST;
+        op = Option::Some(FC_NEAREST);
         kind = FK_F32;
     } else if spells(in machine, sym, "nearest_f64") {
-        op = FC_NEAREST;
+        op = Option::Some(FC_NEAREST);
         kind = FK_F64;
     } else if spells(in machine, sym, "to_bits_f32") {
-        op = FC_TO_BITS;
+        op = Option::Some(FC_TO_BITS);
         kind = FK_F32;
     } else if spells(in machine, sym, "to_bits_f64") {
-        op = FC_TO_BITS;
+        op = Option::Some(FC_TO_BITS);
         kind = FK_F64;
     } else if spells(in machine, sym, "from_bits_f32") {
-        op = FC_FROM_BITS;
+        op = Option::Some(FC_FROM_BITS);
         kind = FK_F32;
     } else if spells(in machine, sym, "from_bits_f64") {
-        op = FC_FROM_BITS;
+        op = Option::Some(FC_FROM_BITS);
         kind = FK_F64;
     } else if spells(in machine, sym, "abs") {
-        op = FC_ABS;
+        op = Option::Some(FC_ABS);
         kind = FK_F32;
     } else if spells(in machine, sym, "sqrt") {
-        op = FC_SQRT;
+        op = Option::Some(FC_SQRT);
         kind = FK_F32;
     } else if spells(in machine, sym, "floor") {
-        op = FC_FLOOR;
+        op = Option::Some(FC_FLOOR);
         kind = FK_F32;
     } else if spells(in machine, sym, "ceil") {
-        op = FC_CEIL;
+        op = Option::Some(FC_CEIL);
         kind = FK_F32;
     } else if spells(in machine, sym, "trunc") {
-        op = FC_TRUNC;
+        op = Option::Some(FC_TRUNC);
         kind = FK_F32;
     } else if spells(in machine, sym, "round") {
-        op = FC_ROUND;
+        op = Option::Some(FC_ROUND);
         kind = FK_F32;
     }
-    if op == NONE64 {
+    guard let Option::Some(operation) = op else {
         return 0;
-    }
-    add(U_FLOAT, add(op *% FLOAT_KINDS, kind))
+    };
+    add(U_FLOAT, add(operation *% FLOAT_KINDS, kind))
 }
 
 // Reads every function's header: parameters, value count, first block.
@@ -3471,7 +3535,7 @@ pub fn load(
             value_count,
             first_block: fn_row.b0,
             reached: false,
-            pending_next: NONE64,
+            pending_next: Option::None,
             effects: result_effects,
             lex_parent: 0,
             lex_handled: 0,
@@ -3488,7 +3552,7 @@ pub fn load(
         decline(inout machine, "the entry has no lowered body", NONE32);
         return;
     }
-    machine.entry = w(entry_slot -% 1);
+    machine.entry = Option::Some(w(entry_slot -% 1));
 }
 
 pub fn fn_index(in machine: M, sym: u32) -> Option[u64] {
@@ -3514,7 +3578,7 @@ pub fn task_assertion(
     if slot == 0 {
         return false;
     }
-    machine.assertion_failure = w(slot -% 1);
+    machine.assertion_failure = Option::Some(w(slot -% 1));
     true
 }
 
@@ -3576,7 +3640,7 @@ fn scan_pattern(inout machine: M, at: u64) {
     }
 }
 
-fn reach(inout machine.{fns}: M, func_index: u64, inout work: u64) {
+fn reach(inout machine.{fns}: M, func_index: u64, inout work: Option[u64]) {
     match machine.fns.try_get(func_index) {
         Option::Some(fn_info) => {
             if !fn_info.reached {
@@ -3584,7 +3648,7 @@ fn reach(inout machine.{fns}: M, func_index: u64, inout work: u64) {
                 updated.reached = true;
                 updated.pending_next = work;
                 let ok = machine.fns.try_set(func_index, updated);
-                work = func_index;
+                work = Option::Some(func_index);
             }
         },
         Option::None => {},
@@ -3669,7 +3733,11 @@ const SC_KEY: u64 = 3;
 // `scan` of the `dyn` call at site `at`: every vtable it names is complete and its
 // slot functions are reached; an unresolved or boxed object is declined.
 // Reaches every slot function of vtable `vtable`; false when a slot is missing.
-fn reach_vtable(inout machine.{fns, vtab_slots, vtabs}: M, vtable: u64, inout work: u64) -> bool {
+fn reach_vtable(
+    inout machine.{fns, vtab_slots, vtabs}: M,
+    vtable: u64,
+    inout work: Option[u64],
+) -> bool {
     let table = vtab_at(in machine.vtabs, vtable);
     for j in 0..table.count {
         guard let Option::Some(slot) = slot_at(in machine.vtab_slots, add(table.first, j)) else {
@@ -3680,7 +3748,7 @@ fn reach_vtable(inout machine.{fns, vtab_slots, vtabs}: M, vtable: u64, inout wo
     true
 }
 
-fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: u64) {
+fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: Option[u64]) {
     let count = site_word(in machine, add(at, DC_COUNT));
     for i in 0..count {
         let row = add(add(at, DC_ROWS), i *% DC_ROW_WORDS);
@@ -3706,13 +3774,14 @@ fn scan_dyn_call(inout machine: M, at: u64, callee: u32, inout work: u64) {
 }
 
 pub fn scan(inout machine: M) {
-    let mut work = NONE64;
-    reach(inout machine, machine.entry, inout work);
-    while work != NONE64 {
+    let mut work: Option[u64] = Option::None;
+    if let Option::Some(entry) = machine.entry {
+        reach(inout machine, entry, inout work);
+    }
+    while let Option::Some(func_index) = work {
         if machine.declined {
             return;
         }
-        let func_index = work;
         let fn_info = match machine.fns.try_get(func_index) {
             Option::Some(found) => found,
             Option::None => {
@@ -3857,7 +3926,7 @@ pub fn scan(inout machine: M) {
                                 callee,
                             );
                         }
-                        let ok = machine.aux.try_set(inst_id, NONE64);
+                        let ok = machine.aux.try_set(inst_id, CALL_AT_SITE);
                     } else if let Option::Some(target) = callee_index {
                         if let Option::Some(dyn_site) = site(in machine, inst_id, SITE_DYN_CALL) {
                             scan_dyn_call(inout machine, dyn_site, callee, inout work);
@@ -3871,7 +3940,7 @@ pub fn scan(inout machine: M) {
                         } else if !effect_call {
                             decline(inout machine, "a call of ", callee);
                         } else {
-                            let ok = machine.aux.try_set(inst_id, NONE64);
+                            let ok = machine.aux.try_set(inst_id, CALL_AT_SITE);
                         }
                     }
                 } else if op == Op::Tuple
@@ -3960,7 +4029,7 @@ pub fn scan(inout machine: M) {
 // ----- values ------------------------------------------------------------------
 
 pub fn agg(in machine: M, value: Val) -> Agg {
-    if value.payload == NONE64 {
+    if has_no_record(value.payload) {
         return Agg { ctor: 0, resource: 0, kid_start: 0, kid_count: 0 };
     }
     match machine.heap.try_get(value.payload) {
@@ -4745,7 +4814,7 @@ fn literal_matches(in machine: M, at: u64, value: Val) -> bool {
             return false;
         }
         let value_hi = if is_signed(value.tag) && wrapping_i64(value.payload) < 0 {
-            NONE64
+            NEGATIVE_HIGH_WORD
         } else {
             0
         };
@@ -5725,26 +5794,50 @@ fn unary_at(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure
     shadow_unary(inout machine, op, value, result)
 }
 
+// Whether a float conversion reinterprets bits.
+fn moves_bits(conversion: Option[u64]) -> bool {
+    match conversion {
+        Option::Some(operation) => operation == FC_TO_BITS || operation == FC_FROM_BITS,
+        Option::None => false,
+    }
+}
+
+// Whether a float conversion changes the width.
+fn converts_width(conversion: Option[u64]) -> bool {
+    match conversion {
+        Option::Some(operation) => operation == FC_WIDEN || operation == FC_NEAREST,
+        Option::None => false,
+    }
+}
+
+// Whether a float operation is `sqrt` or a rounding.
+fn canonicalises(conversion: Option[u64]) -> bool {
+    match conversion {
+        Option::Some(operation) => operation > FC_ABS && operation <= FC_ROUND,
+        Option::None => false,
+    }
+}
+
 fn unary_moded(inout machine: M, inst_id: u64, code: u64, value: Val, inout failure: u8) -> Val {
     if !machine.float_modes {
         return unary(inout machine, code, value, inout failure);
     }
     let conversion = if code >= U_FLOAT {
-        (code -% U_FLOAT) / FLOAT_KINDS
+        Option::Some((code -% U_FLOAT) / FLOAT_KINDS)
     } else {
-        NONE64
+        Option::None
     };
-    if conversion == FC_TO_BITS || conversion == FC_FROM_BITS {
+    if moves_bits(conversion) {
         return unary(inout machine, code, value, inout failure);
     }
     let operand = flush_val(in machine, inst_id, value);
     let mut result = unary(inout machine, code, operand, inout failure);
-    if conversion == FC_WIDEN || conversion == FC_NEAREST {
+    if converts_width(conversion) {
         let kind = (code -% U_FLOAT) % FLOAT_KINDS;
         if (operand.tag == T_F32 && kind == FK_F64) || (operand.tag == T_F64 && kind == FK_F32) {
             result = canonical_val(in machine, result);
         }
-    } else if conversion > FC_ABS && conversion <= FC_ROUND {
+    } else if canonicalises(conversion) {
         // `sqrt` and the roundings canonicalise; `abs` keeps the payload.
         result = canonical_val(in machine, result);
     }
@@ -6148,7 +6241,7 @@ pub fn func(in machine: M, func_index: u64) -> Fi {
             value_count: 0,
             first_block: 0,
             reached: false,
-            pending_next: NONE64,
+            pending_next: Option::None,
             effects: 0,
             lex_parent: 0,
             lex_handled: 0,
@@ -6438,7 +6531,11 @@ fn constant_call(inout machine: M, callee_index: u64) -> bool {
 }
 
 fn invoke(inout machine: M, func_index: u64) {
-    if machine.assertion_failure != NONE64 && func_index == machine.assertion_failure {
+    let asserts = match machine.assertion_failure {
+        Option::Some(failure) => func_index == failure,
+        Option::None => false,
+    };
+    if asserts {
         fail(inout machine, in ASSERTION_FAILED);
         return;
     }
@@ -7189,7 +7286,7 @@ fn step(inout machine: M) {
             let negative_word = (lo >> 63) == 1;
             if hi == 0 && !negative_word {
                 result = Val { tag: K_I64, payload: lo, sym: 0 };
-            } else if hi == NONE64 && negative_word {
+            } else if sign_extends(hi) && negative_word {
                 result = Val { tag: K_I64, payload: lo, sym: 0 };
             } else if hi == 0 {
                 result = Val { tag: K_U64, payload: lo, sym: 0 };
@@ -7562,7 +7659,7 @@ fn step(inout machine: M) {
                 stub_call(inout machine, stub_site);
                 return;
             }
-            if callee_index == NONE64 {
+            if is_call_at_site(callee_index) {
                 // An effect operation (`Value::EffectOp`).
                 guard let Option::Some(at) = site(in machine, inst_id, SITE_EFFECT_CALL) else {
                     fail(inout machine, NO_SITE);
@@ -7899,7 +7996,11 @@ pub fn drive(inout machine: M) {
 
 pub fn begin_entry(inout machine: M) {
     machine.frame = fr_zero();
-    invoke(inout machine, machine.entry);
+    guard let Option::Some(entry) = machine.entry else {
+        fail(inout machine, NO_ENTRY);
+        return;
+    };
+    invoke(inout machine, entry);
     machine.control = C_IR;
 }
 
@@ -8301,7 +8402,7 @@ fn seq_code(in machine: M, sym: u32) -> u64 {
 pub fn sq_at(in machine: M, id: u64) -> Sq {
     match machine.seqs.try_get(id) {
         Option::Some(found) => found,
-        Option::None => Sq { at: 0, len: 0, cap: 0, buffer: NONE64 },
+        Option::None => Sq { at: 0, len: 0, cap: 0, store: SqStore::InItems },
     }
 }
 
@@ -8314,7 +8415,7 @@ fn sl_at(in machine: M, id: u64) -> Sl {
 
 pub fn new_seq(inout machine.{seqs, seq_items}: M) -> Val {
     let id = machine.seqs.len();
-    machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0, buffer: NONE64 });
+    machine.seqs.push(Sq { at: machine.seq_items.len(), len: 0, cap: 0, store: SqStore::InItems });
     Val { tag: T_SEQ, payload: id, sym: 0 }
 }
 
@@ -8452,7 +8553,7 @@ pub fn grow(inout machine: M, id: u64, extra: u64) {
         machine.seq_items.push(val_at(in machine.seq_items, add(sq.at, i)));
     }
     machine.seq_items.resize(add(at, cap), undef());
-    let ok = machine.seqs.try_set(id, Sq { at, len: sq.len, cap, buffer: sq.buffer });
+    let ok = machine.seqs.try_set(id, Sq { at, len: sq.len, cap, store: sq.store });
 }
 
 pub fn push_item(inout machine: M, id: u64, value: Val) {
@@ -8462,7 +8563,7 @@ pub fn push_item(inout machine: M, id: u64, value: Val) {
         let ok = machine.seq_items.try_set(add(sq.at, sq.len), value);
     }
     let set = machine.seqs
-        .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, buffer: sq.buffer });
+        .try_set(id, Sq { at: sq.at, len: inc(sq.len), cap: sq.cap, store: sq.store });
     if set && machine.obs.chrono {
         machine.obs.changed_sequence = Option::Some(id);
     }
@@ -8470,7 +8571,7 @@ pub fn push_item(inout machine: M, id: u64, value: Val) {
 
 fn set_len(inout machine: M, id: u64, len: u64) {
     let sq = sq_at(in machine, id);
-    let ok = machine.seqs.try_set(id, Sq { at: sq.at, len, cap: sq.cap, buffer: sq.buffer });
+    let ok = machine.seqs.try_set(id, Sq { at: sq.at, len, cap: sq.cap, store: sq.store });
     if ok && sq.len != len && machine.obs.chrono {
         machine.obs.changed_sequence = Option::Some(id);
     }
@@ -9427,8 +9528,14 @@ pub fn find_labelled(inout machine: M, label: u64) -> Option[u64] {
 fn ev_at(in machine: M, index: u64) -> Ev {
     match machine.evs.try_get(index) {
         Option::Some(found) => found,
-        Option::None =>
-            Ev { serial: 0, site: 0, effect: EvEffect::EvNamed(0), alias: 0, label_alias: 0 },
+        Option::None => Ev {
+            serial: 0,
+            site: 0,
+            effect: EvEffect::EvNamed(0),
+            alias: 0,
+            label_alias: 0,
+            at_call: false,
+        },
     }
 }
 
@@ -9450,6 +9557,7 @@ fn push_evidence(inout machine: M) {
                 effect: EvEffect::EvAllKeys,
                 alias: 0,
                 label_alias: 0,
+                at_call: false,
             });
         } else if frame.kind == FR_EVIDENCE {
             for j in frame.block..add(frame.block, frame.ip) {
@@ -9525,7 +9633,7 @@ fn push_scoped_evidence(inout machine: M, checkpoint: bool) {
             EvEffect::EvNamed(named) => passes_on(in machine, named, checkpoint),
             EvEffect::EvLabelOnly => false,
         };
-        if ev.site != EV_AT_CALL && !passed_on {
+        if !ev.at_call && !passed_on {
             let label = if answers_all_keys(ev.effect) {
                 site_word(in machine, add(ev.site, HS_LABEL))
             } else {
@@ -9622,10 +9730,11 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
             // as a parameter's is.
             machine.evs.push(Ev {
                 serial: 0,
-                site: EV_AT_CALL,
+                site: 0,
                 effect: EvEffect::EvNamed(effect_node.name),
                 alias: 0,
                 label_alias: w(effect_node.label),
+                at_call: true,
             });
             continue;
         }
@@ -9652,6 +9761,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
                 effect: EvEffect::EvNamed(effect_node.name),
                 alias: 0,
                 label_alias: 0,
+                at_call: false,
             });
         }
     }
@@ -9699,6 +9809,7 @@ fn push_slot_evidence(inout machine: M, name: u32, index: u64, effect: EffNode) 
             effect: EvEffect::EvLabelOnly,
             alias,
             label_alias: 0,
+            at_call: false,
         });
     }
 }
@@ -9765,6 +9876,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             effect: EvEffect::EvNamed(effect_node.name),
             alias,
             label_alias: w(effect_node.label),
+            at_call: false,
         });
         if formal != 0 && formal != w(effect_node.label) {
             machine.evs.push(Ev {
@@ -9773,6 +9885,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
                 effect: EvEffect::EvNamed(effect_node.name),
                 alias: 0,
                 label_alias: formal,
+                at_call: false,
             });
         }
     }
@@ -9915,7 +10028,7 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
     let end = add(start, count);
     let mut waiting = false;
     for j in start..end {
-        if ev_at(in machine, j).site == EV_AT_CALL {
+        if ev_at(in machine, j).at_call {
             waiting = true;
         }
     }
@@ -9926,14 +10039,14 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
     let first = machine.evs.len();
     for j in start..end {
         let ev = ev_at(in machine, j);
-        if ev.site != EV_AT_CALL {
+        if !ev.at_call {
             machine.evs.push(ev);
             continue;
         }
         let mut replaced = false;
         for k in inc(j)..end {
             let later = ev_at(in machine, k);
-            if later.site == EV_AT_CALL && same_effect(later.effect, ev.effect) {
+            if later.at_call && same_effect(later.effect, ev.effect) {
                 replaced = true;
             }
         }
@@ -9948,6 +10061,7 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
                 effect: ev.effect,
                 alias: 0,
                 label_alias: ev.label_alias,
+                at_call: false,
             });
         }
     }
@@ -10197,7 +10311,7 @@ fn independent(in m: M, v: Val, depth: u64, inout remaining: u64) -> bool {
     if v.tag != T_DATA && v.tag != T_TUPLE {
         return worker_scalar(v);
     }
-    if v.tag == T_TUPLE && v.payload == NONE64 {
+    if v.tag == T_TUPLE && has_no_record(v.payload) {
         return true;
     }
     let record = agg(in m, v);
@@ -10225,7 +10339,7 @@ fn nursery_capture(in m: M, v: Val, inout remaining: u64) -> bool {
     } else {
         Sl { seq: v.payload, start: 0, len: sq_at(in m, v.payload).len }
     };
-    if sq_at(in m, view.seq).buffer != NONE64 || view.len > remaining {
+    if sq_at(in m, view.seq).region_buffer().is_some() || view.len > remaining {
         return false;
     }
     for back in m.arr_backs.as_slice() {
@@ -10320,7 +10434,7 @@ fn eligible_child(in parent: M, value: Val, nursery: bool) -> Option[Cl] {
         return Option::None;
     }
     for i in 0..closure.ev_count {
-        if ev_at(in parent, add(closure.ev_start, i)).site != EV_AT_CALL {
+        if !ev_at(in parent, add(closure.ev_start, i)).at_call {
             return Option::None;
         }
     }
@@ -10414,7 +10528,7 @@ fn child_value(
     if value.tag != T_TUPLE && value.tag != T_DATA {
         return Option::None;
     }
-    if value.tag == T_TUPLE && value.payload == NONE64 {
+    if value.tag == T_TUPLE && has_no_record(value.payload) {
         return Option::Some(unit());
     }
     let aggregate = agg(in parent, value);
