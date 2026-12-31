@@ -12102,7 +12102,7 @@ fn aura_swift_unmount_root(sink host: SwiftHost);
 
 === 40.6 Headless SimAura Testing, Lean 4 WCAG Proofs, and Self-Hosted Core (`@vesper/aura`)
 <ch-37-6>
-`vesper test --sim-ui` implements `UiBackend` over an in-memory semantic widget and AccessKit tree paired with `SimPulse` (#link(<ch-14>)[Chapter 15]), testing multi-window keyboard navigation, async network races, and `CloseDecision` crash consistency in milliseconds without a display server.
+`SimAura` (`@vesper/aura::sim_ui`) implements `UiBackend` over an in-memory retained widget tree and the accessibility tree derived from it. `sim_aura()` takes `eff [UiThread]`, and `vesper test --sim-ui` runs the tests that have that effect, paired with `SimPulse` (#link(<ch-14>)[Chapter 15]): it runs each one under every order its pending events can arrive in (keyboard events in the order they are sent, async completions in any order) and under the fault positions of its `@test(fault_profile = ...)`. Multi-window keyboard navigation, async network races and `CloseDecision` crash consistency are so tested in milliseconds without a display server.
 
 In Lean, `lean/InspectorUiSpecs.lean` checks that every modeled interactive control has a nonempty accessible label and that a successful modeled close commits an unsaved bookmark transaction:
 

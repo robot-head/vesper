@@ -1,6 +1,8 @@
 // Deterministic SimPulse executions over checked IR. The test is one
 // fiber and the fault injector is a second, single-step fiber. Only an
-// observation of the fault's resource conflicts with that step.
+// observation of the fault's resource conflicts with that step. A test of
+// the simulated UI also runs once for every order its event loop can deliver
+// the pending events in.
 
 use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
@@ -41,7 +43,15 @@ const CLOCK_SKEW_BASE_NS: u64 = 1000000;
 const CLOCK_SKEW_MOD_NS: u64 = 500000;
 const NEVER: u64 = 18446744073709551615;
 const NS_PER_MILLISECOND: u64 = 1000000;
-const VIRTUAL_EFFECTS: Str = "Clock\0Scope\0Net\0Storage\0Disk";
+const VIRTUAL_EFFECTS: Str = "Clock\0Scope\0Net\0Storage\0Disk\0vesper__aura__sim_1ui__UiThread";
+// `@vesper/aura::sim_ui::UiThread` and its operations.
+const UI_THREAD: Str = "vesper__aura__sim_1ui__UiThread";
+const ATTACH: Str = "attach";
+const NEXT_EVENT: Str = "next_event";
+// The longest run of delivery choices one execution may make, and the most
+// orders tried under one fault position.
+const MAX_UI_CHOICES: u64 = 1024;
+const MAX_UI_ORDERS: u64 = 4096;
 const CLOCK: Str = "Clock";
 const CLOCK_NOW: Str = "now";
 const CLOCK_NOW_NS: Str = "now_ns";
@@ -156,6 +166,66 @@ struct Schedule {
     link_rng: u64,
 }
 
+// The delivery choices of an execution of a UI test: `chosen[i]` of
+// `options[i]` pending events. The first `used` were asked for. Both are
+// allocated at full capacity, so an execution's heap reset keeps them.
+struct Order {
+    chosen: ChunkSeq[u64],
+    options: ChunkSeq[u64],
+    used: u64,
+}
+
+fn order_new() -> Order {
+    Order {
+        chosen: ChunkSeq::with_capacity[u64](MAX_UI_CHOICES),
+        options: ChunkSeq::with_capacity[u64](MAX_UI_CHOICES),
+        used: 0,
+    }
+}
+
+// The event to deliver next of `count` pending ones: the recorded choice, or
+// the first where this execution goes further than the last.
+fn choose(inout order.{chosen, options, used}: Order, count: u64) -> Option[u64] {
+    if count == 0 || order.used >= MAX_UI_CHOICES {
+        return Option::None;
+    }
+    if order.used >= order.chosen.len() {
+        order.chosen.push(0);
+        order.options.push(count);
+    }
+    let choice = order.chosen.try_get(order.used)?;
+    if choice >= count {
+        return Option::None;
+    }
+    let _ = order.options.try_set(order.used, count);
+    order.used = order.used +% 1;
+    Option::Some(choice)
+}
+
+// Moves to the next order depth-first: the last choice with another option
+// takes it and later choices are dropped. False once every order has run.
+fn next_order(inout order.{chosen, options, used}: Order) -> bool {
+    while order.chosen.len() > order.used {
+        let _ = order.chosen.pop();
+        let _ = order.options.pop();
+    }
+    order.used = 0;
+    loop {
+        let count = order.chosen.len();
+        if count == 0 {
+            return false;
+        }
+        let last = count -% 1;
+        let next = order.chosen.try_get(last).unwrap_or(0) +% 1;
+        if next < order.options.try_get(last).unwrap_or(0) {
+            let _ = order.chosen.try_set(last, next);
+            return true;
+        }
+        let _ = order.chosen.pop();
+        let _ = order.options.pop();
+    }
+}
+
 fn injected(inout s.{position, observations}: Schedule) -> bool {
     let active = s.position <= s.observations;
     s.observations = s.observations +% 1;
@@ -238,9 +308,20 @@ fn virtual_operation(
     in machine: M,
     inout s.{position, observations, now_ns, profile, skew_ns, link_rng}: Schedule,
     inout io: Devices,
+    inout order: Order,
 ) -> Option[Val] {
     let effect = machine.foreign_effect;
     let argc = machine.arg_vals.len();
+    if effect == name_of(in machine, in UI_THREAD.as_bytes()) {
+        if argc == 0 && operation(in machine, in ATTACH) {
+            return Option::Some(unit());
+        }
+        if argc == 1 && operation(in machine, in NEXT_EVENT) {
+            let count = argument(in machine, 0)?;
+            return scalar(choose(inout order, count)?);
+        }
+        return Option::None;
+    }
     if effect == name_of(in machine, in CLOCK.as_bytes()) {
         let sleep = operation(in machine, in SLEEP);
         if argc == 1 && (sleep || operation(in machine, in CLOCK_SLEEP)) {
@@ -291,6 +372,7 @@ fn run_one_exec(
     seed: u64,
     profile: u64,
     position: u64,
+    inout order: Order,
 ) -> ExecStep {
     if !sim_args_supported(in param_kinds) {
         return ExecStep::SimExecDeclined;
@@ -331,6 +413,7 @@ fn run_one_exec(
             in machine,
             inout schedule,
             inout io,
+            inout order,
         ) else {
             let mut msg = ChunkSeq::new[u8]();
             push_str(inout msg, in "unsupported SimPulse operation or virtual time overflow");
@@ -370,34 +453,65 @@ fn explore_dpor(
     in kinds: Slice[u8],
     seed: u64,
     profile: u64,
+    inout order: Order,
+    inout bounded: bool,
 ) -> ExecStep {
     let mut position = NEVER;
     let mut completed: u64 = 0;
     loop {
-        let mark = stage2_heap_mark();
-        let observed = match run_one_exec(in ir, in entry, in kinds, seed, profile, position) {
-            ExecStep::SimExecOk(n) => n,
-            ExecStep::SimExecDeclined => return ExecStep::SimExecDeclined,
-            ExecStep::SimExecFail(message) => {
-                let mut failure = message;
-                push_str(inout failure, in " under ");
-                push_str(inout failure, in profile_name(profile));
-                push_str(inout failure, in " (seed=");
-                push_decimal(inout failure, seed);
-                if position == NEVER {
-                    push_str(inout failure, in ", injected=false)");
-                } else {
-                    push_str(inout failure, in ", injected=true, observation=");
-                    push_decimal(inout failure, position);
+        // Every delivery order under this fault position. The longest
+        // execution says how far back the fault can still move.
+        let mut observed: u64 = 0;
+        let mut orders: u64 = 0;
+        order.chosen.clear();
+        order.options.clear();
+        order.used = 0;
+        loop {
+            let mark = stage2_heap_mark();
+            let count = match run_one_exec(
+                in ir,
+                in entry,
+                in kinds,
+                seed,
+                profile,
+                position,
+                inout order,
+            ) {
+                ExecStep::SimExecOk(n) => n,
+                ExecStep::SimExecDeclined => return ExecStep::SimExecDeclined,
+                ExecStep::SimExecFail(message) => {
+                    let mut failure = message;
+                    push_str(inout failure, in " under ");
+                    push_str(inout failure, in profile_name(profile));
+                    push_str(inout failure, in " (seed=");
+                    push_decimal(inout failure, seed);
+                    if position == NEVER {
+                        push_str(inout failure, in ", injected=false");
+                    } else {
+                        push_str(inout failure, in ", injected=true, observation=");
+                        push_decimal(inout failure, position);
+                    }
+                    put_order(inout failure, in order);
                     push_str(inout failure, in ")");
-                }
-                return ExecStep::SimExecFail(failure);
-            },
-        };
-        if mark != 0 {
-            stage2_heap_reset(mark);
+                    return ExecStep::SimExecFail(failure);
+                },
+            };
+            if mark != 0 {
+                stage2_heap_reset(mark);
+            }
+            if count > observed {
+                observed = count;
+            }
+            completed = completed +% 1;
+            orders = orders +% 1;
+            if !next_order(inout order) {
+                break;
+            }
+            if orders >= MAX_UI_ORDERS {
+                bounded = true;
+                break;
+            }
         }
-        completed = completed +% 1;
         let before = if position == NEVER {
             observed
         } else {
@@ -407,6 +521,20 @@ fn explore_dpor(
             return ExecStep::SimExecOk(completed);
         }
         position = before -% 1;
+    }
+}
+
+// The delivery choices of a failed execution of a UI test.
+fn put_order(inout message: ChunkSeq[u8], in order: Order) {
+    if order.used == 0 {
+        return;
+    }
+    push_str(inout message, in ", event order=");
+    for i in 0..order.used {
+        if i != 0 {
+            push_str(inout message, in ",");
+        }
+        push_decimal(inout message, order.chosen.try_get(i).unwrap_or(0));
     }
 }
 
@@ -498,6 +626,8 @@ fn run_simpulse(
     };
     let mut rng = seed;
     let mut total_execs: u64 = 0;
+    let mut order = order_new();
+    let mut bounded = false;
     for round in 0..rounds {
         let round_seed = if round == 0 {
             seed
@@ -510,6 +640,8 @@ fn run_simpulse(
             in param_kinds.as_slice(),
             round_seed,
             profile,
+            inout order,
+            inout bounded,
         ) {
             ExecStep::SimExecDeclined => return SimPulseResult::SimPulseDeclined,
             ExecStep::SimExecFail(msg) => return SimPulseResult::SimPulseDone(false, msg),
@@ -521,6 +653,10 @@ fn run_simpulse(
     push_decimal(inout ok_msg, rounds);
     push_str(inout ok_msg, in " schedule(s), ");
     push_decimal(inout ok_msg, total_execs);
-    push_str(inout ok_msg, in " DPOR exec(s))");
+    push_str(inout ok_msg, in " DPOR exec(s)");
+    if bounded {
+        push_str(inout ok_msg, in ", delivery orders bounded");
+    }
+    push_str(inout ok_msg, in ")");
     SimPulseResult::SimPulseDone(true, ok_msg)
 }
