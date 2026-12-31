@@ -7,8 +7,8 @@
 //
 // Kinds answered: `publish` (the parse and check error counts, every
 // function's effect instances and the interface JSON the release records),
-// `top` (the same counts, the entry's refusals, and the evaluator's run of a
-// program that has no linear struct to trace), `chroma` and `shot`, `lint`
+// `top` (the same counts, entry refusals, live obligations and the
+// optional Chrono journal), `chroma` and `shot`, `lint`
 // (the checked facts `vesper lint` analyzes, tool_facts_lint.ves), and
 // `bench` (the kernel as a shared library, its `--steps` count and `--asm`
 // CLIF listing, tool_facts_bench.ves).
@@ -41,10 +41,13 @@ use @vesper/driver-front::check::check;
 use @vesper/driver-front::front::{diagnostic_count, parse_for, syntax_fields};
 use @vesper/driver-front::host::{
     HostSession,
+    dh_append_history,
     dh_close,
     dh_observed,
+    dh_observed_interrupted,
     dh_observed_truncated,
     dh_open_args,
+    dh_run_chrono,
     dh_run_observed,
     host_session_new,
 };
@@ -91,8 +94,8 @@ const KIND_FUZZ_SERVE: Str = "fuzz-serve";
 // options give the source (the session is handed the source's text itself).
 const COMMAND_RUN: Str = "run";
 const TOP_SESSION_SOURCE: Str = "top.ves";
-// A source that names a linear type may need the resource trace, which the
-// evaluator does not keep (`top` declines it).
+const OPTION_CHRONO: Str = "--chrono";
+const OPTION_NO_OPT: Str = "--no-opt";
 // The messages of a run the session did not answer: a pass this build
 // has no engine for (`NOT_YET` of the host, `RUN_DECLINED_PREFIX`).
 const JSON_TRUE: Str = "true";
@@ -381,7 +384,7 @@ fn refusal(in message: Slice[u8]) -> Facts {
 
 // `top`: the parse and check error counts, the entry's
 // refusals, or the facts of one observed run of `entry` under `fuel`.
-fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
+fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64, chrono: bool) -> Facts
     eff [Ffi[StdFs], Ffi[StdProcess]] {
     guard let Option::Some(source_text) = String::from_utf8(in source.as_slice()) else {
         return Facts::FactsDeclined;
@@ -396,6 +399,10 @@ fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
     let mut session_args = args_new();
     args_push(inout session_args, in COMMAND_RUN.as_bytes());
     args_push(inout session_args, in TOP_SESSION_SOURCE.as_bytes());
+    if chrono {
+        // Retain source-level call boundaries and write locations.
+        args_push(inout session_args, in OPTION_NO_OPT.as_bytes());
+    }
     args_push(inout session_args, in OPTION_ENTRY.as_bytes());
     args_push(inout session_args, in entry);
     args_push(inout session_args, in OPTION_FUEL.as_bytes());
@@ -407,7 +414,7 @@ fn top(in source: ChunkSeq[u8], in entry: Slice[u8], fuel: u64) -> Facts
     if !dh_open_args(inout s, in session_args) {
         return Facts::FactsDeclined;
     }
-    let facts = top_in_session(inout s, in source, in words, in entry);
+    let facts = top_in_session(inout s, in source, in words, in entry, chrono);
     dh_close(in s);
     facts
 }
@@ -417,6 +424,7 @@ fn top_in_session(
     in source: ChunkSeq[u8],
     in words: ChunkSeq[u64],
     in entry: Slice[u8],
+    chrono: bool,
 ) -> Facts eff [Ffi[StdFs], Ffi[StdProcess]] {
     let parsed = s.parsed(in words.as_slice(), in source.as_slice());
     if is_failure(parsed) {
@@ -450,9 +458,14 @@ fn top_in_session(
     // `elapsed_ns` spans the host's lowering of the module as well as its run
     // (`dh_run_observed` does both), so it is an upper bound of the run time.
     let started = monotonic_nanos().unwrap_or(0);
-    let ran = dh_run_observed(inout s);
+    let ran = if chrono {
+        dh_run_chrono(inout s)
+    } else {
+        dh_run_observed(inout s)
+    };
     let finished = monotonic_nanos().unwrap_or(started);
-    if is_failure(ran) {
+    let interrupted = chrono && is_failure(ran) && dh_observed_interrupted(in s);
+    if is_failure(ran) && !interrupted {
         // The session's text is the run's error, or says the run was declined.
         let message = text(in s);
         if starts_with(in message.as_slice(), in SESSION_NOT_YET)
@@ -462,8 +475,7 @@ fn top_in_session(
         }
         return refusal(in message.as_slice());
     }
-    // The entry has returned, so no effect is open; the live obligations are
-    // what the resource observer still held.
+    // The observer retains the obligations still live at the last event.
     let obligations = dh_observed(in s);
     let mut document: ChunkSeq[u8] = ChunkSeq::new[u8]();
     document.extend(in "{\"effect_stack\":[],\"elapsed_ns\":".as_bytes());
@@ -472,6 +484,16 @@ fn top_in_session(
     json_string(inout document, in KIND_TOP.as_bytes());
     document.extend(in ",\"obligations\":".as_bytes());
     document.extend(in obligations.as_slice());
+    if chrono {
+        document.extend(in ",\"chrono\":".as_bytes());
+        dh_append_history(in s, inout document);
+        if interrupted {
+            // For the command's diagnostic only. The bundle gets a fixed marker.
+            let message = text(in s);
+            document.extend(in ",\"interrupted\":".as_bytes());
+            json_string(inout document, in message.as_slice());
+        }
+    }
     document.extend(in ",\"observer_truncated\":".as_bytes());
     if dh_observed_truncated(in s) {
         document.extend(in JSON_TRUE.as_bytes());
@@ -515,6 +537,7 @@ pub fn run_tool_facts(in args: Args) -> i64
     let mut doctest_path: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut has_doctest = false;
     let mut annotations = false;
+    let mut chrono = false;
     let mut span_starts: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut span_ends: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut i = ARG_FIRST_OPTION;
@@ -540,6 +563,10 @@ pub fn run_tool_facts(in args: Args) -> i64
             && (eq(in kind.as_slice(), in KIND_CHROMA) || eq(in kind.as_slice(), in KIND_SHOT))
         {
             annotations = true;
+            continue;
+        }
+        if eq(in kind.as_slice(), in KIND_TOP) && eq(in name, in OPTION_CHRONO) {
+            chrono = true;
             continue;
         }
         if eq(in name, in OPTION_ASM) {
@@ -643,7 +670,7 @@ pub fn run_tool_facts(in args: Args) -> i64
         if !has_fuel {
             return fail(in "top facts require --fuel".as_bytes());
         }
-        top(in source, in entry.as_slice(), fuel)
+        top(in source, in entry.as_slice(), fuel, chrono)
     } else if eq(in kind.as_slice(), in KIND_BENCH) {
         if !has_entry {
             return fail(in "bench facts require --entry".as_bytes());
