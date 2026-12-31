@@ -1,7 +1,10 @@
 // `vesper test --sim`: source fibers under DPOR, compared with exhaustive enumeration, replayed
 // from the schedule they print, and `vesper fuzz --mpk` shadow calls. Run on the compiler named
 // by $VESPER with the fixtures of the repository named by $VESPER_REPO (see @vesper-test/live).
-use @vesper-std/env::{var};
+use @vesper-std/env::{with_host_env};
+use @vesper-std/fs::{with_host_fs, with_host_stdio};
+use @vesper-std/io::{Env, Fs, Process, Stdio, var};
+use @vesper-std/process::with_host_process;
 use @vesper-test/blackbox::Captured;
 use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
 use @vesper-test/live::{
@@ -68,7 +71,7 @@ fn fixture(in repo: Str, in file: Str) -> String {
 
 // `vesper test --sim FILE --seed 42 OPTIONS`: whether it succeeded, and what it printed.
 fn simulate(in compiler: Str, in dir: Str, in file: Str, in options: Str) -> (bool, ChunkSeq[u8])
-    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Env, Process] {
     let mut words = String::new();
     words.push_str(in "test --sim ");
     words.push_str(in file);
@@ -105,8 +108,7 @@ fn entry_replay(in text: ChunkSeq[u8], in entry: Str) -> String {
 }
 
 // Lost updates and disjoint read-modify-write sections match exhaustive enumeration.
-fn lost_updates(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn lost_updates(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "update.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
     check(ok, in "update.ves succeeds")
@@ -126,7 +128,7 @@ fn lost_updates(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // Nested cancellation and publication match enumeration, and the printed schedule replays.
 fn nested_cancellation(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "nested.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 3");
     let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, true);
@@ -141,7 +143,7 @@ fn nested_cancellation(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // A fixed schedule that is not a real one is refused.
 fn bad_park_schedule(in compiler: Str, in dir: Str, in file: Str, in schedule: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Env, Process] {
     let options = joined(in "--replay ", in schedule);
     let (ok, _) = simulate(in compiler, in dir, in file, in options.as_str());
     !ok
@@ -149,7 +151,7 @@ fn bad_park_schedule(in compiler: Str, in dir: Str, in file: Str, in schedule: S
 
 // One worker count of the timer-and-io fixture: DPOR and enumeration agree and the deliveries replay.
 fn parked_workers(in compiler: Str, in dir: Str, in file: Str, in count: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let options = joined(in "--compare --workers ", in count);
     let (ok, text) = simulate(in compiler, in dir, in file, in options.as_str());
     let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, false);
@@ -166,7 +168,7 @@ fn parked_workers(in compiler: Str, in dir: Str, in file: Str, in count: Str) ->
 
 // Workers resume after a timer and after io, and the deliveries replay.
 fn parked_deliveries(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "park.ves");
     parked_workers(in compiler, in dir, in file.as_str(), in "1")
         && parked_workers(in compiler, in dir, in file.as_str(), in "3")
@@ -188,7 +190,7 @@ fn parked_deliveries(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // The cancellation race reduces to a schedule that replays, the same every run.
 fn cancellation_race(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let file = fixture(in repo, in CANCEL);
     let options = "--workers 3 --compare";
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in options);
@@ -214,13 +216,13 @@ fn cancellation_race(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // A refused option or schedule says why.
 fn refused(in compiler: Str, in dir: Str, in file: Str, in options: Str, in message: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let (ok, text) = simulate(in compiler, in dir, in file, in options);
     check(!ok, in options) && check(says(in text, in message), in message)
 }
 
 fn bad_schedules_and_limits(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let file = fixture(in repo, in CANCEL);
     let f = file.as_str();
     refused(in compiler, in dir, in f, in "--replay 1", in "not enabled")
@@ -232,8 +234,7 @@ fn bad_schedules_and_limits(in compiler: Str, in dir: Str, in repo: Str) -> bool
 }
 
 // Shared accesses give two outcomes, and a schedule that succeeds replays.
-fn shared_accesses(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn shared_accesses(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "shared.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare");
     let (replayed, _) = simulate(in compiler, in dir, in file.as_str(), in "--replay 0,0,1,1,0");
@@ -245,7 +246,7 @@ fn shared_accesses(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // `vesper fuzz SHADOW --target replacement --execs 2 --mpk OPTIONS`.
 fn shadow(in compiler: Str, in dir: Str, in repo: Str, in options: Str) -> (bool, ChunkSeq[u8])
-    eff [Ffi[StdEnv], Ffi[StdProcess]] {
+    eff [Env, Process] {
     let mut words = String::new();
     words.push_str(in "fuzz ");
     words.push_str(in fixture(in repo, in "shadow.ves").as_str());
@@ -264,8 +265,7 @@ fn shadow(in compiler: Str, in dir: Str, in repo: Str, in options: Str) -> (bool
 }
 
 // The live shadow is strict about its options, the hardware and divergence.
-fn live_shadow(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn live_shadow(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let (plain_ok, plain) = shadow(in compiler, in dir, in repo, in "");
     let (same_ok, same) = shadow(in compiler, in dir, in repo, in "--differential replacement");
     let (legacy_ok, legacy) = shadow(in compiler, in dir, in repo, in "--differential legacy");
@@ -304,7 +304,7 @@ fn live_shadow(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // Disjoint children collapse to one schedule and the worker trace replays.
 fn disjoint_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "independent.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
     let schedule = after_marker(in text.as_slice(), in REPLAY_MARKER, false);
@@ -328,7 +328,7 @@ fn disjoint_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
 // The functions of a `test { }` block are explored as test functions, and a block without one is
 // not passed over for `main`.
 fn test_blocks(in compiler: Str, in scratch: ScratchDir, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Fs, Stdio, Process] {
     let location = path(in scratch);
     let dir = location.as_str();
     let ghost = write_file(in scratch, in GHOST_FILE, in GHOST_BLOCK.as_bytes());
@@ -358,8 +358,7 @@ fn test_blocks(in compiler: Str, in scratch: ScratchDir, in repo: Str) -> bool
         && check(says(in open_said, in SYNTAX_CODE), in "as a syntax error")
 }
 
-fn pulse_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn pulse_children(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "pulse.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
     let options = entry_replay(in text, in "test_cancel");
@@ -384,8 +383,7 @@ fn pulse_children(in compiler: Str, in dir: Str, in repo: Str) -> bool
         && check(!twice && says(in consumed, in "unjoined child of this fiber"), in "double join")
 }
 
-fn scoped_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn scoped_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let file = fixture(in repo, in "scoped.ves");
     let (ok, text) = simulate(in compiler, in dir, in file.as_str(), in "--compare --workers 4");
     let options = entry_replay(in text, in "test_child");
@@ -399,8 +397,7 @@ fn scoped_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // An explicit yield between a load and a store can lose the other
 // child's update. Replay the failing schedule from the checked package.
-fn split_update(in compiler: Str, in dir: Str, in folder: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn split_update(in compiler: Str, in dir: Str, in folder: Str) -> bool eff [Env, Stdio, Process] {
     let (ok, text) = simulate(
         in compiler,
         in dir,
@@ -418,7 +415,7 @@ fn split_update(in compiler: Str, in dir: Str, in folder: Str) -> bool
 // The native executable installs its own handlers around these same
 // functions. The simulation resolves the imported operations by identity.
 fn package_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Stdio, Process] {
     let folder = joined(in repo, in "/tests/executable/pulse-structured");
     let (ok, text) = simulate(in compiler, in dir, in folder.as_str(), in "--compare --workers 4");
     let options = entry_replay(in text, in "test_children");
@@ -498,7 +495,7 @@ fn package_callbacks(in compiler: Str, in dir: Str, in repo: Str) -> bool
 // handlers. The simulator runs the real siblings and checks publication
 // after success, an isolated link, and a seed-selected torn record.
 fn package_reactor(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Fs, Stdio, Process] {
     let folder = joined(in repo, in "/tests/executable/simpulse-reactor");
     let (ok, text) = simulate(in compiler, in dir, in folder.as_str(), in "--compare");
     if !check(ok, in "storage and network handlers")
@@ -526,8 +523,7 @@ fn package_reactor(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // The client request reaches the server, but the cut drops the reply. The
 // server loses the unflushed put. The recording includes all link changes.
-fn asymmetric(in compiler: Str, in dir: Str, in repo: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn asymmetric(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Env, Stdio, Process] {
     let mut files = joined(in repo, in "/tests/fixtures/sim/session_kv.ves ");
     files.push_str(in repo);
     files.push_str(in "/tests/fixtures/sim/asymmetric.json link.json");
@@ -566,7 +562,7 @@ fn asymmetric(in compiler: Str, in dir: Str, in repo: Str) -> bool
 
 // The test numbered `which` in `d`.
 fn run_test(in compiler: Str, in repo: Str, in scratch: ScratchDir, which: u64) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    eff [Env, Fs, Stdio, Process] {
     let location = path(in scratch);
     let d = location.as_str();
     if which == 0 {
@@ -606,7 +602,7 @@ fn run_test(in compiler: Str, in repo: Str, in scratch: ScratchDir, which: u64) 
     }
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn run_on_host() -> u64 eff [Env, Fs, Stdio, Process] {
     let Option::Some(compiler) = var(in COMPILER_VARIABLE) else {
         return EXIT_FAILED;
     };
@@ -627,4 +623,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     }
     let _ = close(sink scratch);
     if passed { EXIT_PASSED } else { EXIT_FAILED }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    with_host_env(|| with_host_fs(|| with_host_process(|| with_host_stdio(|| run_on_host()))))
 }

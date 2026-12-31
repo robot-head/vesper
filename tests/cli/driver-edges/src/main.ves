@@ -1,10 +1,26 @@
 // Check the actual child ID in a staged output path and preserve the
 // operating system's errors when an otherwise successful command writes.
+use @vesper-std/env::{with_host_env};
 use @vesper-std/bytes::views::{find, starts_with};
-use @vesper-std/env::{os, os_linux, os_windows, var};
+use @vesper-std/env::{os, os_linux, os_windows};
 use @vesper-std/fmt::write_u64;
-use @vesper-std/fs::{IoError, create_dir_all, is_dir_path, is_file_path, read, write, write_stderr};
-use @vesper-std/fs::walk::{entry_count, entry_path, list_dir};
+use @vesper-std/fs::{with_host_fs, with_host_stdio};
+use @vesper-std/io::{
+    Env,
+    Fs,
+    IoError,
+    Process,
+    Stdio,
+    create_dir_all,
+    is_dir_path,
+    is_file_path,
+    read,
+    var,
+    write,
+    write_stderr,
+};
+use @vesper-std/io::walk::{entry_count, entry_path, list_dir};
+use @vesper-std/process::with_host_process;
 use @vesper-test/blackbox::{
     Captured,
     CommandSpec,
@@ -94,7 +110,7 @@ pub fn join(in dir: Str, in file: Str) -> String {
     text
 }
 
-pub fn command(in compiler: Str, in dir: Str) -> Option[CommandSpec] eff [Ffi[StdProcess]] {
+pub fn command(in compiler: Str, in dir: Str) -> Option[CommandSpec] {
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     match prepare(in compiler, in dir, limits) {
         Result::Ok(spec) => Option::Some(sink spec),
@@ -114,7 +130,7 @@ pub fn exited(in result: Captured, code: i64) -> bool {
 }
 
 fn staged_file(in compiler: Str, in dir: Str, in source: Str) -> bool
-    eff [Ffi[StdProcess], Ffi[StdFs], Fail[IoError]] {
+    eff [Process, Fs, Stdio, Fail[IoError]] {
     let mut spec = match command(in compiler, in dir) {
         Option::Some(spec) => spec,
         Option::None => return false,
@@ -157,7 +173,7 @@ fn staged_file(in compiler: Str, in dir: Str, in source: Str) -> bool
 }
 
 fn emit_object(in compiler: Str, in dir: Str, in source: Str, in dest: Str, success: bool) -> bool
-    eff [Ffi[StdProcess]] {
+    eff [Process] {
     let mut spec = match command(in compiler, in dir) {
         Option::Some(spec) => spec,
         Option::None => return false,
@@ -195,7 +211,7 @@ copy enum RegisterCheck {
 // The package and single-source paths must preserve the concrete ISA
 // kernels. Selecting the callback kernel itself checks the JIT arity error.
 fn registers(in compiler: Str, in repo: Str, in source: Str, check: RegisterCheck) -> bool
-    eff [Ffi[StdProcess]] {
+    eff [Process] {
     let mut spec = match command(in compiler, in repo) {
         Option::Some(spec) => spec,
         Option::None => return false,
@@ -240,7 +256,7 @@ fn registers(in compiler: Str, in repo: Str, in source: Str, check: RegisterChec
 }
 
 fn register_package(in compiler: Str, in repo: Str, in dir: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    eff [Fs, Process, Fail[IoError]] {
     let package_dir = join(in dir, in REGISTER_PACKAGE);
     let src = join(in package_dir.as_str(), in "src");
     create_dir_all(in src.as_str());
@@ -257,7 +273,7 @@ fn register_package(in compiler: Str, in repo: Str, in dir: Str) -> bool
 }
 
 fn elf_object(in compiler: Str, in dir: Str, in source: Str, in object: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    eff [Fs, Process, Fail[IoError]] {
     if !emit_object(in compiler, in dir, in source, in object, true) {
         return false;
     }
@@ -265,8 +281,7 @@ fn elf_object(in compiler: Str, in dir: Str, in source: Str, in object: Str) -> 
     starts_with(in bytes.as_slice(), in ELF.as_bytes())
 }
 
-fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool eff [Fs, Process, Fail[IoError]] {
     let object = join(in dir, in OBJECT);
     elf_object(in compiler, in dir, in source, in object.as_str())
         && emit_object(in compiler, in dir, in source, in dir, false)
@@ -274,8 +289,7 @@ fn objects(in compiler: Str, in dir: Str, in source: Str) -> bool
         && is_dir_path(in dir.as_bytes())
 }
 
-fn refused_entry_object(in compiler: Str, in dir: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn refused_entry_object(in compiler: Str, in dir: Str) -> bool eff [Fs, Process, Fail[IoError]] {
     let source = join(in dir, in EFFECT_SOURCE);
     write(in source.as_str(), in EFFECT_PROGRAM.as_bytes());
     let object = join(in dir, in OBJECT);
@@ -284,8 +298,7 @@ fn refused_entry_object(in compiler: Str, in dir: Str) -> bool
 
 // An AArch64 object for a function whose locals pass the frame limit is
 // refused with that limit.
-fn over_frame_limit(in compiler: Str, in dir: Str) -> bool
-    eff [Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+fn over_frame_limit(in compiler: Str, in dir: Str) -> bool eff [Fs, Process, Fail[IoError]] {
     let source = join(in dir, in FRAME_SOURCE);
     write(in source.as_str(), in FRAME_PROGRAM.as_bytes());
     let object = join(in dir, in OBJECT);
@@ -313,8 +326,7 @@ fn over_frame_limit(in compiler: Str, in dir: Str) -> bool
         && find(in output.stderr_bytes.as_slice(), in FRAME_REFUSAL.as_bytes()).is_some()
 }
 
-fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool
-    eff [Ffi[StdProcess]] {
+fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool eff [Process] {
     let mut spec = match command(in compiler, in dir) {
         Option::Some(spec) => spec,
         Option::None => return false,
@@ -347,7 +359,7 @@ fn full_stdout(in compiler: Str, in dir: Str, in flag: Str, emit: bool) -> bool
 }
 
 fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
-    eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let source = join(in dir, in SOURCE);
     write(in source.as_str(), in PROGRAM.as_bytes());
     if !staged_file(in compiler, in dir, in source.as_str()) {
@@ -379,7 +391,7 @@ fn driver_edges(in compiler: Str, in repo: Str, in dir: Str) -> bool
         && self::backends::backends(in compiler, in dir)
 }
 
-pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+fn run_on_host() -> u64 eff [Env, Fs, Stdio, Process] {
     if os() == os_windows() {
         return 0;
     }
@@ -415,4 +427,8 @@ pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
     } else {
         FAILED
     }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    with_host_env(|| with_host_fs(|| with_host_process(|| with_host_stdio(|| run_on_host()))))
 }
