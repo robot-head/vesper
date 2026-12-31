@@ -14,10 +14,10 @@ def io : UInt64 := 2
 def ioError : UInt64 := 5
 def ioCode : UInt32 := UInt32.ofInt (Int.ofNat ioError.toNat)
 
-def denied (c : Completion) : Completion := ⟨c.task, ioCode, 0, 0⟩
+def denied (c : Completion) : Completion := ⟨c.task, c.generation, ioCode, 0, 0⟩
 
 def shifted (base : UInt64) (c : Completion) : Completion :=
-  ⟨c.task, 0, base + c.start, c.len⟩
+  ⟨c.task, c.generation, 0, base + c.start, c.len⟩
 
 private theorem guard_shape (base size : UInt64) (c : Completion) :
     queued_completion base size c =

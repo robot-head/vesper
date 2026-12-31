@@ -1,26 +1,22 @@
-// The evaluator's resource observer: `Runtime::observe_resources` of
-// src/runtime/resource_trace.rs for the empty linear structs `vesper top`
-// selects, in its best-effort mode. A construction of a selected struct
-// mints an entry (its serial is its place in the ledger), an owned
-// constructor pattern that binds it consumes the entry, and the entries
-// still live when the entry function returns are the live obligations.
+// The evaluator's bounded ledger of Mode::Linear values, for vesper top and
+// for the obligations a test must discharge.
 //
-// Identity travels in the value: every construction gets its own data row,
-// so the row index names the value for as long as it is copied around. A
-// field write rebuilds the value in a new row, and `obs_move` carries its
-// ledger entry along.
+// Each construction receives a serial. An aggregate retains that serial
+// across field writes, moves and heap compaction. An owned constructor
+// pattern discharges it. A borrowed inspection never does.
 //
-// The limits are `ResourceTraceLimits::HARD`: past `MAX_RESOURCES` entries
-// or `MAX_EVENTS` mint and consume events the observer stops minting and
-// reports `truncated`, as the Rust observer does in best-effort mode.
-
-use @vesper/check-data::util::{copy_seq, inc, u32_at, u8_at};
+// A test run selects the structs it follows (`observe_tests` in
+// machine.ves); `vesper top` follows every linear value.
+//
+// Exceeding a bound sets truncated and leaves execution unaffected.
+use @vesper/check-data::util::{copy_seq, inc, n32, u32_at, u8_at, w};
 
 // Total minted entries, consumed ones included.
 pub const MAX_RESOURCES: u64 = 4096;
 // Mint and consume events together.
 pub const MAX_EVENTS: u64 = 8192;
-// Selected kinds.
+
+// Struct kinds a test run selects.
 pub const MAX_KINDS: u64 = 64;
 
 const ENTRY_LIVE: u8 = 1;
@@ -28,7 +24,9 @@ const ENTRY_CONSUMED: u8 = 0;
 
 pub struct Obs {
     on: bool,
-    // The constructor symbols of the selected structs.
+    // A test run follows only `kinds`, the names of the structs it selects.
+    // Otherwise every linear value is followed.
+    selective: bool,
     kinds: ChunkSeq[u32],
     // Borrow analysis of the last function whose pattern the observer
     // inspected. Reuse its working storage when the function changes.
@@ -36,24 +34,21 @@ pub struct Obs {
     matched: ChunkSeq[u64],
     borrowed: ChunkSeq[u64],
     borrowed_names: ChunkSeq[u32],
-    // Per ledger entry: its data row, its kind and whether it is live.
-    rows: ChunkSeq[u64],
     entry_kinds: ChunkSeq[u32],
     states: ChunkSeq[u8],
     events: u64,
     truncated: bool,
 }
 
-// A copy of `o` in the heap's current top, sharing nothing with it.
 pub fn obs_copy(in o: Obs) -> Obs {
     Obs {
         on: o.on,
+        selective: o.selective,
         kinds: copy_seq[u32](in o.kinds),
         borrow_func: o.borrow_func,
         matched: copy_seq[u64](in o.matched),
         borrowed: copy_seq[u64](in o.borrowed),
         borrowed_names: copy_seq[u32](in o.borrowed_names),
-        rows: copy_seq[u64](in o.rows),
         entry_kinds: copy_seq[u32](in o.entry_kinds),
         states: copy_seq[u8](in o.states),
         events: o.events,
@@ -64,12 +59,12 @@ pub fn obs_copy(in o: Obs) -> Obs {
 pub fn obs_new() -> Obs {
     Obs {
         on: false,
+        selective: false,
         kinds: ChunkSeq::new[u32](),
         borrow_func: Option::None,
         matched: ChunkSeq::new[u64](),
         borrowed: ChunkSeq::new[u64](),
         borrowed_names: ChunkSeq::new[u32](),
-        rows: ChunkSeq::new[u64](),
         entry_kinds: ChunkSeq::new[u32](),
         states: ChunkSeq::new[u8](),
         events: 0,
@@ -77,61 +72,28 @@ pub fn obs_new() -> Obs {
     }
 }
 
-// Whether `ctor` is one of the selected structs.
-pub fn obs_selects(in o: Obs, ctor: u32) -> bool {
-    for i in 0..o.kinds.len() {
-        if u32_at(in o.kinds, i) == ctor {
-            return true;
-        }
-    }
-    false
-}
-
-// A construction of the selected struct `kind` in data row `row`.
-pub fn obs_mint(inout o.{entry_kinds, events, rows, states, truncated}: Obs, row: u64, kind: u32) {
-    if o.truncated {
-        return;
-    }
-    if o.rows.len() >= MAX_RESOURCES || o.events >= MAX_EVENTS {
+// Aggregate headers store the ledger index plus one. Zero denotes an
+// ordinary value, including any constructed after the observation limit.
+pub fn obs_mint(inout o.{entry_kinds, events, states, truncated}: Obs, kind: u32) -> u32 {
+    if o.truncated || o.entry_kinds.len() >= MAX_RESOURCES || o.events >= MAX_EVENTS {
         o.truncated = true;
-        return;
+        return 0;
     }
-    o.rows.push(row);
     o.entry_kinds.push(kind);
     o.states.push(ENTRY_LIVE);
     o.events = inc(o.events);
+    n32(o.entry_kinds.len())
 }
 
-// The ledger entry of data row `row`, if it has one. The newest entries are
-// the likeliest, so the scan starts at the end.
-fn find(in o: Obs, row: u64) -> Option[u64] {
-    let mut at: u64 = o.rows.len();
-    while at > 0 {
-        at = at -% 1;
-        if o.rows.try_get(at) == Option::Some(row) {
-            return Option::Some(at);
-        }
+pub fn obs_consume(inout o.{events, states, truncated}: Obs, serial: u32) {
+    if serial == 0 {
+        return;
     }
-    Option::None
-}
-
-// The selected value of data row `from` now lives in data row `to`.
-pub fn obs_move(inout o: Obs, from: u64, to: u64) {
-    if let Option::Some(at) = find(in o, from) {
-        let moved = o.rows.try_set(at, to);
-    }
-}
-
-// An owned constructor pattern binds the value in data row `row`.
-pub fn obs_consume(inout o: Obs, row: u64) {
-    let at = match find(in o, row) {
-        Option::Some(entry) => entry,
-        Option::None => return,
-    };
+    let at = w(serial) -% 1;
     if u8_at(in o.states, at) != ENTRY_LIVE {
         return;
     }
-    let marked = o.states.try_set(at, ENTRY_CONSUMED);
+    o.states.try_set(at, ENTRY_CONSUMED);
     if o.events >= MAX_EVENTS {
         o.truncated = true;
     } else {
@@ -139,10 +101,8 @@ pub fn obs_consume(inout o: Obs, row: u64) {
     }
 }
 
-// The entries minted so far, and the symbol of one's kind and whether it is
-// live.
 pub fn obs_entries(in o: Obs) -> u64 {
-    o.rows.len()
+    o.entry_kinds.len()
 }
 
 pub fn obs_entry_kind(in o: Obs, at: u64) -> u32 {

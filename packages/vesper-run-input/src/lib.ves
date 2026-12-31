@@ -27,6 +27,10 @@ use @vesper/place-ir::codes::{Op, Tag};
 use @vesper/run::{
     AT_APPEND_FORGET,
     AT_APPEND_ITEMS,
+    AT_BOX_CELL,
+    AT_BOX_EXCHANGE,
+    AT_BOX_READ,
+    AT_BOX_VALUE,
     AT_COMPARE_EXCHANGE,
     AT_FETCH_ADD,
     AT_FETCH_AND,
@@ -382,6 +386,26 @@ fn hole_code(in names: Names, name: u32) -> u64 {
     }
 }
 
+const RAW_CELL: Str = "AtomicBox::raw_cell_of";
+const RAW_ADDRESS: Str = "AtomicBox::raw_address";
+const RAW_BOXED: Str = "AtomicBox::raw_boxed";
+const RAW_EXCHANGE: Str = "AtomicBox::raw_exchange";
+const RAW_READ: Str = "AtomicBox::raw_read";
+
+fn atomic_box_code(in names: Names, name: u32) -> u64 {
+    if names.is_instance(name, in RAW_CELL) {
+        AT_BOX_CELL
+    } else if names.is_instance(name, in RAW_ADDRESS) || names.is_instance(name, in RAW_BOXED) {
+        AT_BOX_VALUE
+    } else if names.is_instance(name, in RAW_EXCHANGE) {
+        AT_BOX_EXCHANGE
+    } else if names.is_instance(name, in RAW_READ) {
+        AT_BOX_READ
+    } else {
+        0
+    }
+}
+
 fn shared_code(in names: Names, name: u32) -> u64 {
     if names.spells(name, in "Shared::new".as_bytes()) {
         AT_SHARED_NEW
@@ -429,11 +453,11 @@ fn only_calls_itself(in program: Program, f: u64) -> bool {
 // before its names are interpreted.
 fn put_atomic_table(
     inout words: ChunkSeq[u64],
-    in names: Names,
+    in ctx.{names, world.atomic_box_active}: Ctx,
     in program: Program,
     atomic: bool,
 ) {
-    put_atomic_entries(inout words, in names, in program, atomic);
+    put_atomic_entries(inout words, in ctx, in program, atomic);
     // Dynamic object vtables follow the atomic table.
     words.push(0);
 }
@@ -458,7 +482,7 @@ fn prelude_atomic_present(in ctx: Ctx) -> bool {
 // the program holds. A program without the prelude gets a zero count.
 fn put_atomic_entries(
     inout words: ChunkSeq[u64],
-    in names: Names,
+    in ctx.{names, world.atomic_box_active}: Ctx,
     in program: Program,
     atomic: bool,
 ) {
@@ -467,12 +491,17 @@ fn put_atomic_entries(
     let mut count: u64 = 0;
     for f in 0..program.fn_count() {
         let name = program.function(f).name;
-        let code = if atomic && atomic_code(in names, name) != 0 {
-            atomic_code(in names, name)
-        } else if shared_code(in names, name) != 0 && only_calls_itself(in program, f) {
-            shared_code(in names, name)
+        let code = if atomic && atomic_code(in ctx.names, name) != 0 {
+            atomic_code(in ctx.names, name)
+        } else if shared_code(in ctx.names, name) != 0 && only_calls_itself(in program, f) {
+            shared_code(in ctx.names, name)
+        } else if ctx.world.atomic_box_active
+            && atomic_box_code(in ctx.names, name) != 0
+            && only_calls_itself(in program, f)
+        {
+            atomic_box_code(in ctx.names, name)
         } else {
-            hole_code(in names, name)
+            hole_code(in ctx.names, name)
         };
         if code != 0 {
             words.push(widen_u64(name));
@@ -705,7 +734,7 @@ fn lowered_source_words(
     inout why: u64,
 ) -> Option[ChunkSeq[u64]] {
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
-    put_atomic_table(inout words, in l.ctx.names, in l.program, atomic_prelude);
+    put_atomic_table(inout words, in l.ctx, in l.program, atomic_prelude);
     put_formal_slot_labels(in l, inout words);
     Option::Some(words)
 }
@@ -903,7 +932,7 @@ pub fn checked_ir_bytes(
 fn finish_ir(in l: L, sink checked: ChunkSeq[u64], in bindings: Bindings) -> ChunkSeq[u8] {
     let mut words = checked;
     let atomic = prelude_atomic_present(in l.ctx);
-    put_atomic_entries(inout words, in l.ctx.names, in l.program, atomic);
+    put_atomic_entries(inout words, in l.ctx, in l.program, atomic);
     bindings.put_vtables(inout words);
     put_formal_slot_labels(in l, inout words);
     le_bytes(in words.as_slice())
@@ -1263,7 +1292,7 @@ fn word_replay_input(in source: Str, in entry: Str, fuel: u64) -> Option[ChunkSe
     let mut why = WHY_LOWERING;
     let mut words = checked_words(inout l, in entry, fuel, inout why)?;
     if atomic {
-        put_atomic_table(inout words, in l.ctx.names, in l.program, atomic);
+        put_atomic_table(inout words, in l.ctx, in l.program, atomic);
     }
     Option::Some(le_bytes(in words.as_slice()))
 }

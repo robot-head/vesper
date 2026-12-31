@@ -1,457 +1,374 @@
-// Shard-local Coz accounting. The scheduler supplies a monotone clock.
-// No system sleep occurs here. A delayed fiber leaves the ready queue
-// until its deadline, so another continuation on the same worker can run.
-const PERCENT: u64 = 100;
-const MAX_TIME: u64 = 18446744073709551615;
+//! Per-worker ownership of a running turn and its timer wheel. Queue links
+//! live with the records in the pool, where another worker can steal ready
+//! portable work. A running record or a parked timer belongs to one shard.
 
-pub copy enum ShardError {
-    InvalidSpeedup,
-    AlreadyActive,
-    StaleFiber,
-    ClockRegression,
-    DelayOverflow,
-    InvalidInterval,
+pub copy enum FiberState {
+    Runnable,
+    Running,
+    ParkedOnIo,
+    ParkedOnTimer,
+    ParkedOnJoin,
+    Completed,
 }
 
-pub copy struct FiberStamp {
-    pub worker: u64,
+pub copy struct FiberHeader {
     pub id: u64,
-    slot: u64,
-    generation: u64,
-}
-
-copy struct Sibling {
-    id: u64,
-    generation: u64,
-    active: bool,
-    credit: u64,
-    resume_at: u64,
+    pub worker: u64,
+    pub turn: u64,
+    pub phase: FiberState,
 }
 
 pub struct PulseWorkerShard {
     worker: u64,
-    percent: u32,
-    generation: u64,
-    active: u64,
-    fibers: ChunkSeq[Sibling],
-    clock: u64,
-    delay: u64,
-    charged: u64,
-    visits: u64,
-    progress: u64,
+    active: Option[FiberHeader],
+    record: u64,
+    flights: ChunkSeq[Flight],
+    free: u64,
+    pub timers: TimerWheel,
 }
 
-pub fn worker_shard(worker: u64, percent: u32) -> Result[PulseWorkerShard, ShardError] {
-    if widen_u64(percent) > PERCENT {
-        return Result::Err(ShardError::InvalidSpeedup);
-    }
-    Result::Ok(PulseWorkerShard {
-        worker,
-        percent,
-        generation: 0,
-        active: 0,
-        fibers: ChunkSeq::new[Sibling](),
-        clock: 0,
-        delay: 0,
-        charged: 0,
-        visits: 0,
-        progress: 0,
-    })
-}
-
-pub copy struct ShardCounts {
-    pub active: u64,
-    pub visits: u64,
-    pub progress: u64,
-    pub virtual_delay_ns: u64,
-    pub sibling_delay_ns: u64,
-}
-
-// A request's wall time and virtual time share this one origin.
-pub struct ProgressStart {
-    worker: u64,
-    generation: u64,
-    at: u64,
-    delay: u64,
-}
-
-pub copy enum Boundary {
-    Runnable,
-    Deferred(u64),
-}
-
-fn alive(in s: PulseWorkerShard, f: FiberStamp) -> Option[Sibling] {
-    let state = s.fibers.try_get(f.slot)?;
-    if f.worker != s.worker
-        || !state.active
-        || state.id != f.id
-        || state.generation != f.generation
-    {
-        return Option::None;
-    }
-    Option::Some(state)
-}
-
-// floor(elapsed * pct / 100) without overflowing the product. A shard
-// admits 0..100 percent, including the unperturbed baseline.
-fn delay_of(elapsed: u64, pct: u32) -> u64 {
-    let rate = widen_u64(pct);
-    (elapsed / PERCENT) *% rate +% ((elapsed % PERCENT) *% rate / PERCENT)
+copy struct Flight {
+    record: u64,
+    request: u64,
+    next: u64,
 }
 
 impl PulseWorkerShard {
-    pub fn counts(in self) -> ShardCounts {
-        ShardCounts {
-            active: self.active,
-            visits: self.visits,
-            progress: self.progress,
-            virtual_delay_ns: self.delay,
-            sibling_delay_ns: self.charged,
+    pub fn new(worker: u64) -> PulseWorkerShard {
+        PulseWorkerShard {
+            worker,
+            active: Option::None,
+            record: NONE,
+            flights: ChunkSeq::new[Flight](),
+            free: NONE,
+            timers: TimerWheel::new(),
         }
     }
 
-    pub fn participant(in self, id: u64) -> Option[FiberStamp] {
-        for slot in 0..self.fibers.len() {
-            if let Option::Some(state) = self.fibers.try_get(slot) {
-                if state.active && state.id == id {
-                    return Option::Some(FiberStamp {
-                        worker: self.worker,
-                        id,
-                        slot,
-                        generation: state.generation,
-                    });
-                }
-            }
-        }
-        Option::None
+    pub fn running(in self) -> Option[FiberHeader] {
+        self.active
     }
 
-    // A late arrival starts at the current virtual clock. Reusing a slot
-    // cannot transfer old delay or accept an old completion.
-    pub fn activate(
-        inout self.{active, delay, fibers, generation, worker},
-        id: u64,
-    ) -> Result[FiberStamp, ShardError] {
-        if self.generation == MAX_TIME {
-            return Result::Err(ShardError::DelayOverflow);
-        }
-        let mut slot = self.fibers.len();
-        for i in 0..self.fibers.len() {
-            if let Option::Some(state) = self.fibers.try_get(i) {
-                if state.active && state.id == id {
-                    return Result::Err(ShardError::AlreadyActive);
-                }
-                if !state.active {
-                    slot = i;
-                }
-            }
-        }
-        self.generation = self.generation +% 1;
-        self.active = self.active +% 1;
-        let generation = self.generation;
-        let state = Sibling { id, generation, active: true, credit: self.delay, resume_at: 0 };
-        if slot == self.fibers.len() {
-            self.fibers.push(state);
-        } else {
-            let _ = self.fibers.try_set(slot, state);
-        }
-        Result::Ok(FiberStamp { worker: self.worker, id, slot, generation })
+    /// Where the running fiber's record is. A turn number, not this, settles
+    /// the fiber.
+    pub fn running_slot(in self) -> u64 {
+        self.record
     }
 
-    pub fn retire(inout self, fiber: FiberStamp) -> bool {
-        if let Option::Some(entry) = alive(in self, fiber) {
-            let mut state = entry;
-            state.active = false;
-            let _ = self.fibers.try_set(fiber.slot, state);
-            self.active = self.active -% 1;
-            return true;
+    // Keep the record private. The resumer takes only a fresh turn number,
+    // which cannot alias a future allocation at the same address.
+    pub fn dispatch(inout self.{active, record, worker}, id: u64, record: u64, turn: u64) -> bool {
+        if self.record != NONE || record == NONE || turn == NONE {
+            return false;
         }
-        false
-    }
-
-    // Each completed target interval advances the global delay exactly
-    // once. Its running fiber earns the same credit, retaining any debt
-    // from other targets. Siblings collect at their own boundaries.
-    pub fn complete_target(inout self, fiber: FiberStamp, elapsed: u64) -> Result[u64, ShardError] {
-        let mut state = match alive(in self, fiber) {
-            Option::Some(entry) => entry,
-            Option::None => return Result::Err(ShardError::StaleFiber),
-        };
-        let delta = delay_of(elapsed, self.percent);
-        if self.delay > MAX_TIME -% delta || self.visits == MAX_TIME {
-            return Result::Err(ShardError::DelayOverflow);
-        }
-        self.delay = self.delay +% delta;
-        self.visits = self.visits +% 1;
-        state.credit = state.credit +% delta;
-        let _ = self.fibers.try_set(fiber.slot, state);
-        Result::Ok(delta)
-    }
-
-    // A worker measuring both endpoints must also detect a clock that
-    // moves backwards between dispatches. Do not record a partial visit.
-    pub fn measured_target(
-        inout self,
-        fiber: FiberStamp,
-        begin: u64,
-        end: u64,
-    ) -> Result[u64, ShardError] {
-        if begin < self.clock || end < begin {
-            return Result::Err(ShardError::ClockRegression);
-        }
-        let delta = self.complete_target(fiber, end -% begin)?;
-        self.clock = end;
-        Result::Ok(delta)
-    }
-
-    pub fn effect_boundary(
-        inout self,
-        fiber: FiberStamp,
-        now: u64,
-    ) -> Result[Boundary, ShardError] {
-        let mut state = match alive(in self, fiber) {
-            Option::Some(entry) => entry,
-            Option::None => return Result::Err(ShardError::StaleFiber),
-        };
-        if now < self.clock {
-            return Result::Err(ShardError::ClockRegression);
-        }
-        let due = self.delay -% state.credit;
-        // Extend an outstanding pause from its deadline, even if the
-        // worker polls late because another continuation was running.
-        // Starting each extension at 'now' would make a perpetually
-        // runnable target starve every sibling at any nonzero speedup.
-        let start = if state.resume_at == 0 {
-            now
-        } else {
-            state.resume_at
-        };
-        if start > MAX_TIME -% due || self.charged > MAX_TIME -% due {
-            return Result::Err(ShardError::DelayOverflow);
-        }
-        self.clock = now;
-        self.charged = self.charged +% due;
-        state.credit = self.delay;
-        let until = start +% due;
-        state.resume_at = if until > now { until } else { 0 };
-        let _ = self.fibers.try_set(fiber.slot, state);
-        if state.resume_at > now {
-            return Result::Ok(Boundary::Deferred(state.resume_at));
-        }
-        Result::Ok(Boundary::Runnable)
-    }
-
-    pub fn start_progress(
-        in self,
-        fiber: FiberStamp,
-        now: u64,
-    ) -> Result[ProgressStart, ShardError] {
-        if alive(in self, fiber).is_none() {
-            return Result::Err(ShardError::StaleFiber);
-        }
-        if now < self.clock {
-            return Result::Err(ShardError::ClockRegression);
-        }
-        Result::Ok(ProgressStart {
+        self.record = record;
+        self.active = Option::Some(FiberHeader {
+            id,
             worker: self.worker,
-            generation: fiber.generation,
-            at: now,
-            delay: self.delay,
-        })
+            turn,
+            phase: FiberState::Running,
+        });
+        true
     }
 
-    // Effective end-to-end latency subtracts the *global* perturbation
-    // once, independent of the number of siblings which actually parked.
-    pub fn progress_point(
-        inout self,
-        fiber: FiberStamp,
-        sink start: ProgressStart,
-        now: u64,
-    ) -> Result[u64, ShardError] {
-        let state = match alive(in self, fiber) {
-            Option::Some(s) => s,
-            Option::None => return Result::Err(ShardError::StaleFiber),
+    pub fn settle(inout self.{active, record}, turn: u64) -> Option[u64] {
+        let Option::Some(header) = self.active else {
+            return Option::None;
         };
-        if start.worker != self.worker || start.generation != fiber.generation {
-            return Result::Err(ShardError::StaleFiber);
+        if header.turn != turn {
+            return Option::None;
         }
-        if now < self.clock || now < start.at {
-            return Result::Err(ShardError::ClockRegression);
+        self.active = Option::None;
+        let record = self.record;
+        self.record = NONE;
+        Option::Some(record)
+    }
+
+    // User data is a one-based slot, never a record address. The driver's
+    // request identifier disambiguates later uses of the same slot.
+    pub fn next_slot(in self) -> u64 {
+        if self.free == NONE {
+            self.flights.len() +% 1
+        } else {
+            self.free
         }
-        let wall = now -% start.at;
-        let delay = self.delay -% start.delay;
-        if state.credit != self.delay || state.resume_at > now || wall <= delay {
-            return Result::Err(ShardError::InvalidInterval);
+    }
+
+    pub fn park_io(inout self.{flights, free}, record: u64, request: u64) {
+        let flight = Flight { record, request, next: NONE };
+        if self.free == NONE {
+            self.flights.push(flight);
+        } else {
+            let index = self.free -% 1;
+            self.free = self.flights.try_get(index).unwrap_or(flight).next;
+            self.flights.try_set(index, flight);
         }
-        if self.progress == MAX_TIME {
-            return Result::Err(ShardError::DelayOverflow);
+    }
+
+    pub fn complete_io(inout self.{flights, free}, slot: u64, request: u64) -> Option[u64] {
+        if slot == NONE {
+            return Option::None;
         }
-        self.clock = now;
-        self.progress = self.progress +% 1;
-        Result::Ok(wall -% delay)
+        let index = slot -% 1;
+        let Option::Some(flight) = self.flights.try_get(index) else {
+            return Option::None;
+        };
+        if flight.record == NONE || flight.request != request {
+            return Option::None;
+        }
+        self.flights.try_set(index, Flight { record: NONE, request: NONE, next: self.free });
+        self.free = slot;
+        Option::Some(flight.record)
+    }
+
+    /// The owning worker can take a snapshot without consuming the requests.
+    pub fn parked_io(in self) -> ChunkSeq[u64] {
+        outstanding(in self.flights.as_slice())
+    }
+
+    /// Only after the driver has closed and returned its last buffer.
+    pub fn drain_io(inout self.{flights, free}) -> ChunkSeq[u64] {
+        let records = outstanding(in self.flights.as_slice());
+        self.free = NONE;
+        self.flights.truncate(0);
+        records
+    }
+}
+
+fn outstanding(in flights: Slice[Flight]) -> ChunkSeq[u64] {
+    let mut records = ChunkSeq::new[u64]();
+    for i in 0..flights.len() {
+        if let Option::Some(flight) = flights.try_get(i) {
+            if flight.record != NONE {
+                records.push(flight.record);
+            }
+        }
+    }
+    records
+}
+
+// The wheel indexes millisecond bands. A bucket holds absolute nanosecond
+// deadlines in stable order, including later revolutions. Advancing the
+// clock by days therefore costs no more than advancing by one slot.
+const BUCKETS: u64 = 64;
+const BAND_NS: u64 = 1_000_000;
+const NONE: u64 = 0;
+const LAST: u64 = 18_446_744_073_709_551_615;
+
+copy struct Timer {
+    task: u64,
+    deadline: u64,
+    next: u64,
+}
+
+pub struct TimerWheel {
+    heads: ChunkSeq[u64],
+    tails: ChunkSeq[u64],
+    // Slot zero is the null link. Retired slots form a free list.
+    slots: ChunkSeq[Timer],
+    free: u64,
+    first: u64,
+    count: u64,
+}
+
+fn empty_timer() -> Timer {
+    Timer { task: NONE, deadline: LAST, next: NONE }
+}
+
+fn bucket(at: u64) -> u64 {
+    (at / BAND_NS) % BUCKETS
+}
+
+pub fn deadline_after(now_ns: u64, duration_ns: u64) -> u64 {
+    if duration_ns > LAST -% now_ns {
+        LAST
+    } else {
+        now_ns +% duration_ns
+    }
+}
+
+impl TimerWheel {
+    pub fn new() -> TimerWheel {
+        // A worker that never sleeps needs no timer storage.
+        TimerWheel {
+            heads: ChunkSeq::new[u64](),
+            tails: ChunkSeq::new[u64](),
+            slots: ChunkSeq::new[Timer](),
+            free: NONE,
+            first: NONE,
+            count: 0,
+        }
+    }
+
+    pub fn len(in self) -> u64 {
+        self.count
+    }
+
+    fn at(in self, slot: u64) -> Timer {
+        self.slots.try_get(slot).unwrap_or(empty_timer())
+    }
+
+    pub fn deadline(in self) -> Option[u64] {
+        if self.first == NONE {
+            Option::None
+        } else {
+            Option::Some(self.at(self.first).deadline)
+        }
+    }
+
+    pub fn schedule(inout self, task: u64, deadline: u64) {
+        if self.slots.is_empty() {
+            self.heads.resize(BUCKETS, NONE);
+            self.tails.resize(BUCKETS, NONE);
+            self.slots.push(empty_timer());
+        }
+        let slot = if self.free == NONE {
+            let index = self.slots.len();
+            self.slots.push(empty_timer());
+            index
+        } else {
+            let index = self.free;
+            self.free = self.at(index).next;
+            index
+        };
+        let band = bucket(deadline);
+        let tail = self.tails.try_get(band).unwrap_or(NONE);
+        let mut before = NONE;
+        let mut after = self.heads.try_get(band).unwrap_or(NONE);
+        if tail != NONE && self.at(tail).deadline <= deadline {
+            before = tail;
+            after = NONE;
+        } else {
+            while after != NONE && self.at(after).deadline <= deadline {
+                before = after;
+                after = self.at(after).next;
+            }
+        }
+        self.slots.try_set(slot, Timer { task, deadline, next: after });
+        if before == NONE {
+            self.heads.try_set(band, slot);
+        } else {
+            let mut link = self.at(before);
+            link.next = slot;
+            self.slots.try_set(before, link);
+        }
+        if after == NONE {
+            self.tails.try_set(band, slot);
+        }
+        if self.first == NONE || deadline < self.at(self.first).deadline {
+            self.first = slot;
+        }
+        self.count = self.count +% 1;
+    }
+
+    pub fn parked(in self) -> ChunkSeq[u64] {
+        let mut records = ChunkSeq::with_capacity[u64](self.count);
+        for band in 0..self.heads.len() {
+            let mut link = self.heads.try_get(band).unwrap_or(NONE);
+            while link != NONE {
+                let timer = self.at(link);
+                records.push(timer.task);
+                link = timer.next;
+            }
+        }
+        records
+    }
+
+    // No early firing, including sub-millisecond deadlines. Equal deadlines
+    // occupy the same bucket and leave in submission order.
+    pub fn pop_due(inout self, now_ns: u64) -> Option[u64] {
+        let slot = self.first;
+        if slot == NONE {
+            return Option::None;
+        }
+        let timer = self.at(slot);
+        if timer.deadline > now_ns {
+            return Option::None;
+        }
+        let band = bucket(timer.deadline);
+        self.heads.try_set(band, timer.next);
+        if timer.next == NONE {
+            self.tails.try_set(band, NONE);
+        }
+        self.count = self.count -% 1;
+        self.slots.try_set(slot, Timer { task: NONE, deadline: LAST, next: self.free });
+        self.free = slot;
+        self.first = timer.next;
+        if self.count > 0
+            && (timer.next == NONE || self.at(timer.next).deadline != timer.deadline)
+        {
+            let mut next = LAST;
+            for i in 0..BUCKETS {
+                let candidate = self.heads.try_get(i).unwrap_or(NONE);
+                if candidate != NONE {
+                    let at = self.at(candidate).deadline;
+                    if self.first == NONE || at < next {
+                        self.first = candidate;
+                        next = at;
+                    }
+                }
+            }
+        }
+        Option::Some(timer.task)
     }
 }
 
 test {
-    @test
-    fn charges_active_siblings_once_and_preserves_prior_debt() -> bool {
-        let mut s = match worker_shard(3, 25) {
-            Result::Ok(shard) => shard,
-            _ => return false,
-        };
-        let a = match s.activate(10) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let b = match s.activate(11) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let c = match s.activate(12) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let start = match s.start_progress(a, 100) {
-            Result::Ok(p) => p,
-            _ => return false,
-        };
-        if s.complete_target(a, 20) != Result::Ok(5)
-            || s.complete_target(b, 12) != Result::Ok(3)
-            || s.effect_boundary(a, 140) != Result::Ok(Boundary::Deferred(143))
-            || s.effect_boundary(b, 140) != Result::Ok(Boundary::Deferred(145))
-            || s.effect_boundary(c, 140) != Result::Ok(Boundary::Deferred(148))
-            || s.effect_boundary(c, 141) != Result::Ok(Boundary::Deferred(148))
-            || s.effect_boundary(a, 143) != Result::Ok(Boundary::Runnable)
-        {
-            return false;
-        }
-        let counts = s.counts();
-        counts.virtual_delay_ns == 8
-            && counts.sibling_delay_ns == 16
-            && s.progress_point(a, sink start, 160) == Result::Ok(52)
-            && s.counts().progress == 1
+    fn test_completion_identity() -> bool {
+        let mut shard = PulseWorkerShard::new(0);
+        let first = shard.next_slot();
+        shard.park_io(100, 1);
+        let second = shard.next_slot();
+        shard.park_io(200, 2);
+        let done = shard.complete_io(first, 1);
+        let reused = shard.next_slot();
+        shard.park_io(300, 3);
+        let identity = first != second
+            && done == Option::Some(100)
+            && first == reused
+            && shard.complete_io(first, 1) == Option::None
+            && shard.complete_io(second, 3) == Option::None
+            && shard.complete_io(reused, 3) == Option::Some(300)
+            && shard.complete_io(reused, 3) == Option::None;
+        let drained = shard.drain_io();
+        let again = shard.drain_io();
+        identity
+            && drained.len() == 1
+            && drained.try_get(0) == Option::Some(200)
+            && again.is_empty()
     }
 
-    @test
-    fn overdue_pause_charges_new_debt_without_restarting_the_clock() -> bool {
-        let mut s = match worker_shard(0, 50) {
-            Result::Ok(v) => v,
-            _ => return false,
-        };
-        let a = match s.activate(1) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let b = match s.activate(2) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        s.complete_target(a, 10) == Result::Ok(5)
-            && s.effect_boundary(b, 10) == Result::Ok(Boundary::Deferred(15))
-            && s.complete_target(a, 10) == Result::Ok(5)
-            && s.effect_boundary(b, 20) == Result::Ok(Boundary::Runnable)
-            && s.complete_target(a, 8) == Result::Ok(4)
-            && s.effect_boundary(b, 28) == Result::Ok(Boundary::Deferred(32))
-            && s.counts().sibling_delay_ns == 14
+    fn test_turn_is_consumed_once() -> bool {
+        let mut shard = PulseWorkerShard::new(7);
+        shard.dispatch(1, 100, 8)
+            && !shard.dispatch(1, 100, 9)
+            && shard.settle(7) == Option::None
+            && shard.settle(8) == Option::Some(100)
+            && shard.settle(8) == Option::None
+            && shard.dispatch(2, 100, 9)
+            && shard.settle(8) == Option::None
+            && shard.settle(9) == Option::Some(100)
     }
 
-    @test
-    fn late_arrivals_and_recycled_handles_are_isolated() -> bool {
-        let mut s = match worker_shard(1, 50) {
-            Result::Ok(v) => v,
-            _ => return false,
-        };
-        let a = match s.activate(4) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let b = match s.activate(5) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let _ = s.complete_target(a, 100);
-        if !s.retire(b) || s.retire(b) {
-            return false;
-        }
-        let c = match s.activate(5) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let mut other = match worker_shard(2, 50) {
-            Result::Ok(v) => v,
-            _ => return false,
-        };
-        s.effect_boundary(c, 110) == Result::Ok(Boundary::Runnable)
-            && s.effect_boundary(a, 110) == Result::Ok(Boundary::Runnable)
-            && s.complete_target(b, 1) == Result::Err(ShardError::StaleFiber)
-            && other.complete_target(a, 1) == Result::Err(ShardError::StaleFiber)
-            && s.effect_boundary(a, 109) == Result::Err(ShardError::ClockRegression)
-            && s.counts().sibling_delay_ns == 0
-    }
-
-    @test
-    fn deadline_and_delay_overflow_do_not_lose_debt() -> bool {
-        let mut s = match worker_shard(0, 100) {
-            Result::Ok(v) => v,
-            _ => return false,
-        };
-        let a = match s.activate(1) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let b = match s.activate(2) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        s.complete_target(a, MAX_TIME) == Result::Ok(MAX_TIME)
-            && s.complete_target(a, 1) == Result::Err(ShardError::DelayOverflow)
-            && s.effect_boundary(b, 1) == Result::Err(ShardError::DelayOverflow)
-            && s.counts().sibling_delay_ns == 0
-            && s.effect_boundary(b, 0) == Result::Ok(Boundary::Deferred(MAX_TIME))
-            && s.counts().visits == 1
-    }
-
-    @test
-    fn monotone_intervals_charge_only_complete_visits() -> bool {
-        let mut s = match worker_shard(1, 50) {
-            Result::Ok(shard) => shard,
-            _ => return false,
-        };
-        let f = match s.activate(0) {
-            Result::Ok(token) => token,
-            _ => return false,
-        };
-        s.measured_target(f, 10, 20) == Result::Ok(5)
-            && s.measured_target(f, 19, 30) == Result::Err(ShardError::ClockRegression)
-            && s.effect_boundary(f, 19) == Result::Err(ShardError::ClockRegression)
-            && s.measured_target(f, 20, 19) == Result::Err(ShardError::ClockRegression)
-            && s.measured_target(f, 20, 28) == Result::Ok(4)
-            && s.counts().visits == 2
-            && s.counts().virtual_delay_ns == 9
-    }
-
-    @test
-    fn baseline_and_sibling_progress() -> bool {
-        let mut s = match worker_shard(2, 0) {
-            Result::Ok(v) => v,
-            _ => return false,
-        };
-        let a = match s.activate(1) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let b = match s.activate(2) {
-            Result::Ok(f) => f,
-            _ => return false,
-        };
-        let _ = s.complete_target(a, 50);
-        let point = match s.start_progress(b, 5) {
-            Result::Ok(p) => p,
-            _ => return false,
-        };
-        s.effect_boundary(b, 55) == Result::Ok(Boundary::Runnable)
-            && s.progress_point(b, sink point, 55) == Result::Ok(50)
-            && s.counts().virtual_delay_ns == 0
-            && s.counts().sibling_delay_ns == 0
+    fn test_timer_revolutions_and_equal_deadlines() -> bool {
+        let mut wheel = TimerWheel::new();
+        let day = 86_400_000_000_000u64;
+        let lap = BAND_NS *% BUCKETS;
+        wheel.schedule(4, day);
+        wheel.schedule(3, lap +% 7);
+        wheel.schedule(1, 7);
+        wheel.schedule(2, 7);
+        let early = wheel.pop_due(6) == Option::None && wheel.deadline() == Option::Some(7);
+        let first = wheel.pop_due(7) == Option::Some(1) && wheel.pop_due(day) == Option::Some(2);
+        wheel.schedule(5, deadline_after(LAST -% 1, 10));
+        early
+            && first
+            && wheel.pop_due(day) == Option::Some(3)
+            && wheel.pop_due(day) == Option::Some(4)
+            && wheel.pop_due(day) == Option::None
+            && wheel.deadline() == Option::Some(LAST)
+            && wheel.pop_due(LAST) == Option::Some(5)
+            && wheel.len() == 0
+            && wheel.deadline() == Option::None
     }
 }

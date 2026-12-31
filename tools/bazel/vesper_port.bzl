@@ -1,25 +1,30 @@
 """Loom packages and `vesper build --lib` objects in Bazel.
 
 `vesper_package` declares a Loom package: its `Loom.toml`, its `src/**/*.ves`
-and the packages it names as path dependencies. `vesper_port_object` runs the
-Stage 2-built `vesper` (`//:vesper_shipped_compiler`, in the target
-configuration, so the build reuses the CLI every test already builds) as
-`vesper build --lib` on a package or on one `.ves` file, and produces one C-ABI
-object plus, in the `rust_binding` output group, the Rust binding the compiler
-generates for it.
+and the packages it names as path dependencies. By default,
+`vesper_port_object` runs the Stage 2-built `vesper`
+(`//:vesper_shipped_compiler`) as `vesper build --lib` on a package or on
+one `.ves` file. It produces one C-ABI object and exposes the generated
+binding in the `rust_binding` output group.
 
-Under `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
-every object comes from the Stage 2 port builder
-(`//:vesper-port-builder.cwasm`, run by the pinned wasmtime CLI) through the
-`--port-object` mode of `//:stage2_driver`, which runs
-`//:vesper_shipped_compiler` where the builder declines. The builder itself is
-built with the flag off.
+With `--config=stage2-ports` (the `//tools/bazel:stage2_ports` label flag),
+`//:stage2_driver --port-object` runs the Stage 2 port builder
+(`//:vesper-port-builder.cwasm`) under the pinned Wasmtime CLI. The driver
+uses `//:vesper_shipped_compiler` where the builder declines. The builder
+itself is built with the flag off.
+
+A library linked into the shipped compiler, such as the Pulse worker
+runtime, uses the raw Stage 2 builder directly in either configuration.
+A refusal stops the build.
 
 Port objects must never be dependencies of `//crates/vesper-codegen-verified`;
 `aspect ci check-port-object-closure` checks that with a query.
 """
 
 load("//tools/loom:inputs.bzl", "LOOM_SOURCE_DIRS")
+
+# A bootstrap action uses the inspectable Vesper backend throughout.
+STAGE2_ENV = {"VESPER_STAGE2_BACKEND": "sh7"}
 
 # The object targets the configured platform, never the build machine's
 # CPU features (remote executors may have more than the test machine).
@@ -85,7 +90,7 @@ Stage2PortToolsInfo = provider(
     doc = "Tools used to build a port: a Stage 2 port builder, or only the shipped compiler.",
     fields = {
         "builder": "The Wasm or precompiled port builder (a File), or None.",
-        "compiler": "The shipped compiler (FilesToRunProvider).",
+        "compiler": "The shipped compiler (FilesToRunProvider), or None during bootstrap.",
         "tool": "`vesper-stage2-driver` (FilesToRunProvider), or None.",
         "wasmtime": "The pinned wasmtime CLI (FilesToRunProvider), or None.",
     },
@@ -125,8 +130,8 @@ stage2_port_tools = rule(
     doc = """The Stage 2 port builder for vesper_port_object (#2666), or none.
 
 `//tools/bazel:stage2_ports` (a label_flag, set by `--config=stage2-ports`)
-names one of these. Its default names one without a builder, so a query of
-a port object's dependencies never reaches the builder.""",
+names one of these. A library linked into the compiler itself supplies
+its builder directly and omits the compiler dependency.""",
     attrs = {
         "builder": attr.label(
             allow_files = True,
@@ -169,7 +174,7 @@ def _vesper_port_object_impl(ctx):
     out = ctx.actions.declare_file(ctx.label.name + (".obj" if "windows" in ctx.attr.target else ".o"))
     interface = ctx.actions.declare_file(ctx.label.name + ".json")
     binding = ctx.actions.declare_file(ctx.label.name + "_binding.rs")
-    stage2 = ctx.attr._stage2_ports[Stage2PortToolsInfo]
+    stage2 = ctx.attr.stage2_ports[Stage2PortToolsInfo]
     if stage2.builder:
         builder = stage2.builder
         wasmtime = stage2.wasmtime.executable
@@ -178,8 +183,9 @@ def _vesper_port_object_impl(ctx):
         args.add("--precompiled-builder" if builder.extension == "cwasm" else "--builder", builder)
         args.add("--wasmtime", wasmtime)
         tools = [stage2.wasmtime]
-        args.add("--vesper", stage2.compiler.executable)
-        tools.append(stage2.compiler)
+        if stage2.compiler:
+            args.add("--vesper", stage2.compiler.executable)
+            tools.append(stage2.compiler)
         args.add("--library", ctx.attr.library)
         args.add("--target", ctx.attr.target)
         args.add("--input", input_path)
@@ -203,6 +209,7 @@ def _vesper_port_object_impl(ctx):
         ctx.actions.run(
             executable = stage2.tool,
             arguments = [args],
+            env = {} if stage2.compiler else STAGE2_ENV,
             inputs = inputs + [builder],
             tools = tools,
             outputs = [out, interface, binding],
@@ -242,9 +249,10 @@ vesper_port_object = rule(
         "rust_types": attr.string(doc = "`--rust-types` for the generated binding (for example `crate`)."),
         "src": attr.label(allow_single_file = [".ves"], doc = "One `.ves` file (instead of `package`)."),
         "target": attr.string(doc = "Target triple; use VESPER_TARGET."),
-        "_stage2_ports": attr.label(
+        "stage2_ports": attr.label(
             default = _STAGE2_PORTS,
             providers = [Stage2PortToolsInfo],
+            doc = "Override the configured builder for a bootstrap library.",
         ),
     },
 )

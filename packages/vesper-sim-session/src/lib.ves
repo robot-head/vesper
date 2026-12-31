@@ -365,6 +365,16 @@ pub fn wal_frame(lsn: u64, in payload: Str) -> ChunkSeq[u8] {
     frame_bytes(lsn, in payload.as_bytes())
 }
 
+// A scan stores one (sequence, offset, length) triple per valid frame.
+const WAL_RECORD_WORDS: u64 = 3;
+
+/// A host log and the simulator use exactly the same checked prefix.
+/// Sequence numbers are contiguous and start at one.
+pub fn wal_prefix(in bytes: Slice[u8]) -> (u64, u64) {
+    let found = scan_bytes(in bytes);
+    (found.records.len() / WAL_RECORD_WORDS, found.valid_bytes)
+}
+
 // Recovery scan of a medium (wal.rs `scan`).
 pub fn wal_scan(in bytes: Slice[u8]) -> ScanResult {
     scan_bytes(in bytes)
@@ -436,6 +446,8 @@ pub struct NetState {
     queued: ChunkSeq[u64],
     // (min, max) endpoint pairs, ascending.
     partitions: ChunkSeq[u64],
+    // Directed cuts are independent of the symmetric partition set.
+    directed: ChunkSeq[u64],
     // (id, from, to) triples, ascending by id.
     flight: ChunkSeq[u64],
     // (endpoint, id) pairs, oldest first.
@@ -487,26 +499,24 @@ fn endpoint_index(in n: NetState, endpoint: u64) -> u64 {
     count
 }
 
-// The word offset of the (min, max) pair in `partitions`, or where it
-// would go, and whether it is there.
-fn partition_at(in n: NetState, a: u64, b: u64) -> (u64, bool) {
-    let lo = min(a, b);
-    let hi = max(a, b);
-    let len = n.partitions.len();
+// Find a sorted pair or triple by its first two words. Missing keys
+// return the insertion point.
+fn link_at(in links: Slice[u64], lo: u64, hi: u64, width: u64) -> (u64, bool) {
+    let len = links.len();
     let mut i: u64 = 0;
     loop {
         if i >= len {
             return (len, false);
         }
-        let x = at(in n.partitions.as_slice(), i);
-        let y = at(in n.partitions.as_slice(), i +% 1);
+        let x = at(in links, i);
+        let y = at(in links, i +% 1);
         if x == lo && y == hi {
             return (i, true);
         }
         if x > lo || (x == lo && y > hi) {
             return (i, false);
         }
-        i = i +% PAIR_WORDS;
+        i = i +% width;
     }
 }
 
@@ -542,6 +552,7 @@ pub fn net_state_new(
         reserved,
         queued,
         partitions: ChunkSeq::new[u64](),
+        directed: ChunkSeq::new[u64](),
         flight: ChunkSeq::new[u64](),
         inbox: ChunkSeq::new[u64](),
         waiters: ChunkSeq::new[u64](),
@@ -560,6 +571,7 @@ pub fn net_state_clone(in n: NetState) -> NetState {
         reserved: copy_words(in n.reserved),
         queued: copy_words(in n.queued),
         partitions: copy_words(in n.partitions),
+        directed: copy_words(in n.directed),
         flight: copy_words(in n.flight),
         inbox: copy_words(in n.inbox),
         waiters: copy_words(in n.waiters),
@@ -580,6 +592,7 @@ pub fn net_state_same(in a: NetState, in b: NetState) -> bool {
         && same_words(in a.reserved, in b.reserved)
         && same_words(in a.queued, in b.queued)
         && same_words(in a.partitions, in b.partitions)
+        && same_words(in a.directed, in b.directed)
         && same_words(in a.flight, in b.flight)
         && same_words(in a.inbox, in b.inbox)
         && same_words(in a.waiters, in b.waiters)
@@ -590,55 +603,67 @@ pub fn net_state_has_endpoint(in n: NetState, endpoint: u64) -> bool {
 }
 
 pub fn net_state_is_partitioned(in n: NetState, a: u64, b: u64) -> bool {
-    let (_, found) = partition_at(in n, a, b);
-    found
+    let (_, both) = link_at(in n.partitions.as_slice(), min(a, b), max(a, b), PAIR_WORDS);
+    let (_, one) = link_at(in n.directed.as_slice(), a, b, PAIR_WORDS);
+    both || one
 }
+
+const DELAY_AT: u64 = 2;
 
 pub fn net_state_delay(in n: NetState, from: u64, to: u64) -> u64 {
-    let len = n.delays.len();
-    let mut i: u64 = 0;
-    loop {
-        if i >= len {
-            return n.default_delay_ns;
-        }
-        if at(in n.delays.as_slice(), i) == from && at(in n.delays.as_slice(), i +% 1) == to {
-            return at(in n.delays.as_slice(), i +% 2);
-        }
-        i = i +% DELAY_WORDS;
+    let (index, found) = link_at(in n.delays.as_slice(), from, to, DELAY_WORDS);
+    if found {
+        at(in n.delays.as_slice(), index +% DELAY_AT)
+    } else {
+        n.default_delay_ns
     }
 }
 
-// Returns whether the partition is new.
-pub fn net_state_partition(inout n: NetState, a: u64, b: u64) -> bool {
-    let (index, found) = partition_at(in n, a, b);
-    if found {
+fn insert_link(inout links: ChunkSeq[u64], index: u64, a: u64, b: u64, width: u64) {
+    let mut i = links.len();
+    links.resize(i +% width, 0);
+    while i > index {
+        i = i -% 1;
+        let old = at(in links.as_slice(), i);
+        links.try_set(i +% width, old);
+    }
+    links.try_set(index, a);
+    links.try_set(index +% 1, b);
+}
+
+// Only subsequent sends see a delay change. Packets already in flight keep
+// their delivery time, so a later packet can overtake one on the same link.
+pub fn net_state_set_delay(inout n.{delays}: NetState, from: u64, to: u64, delay_ns: u64) {
+    let (index, found) = link_at(in n.delays.as_slice(), from, to, DELAY_WORDS);
+    if !found {
+        insert_link(inout n.delays, index, from, to, DELAY_WORDS);
+    }
+    n.delays.try_set(index +% DELAY_AT, delay_ns);
+}
+
+fn change_cut(inout cuts: ChunkSeq[u64], a: u64, b: u64, blocked: bool) -> bool {
+    let (index, found) = link_at(in cuts.as_slice(), a, b, PAIR_WORDS);
+    if blocked == found {
         return false;
     }
-    let len = n.partitions.len();
-    n.partitions.push(0);
-    n.partitions.push(0);
-    let mut i = len;
-    loop {
-        if i <= index {
-            break;
-        }
-        let from = i -% PAIR_WORDS;
-        n.partitions.try_set(i, at(in n.partitions.as_slice(), from));
-        n.partitions.try_set(i +% 1, at(in n.partitions.as_slice(), from +% 1));
-        i = from;
+    if blocked {
+        insert_link(inout cuts, index, a, b, PAIR_WORDS);
+    } else {
+        remove_words(inout cuts, index, PAIR_WORDS);
     }
-    n.partitions.try_set(index, min(a, b));
-    n.partitions.try_set(index +% 1, max(a, b));
     true
 }
 
-// Returns whether a partition was removed.
-pub fn net_state_heal(inout n: NetState, a: u64, b: u64) -> bool {
-    let (index, found) = partition_at(in n, a, b);
-    if found {
-        remove_words(inout n.partitions, index, PAIR_WORDS);
-    }
-    found
+pub fn net_state_cut_link(inout n.{directed}: NetState, from: u64, to: u64, blocked: bool) -> bool {
+    change_cut(inout n.directed, from, to, blocked)
+}
+
+pub fn net_state_partition(inout n.{partitions}: NetState, a: u64, b: u64) -> bool {
+    change_cut(inout n.partitions, min(a, b), max(a, b), true)
+}
+
+pub fn net_state_heal(inout n.{partitions}: NetState, a: u64, b: u64) -> bool {
+    change_cut(inout n.partitions, min(a, b), max(a, b), false)
 }
 
 // Validate the bounds and either put the message in flight or drop it.
@@ -1023,6 +1048,14 @@ pub fn wal_state_durable(in w: WalState) -> ChunkSeq[u8] {
     copy_bytes(in w.durable)
 }
 
+/// The log as a read of it finds it: the durable bytes, then the appended
+/// frames that no flush has made durable.
+pub fn wal_state_live(in w: WalState) -> ChunkSeq[u8] {
+    let mut live = copy_bytes(in w.durable);
+    live.extend(in w.frames.as_slice());
+    live
+}
+
 pub fn wal_state_durable_len(in w: WalState) -> u64 {
     w.durable.len()
 }
@@ -1101,7 +1134,7 @@ pub fn wal_state_recover(inout w: WalState) -> WalRecovery {
             break;
         }
         w.view.push(at(in scan.records.as_slice(), i));
-        i = i +% 3;
+        i = i +% WAL_RECORD_WORDS;
     }
     w.next_lsn = wal_state_durable_lsn(in w) +% 1;
     w.recovered = true;
@@ -1245,6 +1278,98 @@ pub fn wal_state_crash(inout w: WalState, persisted: u64, torn: u64) -> WalCrash
         in_flight_records: in_flight,
         persisted_records: persisted,
         torn_bytes,
+    }
+}
+
+test {
+    fn test_directed_cut_in_flight() -> bool {
+        let mut endpoints = ChunkSeq::new[u64]();
+        endpoints.push(1);
+        endpoints.push(2);
+        let delays = ChunkSeq::new[u64]();
+        let mut n = net_state_new(2, 1, 8, 5, in delays.as_slice(), in endpoints.as_slice());
+        let _ = net_state_send(inout n, 1, 2, 1, 0, true);
+        let _ = net_state_send(inout n, 2, 1, 1, 0, true);
+        let changed = net_state_cut_link(inout n, 1, 2, true);
+        let snapshot = net_state_clone(in n);
+        let isolated = net_state_same(in n, in snapshot)
+            && !net_state_cut_link(inout n, 1, 2, true)
+            && !net_state_is_partitioned(in n, 2, 1);
+        let dropped = match net_state_arrive(inout n, 1, true) {
+            ArriveOutcome::Dropped(reason) => reason == DROP_PARTITIONED,
+            _ => false,
+        };
+        let delivered = match net_state_arrive(inout n, 2, true) {
+            ArriveOutcome::Queued => net_state_take_queued(inout n, 1) == 2,
+            _ => false,
+        };
+        let refused = match net_state_send(inout n, 1, 2, 1, 6, true) {
+            SendOutcome::Dropped(_, _, reason) => reason == DROP_PARTITIONED,
+            _ => false,
+        };
+        changed
+            && isolated
+            && dropped
+            && delivered
+            && refused
+            && net_state_partition(inout n, 2, 1)
+            && net_state_heal(inout n, 1, 2)
+            && net_state_is_partitioned(in n, 1, 2)
+            && net_state_cut_link(inout n, 1, 2, false)
+            && !net_state_is_partitioned(in n, 1, 2)
+            && net_state_is_partitioned(in snapshot, 1, 2)
+    }
+
+    fn test_delay_changes_reorder_only_subsequent_packets() -> bool {
+        let mut endpoints = ChunkSeq::new[u64]();
+        endpoints.push(1);
+        endpoints.push(2);
+        let delays = ChunkSeq::new[u64]();
+        let mut n = net_state_new(2, 2, 8, 50, in delays.as_slice(), in endpoints.as_slice());
+        let old = match net_state_send(inout n, 1, 2, 1, 0, true) {
+            SendOutcome::QueuedInFlight(_, at_ns) => at_ns,
+            _ => return false,
+        };
+        net_state_set_delay(inout n, 2, 1, 100);
+        net_state_set_delay(inout n, 1, 2, 20);
+        let snapshot = net_state_clone(in n);
+        net_state_set_delay(inout n, 1, 2, 1);
+        let next = match net_state_send(inout n, 1, 2, 1, 10, true) {
+            SendOutcome::QueuedInFlight(_, at_ns) => at_ns,
+            _ => return false,
+        };
+        let _ = net_state_arrive(inout n, 2, true);
+        let _ = net_state_arrive(inout n, 1, true);
+        old == 50
+            && next == 11
+            && !net_state_same(in snapshot, in n)
+            && net_state_delay(in snapshot, 1, 2) == 20
+            && net_state_delay(in n, 2, 1) == 100
+            && net_state_take_queued(inout n, 2) == 2
+            && net_state_take_queued(inout n, 2) == 1
+    }
+
+    // Model a power loss between any two bytes of the second frame. The
+    // torn frame and the append outside the flush never enter the view.
+    // @case no_tail(0)
+    // @case partial_header(1)
+    // @case last_byte_missing(1000)
+    fn test_crash_during_wal_flush(torn: u64) -> bool {
+        let mut w = wal_state_new(4, 1024, 64);
+        let _ = wal_state_recover(inout w);
+        let _ = wal_state_append(inout w, in "1");
+        let _ = wal_state_append(inout w, in "2");
+        let _ = wal_state_begin_flush(inout w, 1);
+        let _ = wal_state_append(inout w, in "3");
+        let crash = wal_state_crash(inout w, 1, torn);
+        let recovery = wal_state_recover(inout w);
+        recovery.ok
+            && crash.volatile_lost == 1
+            && crash.persisted_records == 1
+            && wal_state_view_len(in w) == 1
+            && wal_state_durable_lsn(in w) == 1
+            && wal_state_volatile_lsns(in w).len() == 0
+            && !wal_state_is_flushing(in w)
     }
 }
 
