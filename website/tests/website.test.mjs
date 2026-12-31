@@ -14,6 +14,7 @@ import { extractDeclarations, sameResult, traceProgram } from '../vesper-trace.j
 import { parseVesper } from '../vesper-parse.js';
 import { hasSimdConstructs, lowerSimdToTargets, simulateSimdKernel, classifyFunctionCapabilities } from '../compiler-explorer.js';
 import { computeStructLayout } from '../layout-explorer.js';
+import { arenaAddress, cacheLines, linesTouched, memoryAt, planMemory } from '../memory-map.js';
 import { MACRO_PRESETS, SIMD_PRESET, evaluateProjectionRule } from '../explorers-extra.js';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -749,9 +750,77 @@ test('prose holds no raw TeX math', () => {
 });
 test('browser compiler agrees with the tour regression corpus', () => compareTour(wasm));
 
+// The first two objects that share a byte at any step, or a part outside its
+// object. Drawing every step also proves that each step has a memory view.
+function firstOverlap(trace, source) {
+  const plan = planMemory(trace, source);
+  for (let index = 0; index < trace.steps.length; index++) {
+    for (const segment of memoryAt(plan, index)) {
+      let end = 0;
+      let previous = '';
+      for (const object of segment.objects.filter(o => o.size).sort((a, b) => a.address - b.address)) {
+        const at = `step ${index} ${segment.id} ${previous} ${object.owner} ${object.name}`;
+        if (object.address < end) return `overlap: ${at}`;
+        if (object.parts.some(part => part.offset + part.size > object.size)) return `part outside: ${at}`;
+        end = object.address + object.size;
+        previous = object.name;
+      }
+    }
+  }
+  return null;
+}
+
+test('the memory viewer places every value byte by byte and never moves it', () => {
+  const source = `struct Point { x: i64, y: i64 }
+enum Shape { Dot, Line(u64, u64) }
+fn bump(inout p: Point) { p.x += 1; }
+fn main() -> u64 {
+    let mut p = Point { x: 1, y: 2 };
+    bump(inout p);
+    let mut s = ChunkSeq::new();
+    s.push(1_u8);
+    s.push(2_u8);
+    let d = Shape::Dot;
+    region r(256) {
+        let h = r.box(9_i64);
+        r.get(h) as u64
+    }
+}
+`;
+  const trace = traceProgram(source);
+  assert.equal(trace.output, '9', trace.error);
+  const plan = planMemory(trace, source);
+  const steps = trace.steps.map((_, index) => memoryAt(plan, index));
+  const all = steps.flatMap(segments => segments.flatMap(segment => segment.objects));
+
+  const places = new Map();
+  for (const object of all) {
+    const at = places.get(object.key) ?? object.address;
+    assert.equal(object.address, at, `${object.key} moved`);
+    places.set(object.key, at);
+  }
+
+  const inCallee = steps.find(segments => segments[0].frames.length === 2)[0];
+  const [caller, borrowed] = inCallee.objects;
+  assert.deepEqual(borrowed.parts.map(part => [part.kind, part.size]), [['pointer', 8]]);
+  assert.deepEqual(caller.parts.map(part => part.borrow), ['write', 'write']);
+  assert(inCallee.frames[1].address < inCallee.frames[0].address, 'the stack grows down');
+
+  const sequence = all.filter(o => o.type === 'ChunkSeq' && o.owner === 'heap').at(-1);
+  assert.deepEqual(sequence.parts.map(part => [part.offset, part.size, part.kind]), [[0, 1, 'value'], [1, 1, 'value'], [2, 2, 'spare']]);
+
+  const dot = all.find(o => o.name === 'd');
+  assert.deepEqual(dot.parts.map(part => [part.kind, part.size]), [['tag', 8], ['unused', 16]]);
+
+  assert(all.some(o => o.address === arenaAddress(1) && o.value === '9'));
+  assert(all.some(o => o.parts.some(part => part.changed)));
+  assert.equal(linesTouched({ address: 60, size: 8 }), 2);
+  assert.deepEqual(cacheLines([{ address: 60, parts: [{ offset: 0, size: 8 }] }]).map(line => [line.address, line.pieces[0].column, line.pieces[0].length]), [[0, 60, 4], [64, 0, 4]]);
+});
+
 test('debugger traces every runnable listing to its documented output and inspects check-only listings', async () => {
   for (const asset of [
-    'debugger-ui.js', 'vesper-trace.js', 'vesper-parse.js',
+    'debugger-ui.js', 'memory-map.js', 'memory-viewer.js', 'vesper-trace.js', 'vesper-parse.js',
     'vesper-sugar.js', 'vesper-runtime.js', 'vesper-heap.js', 'vesper-builtins.js',
   ]) {
     await access(resolve(dist, asset));
@@ -772,6 +841,9 @@ test('debugger traces every runnable listing to its documented output and inspec
         tracedCount++;
         if (!result.ok || result.mode !== 'trace' || !result.steps.length || result.output !== expected) {
           failures.push({ file, name, expected, actual: result.ok ? result.output : result.error });
+        } else {
+          const overlap = firstOverlap(result, program);
+          if (overlap) failures.push({ file, name, expected: 'separate objects', actual: overlap });
         }
       } else {
         inspectedCount++;
