@@ -3784,8 +3784,9 @@ fn handler_env(
             for j in 0..env.len() / ENV_PAIR_WORDS {
                 let pair = j *% ENV_PAIR_WORDS;
                 if u64_at(in env, pair) == outer {
-                    inner.push(local);
-                    inner.push(u64_at(in env, inc(pair)));
+                    let target = u64_at(in env, inc(pair));
+                    let captures = env_captures(in env, outer, target);
+                    bind_function(inout inner, local, target, in captures);
                 }
             }
             continue;
@@ -3803,11 +3804,165 @@ fn handler_env(
         let v = widen_u64(source.dest);
         let target = static_function_scan(in program, in inline, in fns, in scan, fi, in env, v);
         if target != 0 {
-            inner.push(local);
-            inner.push(target);
+            let captures = closure_captures(
+                in program,
+                in inline,
+                in fns,
+                in scan,
+                fi,
+                in env,
+                v,
+                target,
+                0,
+            );
+            bind_function(inout inner, local, target, in captures);
         }
     }
     inner
+}
+
+// Construct only the real IR rows consumed by handler_env: a literal,
+// a single Bind, a closure that captures that literal, then a handler alias.
+fn capture_test_inst(op: u8, dest: u32, at: u64, count: u64) -> InstRow {
+    InstRow {
+        dest,
+        ty: 0,
+        s0: 0,
+        s1: 0,
+        has_token: 0,
+        tin: 0,
+        tout: 0,
+        fallible: 0,
+        op,
+        a: at,
+        n: count,
+    }
+}
+
+fn capture_test_fixture(rebound: bool) -> Program {
+    let mut program = @vesper/place-ir::program_new();
+    // Closure literal 0, and let load (slot 10) = value 1.
+    program.ops.push(0);
+    program.ops.push(0);
+    program.insts.push(capture_test_inst(Op::Closure, 1, 0, 2));
+    program.ops.push(1);
+    program.ops.push(Pat::Bind);
+    program.ops.push(0);
+    program.ops.push(0);
+    program.ops.push(10);
+    program.insts.push(capture_test_inst(Op::Bind, NONE32, 2, 5));
+    // Closure literal 2 captures load as slot 20.
+    program.ops.push(0);
+    program.ops.push(1);
+    program.ops.push(20);
+    program.ops.push(10);
+    program.insts.push(capture_test_inst(Op::Closure, 2, 7, 4));
+    program.ops.push(2);
+    program.ops.push(Pat::Bind);
+    program.ops.push(0);
+    program.ops.push(0);
+    program.ops.push(11);
+    program.insts.push(capture_test_inst(Op::Bind, NONE32, 11, 5));
+    // Handler 4 aliases recover (slot 11) to slot 30.
+    program.ops.push(0);
+    program.ops.push(0);
+    program.ops.push(0);
+    program.ops.push(1);
+    program.ops.push(30);
+    program.ops.push(11);
+    program.insts.push(capture_test_inst(Op::Handle, 3, 16, 6));
+    // A reassignment of load is not a statically resolvable binding.
+    if rebound {
+        program.ops.push(10);
+        program.insts.push(capture_test_inst(Op::Write, NONE32, 22, 1));
+    }
+    program.blocks.push(BlockRow {
+        ha: 0,
+        hn: 0,
+        i0: 0,
+        ic: program.insts.len(),
+        term: Term::Return,
+        ta: 0,
+        tn: 0,
+    });
+    program.fns.push(FnRow { name: 0, ha: 0, hn: 0, b0: 0, bc: 1, ta: 0, tn: 0 });
+    program
+}
+
+test {
+    fn test_handler_keeps_nested_closure_target() -> bool {
+        let program = capture_test_fixture(false);
+        let ctx = @vesper/check-data::input::ctx_new();
+        let none = ChunkSeq::new[u64]();
+        let scan = fn_scan_empty();
+        let env = handler_env(
+            in program,
+            in ctx,
+            in none,
+            in none,
+            in scan,
+            0,
+            in none,
+            program.inst(4),
+        );
+        let target = CLOSURE_TARGET +% 3;
+        let captures = env_captures(in env, 30, target);
+        env_lookup(in env, 30) == target
+            && !env_binds(in env, 20)
+            && env_lookup(in captures, 20) == CLOSURE_TARGET +% 1
+            && captures.len() == ENV_PAIR_WORDS
+    }
+
+    fn test_handler_forwards_parent_capture_groups() -> bool {
+        let program = capture_test_fixture(false);
+        let ctx = @vesper/check-data::input::ctx_new();
+        let none = ChunkSeq::new[u64]();
+        let scan = fn_scan_empty();
+        let target = CLOSURE_TARGET +% 3;
+        let mut env = ChunkSeq::new[u64]();
+        let mut captures = ChunkSeq::new[u64]();
+        bind_function(inout captures, 20, CLOSURE_TARGET +% 1, in none);
+        bind_function(inout env, 11, RUN_TIME_CHOICE, in none);
+        bind_function(inout env, 11, target, in captures);
+        bind_function(inout env, 11, CLOSURE_TARGET +% 8, in none);
+        bind_function(inout env, 99, CLOSURE_TARGET +% 9, in captures);
+        let inner = handler_env(
+            in program,
+            in ctx,
+            in none,
+            in none,
+            in scan,
+            0,
+            in env,
+            program.inst(4),
+        );
+        let nested = env_captures(in inner, 30, target);
+        env_lookup(in inner, 30) == RUN_TIME_CHOICE
+            && env_lookup(in nested, 20) == CLOSURE_TARGET +% 1
+            && nested.len() == ENV_PAIR_WORDS
+            && env_captures(in inner, 30, CLOSURE_TARGET +% 8).is_empty()
+            && !env_binds(in inner, 20)
+            && !env_binds(in inner, 99)
+    }
+
+    fn test_handler_does_not_invent_reassigned_capture() -> bool {
+        let program = capture_test_fixture(true);
+        let ctx = @vesper/check-data::input::ctx_new();
+        let none = ChunkSeq::new[u64]();
+        let scan = fn_scan_empty();
+        let env = handler_env(
+            in program,
+            in ctx,
+            in none,
+            in none,
+            in scan,
+            0,
+            in none,
+            program.inst(4),
+        );
+        let target = CLOSURE_TARGET +% 3;
+        env_lookup(in env, 30) == target && env_captures(in env, 30, target).is_empty()
+    }
 }
 
 // `native::static_function`: the name + 1 of the function value `v` of graph
