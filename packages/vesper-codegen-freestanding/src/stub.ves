@@ -59,6 +59,38 @@ const X86_PAGE_TABLE: u32 = 3;
 const X86_PAGE_LARGE: u32 = 0x83;
 const X86_LARGE_PAGE_BYTES: u32 = 0x200000;
 const X86_ENTRIES: u32 = 512;
+const X86_ENTRY_BYTES: u8 = 8;
+// A GDT descriptor's bytes and its high word's offset, and where a table
+// pointer's address follows its limit.
+const X86_DESCRIPTOR_BYTES: u32 = 8;
+const X86_HIGH_WORD_AT: u32 = 4;
+const X86_POINTER_BASE_AT: u32 = 2;
+// The GDT's code and data segment selectors.
+const X86_CODE_SELECTOR: u8 = 0x08;
+const X86_DATA_SELECTOR: u32 = 0x10;
+// A 64-bit interrupt gate: its bytes and the offsets of its fields. The
+// handler's address fills the first, the middle and the high offset fields.
+const X86_GATE_BYTES: u8 = 16;
+const X86_GATE_SELECTOR_AT: u8 = 2;
+const X86_GATE_TYPE_AT: u8 = 4;
+const X86_GATE_MIDDLE_AT: u8 = 6;
+const X86_GATE_HIGH_AT: u8 = 8;
+const X86_GATE_RESERVED_AT: u8 = 12;
+// Present, ring 0, interrupt gate, with no interrupt stack.
+const X86_GATE_TYPE: u16 = 0x8e00;
+// CR4's PAE, OSFXSR and OSXMMEXCPT bits.
+const X86_CR4_BITS: u32 = 0x620;
+// The EFER register and its long mode enable bit.
+const X86_MSR_EFER: u32 = 0xc0000080;
+const X86_EFER_LME: u32 = 0x100;
+// CR0 keeps every bit but EM, and sets paging and MP.
+const X86_CR0_WITHOUT_EM: u8 = 0xfb;
+const X86_CR0_PAGING_AND_MP: u32 = 0x80000002;
+// The bytes from the label the far return's address is taken at to the code
+// after it.
+const X86_FAR_RETURN_BYTES: u32 = 10;
+// Where the saved instruction pointer is above the vector and error code.
+const X86_FRAME_RIP_AT: u8 = 16;
 // The 64-bit code and the data descriptors' two words each.
 const X86_CODE_DESCRIPTOR_LOW: u32 = 0x0000ffff;
 const X86_CODE_DESCRIPTOR_HIGH: u32 = 0x00af9a00;
@@ -77,6 +109,7 @@ const X86_ERROR_CODE_VECTORS: u32 = 0x60227d00;
 // transmitter can take a byte.
 const X86_COM1: u32 = 0x3f8;
 const X86_COM1_LINE_STATUS: u32 = 0x3fd;
+const X86_COM1_CAN_SEND: u8 = 0x20;
 // The return address a call to a board routine pushes.
 const X86_RETURN_BYTES: u64 = 8;
 const X86_NOP: u8 = 0x90;
@@ -672,6 +705,27 @@ impl Asm {
         push32(inout self.code, value);
     }
 
+    // An instruction whose 8-bit displacement or immediate operand follows
+    // `opcode`.
+    fn op8(inout self.{code, broken}, in opcode: Str, value: u8) {
+        self.hex(in opcode);
+        self.code.push(value);
+    }
+
+    // A short jump to `target`, an offset already emitted.
+    fn x86_back(inout self.{code, broken}, in opcode: Str, target: u64) {
+        self.hex(in opcode);
+        let next = self.code.len() +% 1;
+        self.code.push(wrapping_u8(target -% next));
+    }
+
+    // `mov word [rdi + at], value`.
+    fn x86_field16(inout self.{code, broken}, at: u8, value: u16) {
+        self.op8(in "66 c7 47", at);
+        self.code.push(wrapping_u8(widen_u64(value)));
+        self.code.push(wrapping_u8(widen_u64(value) >> 8));
+    }
+
     // An instruction whose 32-bit address or immediate operand follows
     // `opcode`.
     fn op32(inout self.{code, broken}, in opcode: Str, value: u32) {
@@ -728,29 +782,58 @@ fn x86_enter_long_mode(inout asm.{broken, code}: Asm) {
     asm.op32(in "bf", X86_PD); // mov edi
     asm.op32(in "b8", X86_PAGE_LARGE); // mov eax
     asm.op32(in "b9", X86_ENTRIES); // mov ecx
-    // 1: mov [edi], eax; add eax, imm32; add edi, 8; loop 1b
+    // 1: mov [edi], eax; add eax, page; add edi, entry; loop 1b
+    let entry = asm.code.len();
     asm.op32(in "89 07 05", X86_LARGE_PAGE_BYTES);
-    asm.hex(in "83 c7 08 e2 f4");
+    asm.op8(in "83 c7", X86_ENTRY_BYTES);
+    asm.x86_back(in "e2", entry);
     // The null descriptor is zero.
-    asm.x86_store32(X86_GDT + 8, X86_CODE_DESCRIPTOR_LOW);
-    asm.x86_store32(X86_GDT + 12, X86_CODE_DESCRIPTOR_HIGH);
-    asm.x86_store32(X86_GDT + 16, X86_DATA_DESCRIPTOR_LOW);
-    asm.x86_store32(X86_GDT + 20, X86_DATA_DESCRIPTOR_HIGH);
+    let code_at = X86_GDT + X86_DESCRIPTOR_BYTES;
+    asm.x86_store32(code_at, X86_CODE_DESCRIPTOR_LOW);
+    asm.x86_store32(code_at + X86_HIGH_WORD_AT, X86_CODE_DESCRIPTOR_HIGH);
+    let data_at = code_at + X86_DESCRIPTOR_BYTES;
+    asm.x86_store32(data_at, X86_DATA_DESCRIPTOR_LOW);
+    asm.x86_store32(data_at + X86_HIGH_WORD_AT, X86_DATA_DESCRIPTOR_HIGH);
     asm.op32(in "66 c7 05", X86_GDTR); // mov word [gdtr], limit
     asm.code.push(wrapping_u8(widen_u64(X86_GDT_LIMIT)));
     asm.code.push(0);
-    asm.x86_store32(X86_GDTR + 2, X86_GDT);
+    asm.x86_store32(X86_GDTR + X86_POINTER_BASE_AT, X86_GDT);
     asm.op32(in "0f 01 15", X86_GDTR); // lgdt
-    // CR4: PAE, OSFXSR and OSXMMEXCPT.
-    asm.hex(in "b8 20 06 00 00 0f 22 e0");
+    asm.op32(in "b8", X86_CR4_BITS); // mov eax
+    asm.hex(in "0f 22 e0"); // mov cr4, eax
     asm.op32(in "b8", X86_PML4);
     asm.hex(in "0f 22 d8"); // mov cr3, eax
-    // EFER.LME.
-    asm.hex(in "b9 80 00 00 c0 0f 32 0d 00 01 00 00 0f 30");
-    // CR0: paging and MP on, EM off.
-    asm.hex(in "0f 20 c0 83 e0 fb 0d 02 00 00 80 0f 22 c0");
-    // call 1f; 1: pop eax; add eax, long_mode - 1b; push 8; push eax; retf
-    asm.hex(in "e8 00 00 00 00 58 05 0a 00 00 00 6a 08 50 cb");
+    asm.op32(in "b9", X86_MSR_EFER); // mov ecx
+    asm.hex(in "0f 32"); // rdmsr
+    asm.op32(in "0d", X86_EFER_LME); // or eax
+    asm.hex(in "0f 30"); // wrmsr
+    asm.hex(in "0f 20 c0"); // mov eax, cr0
+    asm.op8(in "83 e0", X86_CR0_WITHOUT_EM); // and eax
+    asm.op32(in "0d", X86_CR0_PAGING_AND_MP); // or eax
+    asm.hex(in "0f 22 c0"); // mov cr0, eax
+    // call 1f; 1: pop eax; add eax, long_mode - 1b; push code; push eax; retf
+    asm.hex(in "e8 00 00 00 00 58");
+    asm.op32(in "05", X86_FAR_RETURN_BYTES);
+    asm.op8(in "6a", X86_CODE_SELECTOR);
+    asm.hex(in "50 cb");
+}
+
+// Writes `ecx` interrupt gates from `rdi`, the first entering the code at
+// `rax` and each next one `X86_VECTOR_BYTES` on.
+fn x86_write_gates(inout asm.{broken, code}: Asm) {
+    let gate = asm.code.len();
+    asm.hex(in "66 89 07"); // mov [rdi], ax
+    asm.x86_field16(X86_GATE_SELECTOR_AT, wrapping_u16(widen_u64(X86_CODE_SELECTOR)));
+    asm.x86_field16(X86_GATE_TYPE_AT, X86_GATE_TYPE);
+    asm.hex(in "48 89 c2 48 c1 ea 10"); // mov rdx, rax; shr rdx, 16
+    asm.op8(in "66 89 57", X86_GATE_MIDDLE_AT); // mov [rdi + at], dx
+    asm.hex(in "48 c1 ea 10"); // shr rdx, 16
+    asm.op8(in "89 57", X86_GATE_HIGH_AT); // mov [rdi + at], edx
+    asm.op8(in "c7 47", X86_GATE_RESERVED_AT); // mov dword [rdi + at], 0
+    asm.imm32(0);
+    asm.op8(in "48 83 c0", wrapping_u8(X86_VECTOR_BYTES)); // add rax
+    asm.op8(in "48 83 c7", X86_GATE_BYTES); // add rdi
+    asm.x86_back(in "e2", gate); // loop
 }
 
 // The time-stamp counter's rate, measured over 10 ms of the PIT's channel 0,
@@ -778,7 +861,8 @@ fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     asm.label(Label::Start);
     x86_enter_long_mode(inout asm);
     // Long mode: the data segments, the stack and a zeroed `.bss`.
-    asm.hex(in "b8 10 00 00 00 8e d8 8e c0 8e d0 8e e0 8e e8");
+    asm.op32(in "b8", X86_DATA_SELECTOR); // mov eax
+    asm.hex(in "8e d8 8e c0 8e d0 8e e0 8e e8"); // mov ds, es, ss, fs, gs
     asm.x86_address(in "48 bc", Symbol::StackTop); // movabs rsp
     asm.x86_address(in "48 bf", Symbol::BssStart); // movabs rdi
     asm.x86_address(in "48 b9", Symbol::BssEnd); // movabs rcx
@@ -787,13 +871,11 @@ fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     asm.x86_rel32(in "48 8d 05", Label::Vectors); // lea rax, [rip + vectors]
     asm.op32(in "bf", X86_IDT); // mov edi
     asm.op32(in "b9", wrapping_u32(X86_VECTORS)); // mov ecx
-    asm.hex(in "66 89 07 66 c7 47 02 08 00 66 c7 47 04 00 8e");
-    asm.hex(in "48 89 c2 48 c1 ea 10 66 89 57 06 48 c1 ea 10 89 57 08");
-    asm.hex(in "c7 47 0c 00 00 00 00 48 83 c0 10 48 83 c7 10 e2 ce");
+    x86_write_gates(inout asm.{broken, code});
     asm.op32(in "66 c7 04 25", X86_IDTR); // mov word [idtr], limit
     asm.code.push(wrapping_u8(widen_u64(X86_IDT_LIMIT)));
     asm.code.push(wrapping_u8(widen_u64(X86_IDT_LIMIT) >> 8));
-    asm.op32(in "48 c7 04 25", X86_IDTR + 2); // mov qword [idtr + 2], idt
+    asm.op32(in "48 c7 04 25", X86_IDTR + X86_POINTER_BASE_AT); // mov qword, idt
     asm.imm32(X86_IDT);
     asm.op32(in "0f 01 1c 25", X86_IDTR); // lidt
     asm.x86_call(Symbol::Main);
@@ -813,7 +895,9 @@ fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
     }
     asm.label(Label::TrapEntry);
     // trap(vector, rip, cr2) on an empty stack.
-    asm.hex(in "48 8b 3c 24 48 8b 74 24 10 0f 20 d2");
+    asm.hex(in "48 8b 3c 24"); // mov rdi, [rsp]
+    asm.op8(in "48 8b 74 24", X86_FRAME_RIP_AT); // mov rsi, [rsp + at]
+    asm.hex(in "0f 20 d2"); // mov rdx, cr2
     asm.x86_address(in "48 bc", Symbol::StackTop);
     asm.x86_call(Symbol::Trap);
     asm.x86_rel32(in "e9", Label::Park);
@@ -822,19 +906,28 @@ fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
         // Success is a triple fault, which ends `qemu -no-reboot` with status
         // 0: an empty IDT, then `int3`. A failure goes to the debug-exit
         // device, which ends QEMU with status `code << 1 | 1`.
-        asm.hex(in "48 85 ff 75 13"); // test rdi, rdi; jnz failed
+        asm.hex(in "48 85 ff 75"); // test rdi, rdi; jnz failed
+        // The jump's displacement, known once the success path is emitted.
+        let jump = asm.code.len();
+        asm.code.push(0);
         asm.op32(in "66 c7 04 25", X86_IDTR);
         asm.hex(in "00 00");
         asm.op32(in "0f 01 1c 25", X86_IDTR);
-        asm.hex(in "cc 89 f8"); // int3; failed: mov eax, edi
+        asm.hex(in "cc"); // int3
+        let skipped = asm.code.len() -% jump -% 1;
+        let _ = asm.code.try_set(jump, wrapping_u8(skipped));
+        asm.hex(in "89 f8"); // failed: mov eax, edi
         asm.op32(in "ba", wrapping_u32(exit_base)); // mov edx
         asm.hex(in "ef"); // out dx, eax
     }
     asm.x86_rel32(in "e9", Label::Park);
     asm.label(Label::Putc);
     asm.op32(in "ba", X86_COM1_LINE_STATUS);
-    // 1: in al, dx; test al, 0x20; jz 1b
-    asm.hex(in "ec a8 20 74 fb");
+    // 1: in al, dx; test al, can send; jz 1b
+    let wait = asm.code.len();
+    asm.hex(in "ec");
+    asm.op8(in "a8", X86_COM1_CAN_SEND);
+    asm.x86_back(in "74", wait);
     asm.op32(in "ba", X86_COM1);
     asm.hex(in "89 f8 ee c3"); // mov eax, edi; out dx, al; ret
     asm.label(Label::Ticks);
