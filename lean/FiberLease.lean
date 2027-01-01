@@ -997,7 +997,7 @@ with a live escrow lease and a worker, as required by the recording branch. -/
 def taskSource : List UInt8 :=
   ves_bytes_cat [
     ("../packages/vesper-pulse-native/src/runtime.ves", "fn takes_cancel(", "/// Whether an event may resume"),
-    ("../packages/vesper-pulse-native/src/runtime.ves", "let cancel = takes_cancel(", "owner.cancel = point;"),
+    ("../packages/vesper-pulse-native/src/runtime.ves", "let cancel = takes_cancel(", "owner.cancel = Option::Some(point);"),
     ("../packages/vesper-pulse-native/src/runtime.ves", "if ended.bound {", "if exit_completes(")
   ]
 
@@ -1026,20 +1026,20 @@ noncomputable def parseTask (task : List UInt8) : Option (Bool × Bool × Bool �
   let "fn" :: "takes_cancel(requested:" :: "bool," :: "scoped:" :: "bool," :: "taken:" ::
       "bool)" :: "->" :: "bool" :: "{" :: "(requested" :: join :: "scoped)" :: "&&" :: first ::
       "}" :: "let" :: "cancel" :: "=" :: "takes_cancel(" :: "event.cancelled," :: "owner.bound" ::
-      "&&" :: "rt.cancelled," :: "owner.cancel" :: takenCmp :: "CANCEL_NONE," :: ");" :: "if" ::
-      "cancel" :: "{" :: "owner.cancel" :: "=" :: "point;" :: record := tokens task | none
+      "&&" :: "rt.cancelled," :: takenCmp :: ");" :: "if" :: "cancel" :: "{" :: "owner.cancel" ::
+      "=" :: "Option::Some(point);" :: record := tokens task | none
   let "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" :: "rt," :: "task)" :: "{" ::
       "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" :: "rt.pool," :: "sink" ::
-      "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: "ended.cancel" :: sentCmp ::
-      "CANCEL_NONE," :: rest := record | none
+      "entry.lease," :: "status" :: doneCmp :: "EXIT_COMPLETE," :: sentCmp :: rest := record | none
   guard <| rest == ["),", "Option::None", "=>", "{}", "}", "rt.records.push(TaskRecord", "{",
     "fiber_id:", "ended.fiber_id,", "status,", "result,", "cancelled:", "ended.cancel,", "parks,",
     "});", "}", "if", "exit_completes("]
   -- A task refuses a second cancellation when `taken` is negated and the
   -- caller passes whether one was taken.
   let negated ← polarity "!taken" "taken" first
-  let recorded ← polarity "!=" "==" takenCmp
-  return (← polarity "||" "&&" join, negated == recorded, ← polarity "!=" "==" sentCmp,
+  let recorded ← polarity "owner.cancel.is_some()," "owner.cancel.is_none()," takenCmp
+  let sent ← polarity "ended.cancel.is_some()," "ended.cancel.is_none()," sentCmp
+  return (← polarity "||" "&&" join, negated == recorded, sent,
           ← polarity "==" "!=" doneCmp)
 
 noncomputable def parseFinish (finish : List UInt8) : Option (Action × Action) := do
@@ -1095,9 +1095,9 @@ def opTag : String → Option Operation
   | _ => none
 
 def pointTag : String → Option CancelPoint
-  | "CANCEL_BEFORE_START);" => some .beforeStart
-  | "CANCEL_AFTER_YIELD);" => some .afterYield
-  | "CANCEL_DURING_IO)" => some .duringIo
+  | "Result::Ok(CANCEL_BEFORE_START);" => some .beforeStart
+  | "Result::Ok(CANCEL_AFTER_YIELD);" => some .afterYield
+  | "Result::Ok(CANCEL_DURING_IO)" => some .duringIo
   | _ => none
 
 -- The rules, the flag a start is queued with, and the flag a cancel sets on a
@@ -1111,14 +1111,14 @@ def dispatchSource : List UInt8 :=
 
 noncomputable def parseDispatch (src : List UInt8) : Option Dispatch := do
   let "fn" :: "resume_point(created:" :: "bool," :: "kind:" :: "u64," :: "op:" :: "u64)" ::
-      "->" :: "(u64," :: "u64)" :: "{" :: "if" :: "created" :: "{" :: "if" :: "kind" :: "!=" ::
-      "EVENT_START" :: "{" :: "return" :: "(FAULT_BEFORE_START," :: "CANCEL_NONE);" :: "}" ::
-      "return" :: "(FAULT_NONE," :: before :: "}" :: "if" :: "kind" :: "==" :: "EVENT_START" ::
-      "{" :: "return" :: "(FAULT_STARTED_TWICE," :: "CANCEL_NONE);" :: "}" :: "if" :: "kind" ::
-      "==" :: "EVENT_YIELD" :: "{" :: "if" :: "op" :: yieldCmp :: yieldOp :: "{" :: "return" ::
-      "(FAULT_YIELD_TO_READ," :: "CANCEL_NONE);" :: "}" :: "return" :: "(FAULT_NONE," ::
-      after :: "}" :: "if" :: "op" :: readCmp :: readOp :: "{" :: "return" ::
-      "(FAULT_IO_TO_YIELD," :: "CANCEL_NONE);" :: "}" :: "(FAULT_NONE," :: during :: "}" ::
+      "->" :: "Result[u64," :: "u64]" :: "{" :: "if" :: "created" :: "{" :: "if" :: "kind" ::
+      "!=" :: "EVENT_START" :: "{" :: "return" :: "Result::Err(FAULT_BEFORE_START);" :: "}" ::
+      "return" :: before :: "}" :: "if" :: "kind" :: "==" :: "EVENT_START" :: "{" :: "return" ::
+      "Result::Err(FAULT_STARTED_TWICE);" :: "}" :: "if" :: "kind" :: "==" :: "EVENT_YIELD" ::
+      "{" :: "if" :: "op" :: yieldCmp :: yieldOp :: "{" :: "return" ::
+      "Result::Err(FAULT_YIELD_TO_READ);" :: "}" :: "return" :: after :: "}" :: "if" :: "op" ::
+      readCmp :: readOp :: "{" :: "return" :: "Result::Err(FAULT_IO_TO_YIELD);" :: "}" ::
+      during :: "}" ::
       queued := tokens src | none
   let ["rt.ready.push(Event", "{", "task,", "kind:", "EVENT_START,", "cancelled:", initial,
        "errno:", "0,", "start:", "0,", "len:", "0", "});", "wrapped.cancelled", "=",

@@ -26,8 +26,8 @@ use @vesper/check-effects::walker::{
     syms_new,
     walk_new,
 };
-use @vesper/front::parse::realtime_stack_budget;
-use self::build::{constant_time, det_float, realtime, world_function};
+use @vesper/front::parse::{realtime_stack_budget, stack_limit_bytes};
+use self::build::{constant_time, det_float, realtime, stack_limit, world_function};
 
 const ISA_EFFECT: Str = "Isa";
 
@@ -178,13 +178,25 @@ fn combined(at: u64) -> u64 {
     at & SOURCE_OFFSET_MASK
 }
 
-fn declared_budget(in source: Slice[u8], f: Fun) -> Option[u64] {
+// Where the declaration of `f` is in `source`, attributes first.
+fn declaration_span(in source: Slice[u8], f: Fun) -> Option[(u64, u64)] {
     let start = combined(f.start);
     let end = combined(f.end);
     if start > end || end > source.len() {
         return Option::None;
     }
+    Option::Some((start, end))
+}
+
+fn declared_budget(in source: Slice[u8], f: Fun) -> Option[u64] {
+    let (start, end) = declaration_span(in source, f)?;
     realtime_stack_budget(in source[start..end])
+}
+
+// The bytes of the `@stack_limit` that `f` declares.
+fn declared_stack_limit(in source: Slice[u8], f: Fun) -> Option[u64] {
+    let (start, end) = declaration_span(in source, f)?;
+    stack_limit_bytes(in source[start..end])
 }
 
 // `source` is the combined source of the modules `prog` spans.
@@ -195,6 +207,7 @@ pub fn capture(
         cap_det_float,
         cap_realtime,
         cap_reject_unbounded,
+        cap_stack_limit,
         error_text,
         failed,
         names,
@@ -265,12 +278,17 @@ pub fn capture(
         if caps_mode && caps != 0 {
             policies(inout scratch, inout ctx, in src, in prog, inout walk, in source, f, name);
         }
+        if caps_mode {
+            if let Option::Some(bytes) = declared_stack_limit(in source, f) {
+                stack_limit(inout ctx, name, bytes);
+            }
+        }
     }
     true
 }
 
 test {
-    use @vesper/front::parse::realtime_stack_budget;
+    use @vesper/front::parse::{realtime_stack_budget, stack_limit_bytes};
 
     fn budget(in declaration: Str) -> Option[u64] {
         realtime_stack_budget(in declaration.as_bytes())
@@ -289,5 +307,12 @@ test {
         budget(in "@realtime\nfn f() {}") == Option::None
             && budget(in "@realtime(period_us = 1333)\nfn f() {}") == Option::None
             && budget(in "fn f() { stack_budget_bytes = 8 }") == Option::None
+    }
+
+    fn test_stack_limit_names_its_bytes() -> bool {
+        let limit = "@realtime(stack_budget_bytes = 8) @stack_limit(bytes = 1_024) pub fn f() {}";
+        stack_limit_bytes(in limit.as_bytes()) == Option::Some(1024)
+            && budget(in limit) == Option::Some(8)
+            && stack_limit_bytes(in "fn f(bytes: u64) { }".as_bytes()) == Option::None
     }
 }

@@ -137,13 +137,8 @@ fn initializer(inout p: Parser, in src: Slice[u8], strict: bool) -> bool {
     words(
         inout p,
         in src,
-        in "{ let mut slots : ChunkSeq [ u64 ] = ChunkSeq :: new [ u64 ] ( ) ; let mut i : u64 = 0 ;",
+        in "{ let mut slots : ChunkSeq [ u64 ] = ChunkSeq :: new [ u64 ] ( ) ; slots . resize ( 8 , 0 ) ;",
     )
-        && words(
-            inout p,
-            in src,
-            in "loop { if i >= 8 { break ; } slots . push ( 0 ) ; i = wrapping_add ( i , 1 ) ; }",
-        )
         && words(
             inout p,
             in src,
@@ -270,9 +265,20 @@ fn probe_step(inout p: Parser, in src: Slice[u8]) -> bool {
     words(inout p, in src, in "i = wrapping_add ( i , 1 ) & self . mask ; } }")
 }
 
-fn search(inout p: Parser, in src: Slice[u8]) -> bool {
+// The two key lookups read through views taken before the loop. Neither
+// writes the index, so a view stays equal to the array it was taken from.
+fn lookup_views(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "{ let slots = self . slots . as_slice ( ) ; let hashes = self . hashes . as_slice ( ) ; let mut i = h & self . mask ;",
+    )
+}
+
+fn lookup(inout p: Parser, in src: Slice[u8]) -> bool {
     words(inout p, in src, in "fn find_slot ( in self , k : K , h : u64 ) -> u64")
-        && probe_start(inout p, in src)
+        && lookup_views(inout p, in src)
+        && words(inout p, in src, in "loop { let s = at ( in slots , i , 0 ) ;")
         && words(
             inout p,
             in src,
@@ -281,7 +287,7 @@ fn search(inout p: Parser, in src: Slice[u8]) -> bool {
         && words(
             inout p,
             in src,
-            in "if at ( in self . hashes . as_slice ( ) , e , 0 ) == h { match self . keys . try_get ( e ) {",
+            in "if at ( in hashes , e , 0 ) == h { match self . keys . try_get ( e ) {",
         )
         && words(
             inout p,
@@ -289,6 +295,46 @@ fn search(inout p: Parser, in src: Slice[u8]) -> bool {
             in "Option :: Some ( x ) => { if x . eq ( k ) { break i ; } } , Option :: None => { } , } } }",
         )
         && probe_step(inout p, in src)
+}
+
+// The lookup an insertion uses. It ends where `find_slot` ends, and on a
+// miss returns the first tombstone passed, else the empty slot that ended
+// the walk. `FlatTableGrowth.reused_slot_is_first_vacant` proves that this
+// is the slot `place` would choose.
+fn insertion_lookup(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "fn find_insert_slot ( in self , k : K , h : u64 ) -> ( u64 , u64 )")
+        && lookup_views(inout p, in src)
+        && words(
+            inout p,
+            in src,
+            in "let mut free = none_id ( ) ; loop { let s = at ( in slots , i , 0 ) ;",
+        )
+        && words(
+            inout p,
+            in src,
+            in "if s == 0 { return ( none_id ( ) , if free == none_id ( ) { i } else { free } ) ; }",
+        )
+        && words(
+            inout p,
+            in src,
+            in "if s == none_id ( ) { if free == none_id ( ) { free = i ; } } else { let e = wrapping_sub ( s , 1 ) ;",
+        )
+        && words(
+            inout p,
+            in src,
+            in "if at ( in hashes , e , 0 ) == h { match self . keys . try_get ( e ) {",
+        )
+        && words(
+            inout p,
+            in src,
+            in "Option :: Some ( x ) => if x . eq ( k ) { return ( i , none_id ( ) ) ; } , Option :: None => { } , } } }",
+        )
+        && probe_step(inout p, in src)
+}
+
+fn search(inout p: Parser, in src: Slice[u8]) -> bool {
+    lookup(inout p, in src)
+        && insertion_lookup(inout p, in src)
         && words(inout p, in src, in "fn slot_of ( in self , h : u64 , value : u64 ) -> u64")
         && probe_start(inout p, in src)
         && words(inout p, in src, in "if s == value || s == 0 { break i ; }")
@@ -312,12 +358,7 @@ fn placement(inout p: Parser, in src: Slice[u8]) -> bool {
         && words(
             inout p,
             in src,
-            in "fn rebuild ( inout self , capacity : u64 ) { self . slots . clear ( ) ; let mut i : u64 = 0 ;",
-        )
-        && words(
-            inout p,
-            in src,
-            in "loop { if i >= capacity { break ; } self . slots . push ( 0 ) ; i = wrapping_add ( i , 1 ) ; }",
+            in "fn rebuild ( inout self , capacity : u64 ) { self . slots . clear ( ) ; self . slots . resize ( capacity , 0 ) ;",
         )
         && words(
             inout p,
@@ -335,6 +376,15 @@ fn placement(inout p: Parser, in src: Slice[u8]) -> bool {
 
 pub fn dispatch(inout p: Parser, in src: Slice[u8]) -> bool {
     words(inout p, in src, in "let h = mix ( k . hash ( ) ) ; let s = self . find_slot ( k , h ) ;")
+}
+
+// `dispatch` for an insertion, which also keeps the slot a miss can reuse.
+pub fn insertion_dispatch(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(
+        inout p,
+        in src,
+        in "let h = mix ( k . hash ( ) ) ; let ( s , reusable ) = self . find_insert_slot ( k , h ) ;",
+    )
 }
 
 pub fn decode(inout p: Parser, in src: Slice[u8]) -> bool {
@@ -448,4 +498,48 @@ pub fn context(inout p: Parser, in src: Slice[u8], inserting: bool) -> Option[u6
             after_observers
         }
     )
+}
+
+test {
+    fn lookup_matches(in on_empty: Str, in on_tombstone: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(in "fn find_insert_slot(in self, k: K, h: u64) -> (u64, u64) { ");
+        source.push_str(in "let slots = self.slots.as_slice(); ");
+        source.push_str(in "let hashes = self.hashes.as_slice(); ");
+        source.push_str(in "let mut i = h & self.mask; let mut free = none_id(); ");
+        source.push_str(in "loop { let s = at(in slots, i, 0); if s == 0 { ");
+        source.push_str(in on_empty);
+        source.push_str(in " } if s == none_id() { ");
+        source.push_str(in on_tombstone);
+        source.push_str(in " } else { let e = s -% 1; if at(in hashes, e, 0) == h { ");
+        source.push_str(in "match self.keys.try_get(e) { ");
+        source.push_str(in "Option::Some(x) => if x.eq(k) { return (i, none_id()); }, ");
+        source.push_str(in "Option::None => {}, } } } i = (i +% 1) & self.mask; } }");
+        let mut p = match self::boolean_contract::spec_parser(in source.as_bytes(), false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        insertion_lookup(inout p, in source.as_bytes())
+    }
+
+    fn test_insertion_lookup_matches_the_written_body() -> bool {
+        lookup_matches(
+            in "return (none_id(), if free == none_id() { i } else { free });",
+            in "if free == none_id() { free = i; }",
+        )
+    }
+
+    fn test_insertion_lookup_refuses_a_miss_without_a_slot() -> bool {
+        !lookup_matches(
+            in "return (none_id(), if free == none_id() { free } else { i });",
+            in "if free == none_id() { free = i; }",
+        )
+    }
+
+    fn test_insertion_lookup_refuses_ending_at_a_tombstone() -> bool {
+        !lookup_matches(
+            in "return (none_id(), if free == none_id() { i } else { free });",
+            in "return (none_id(), i);",
+        )
+    }
 }

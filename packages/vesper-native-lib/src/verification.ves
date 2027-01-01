@@ -4,9 +4,18 @@
 use @vesper/backend-checks::{render_report, render_verified};
 use @vesper/backend-checks-input::build::{Emitted, begin, emit};
 use @vesper/backend-checks-input::source_wire::restore;
-use @vesper/backend-checks::input::{Cx, FDW, LAYOUT_AGGREGATE};
-use @vesper/backend-checks::util::{g, put, put_at, putn, puts, set_insert};
-use @vesper/backend-checks::verify::run;
+use @vesper/backend-checks::input::{
+    Cx,
+    FDW,
+    LAYOUT_AGGREGATE,
+    STACK_LIMIT_BYTES_AT,
+    STACK_LIMIT_WORDS,
+    WF_SPECIALIZED,
+    wfw,
+    world_fn,
+};
+use @vesper/backend-checks::util::{NONE, g, put, put_at, putn, puts, set_insert};
+use @vesper/backend-checks::verify::{capability_verifiers, run};
 use @vesper/check-data::input::{Reader, read_ctx};
 use @vesper/check-data::types::TyPass;
 use @vesper/check-data::util::{add, n32, return_vector, take_vector, w};
@@ -27,6 +36,7 @@ use @vesper/cranelift-native::machine::FUNCTION_NAMESPACE;
 use @vesper/place-ir::read_program_sized;
 use self::{Reader as RequestReader, at64};
 use self::declare::{Declared, first_task, push_roots};
+use super::freestanding::{FreestandingLog, StackLimit};
 
 // The bit after the existing source-locations bit. A set bit requires
 // exactly one length-prefixed metadata section following the calls wire.
@@ -106,6 +116,43 @@ fn inlined_members(in copies: Copies, key: u64, source: u64) -> ChunkSeq[u64] {
         members.extend(in copies.lists[start..add(start, count)]);
     }
     members
+}
+
+// The `@stack_limit` rows of the verifier section `section`, into `log`: a
+// freestanding image measures them on its linked objects, runtime included.
+// The answer is whether the section also asks for an audit of the emitted
+// code, or None when it cannot be read.
+pub fn freestanding_limits(
+    in m: Module,
+    in section: Slice[u8],
+    inout log.{limits, limit_names}: FreestandingLog,
+) -> Option[bool] {
+    // Only the rows are read here, so a target the audit does not cover, such
+    // as bare RISC-V, does not matter.
+    let mut ctx = begin(m.raw.target, "", "", 0, true);
+    if !restore(inout ctx, in section) {
+        return Option::None;
+    }
+    for e in 0..ctx.cap_stack_limit.len() / STACK_LIMIT_WORDS {
+        let base = e *% STACK_LIMIT_WORDS;
+        let function = g(in ctx.cap_stack_limit, base);
+        let row = world_fn(in ctx, function);
+        let name_start = log.limit_names.len();
+        ctx.names.write(n32(function), inout log.limit_names);
+        log.limits.push(StackLimit {
+            name_start,
+            name_end: log.limit_names.len(),
+            bytes: g(in ctx.cap_stack_limit, add(base, STACK_LIMIT_BYTES_AT)),
+            expanded: row != NONE && wfw(in ctx, row, WF_SPECIALIZED) == 1,
+            logged: false,
+        });
+    }
+    Option::Some(ctx.requested != 0 || capability_verifiers(in ctx) != 0)
+}
+
+// Leave `@stack_limit` to the image's own check.
+pub fn drop_stack_limits(inout audit.{ctx.cap_stack_limit}: Audit) {
+    audit.ctx.cap_stack_limit.clear();
 }
 
 // The calls wire carries the substitutions, including specialized function

@@ -346,7 +346,7 @@ fn scalar_type(
     if !l.ok || l.aggregate {
         return false;
     }
-    scalar(in t, in names, in d, k, d.fn_info(f.func_index), ty, inout err) != V_NONE
+    scalar(in t, in names, in d, k, d.record_of(f.func_index), ty, inout err) != V_NONE
 }
 
 // A `ChunkSeq`, which a call passes and returns as its handle word
@@ -624,8 +624,8 @@ fn value_targets(
     let header = p.function(fi).ha;
     let mut i = inc(header);
     for _ in 0..p.op(header) {
-        let bound = bound_function(inout names, in t, in vars, widen_u64(n32(p.op(i))));
-        if bound != NONE32 {
+        let param = widen_u64(n32(p.op(i)));
+        if let Option::Some(bound) = bound_function(inout names, in t, in vars, param) {
             add_word(bound, inout targets);
         }
         let nproj = p.op(add(i, HEADER_PARAM_PROJECTIONS));
@@ -642,8 +642,10 @@ fn value_targets(
                     continue;
                 }
                 let root = n32(p.op(inst.a));
-                let source = d.function(root);
-                if source == NONE32 || w(d.fn_info(source).generic_count) != 0 {
+                let Option::Some(source) = d.function(root) else {
+                    continue;
+                };
+                if w(d.fn_info(source).generic_count) != 0 {
                     continue;
                 }
                 let locals = header_locals(in p, f);
@@ -900,9 +902,10 @@ fn static_function(
     if once != NONE64 {
         return static_function(in d, in p, in t, f, in defs, in locals, once);
     }
-    let source = d.function(root);
-    if source == NONE32
-        || w(d.fn_info(source).generic_count) != 0
+    let Option::Some(source) = d.function(root) else {
+        return 0;
+    };
+    if w(d.fn_info(source).generic_count) != 0
         || is_local(in locals, inc(widen_u64(root)))
         || has_param(in p, f, root)
     {
@@ -916,10 +919,9 @@ fn static_function(
 // value is not followed (its result may be a parameter).
 fn returning_graph(in d: Calls, in p: Program, in t: Types, a: u64) -> u64 {
     let name = n32(p.op(a));
-    let source = d.function(name);
-    if source == NONE32 {
+    let Option::Some(source) = d.function(name) else {
         return NO_GRAPH;
-    }
+    };
     let info = d.fn_info(source);
     let row = t.row(info.row);
     if w(info.generic_count) != 0
@@ -1115,7 +1117,7 @@ fn record_params(
     in vars: IVars,
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
-    if d.function(f.name) == NONE32 {
+    if d.function(f.name).is_none() {
         return r#out;
     }
     let conc = concrete(inout t, inout names, in d, f.name, in vars);
@@ -1576,10 +1578,9 @@ fn plain_call(
     } else {
         n32(target -% 1)
     };
-    let source = d.function(callee);
-    if source == NONE32 {
+    let Option::Some(source) = d.function(callee) else {
         return NO_CALLEE;
-    }
+    };
     let info = d.fn_info(source);
     let nargs = p.op(inc(a));
     let types_at = add(add(a, CALL_ARGS_AT), nargs *% ARG_WORDS);
@@ -1900,10 +1901,9 @@ fn value_word(
     in task: Task,
     name: u32,
 ) -> u64 {
-    let source = d.function(name);
-    if source == NONE32 {
+    let Option::Some(source) = d.function(name) else {
         return NO_CALLEE;
-    }
+    };
     let info = d.fn_info(source);
     if w(info.generic_count) != 0 {
         return NO_CALLEE;
@@ -1993,7 +1993,7 @@ fn dyn_call_word(
         if j == 0 {
             let receiver = default_type(inout t, param.ty);
             let boxed = boxed_object(in t, k, receiver);
-            if boxed == NONE32 || (pass != PASS_IN && pass != PASS_INOUT && pass != PASS_SINK) {
+            if boxed.is_none() || (pass != PASS_IN && pass != PASS_INOUT && pass != PASS_SINK) {
                 return NO_CALLEE;
             }
             if pass == PASS_SINK {
@@ -2245,9 +2245,9 @@ fn graph_calls(
             let target = if inst.op == Op::Indirect && vars.len() != 0 {
                 bound_value(inout names, in t, in p, fi, in vars, p.op(inst.a))
             } else {
-                NONE32
+                Option::None
             };
-            if inst.op != Op::Call && target == NONE32 {
+            if inst.op != Op::Call && target.is_none() {
                 continue;
             }
             let bound = bound_args(in d, in p, in t, f, in defs, in locals, inst.a);
@@ -2283,10 +2283,9 @@ fn graph_calls(
                 inst.s0,
                 inst.s1,
                 inst.a,
-                if target == NONE32 {
-                    NO_TARGET
-                } else {
-                    inc(w(target))
+                match target {
+                    Option::Some(found) => inc(w(found)),
+                    Option::None => NO_TARGET,
                 },
                 bound,
                 field_args(in t, in names, in p, f, in defs, inst.a)
@@ -2296,10 +2295,9 @@ fn graph_calls(
             // a callback field even if the helper itself makes no call.
             // Its own entry does not occur in the nested site list.
             if word == INLINE_CALL {
-                let name = if target == NONE32 {
-                    n32(p.op(inst.a))
-                } else {
-                    target
+                let name = match target {
+                    Option::Some(found) => found,
+                    Option::None => n32(p.op(inst.a)),
                 };
                 let graph = graph_of.try_get(w(name)).unwrap_or(0);
                 if graph != 0 {
@@ -2500,9 +2498,11 @@ fn inline_instance_vars(
     if inst.op == Op::Indirect {
         return outer.copy_of();
     }
-    let source = d.function(n32(p.op(inst.a)));
     let mut r#out = ivars_new();
-    if source == NONE32 || w(d.fn_info(source).generic_count) == 0 {
+    let Option::Some(source) = d.function(n32(p.op(inst.a))) else {
+        return r#out;
+    };
+    if w(d.fn_info(source).generic_count) == 0 {
         return r#out;
     }
     let subst = outer.vars();
@@ -2854,10 +2854,9 @@ fn vtable_slots(
     let subst = vars.vars();
     let substituted = substitute(inout t, ty, in subst);
     let boxed = default_type(inout t, substituted);
-    let object = boxed_object(in t, k, boxed);
-    if object == NONE32 {
+    let Option::Some(object) = boxed_object(in t, k, boxed) else {
         return;
-    }
+    };
     let actual = match header_value_type(in p, f, p.op(add(add(a, CALL_ARGS_AT), 1))) {
         Option::Some(v) => {
             substitute(inout t, v, in subst) |> default_type(inout t, _)
@@ -2867,11 +2866,10 @@ fn vtable_slots(
     if is_object(in t, k, actual) {
         return;
     }
-    let row_index = vtable(inout t, in d, object, actual);
-    if row_index == NONE32 {
+    let Option::Some(row_index) = vtable(inout t, in d, object, actual) else {
         o.push(VTABLE_SITE);
         return;
-    }
+    };
     vtable_words(inout ls, inout t, inout names, in wd, in d, k, in task, row_index, inout o);
 }
 
@@ -2969,20 +2967,18 @@ fn method_site_word(
         },
         Option::None => return NO_CALLEE,
     };
-    let object = boxed_object(in t, k, receiver);
-    if object == NONE32 {
+    let Option::Some(object) = boxed_object(in t, k, receiver) else {
         return NO_CALLEE;
-    }
+    };
     let none = ivars_new();
     let target = concrete(inout t, inout names, in d, method, in none);
     if target.params.is_empty() {
         return NO_CALLEE;
     }
     let actual = default_type(inout t, target.param(0).ty);
-    let row_index = vtable(inout t, in d, object, actual);
-    if row_index == NONE32 {
+    let Option::Some(row_index) = vtable(inout t, in d, object, actual) else {
         return NO_CALLEE;
-    }
+    };
     let row = d.vtable_row(w(row_index));
     let mut slotted = false;
     for i in 0..w(row.method_count) {
@@ -2992,7 +2988,7 @@ fn method_site_word(
     // have no instances to call.
     let mut built = false;
     for i in 0..task.found.tables.len() {
-        built = built || task.found.tables.try_get(i).unwrap_or(NONE32) == row_index;
+        built = built || task.found.tables.try_get(i) == Option::Some(row_index);
     }
     if !slotted || !built {
         return NO_CALLEE;
@@ -3035,7 +3031,7 @@ fn vtable_slot(
         || widen_u64(receiver.pass) == PASS_INOUT);
     // A method with effects or `Fail` is never called for a struct or enum
     // result (`dyn_call_word`), so its slot stays the method itself.
-    let row = t.row(d.fn_info(f.func_index).row);
+    let row = t.row(d.record_of(f.func_index).row);
     let stored = row.n == 0
         && row.tail == 0
         && stored_result(inout ls, inout t, inout names, in wd, f.result);
