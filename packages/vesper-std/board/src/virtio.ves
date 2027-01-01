@@ -35,15 +35,25 @@ const FEATURE_VERSION_1_WORD: u64 = 1;
 // bytes: the buffer's address, its length, then flags and the next index.
 const QUEUE_SIZE: u64 = 8;
 const DESCRIPTOR_BYTES: u64 = 16;
+const DESCRIPTOR_LENGTH_AT: u64 = 8;
+// The word of the flags and, above them, the next index.
+const DESCRIPTOR_LINK_AT: u64 = 12;
+const DESCRIPTOR_NEXT_SHIFT: u32 = 16;
 const AVAILABLE_AT: u64 = 128;
+// A ring's first word holds its flags and, above them, its index.
+const RING_INDEX_SHIFT: u32 = 16;
 const USED_AT: u64 = 256;
 // The bytes of a queue's memory that `submit` and `describe` use.
 pub const QUEUE_BYTES: u64 = 384;
 const DESCRIPTOR_NEXT: u64 = 1;
 // The device writes the buffer.
 pub const DESCRIPTOR_WRITE: u64 = 2;
+// A 64-bit value is two words, the low one first.
 const LOW_WORD: u64 = 0xffff_ffff;
-const HALF_MASK: u64 = 0xffff;
+const HIGH_WORD_AT: u64 = 4;
+const HIGH_WORD_SHIFT: u32 = 32;
+// A ring's index counts up to this and wraps.
+const INDEX_MASK: u64 = 0xffff;
 
 // The first transport that holds a device of kind `id`.
 pub fn find_device(id: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
@@ -83,9 +93,14 @@ pub fn negotiate(transport: u64, wanted: u64) -> Option[u64] eff [Ffi[VesperBoar
     Option::Some(accepted)
 }
 
-fn store_address(register: u64, address: u64) eff [Ffi[VesperBoard]] {
-    vesper_board_store32(register, address & LOW_WORD);
-    vesper_board_store32(register +% 4, address >> 32);
+pub fn store64(at: u64, value: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store32(at, value & LOW_WORD);
+    vesper_board_store32(at +% HIGH_WORD_AT, value >> HIGH_WORD_SHIFT);
+}
+
+pub fn load64(at: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let low = vesper_board_load32(at);
+    low | (vesper_board_load32(at +% HIGH_WORD_AT) << HIGH_WORD_SHIFT)
 }
 
 // Gives the device the queue `index` in `memory`, which is zeroed.
@@ -95,9 +110,9 @@ pub fn set_queue(transport: u64, index: u64, memory: u64) -> bool eff [Ffi[Vespe
         return false;
     }
     vesper_board_store32(transport +% REG_QUEUE_NUM, QUEUE_SIZE);
-    store_address(transport +% REG_QUEUE_DESCRIPTORS, memory);
-    store_address(transport +% REG_QUEUE_AVAILABLE, memory +% AVAILABLE_AT);
-    store_address(transport +% REG_QUEUE_USED, memory +% USED_AT);
+    store64(transport +% REG_QUEUE_DESCRIPTORS, memory);
+    store64(transport +% REG_QUEUE_AVAILABLE, memory +% AVAILABLE_AT);
+    store64(transport +% REG_QUEUE_USED, memory +% USED_AT);
     vesper_board_store32(transport +% REG_QUEUE_READY, 1);
     true
 }
@@ -115,11 +130,11 @@ pub fn describe(memory: u64, index: u64, address: u64, length: u64, flags: u64, 
     let link = if last {
         flags
     } else {
-        flags | DESCRIPTOR_NEXT | ((index +% 1) << 16)
+        flags | DESCRIPTOR_NEXT | ((index +% 1) << DESCRIPTOR_NEXT_SHIFT)
     };
-    store_address(at, address);
-    vesper_board_store32(at +% 8, length);
-    vesper_board_store32(at +% 12, link);
+    store64(at, address);
+    vesper_board_store32(at +% DESCRIPTOR_LENGTH_AT, length);
+    vesper_board_store32(at +% DESCRIPTOR_LINK_AT, link);
 }
 
 // Makes the request that starts at descriptor 0 available, and waits until the
@@ -127,11 +142,12 @@ pub fn describe(memory: u64, index: u64, address: u64, length: u64, flags: u64, 
 // descriptor, so only the index moves. Its word also holds the flags, which
 // stay zero.
 pub fn submit(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
-    let sent = ((vesper_board_load32(memory +% AVAILABLE_AT) >> 16) +% 1) & HALF_MASK;
-    vesper_board_store32(memory +% AVAILABLE_AT, sent << 16);
+    let available = vesper_board_load32(memory +% AVAILABLE_AT) >> RING_INDEX_SHIFT;
+    let sent = (available +% 1) & INDEX_MASK;
+    vesper_board_store32(memory +% AVAILABLE_AT, sent << RING_INDEX_SHIFT);
     vesper_board_store32(transport +% REG_QUEUE_NOTIFY, queue);
     loop {
-        if (vesper_board_load32(memory +% USED_AT) >> 16) == sent {
+        if (vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT) == sent {
             break;
         }
     }
