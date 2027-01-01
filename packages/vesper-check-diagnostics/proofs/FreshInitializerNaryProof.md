@@ -36,8 +36,10 @@ ordinary_product_dispatch_many and packed_rows_replay replay the actual
 emitted blocks and exact residual fuel. actual_packed_rows_product
 combines the actual ordinary dispatcher, finite trace, actual publication
 and exact direct ordinal PackedShape for any admitted width 1 through 256.
-Per-child actual result and prefix premises remain explicit; this is
-not a proof of arbitrary-depth n-ary recursive shape generation.
+Per-child actual result and prefix premises remain explicit in this
+lower-level theorem. The separately composed ordinary recursive proof in
+[FreshInitializerOrdinalProof.md](FreshInitializerOrdinalProof.md) derives
+those facts for admitted finite ordinal schedules.
 
 The three actual pack refusal equations cover zero, too wide, or too
 large pre-publication pool, preserving the actual abandonment behavior.
@@ -84,7 +86,13 @@ For each separate NaryReplay.ves copy, replace the first exact fragment
 only within the named actual function, preserving the independent oracle.
 The native expected result for the original is 42; each distinguishable
 mutant must return a numbered failing case, not merely fail compilation.
-This mutation suite is native-only.
+Four selected genuine source mutants (1, 3, 12, 13) also have focused actual
+normal-emission kernel tests. Apply each identical mutation to a fresh
+NaryReplay.ves, normally emit to NaryMutationN.lean, compile the exact
+NaryMutationN.olean and check FreshInitializerNaryMutationNControl.lean.
+These check the corresponding full independent state control returns
+false (mutation 12 is the pure neighboring-row check). The other ten
+mutations in this suite are native-only.
 
 ### 0: fresh_typed
 
