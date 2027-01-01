@@ -123,6 +123,7 @@ use self::forward::{ForwardRow, ScopeMark};
 use self::load::{adt_at, back, effect_decl_at, fn_at, is_library_mount, tr};
 use self::resolve::{
     UNDERSCORE,
+    absent_rest,
     ambiguous,
     excluded_import,
     generator_trait,
@@ -133,6 +134,11 @@ use self::resolve::{
     name_of,
     qualified,
     qualified_sugar_identity,
+    rest_has,
+    rest_lookup,
+    rest_member,
+    rest_member_name,
+    rest_name,
     sugar_identity,
     sugar_key,
     sugar_name,
@@ -339,7 +345,10 @@ fn type_from_hole(in loader: St, name: u32, start: u32, end: u32) -> bool {
     if region == none() {
         return false;
     }
-    let known = has(in loader.types, name) || match loader.names.get(name) {
+    let known = has(in loader.types, name)
+        || rest_has(in loader, loader.cur_module, name, kind_type())
+        || match loader.names.get(name)
+    {
         Option::Some(binding) => kind_has(binding.kind, kind_type()),
         Option::None => false,
     };
@@ -412,6 +421,10 @@ fn resolve_at_definition(
         }
     }
     let target = sugar_name(inout loader, scope, name, ns);
+    if target != none() {
+        return target;
+    }
+    let target = rest_name(inout loader, scope, name, ns, start, end);
     if target != none() {
         return target;
     }
@@ -658,6 +671,11 @@ fn bare_variant(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     if loader.names.contains_key(name) || has(in loader.types, name) {
         return none();
     }
+    let module = loader.cur_module;
+    let rest = rest_lookup(inout loader, module, name, kind_type());
+    if rest.first != absent_rest() {
+        return none();
+    }
     variant_use(inout loader, name, start, end, false)
 }
 
@@ -727,6 +745,11 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
             }
         },
         Option::None => {},
+    }
+    let module = loader.cur_module;
+    let rest = rest_name(inout loader, module, name, ns, start, end);
+    if rest != none() {
+        return rest;
     }
     let core = core_alias(inout loader, name);
     if core != none() {
@@ -816,6 +839,22 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     {
         return name;
     }
+    if cut < len && (ns == kind_type() || ns == kind_associated()) {
+        let bound = if scope == none() {
+            loader.groups.contains_key(head) || match loader.names.get(head) {
+                Option::Some(binding) => kind_has(binding.kind, kind_associated()),
+                Option::None => false,
+            }
+        } else {
+            sugar_key(inout loader, module, head, kind_associated()).is_some()
+        };
+        if !bound {
+            let member = rest_member_name(inout loader, module, name, start, end);
+            if member != none() {
+                return member;
+            }
+        }
+    }
     let target = resolve(inout loader, head, start, end, ns);
     if target == none() {
         return name;
@@ -865,7 +904,8 @@ fn library_wrapper(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
         loader.helper_aliases.contains_key(pair(loader.cur_module, head))
             || sugar_name(inout loader, scope, head, kind_associated()) != none()
     };
-    if bound {
+    let rest = rest_lookup(inout loader, written_in, head, kind_associated());
+    if bound || rest.first != absent_rest() {
         return none();
     }
     let item = sym_slice(inout loader, name, cut +% PATH_SEPARATOR_LEN, len);
@@ -968,7 +1008,18 @@ fn symbolic_length(inout loader: St, source: u32, start: u32, end: u32) -> Optio
             if loader.names.contains_key(local) {
                 resolve(inout loader, local, start, end, kind_value())
             } else {
-                type_name(inout loader, source, start, end)
+                let scope = definition(in loader, start, end);
+                let module = if scope == none() {
+                    loader.cur_module
+                } else {
+                    scope
+                };
+                let member = rest_member_name(inout loader, module, source, start, end);
+                if member != none() {
+                    member
+                } else {
+                    type_name(inout loader, source, start, end)
+                }
             }
         }
     } else {
@@ -1418,31 +1469,64 @@ fn rename_generic_defaults(inout loader: St, inout ast: Ast, list: u32, start: u
 // constant becomes the literal (kind 3). Kept out of `pattern`'s frame.
 fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
     let scope = definition(in loader, start, end);
+    let module = if scope == none() {
+        loader.cur_module
+    } else {
+        scope
+    };
     if scope != none() {
         let owned = sugar_name(inout loader, scope, name, kind_value());
         if owned != none() {
-            owned
-        } else {
-            let prefixed = const_of(inout loader, name);
-            sugar_name(inout loader, scope, prefixed, kind_value())
+            return owned;
+        }
+        let prefixed = const_of(inout loader, name);
+        let owned = sugar_name(inout loader, scope, prefixed, kind_value());
+        if owned != none() {
+            return owned;
         }
     } else {
-        match loader.names.get(name) {
-            Option::Some(binding) => binding.lowered,
-            Option::None => {
-                let prefixed = const_of(inout loader, name);
-                match loader.names.get(prefixed) {
-                    Option::Some(binding) => binding.lowered,
-                    Option::None => none(),
-                }
-            },
+        if let Option::Some(binding) = loader.names.get(name) {
+            return binding.lowered;
+        }
+        let prefixed = const_of(inout loader, name);
+        if let Option::Some(binding) = loader.names.get(prefixed) {
+            return binding.lowered;
         }
     }
+    let found = rest_lookup(inout loader, module, name, kind_value());
+    if found.first != absent_rest() && found.second == absent_rest() {
+        return name_of(inout loader, found.first);
+    }
+    let member = rest_member(inout loader, module, name);
+    if member.definition != absent_rest() && member.second_group == absent_rest() {
+        return name_of(inout loader, member.definition);
+    }
+    none()
 }
 
 // The name a constructor pattern or a struct literal means: a variant, else
 // the type of the name.
 fn constructor_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
+    let scope = definition(in loader, start, end);
+    let module = if scope == none() {
+        loader.cur_module
+    } else {
+        scope
+    };
+    let explicit = if scope == none() {
+        match loader.names.get(name) {
+            Option::Some(binding) => kind_has(binding.kind, kind_value()),
+            Option::None => false,
+        }
+    } else {
+        sugar_key(inout loader, module, name, kind_value()).is_some()
+    };
+    if !explicit {
+        let value = rest_lookup(inout loader, module, name, kind_value());
+        if value.second != absent_rest() {
+            return rest_name(inout loader, module, name, kind_value(), start, end);
+        }
+    }
     let variant = bare_variant(inout loader, name, start, end);
     if variant != none() {
         variant
