@@ -29,6 +29,7 @@ use self::{
     symbol_eq,
     type_at,
 };
+use self::ebpf_attrs::kernel_structs;
 use self::lower::push_decimal;
 use self::wire::{Order, carrier, integer};
 use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
@@ -59,6 +60,11 @@ const METHOD_SEPARATOR_END: u8 = 58;
 pub const XDP_CONTEXT_NAME: Str = "XdpPacketCtx";
 pub const XDP_VIEW_METHOD: Str = "XdpPacketCtx::view_wire_prefix";
 const XDP_CONTEXT_DECL: Str = "pub struct XdpPacketCtx {}\nimpl XdpPacketCtx {\n    pub fn view_wire_prefix[W](in self) -> Option[W] {\n        Option::None\n    }\n}\n";
+
+// The method of a `@btf_core` struct that views the kernel struct at an
+// address. The body it is declared with answers `None`, which is what `check`
+// reads; the eBPF backend replaces the call.
+pub const KERNEL_VIEW_METHOD: Str = "view_kernel";
 
 // The error a projection returns, and its declaration.
 pub const ERROR_NAME: Str = "WireLayoutError";
@@ -255,14 +261,47 @@ fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
     true
 }
 
-// The declarations of the XDP context for a `source` that names it, or nothing
-// when it declares a type of that name itself.
-pub fn xdp_context_items(in source: Slice[u8], in a: Ast) -> String {
+// The declarations a module gets for the eBPF target: the XDP context's for
+// a `source` that names it and declares no type of that name, and the
+// `view_kernel` method of each `@btf_core` struct that writes none.
+pub fn ebpf_target_items(in source: Slice[u8], in a: Ast) -> String {
     let mut items = String::new();
     if names_xdp_context(in source) && !declares_type(in a, XDP_CONTEXT_NAME) {
         items.push_str(in XDP_CONTEXT_DECL);
     }
+    push_kernel_views(inout items, in source, in a);
     items
+}
+
+fn push_kernel_views(inout items: String, in source: Slice[u8], in a: Ast) {
+    let marked = kernel_structs(in source);
+    for k in 0..marked.len() {
+        let Option::Some(row) = marked.try_get(k) else {
+            continue;
+        };
+        for i in 0..a.adts.len() {
+            let Option::Some(adt) = a.adts.at(i) else {
+                continue;
+            };
+            if !a.names.spells(widen_u64(adt.name), in source[row.declared.start..row.declared.end])
+                || has_method(in a, adt, in KERNEL_VIEW_METHOD)
+            {
+                continue;
+            }
+            let mut name = String::new();
+            push_name(inout name, in a, adt.name);
+            items.push_str(in "impl ");
+            items.push_str(in name.as_str());
+            items.push_str(in " {\n    pub fn view_kernel(address: u64) -> Option[");
+            items.push_str(in name.as_str());
+            items.push_str(in "] {\n        Option::None\n    }\n}\n");
+        }
+    }
+}
+
+// Whether `source` has a struct that `ebpf_target_items` gives a method.
+pub fn views_kernel_structs(in source: Slice[u8]) -> bool {
+    !kernel_structs(in source).is_empty()
 }
 
 // Whether a name of `source` is the XDP context's. Tokens are read, so a
@@ -338,6 +377,19 @@ pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
 }
 
 // Whether an `impl` of `adt` already writes `method`.
+// Whether `a` writes its own `view_kernel` for the struct named `name`.
+pub fn writes_kernel_view(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(i) else {
+            continue;
+        };
+        if a.names.spells(widen_u64(adt.name), in name) {
+            return has_method(in a, adt, in KERNEL_VIEW_METHOD);
+        }
+    }
+    false
+}
+
 fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
     for k in 0..a.impls.len() {
         let Option::Some(block) = a.impls.at(k) else {

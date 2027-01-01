@@ -5,15 +5,21 @@
 use @vesper-std/arena::idx_from_raw;
 use @vesper-std/intern::symbol_from_id;
 use @vesper/ast::{AdtNode, Ast, FieldNode, TYPE_NAMED, VariantNode, list_at, list_len, type_at};
+use @vesper/ast::ebpf_attrs::{KernelStruct, kernel_structs, listed_names, push_kernel_name};
 use @vesper/ast::wire::{BYTES, DOUBLE, Order, PAD, field_integer};
 use @vesper/ast::wire_consts::{WIRE_CONST_CARRIER, wire_const_type};
-use @vesper/ast::wire_views::byte_length;
+use @vesper/ast::wire_views::{KERNEL_VIEW_METHOD, byte_length, writes_kernel_view};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::util::w;
 use @vesper/ebpf-backend::extra::{Extra, XWire, XWireField, XWireKind};
 
 // A wire struct nests a few others at most; a deeper one is a cycle.
 const MAX_NESTING: u64 = 16;
+// The integers a program reads from a kernel struct, and their bytes.
+const HALF_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const LONG_BYTES: u64 = 8;
+const METHOD_SEPARATOR: Str = "::";
 
 // The shape of one field: what it holds, in how many bytes.
 copy struct Shape {
@@ -65,7 +71,226 @@ pub fn add_wires(inout extra.{wire_fields, wires}: Extra, inout names: Names, in
             size: offset,
             field_start,
             field_count: extra.wire_fields.len() -% field_start,
+            kernel: 0,
+            view_method: 0,
         });
+    }
+}
+
+// The layout of one member of a kernel struct: what it holds, its bytes and
+// its alignment.
+copy struct KernelMember {
+    kind: XWireKind,
+    width: u64,
+    align: u64,
+    // the ast symbol of a nested struct
+    nested: u32,
+}
+
+fn aligned(offset: u64, align: u64) -> u64 {
+    if align <= 1 {
+        offset
+    } else {
+        ((offset +% (align -% 1)) / align) *% align
+    }
+}
+
+// The declaration of the struct `name` of `a`, when `@btf_core` marks it.
+fn marked_adt(
+    in a: Ast,
+    in marked: Slice[KernelStruct],
+    in source: Slice[u8],
+    name: u32,
+) -> Option[AdtNode] {
+    for k in 0..marked.len() {
+        let Option::Some(row) = marked.try_get(k) else {
+            continue;
+        };
+        if a.names.spells(widen_u64(name), in source[row.declared.start..row.declared.end]) {
+            for i in 0..a.adts.len() {
+                if let Option::Some(adt) = a.adts.at(i) {
+                    if adt.name == name {
+                        return Option::Some(adt);
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn scalar_member(in spelled: Str) -> Option[KernelMember] {
+    let (kind, width) = if spelled == "u8" {
+        (XWireKind::XFieldUnsigned, 1)
+    } else if spelled == "u16" {
+        (XWireKind::XFieldUnsigned, HALF_BYTES)
+    } else if spelled == "u32" {
+        (XWireKind::XFieldUnsigned, WORD_BYTES)
+    } else if spelled == "u64" {
+        (XWireKind::XFieldUnsigned, LONG_BYTES)
+    } else if spelled == "i64" {
+        (XWireKind::XFieldSigned, LONG_BYTES)
+    } else {
+        return Option::None;
+    };
+    Option::Some(KernelMember { kind, width, align: width, nested: 0 })
+}
+
+// The member a field of type `ty` is, or None for one a program cannot read.
+fn member_of(
+    in a: Ast,
+    in marked: ChunkSeq[KernelStruct],
+    in source: Slice[u8],
+    ty: u32,
+    depth: u64,
+) -> Option[KernelMember] {
+    let node = type_at(in a, ty);
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return Option::None;
+    }
+    let mut spelled = String::new();
+    let _ = a.names.resolve_into(symbol_from_id(node.a), inout spelled);
+    if let Option::Some(member) = scalar_member(in spelled.as_str()) {
+        return Option::Some(member);
+    }
+    if depth == 0 {
+        return Option::None;
+    }
+    let adt = marked_adt(in a, in marked.as_slice(), in source, node.a)?;
+    let mut size: u64 = 0;
+    let mut align: u64 = 1;
+    for f in 0..field_count(in a, adt) {
+        let Option::Some(field) = field_of(in a, adt, f) else {
+            continue;
+        };
+        let Option::Some(member) = member_of(
+            in a,
+            in marked,
+            in source,
+            field.ty,
+            depth -% 1,
+        ) else {
+            continue;
+        };
+        size = aligned(size, member.align) +% member.width;
+        if member.align > align {
+            align = member.align;
+        }
+    }
+    Option::Some(KernelMember {
+        kind: XWireKind::XFieldNested,
+        width: aligned(size, align),
+        align,
+        nested: node.a,
+    })
+}
+
+// Whether `row`'s `pointers` argument names the field `name`.
+fn lists_field(in a: Ast, in source: Slice[u8], row: KernelStruct, name: u32) -> bool {
+    let Option::Some(listed) = listed_names(in source, row.arguments.pointers) else {
+        return false;
+    };
+    for k in 0..listed.len() {
+        if let Option::Some(span) = listed.try_get(k) {
+            if a.names.spells(widen_u64(name), in source[span.start..span.end]) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Adds every `@btf_core` struct of `a`, laid out with natural alignment.
+// `written` is the module before the target's declarations: a `view_kernel`
+// it writes itself is compiled as written. The
+// loader replaces each offset the program reads with the running kernel's, so
+// the layout only has to name the members. A member a program cannot read
+// takes no bytes and is left out of the object's BTF.
+pub fn add_kernel_structs(
+    inout extra.{wire_fields, wires}: Extra,
+    inout names: Names,
+    in a: Ast,
+    in written: Ast,
+    in source: Slice[u8],
+) {
+    let marked = kernel_structs(in source);
+    for k in 0..marked.len() {
+        let Option::Some(row) = marked.try_get(k) else {
+            continue;
+        };
+        for i in 0..a.adts.len() {
+            let Option::Some(adt) = a.adts.at(i) else {
+                continue;
+            };
+            if !a.names.spells(
+                widen_u64(adt.name),
+                in source[row.declared.start..row.declared.end],
+            ) {
+                continue;
+            }
+            let field_start = extra.wire_fields.len();
+            let mut size: u64 = 0;
+            let mut align: u64 = 1;
+            for f in 0..field_count(in a, adt) {
+                let Option::Some(field) = field_of(in a, adt, f) else {
+                    continue;
+                };
+                let found = member_of(in a, in marked, in source, field.ty, MAX_NESTING);
+                let member = found.unwrap_or(KernelMember {
+                    kind: XWireKind::XFieldBytes,
+                    width: 0,
+                    align: 1,
+                    nested: 0,
+                });
+                let offset = aligned(size, member.align);
+                let kind = if member.kind == XWireKind::XFieldUnsigned
+                    && member.width == LONG_BYTES
+                    && lists_field(in a, in source, row, field.name)
+                {
+                    XWireKind::XFieldPointer
+                } else {
+                    member.kind
+                };
+                let nested = if member.kind == XWireKind::XFieldNested {
+                    renamed(inout names, in a, member.nested)
+                } else {
+                    0
+                };
+                extra.wire_fields.push(XWireField {
+                    name: renamed(inout names, in a, field.name),
+                    kind,
+                    offset,
+                    width: member.width,
+                    big: false,
+                    nested,
+                });
+                size = offset +% member.width;
+                if member.align > align {
+                    align = member.align;
+                }
+            }
+            let mut kernel = ChunkSeq::new[u8]();
+            push_kernel_name(inout kernel, in source, row);
+            let mut method = String::new();
+            let _ = a.names.resolve_into(symbol_from_id(adt.name), inout method);
+            method.push_str(in METHOD_SEPARATOR);
+            method.push_str(in KERNEL_VIEW_METHOD);
+            extra.wires.push(XWire {
+                name: renamed(inout names, in a, adt.name),
+                size: aligned(size, align),
+                field_start,
+                field_count: extra.wire_fields.len() -% field_start,
+                kernel: names.intern(in kernel.as_slice()),
+                view_method: if writes_kernel_view(
+                    in written,
+                    in source[row.declared.start..row.declared.end],
+                ) {
+                    0
+                } else {
+                    names.intern(in method.as_bytes())
+                },
+            });
+        }
     }
 }
 
