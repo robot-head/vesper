@@ -32,7 +32,7 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
     let FileFlags::MachO { flags } = file.flags() else {
         return None;
     };
-    if !file.is_little_endian() || flags & !macho::MH_SUBSECTIONS_VIA_SYMBOLS != 0 {
+    if !file.is_little_endian() || flags.0 & !macho::MH_SUBSECTIONS_VIA_SYMBOLS.0 != 0 {
         return None;
     }
     let arch = match file.architecture() {
@@ -43,12 +43,12 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
     let endian = file.endian();
     let cpu = file.macho_header().cputype.get(endian);
     let min_os = match file.build_version().ok()? {
-        Some(version)
+        Some((version, _))
             if version.platform.get(endian) == macho::PLATFORM_MACOS
-                && version.sdk.get(endian) == 0
+                && version.sdk.get(endian).0 == 0
                 && version.ntools.get(endian) == 0 =>
         {
-            version.minos.get(endian)
+            version.minos.get(endian).0
         }
         Some(_) => return None,
         None => 0,
@@ -60,7 +60,7 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
         file.symbols().count() as u64,
         0,
         u64::from(min_os),
-        u64::from(flags),
+        u64::from(flags.0),
     ];
     let append = |out: &mut Vec<u8>, slice: &[u8]| {
         let offset = out.len() as u64;
@@ -68,16 +68,20 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
         offset
     };
     for section in file.sections() {
-        let SectionFlags::MachO { flags } = section.flags() else {
+        let SectionFlags::MachO {
+            flags,
+            reserved2: 0,
+        } = section.flags()
+        else {
             return None;
         };
         let kind = match flags {
-            macho::S_REGULAR => REGULAR,
+            flags if flags == macho::S_REGULAR.to_flags() => REGULAR,
             flags if flags == macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS => {
                 CODE
             }
-            macho::S_ZEROFILL => BSS,
-            macho::S_CSTRING_LITERALS => CSTRING,
+            flags if flags == macho::S_ZEROFILL.to_flags() => BSS,
+            flags if flags == macho::S_CSTRING_LITERALS.to_flags() => CSTRING,
             _ => return None,
         };
         let segment = section.segment_name_bytes().ok()??;

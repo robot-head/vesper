@@ -1,0 +1,450 @@
+// A bounded RV64I instruction decoder, in canonical numeric-register assembly
+// spelling. This is the disassembler prerequisite for #10967, not machine-code
+// audit admission. Unsupported encodings remain KIND_INVALID, including
+// compressed instructions, longer instructions, extensions, system/fence
+// instructions and indirect calls whose target the Decoded contract cannot
+// represent. No audit route is enabled by this module.
+
+use self::text::{put, put_decimal, put_hex, put_signed_decimal, sign_extend};
+use self::x86_64::{
+    Decoded,
+    KIND_BRANCH,
+    KIND_CALL,
+    KIND_END,
+    KIND_INVALID,
+    KIND_JUMP,
+    KIND_PLAIN,
+    invalid,
+};
+
+const HALF_BYTES: u64 = 2;
+const WORD_BYTES: u64 = 4;
+const OPCODE_MASK: u64 = 0x7f;
+const REGISTER_MASK: u64 = 0x1f;
+const FUNCT_MASK: u64 = 7;
+const IMM12_MASK: u64 = 0xfff;
+const OP_IMM: u64 = 0x13;
+const OP_IMM_WORD: u64 = 0x1b;
+const OP_REG: u64 = 0x33;
+const OP_REG_WORD: u64 = 0x3b;
+const OP_LOAD: u64 = 0x03;
+const OP_STORE: u64 = 0x23;
+const OP_BRANCH: u64 = 0x63;
+const OP_JAL: u64 = 0x6f;
+const OP_JALR: u64 = 0x67;
+const OP_LUI: u64 = 0x37;
+const OP_AUIPC: u64 = 0x17;
+
+fn field(word: u64, start: u32, mask: u64) -> u64 {
+    wrapping_shr_u64(word, start) & mask
+}
+
+fn rd(word: u64) -> u64 {
+    field(word, 7, REGISTER_MASK)
+}
+
+fn rs1(word: u64) -> u64 {
+    field(word, 15, REGISTER_MASK)
+}
+
+fn rs2(word: u64) -> u64 {
+    field(word, 20, REGISTER_MASK)
+}
+
+fn funct3(word: u64) -> u64 {
+    field(word, 12, FUNCT_MASK)
+}
+
+fn funct7(word: u64) -> u64 {
+    field(word, 25, 0x7f)
+}
+
+fn i_imm(word: u64) -> u64 {
+    sign_extend(field(word, 20, IMM12_MASK), 12)
+}
+
+fn s_imm(word: u64) -> u64 {
+    let lo = field(word, 7, REGISTER_MASK);
+    let hi = wrapping_shl_u64(funct7(word), 5);
+    sign_extend(hi | lo, 12)
+}
+
+fn b_imm(word: u64) -> u64 {
+    // B-type: imm[12|10:5|4:1|11] in instruction bits [31|30:25|11:8|7].
+    let sign = wrapping_shl_u64(field(word, 31, 1), 12);
+    let hi = wrapping_shl_u64(field(word, 25, 0x3f), 5);
+    let lo = wrapping_shl_u64(field(word, 8, 0xf), 1);
+    let middle = wrapping_shl_u64(field(word, 7, 1), 11);
+    sign_extend(sign | hi | lo | middle, 13)
+}
+
+fn j_imm(word: u64) -> u64 {
+    // J-type: imm[20|10:1|11|19:12] in bits [31|30:21|20|19:12].
+    let sign = wrapping_shl_u64(field(word, 31, 1), 20);
+    let lo = wrapping_shl_u64(field(word, 21, 0x3ff), 1);
+    let middle = wrapping_shl_u64(field(word, 20, 1), 11);
+    let hi = wrapping_shl_u64(field(word, 12, 0xff), 12);
+    sign_extend(sign | lo | middle | hi, 21)
+}
+
+fn reg(inout text: ChunkSeq[u8], number: u64) {
+    put(inout text, "x");
+    put_decimal(inout text, number);
+}
+
+fn comma(inout text: ChunkSeq[u8]) {
+    put(inout text, ", ");
+}
+
+fn mnemonic(inout text: ChunkSeq[u8], in name: Str) {
+    put(inout text, in name);
+    put(inout text, " ");
+}
+
+fn reg_pair(inout text: ChunkSeq[u8], in name: Str, left: u64, right: u64) {
+    mnemonic(inout text, in name);
+    reg(inout text, left);
+    comma(inout text);
+    reg(inout text, right);
+}
+
+fn reg_imm(inout text: ChunkSeq[u8], in name: Str, word: u64, imm: u64) {
+    reg_pair(inout text, in name, rd(word), rs1(word));
+    comma(inout text);
+    put_signed_decimal(inout text, imm);
+}
+
+fn reg_reg(inout text: ChunkSeq[u8], in name: Str, word: u64) {
+    reg_pair(inout text, in name, rd(word), rs1(word));
+    comma(inout text);
+    reg(inout text, rs2(word));
+}
+
+fn memory_operand(inout text: ChunkSeq[u8], base: u64, displacement: u64) {
+    put_signed_decimal(inout text, displacement);
+    put(inout text, "(");
+    reg(inout text, base);
+    put(inout text, ")");
+}
+
+fn reg_memory(inout text: ChunkSeq[u8], in name: Str, dest: u64, base: u64, displacement: u64) {
+    mnemonic(inout text, in name);
+    reg(inout text, dest);
+    comma(inout text);
+    memory_operand(inout text, base, displacement);
+}
+
+fn immediate(inout text: ChunkSeq[u8], word: u64, is_word: bool) -> bool {
+    let f = funct3(word);
+    if f == 1 || f == 5 {
+        // RV64 shifts use six shamt bits and a six-bit function field; word
+        // shifts have five shamt bits and a seven-bit function field.
+        let upper = if is_word {
+            funct7(word)
+        } else {
+            field(word, 26, 0x3f)
+        };
+        let arithmetic = if is_word { 0x20 } else { 0x10 };
+        let name = if f == 1 && upper == 0 {
+            if is_word { "slliw" } else { "slli" }
+        } else if f == 5 && upper == 0 {
+            if is_word { "srliw" } else { "srli" }
+        } else if f == 5 && upper == arithmetic {
+            if is_word { "sraiw" } else { "srai" }
+        } else {
+            return false;
+        };
+        let mask = if is_word { 0x1f } else { 0x3f };
+        reg_imm(inout text, in name, word, field(word, 20, mask));
+        return true;
+    }
+    let name = if is_word {
+        if f != 0 {
+            return false;
+        }
+        "addiw"
+    } else {
+        match f {
+            0 => "addi",
+            2 => "slti",
+            3 => "sltiu",
+            4 => "xori",
+            6 => "ori",
+            7 => "andi",
+            _ => return false,
+        }
+    };
+    reg_imm(inout text, in name, word, i_imm(word));
+    true
+}
+
+fn register(inout text: ChunkSeq[u8], word: u64, is_word: bool) -> bool {
+    let f = funct3(word);
+    let upper = funct7(word);
+    let name = if upper == 0 {
+        if is_word {
+            match f {
+                0 => "addw",
+                1 => "sllw",
+                5 => "srlw",
+                _ => return false,
+            }
+        } else {
+            match f {
+                0 => "add",
+                1 => "sll",
+                2 => "slt",
+                3 => "sltu",
+                4 => "xor",
+                5 => "srl",
+                6 => "or",
+                7 => "and",
+                _ => return false,
+            }
+        }
+    } else if upper == 0x20 && f == 0 {
+        if is_word { "subw" } else { "sub" }
+    } else if upper == 0x20 && f == 5 {
+        if is_word { "sraw" } else { "sra" }
+    } else {
+        return false;
+    };
+    reg_reg(inout text, in name, word);
+    true
+}
+
+fn load(inout text: ChunkSeq[u8], word: u64) -> bool {
+    let name = match funct3(word) {
+        0 => "lb",
+        1 => "lh",
+        2 => "lw",
+        3 => "ld",
+        4 => "lbu",
+        5 => "lhu",
+        6 => "lwu",
+        _ => return false,
+    };
+    reg_memory(inout text, in name, rd(word), rs1(word), i_imm(word));
+    true
+}
+
+fn store(inout text: ChunkSeq[u8], word: u64) -> bool {
+    let name = match funct3(word) {
+        0 => "sb",
+        1 => "sh",
+        2 => "sw",
+        3 => "sd",
+        _ => return false,
+    };
+    reg_memory(inout text, in name, rs2(word), rs1(word), s_imm(word));
+    true
+}
+
+fn branch(inout decoded.{kind, target, text}: Decoded, word: u64, start: u64) -> bool {
+    let name = match funct3(word) {
+        0 => "beq",
+        1 => "bne",
+        4 => "blt",
+        5 => "bge",
+        6 => "bltu",
+        7 => "bgeu",
+        _ => return false,
+    };
+    decoded.kind = KIND_BRANCH;
+    decoded.target = start +% b_imm(word);
+    reg_pair(inout decoded.text, in name, rs1(word), rs2(word));
+    // The common Decoded contract leaves the target to the consumer.
+    comma(inout decoded.text);
+    true
+}
+
+fn decode_word(inout decoded.{kind, target, text}: Decoded, word: u64, start: u64) -> bool {
+    let op = word & OPCODE_MASK;
+    if op == OP_IMM || op == OP_IMM_WORD {
+        return immediate(inout decoded.text, word, op == OP_IMM_WORD);
+    }
+    if op == OP_REG || op == OP_REG_WORD {
+        return register(inout decoded.text, word, op == OP_REG_WORD);
+    }
+    if op == OP_LOAD {
+        return load(inout decoded.text, word);
+    }
+    if op == OP_STORE {
+        return store(inout decoded.text, word);
+    }
+    if op == OP_BRANCH {
+        return branch(inout decoded, word, start);
+    }
+    if op == OP_JAL {
+        let dest = rd(word);
+        if dest != 0 && dest != 1 && dest != 5 {
+            // An arbitrary link register is not classified by this decoder.
+            return false;
+        }
+        decoded.kind = if dest == 0 { KIND_JUMP } else { KIND_CALL };
+        decoded.target = start +% j_imm(word);
+        mnemonic(inout decoded.text, "jal");
+        reg(inout decoded.text, dest);
+        comma(inout decoded.text);
+        return true;
+    }
+    if op == OP_JALR {
+        if funct3(word) != 0 || rd(word) != 0 {
+            // A call through a register cannot provide a Decoded.target.
+            return false;
+        }
+        decoded.kind = KIND_END;
+        reg_memory(inout decoded.text, "jalr", 0, rs1(word), i_imm(word));
+        return true;
+    }
+    if op == OP_LUI || op == OP_AUIPC {
+        mnemonic(inout decoded.text, if op == OP_LUI { "lui" } else { "auipc" });
+        reg(inout decoded.text, rd(word));
+        comma(inout decoded.text);
+        // Assembly names the encoded upper twenty bits, not their shifted value.
+        put_hex(inout decoded.text, field(word, 12, 0xfffff));
+        return true;
+    }
+    false
+}
+
+fn invalid_length(length: u64) -> Decoded {
+    let mut result = invalid();
+    result.length = length;
+    result
+}
+
+pub fn decode_riscv64(in code: Slice[u8], start: u64) -> Decoded {
+    // Check the remaining length before ever adding to start.
+    if start >= code.len() || code.len() -% start < HALF_BYTES {
+        return invalid();
+    }
+    let prefix = widen_u64(code.try_get(start).unwrap_or(0));
+    // C instructions and long encodings are unsupported. Return the known
+    // two-byte prefix as invalid rather than decoding it as an RV64I word.
+    if (prefix & 3) != 3 || (prefix & 0x1f) == 0x1f {
+        return invalid_length(HALF_BYTES);
+    }
+    if code.len() -% start < WORD_BYTES {
+        return invalid();
+    }
+    let mut word: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let byte = widen_u64(code.try_get(start +% i).unwrap_or(0));
+        word = word | wrapping_shl_u64(byte, wrapping_u32(i *% 8));
+    }
+    let mut decoded = Decoded {
+        length: WORD_BYTES,
+        kind: KIND_PLAIN,
+        target: 0,
+        data: Option::None,
+        data_is_table: false,
+        text: ChunkSeq::new[u8](),
+    };
+    if decode_word(inout decoded, word, start) {
+        decoded
+    } else {
+        invalid_length(WORD_BYTES)
+    }
+}
+
+// Literal machine words from the existing scalar RV64 encoder and independent
+// concrete encoding boundaries. A nonzero start checks PC-relative arithmetic.
+fn decode_test(word: u64, start: u64) -> Decoded {
+    let mut code = ChunkSeq::new[u8]();
+    code.resize(start, 0);
+    for i in 0..WORD_BYTES {
+        code.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(i *% 8))));
+    }
+    decode_riscv64(in code.as_slice(), start)
+}
+
+fn plain_text(word: u64, in expected: Str) -> bool {
+    let d = decode_test(word, 0);
+    d.length == WORD_BYTES && d.kind == KIND_PLAIN && d.text.as_slice().eq(in expected.as_bytes())
+}
+
+test {
+    fn test_rv64i_signed_immediates_and_memory() -> bool {
+        plain_text(0xfff00513, "addi x10, x0, -1")
+            && plain_text(0xff813503, "ld x10, -8(x2)")
+            && plain_text(0xfea13c23, "sd x10, -8(x2)")
+            && plain_text(0xfffff537, "lui x10, 0xfffff")
+            && plain_text(0x00000317, "auipc x6, 0x0")
+    }
+
+    fn test_rv64i_register_and_shift_widths() -> bool {
+        plain_text(0x40b50533, "sub x10, x10, x11")
+            && plain_text(0x03f51513, "slli x10, x10, 63")
+            && plain_text(0x43f55513, "srai x10, x10, 63")
+            && plain_text(0x01f5151b, "slliw x10, x10, 31")
+            && plain_text(0x41f5551b, "sraiw x10, x10, 31")
+            && plain_text(0x40b5053b, "subw x10, x10, x11")
+    }
+
+    fn test_rv64i_branch_and_jump_targets() -> bool {
+        let forward = decode_test(0x00b69663, 30);
+        let backward = decode_test(0xfe071ae3, 30);
+        let jump = decode_test(0x0100006f, 4);
+        let call = decode_test(0xffdff0ef, 8);
+        let ret = decode_test(0x00008067, 0);
+        forward.kind == KIND_BRANCH
+            && forward.target == 42
+            && forward.text.as_slice().eq(in "bne x13, x11, ".as_bytes())
+            && backward.kind == KIND_BRANCH
+            && backward.target == 18
+            && backward.text.as_slice().eq(in "bne x14, x0, ".as_bytes())
+            && jump.kind == KIND_JUMP
+            && jump.target == 20
+            && call.kind == KIND_CALL
+            && call.target == 4
+            && ret.kind == KIND_END
+            && ret.text.as_slice().eq(in "jalr x0, 0(x1)".as_bytes())
+    }
+
+    fn test_rv64i_pc_relative_sign_boundaries() -> bool {
+        let b_low = decode_test(0x80000063, 0);
+        let b_high = decode_test(0x7e000fe3, 0);
+        let j_low = decode_test(0x8000006f, 0);
+        let j_high = decode_test(0x7ffff06f, 0);
+        b_low.kind == KIND_BRANCH
+            && b_low.target == 18446744073709547520
+            && b_high.kind == KIND_BRANCH
+            && b_high.target == 4094
+            && j_low.kind == KIND_JUMP
+            && j_low.target == 18446744073708503040
+            && j_high.kind == KIND_JUMP
+            && j_high.target == 1048574
+    }
+
+    fn test_rv64i_unsupported_and_truncated_encodings() -> bool {
+        // Reserved branch funct3, OP M-extension, reserved word shift with
+        // a sixth shamt bit, reserved load and indirect call.
+        let branch_bad = decode_test(0x00002063, 0);
+        let mul = decode_test(0x02b50533, 0);
+        let shift_bad = decode_test(0x0205151b, 0);
+        let load_bad = decode_test(0x00007003, 0);
+        let indirect_call = decode_test(0x000080e7, 0);
+        let compressed = decode_test(0x00000001, 0);
+        let longer = decode_test(0x0000001f, 0);
+        let mut short = ChunkSeq::new[u8]();
+        short.push(0x13);
+        short.push(0x05);
+        let truncated = decode_riscv64(in short.as_slice(), 0);
+        let outside = decode_riscv64(in short.as_slice(), 18446744073709551615);
+        branch_bad.kind == KIND_INVALID
+            && branch_bad.length == WORD_BYTES
+            && mul.kind == KIND_INVALID
+            && mul.length == WORD_BYTES
+            && shift_bad.kind == KIND_INVALID
+            && load_bad.kind == KIND_INVALID
+            && indirect_call.kind == KIND_INVALID
+            && compressed.kind == KIND_INVALID
+            && compressed.length == HALF_BYTES
+            && longer.kind == KIND_INVALID
+            && longer.length == HALF_BYTES
+            && truncated.kind == KIND_INVALID
+            && truncated.length <= short.len()
+            && outside.kind == KIND_INVALID
+    }
+}

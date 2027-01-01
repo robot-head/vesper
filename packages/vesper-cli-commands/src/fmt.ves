@@ -1300,6 +1300,45 @@ copy enum FmtValueOption {
     ExcludeFromValue,
 }
 
+// Both passes must agree which options consume the next argument, even if
+// the path is spelled like another option or the positional delimiter.
+fn fmt_value_option(in text: Slice[u8]) -> Option[FmtValueOption] {
+    if eq(in text, in "--exclude") {
+        Option::Some(FmtValueOption::ExcludeValue)
+    } else if eq(in text, in "--exclude-from") {
+        Option::Some(FmtValueOption::ExcludeFromValue)
+    } else {
+        Option::None
+    }
+}
+
+// The output format of an error is needed before the main pass validates its
+// options and reads exclusion files. Skip those options' path values here.
+fn fmt_flags(in args: Args) -> (bool, bool) {
+    let mut json = false;
+    let mut help = false;
+    let mut skip = false;
+    for i in 1..args_count(in args) {
+        let arg_buf = arg(in args, i);
+        if skip {
+            skip = false;
+            continue;
+        }
+        let text = arg_buf.as_slice();
+        if eq(in text, in "--") {
+            break;
+        }
+        if fmt_value_option(in text).is_some() {
+            skip = true;
+        } else if eq(in text, in "--help") || eq(in text, in "-h") {
+            help = true;
+        } else if eq(in text, in "--json") {
+            json = true;
+        }
+    }
+    (json, help)
+}
+
 // `fmt_commands::run`.
 pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[PrintFailed]] {
     let n = args_count(in args);
@@ -1310,20 +1349,7 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
             return delegate();
         }
     }
-    let mut json = false;
-    let mut help = false;
-    for i in 1..n {
-        let arg_buf = arg(in args, i);
-        if eq(in arg_buf.as_slice(), in "--") {
-            break;
-        }
-        if eq(in arg_buf.as_slice(), in "--help") || eq(in arg_buf.as_slice(), in "-h") {
-            help = true;
-        }
-        if eq(in arg_buf.as_slice(), in "--json") {
-            json = true;
-        }
-    }
+    let (json, help) = fmt_flags(in args);
     if help {
         print(stdout_stream(), in fmt_help().as_bytes());
         return 0;
@@ -1367,11 +1393,8 @@ pub fn run_fmt(in args: Args) -> i64 eff [Ffi[StdFs], Ffi[StdProcess], Fail[Prin
             } else if eq(in arg_text, in "--stdin") || eq(in arg_text, in "-") {
                 stdin = true;
                 taken = true;
-            } else if eq(in arg_text, in "--exclude") {
-                wants = Option::Some(FmtValueOption::ExcludeValue);
-                taken = true;
-            } else if eq(in arg_text, in "--exclude-from") {
-                wants = Option::Some(FmtValueOption::ExcludeFromValue);
+            } else if let Option::Some(option) = fmt_value_option(in arg_text) {
+                wants = Option::Some(option);
                 taken = true;
             } else if eq(in arg_text, in "--no-default-excludes") {
                 default_excludes = false;
@@ -1654,4 +1677,49 @@ fn format_files(
         }
     }
     (changed, needs, failed, body)
+}
+
+test {
+    use @vesper/driver::{args_new, args_push};
+
+    fn flags(in words: Slice[String]) -> (bool, bool) {
+        let mut args = args_new();
+        args_push(inout args, in "fmt".as_bytes());
+        for word in words {
+            args_push(inout args, in word.as_bytes());
+        }
+        fmt_flags(in args)
+    }
+
+    fn test_fmt_value_option_uses_the_same_path_class() -> bool {
+        fmt_value_option(in "--exclude".as_bytes()) == Option::Some(FmtValueOption::ExcludeValue)
+            && fmt_value_option(in "--exclude-from".as_bytes())
+                == Option::Some(FmtValueOption::ExcludeFromValue)
+            && fmt_value_option(in "--json".as_bytes()) == Option::None
+            && fmt_value_option(in "--".as_bytes()) == Option::None
+    }
+
+    fn test_fmt_flags_do_not_treat_exclusion_paths_as_options() -> bool {
+        let both = ["--exclude", "--help", "--exclude-from", "--json", "--check"];
+        let short = ["--exclude", "-h", "--exclude-from", "--help"];
+        let help_value = ["--exclude-from", "--help", "--json"];
+        let json_value = ["--exclude", "--json", "--help"];
+        flags(in both[0..5]) == (false, false)
+            && flags(in short[0..4]) == (false, false)
+            && flags(in help_value[0..3]) == (true, false)
+            && flags(in json_value[0..3]) == (false, true)
+    }
+
+    fn test_fmt_flags_preserve_real_options_and_delimiter() -> bool {
+        let real = ["--json", "-h"];
+        let delimiter = ["--", "--help", "--json"];
+        let path_delimiter = ["--exclude", "--", "--json", "--help"];
+        let missing = ["--json", "--exclude-from"];
+        let normal = ["--exclude", "dir", "--exclude-from", "file", "--help"];
+        flags(in real[0..2]) == (true, true)
+            && flags(in delimiter[0..3]) == (false, false)
+            && flags(in path_delimiter[0..4]) == (true, true)
+            && flags(in missing[0..2]) == (true, false)
+            && flags(in normal[0..5]) == (false, true)
+    }
 }

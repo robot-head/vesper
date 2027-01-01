@@ -7,7 +7,7 @@ mod host_jit;
 use oracle_machine_prototype::binding;
 
 use object::{
-    Architecture, LittleEndian as LE, Object, ObjectSection, pe, read::coff::ImageSymbol,
+    Architecture, LittleEndian as LE, Object, ObjectSection, pe, read::coff::Symbol as _,
 };
 use std::collections::HashMap;
 
@@ -33,7 +33,7 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
         file.sections().count() as u64,
         symtab.iter().count() as u64,
         0,
-        u64::from(header.characteristics.get(LE)),
+        u64::from(header.characteristics.get(LE).0),
     ];
     let mut bytes = Vec::new();
     let append = |out: &mut Vec<u8>, slice: &[u8]| {
@@ -55,7 +55,7 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
             name.len() as u64,
             append(&mut bytes, section.data().ok()?),
             u64::from(raw.size_of_raw_data.get(LE)),
-            u64::from(raw.characteristics.get(LE)),
+            u64::from(raw.characteristics.get(LE).0),
         ]);
     }
     let mut indices = HashMap::new();
@@ -75,8 +75,8 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
             name.len() as u64,
             u64::from(symbol.value.get(LE)),
             u64::from(symbol.section_number.get(LE)),
-            u64::from(symbol.typ.get(LE)),
-            u64::from(symbol.storage_class),
+            u64::from(symbol.typ.get(LE).0),
+            u64::from(symbol.storage_class.0),
             append(&mut bytes, aux),
             u64::from(count),
         ]);
@@ -92,7 +92,7 @@ pub(crate) fn request(reference: &[u8]) -> Option<(Vec<u64>, Vec<u8>)> {
                 index as u64,
                 u64::from(relocation.virtual_address.get(LE)),
                 *indices.get(&(relocation.symbol_table_index.get(LE) as usize))?,
-                u64::from(relocation.typ.get(LE)),
+                u64::from(relocation.typ.get(LE).0),
             ]);
         }
     }

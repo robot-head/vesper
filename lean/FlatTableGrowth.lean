@@ -455,6 +455,47 @@ theorem probe_index_bound (hashWord mask : UInt64) (n : Nat) :
   apply UInt64.le_iff_toNat_le.mpr
   cases n <;> simp only [probeIndex, UInt64.toNat_and] <;> exact Nat.and_le_right
 
+-- find_insert_slot walks the lookup's path once. It keeps the first
+-- tombstone it passes, and returns it or the empty slot ending the walk.
+def reuseScan (slots : Nat → UInt64) (tombstone : UInt64) : List Nat → Option Nat → Option Nat
+  | [], _ => none
+  | a :: rest, free =>
+    if slots a = 0 then some (free.getD a)
+    else if slots a = tombstone then reuseScan slots tombstone rest (some (free.getD a))
+    else reuseScan slots tombstone rest free
+
+private theorem reuseScan_kept (slots : Nat → UInt64) (tombstone : UInt64) (path : List Nat)
+    (free p : Nat) (run : reuseScan slots tombstone path (some free) = some p) : p = free := by
+  induction path with
+  | nil => simp [reuseScan] at run
+  | cons a rest ih =>
+    unfold reuseScan at run
+    split at run
+    · exact (Option.some.inj run).symm
+    · split at run <;> exact ih run
+
+-- So an insertion that does not rebuild writes the slot placeWord would.
+theorem reused_slot_is_first_vacant (slots : Nat → UInt64) (tombstone : UInt64) (path : List Nat)
+    (p : Nat) (run : reuseScan slots tombstone path none = some p) :
+    slotOfWord slots tombstone path = some p := by
+  induction path with
+  | nil => simp [reuseScan] at run
+  | cons a rest ih =>
+    unfold reuseScan at run
+    unfold slotOfWord
+    by_cases empty : slots a = 0
+    · rw [ite_eq_left empty] at run
+      rw [ite_eq_left (Or.inr empty)]
+      exact run
+    · rw [ite_eq_right empty] at run
+      by_cases dead : slots a = tombstone
+      · rw [ite_eq_left dead] at run
+        rw [ite_eq_left (Or.inl dead), reuseScan_kept _ _ _ _ _ run]
+        rfl
+      · rw [ite_eq_right dead] at run
+        rw [ite_eq_right (not_or.mpr ⟨dead, empty⟩)]
+        exact ih run
+
 -- Unlike dense_edits, the length projections do not require a valid
 -- hole or a last index equal to the tail. A failed update is a no-op.
 theorem dense_lengths (xs : Array V) (hole last : Nat) :

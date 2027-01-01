@@ -259,13 +259,19 @@ impl IVars {
         u32_at(in self.tys, i)
     }
 
-    pub fn get(in self, key: u32) -> u32 {
+    // The type bound to `key`; a binding can record that it has none.
+    pub fn get(in self, key: u32) -> Option[u32] {
         for i in 0..self.keys.len() {
             if u32_at(in self.keys, i) == key {
-                return u32_at(in self.tys, i);
+                let ty = u32_at(in self.tys, i);
+                return if ty == NONE32 {
+                    Option::None
+                } else {
+                    Option::Some(ty)
+                };
             }
         }
-        NONE32
+        Option::None
     }
 
     // `BTreeMap::insert`.
@@ -345,20 +351,24 @@ fn fn_arg_param(inout names: Names, key: u32) -> u32 {
     names.intern(in text.as_slice())
 }
 
-// The function the `$fn:` bindings `vars` give the parameter named `param`,
-// or NONE32.
-pub fn bound_function(inout names: Names, in types: Types, in vars: IVars, param: u64) -> u32 {
+// The function the `$fn:` bindings `vars` give the parameter named `param`.
+pub fn bound_function(
+    inout names: Names,
+    in types: Types,
+    in vars: IVars,
+    param: u64,
+) -> Option[u32] {
     for i in 0..vars.len() {
         let key = vars.key(i);
         if is_fn_arg(in names, key) && w(fn_arg_param(inout names, key)) == param {
-            return types.name(vars.ty(i));
+            return Option::Some(types.name(vars.ty(i)));
         }
     }
-    NONE32
+    Option::None
 }
 
 // The function `vars` binds to the parameter that the value `value` of
-// function `fi` reads, or NONE32.
+// function `fi` reads.
 pub fn bound_value(
     inout names: Names,
     in types: Types,
@@ -366,7 +376,7 @@ pub fn bound_value(
     fi: u64,
     in vars: IVars,
     value: u64,
-) -> u32 {
+) -> Option[u32] {
     let f = program.function(fi);
     for bi in f.b0..add(f.b0, f.bc) {
         let block = program.block(bi);
@@ -377,7 +387,7 @@ pub fn bound_value(
             }
         }
     }
-    NONE32
+    Option::None
 }
 
 // `instance_key`, interned.
@@ -432,7 +442,7 @@ pub fn instance_key(inout names: Names, in types: Types, name: u32, in vars: IVa
 // `concrete(world, name, vars)`: the function with bound function-value
 // parameters removed and the substitution applied to its signature.
 pub struct Conc {
-    func_index: u32,
+    func_index: Option[u32],
     params: ChunkSeq[ParamInfo],
     result: u32,
     row: u32,
@@ -446,7 +456,7 @@ pub fn concrete(
     in vars: IVars,
 ) -> Conc {
     let func_index = calls.function(name);
-    let info = calls.fn_info(func_index);
+    let info = calls.record_of(func_index);
     let subst = vars.vars();
     let mut bound = take_vector[u32](inout types.work.ids);
     for i in 0..vars.len() {
@@ -967,7 +977,7 @@ pub fn function_value_instance(
 // instance of a generic function is one when the parameters declared functions
 // are the ones that are functions in it.
 pub fn value_taking(inout types: Types, in world: World, in calls: Calls, in func: Conc) -> bool {
-    let info = calls.fn_info(func.func_index);
+    let info = calls.record_of(func.func_index);
     let row = types.row(func.row);
     if info.body == NONE32
         || row.n != 0
@@ -1134,14 +1144,14 @@ impl ProgramFacts {
 }
 
 // A decimal `usize` as Rust's `str::parse` reads it (an optional `+`),
-// from text[start..end]; NONE when it is not one.
-fn parse_usize(in text: ChunkSeq[u8], start: u64, end: u64) -> u64 {
+// from text[start..end]; none when it is not one.
+fn parse_usize(in text: ChunkSeq[u8], start: u64, end: u64) -> Option[u64] {
     let mut i = start;
     if i < end && u8_at(in text, i) == 43 {
         i = inc(i);
     }
     if i >= end || (end -% i) > 19 {
-        return 18446744073709551615;
+        return Option::None;
     }
     let mut value: u64 = 0;
     loop {
@@ -1150,12 +1160,12 @@ fn parse_usize(in text: ChunkSeq[u8], start: u64, end: u64) -> u64 {
         }
         let digit = u8_at(in text, i);
         if digit < 48 || digit > 57 {
-            return 18446744073709551615;
+            return Option::None;
         }
         value = (value *% 10) +% widen_u64(digit -% 48);
         i = inc(i);
     }
-    value
+    Option::Some(value)
 }
 
 // The words of a program function's header, at `ops[header_start..]`: skips to the
@@ -1212,7 +1222,7 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
                 let inst = program.inst(add(block.i0, ii));
                 if inst.op == Op::Read {
                     let root = n32(program.op(inst.a));
-                    if calls.function(root) != NONE32
+                    if calls.function(root).is_some()
                         && u32_at(in facts.name_head, w(root)) != stamp
                     {
                         facts.refs.push(Ref { s0: inst.s0, s1: inst.s1, sym: root });
@@ -1271,9 +1281,11 @@ pub fn program_facts(in names: Names, in calls: Calls, in program: Program) -> P
                     }
                 }
                 let start_at = if prev == 0 { 1 } else { inc(prev) };
-                span_end = parse_usize(in text, inc(last), n);
-                span_start = parse_usize(in text, start_at, last);
-                is_nested = span_end != 18446744073709551615 && span_start != 18446744073709551615;
+                let end = parse_usize(in text, inc(last), n);
+                let start = parse_usize(in text, start_at, last);
+                is_nested = end.is_some() && start.is_some();
+                span_end = end.unwrap_or(0);
+                span_start = start.unwrap_or(0);
             }
         }
         facts.nested.push(is_nested);
@@ -1331,10 +1343,9 @@ pub fn drop_callees(
     inout r#out: ChunkSeq[u32],
     inout graphs: ChunkSeq[u32],
 ) {
-    let func_index = calls.function(name);
-    if func_index == NONE32 {
+    let Option::Some(func_index) = calls.function(name) else {
         return;
-    }
+    };
     let info = calls.fn_info(func_index);
     let start = r#out.len();
     if !facts.nested_ordered {
@@ -1522,16 +1533,16 @@ fn expr_type(in world: World, node: ExprNode) -> u32 {
     world.expr_type(node.s0, node.s1)
 }
 
-// `dyn_trait::boxed_object`: the object type of `Box[dyn T]`, or NONE32.
-pub fn boxed_object(in types: Types, syms: Syms, ty: u32) -> u32 {
+// `dyn_trait::boxed_object`: the object type of `Box[dyn T]`.
+pub fn boxed_object(in types: Types, syms: Syms, ty: u32) -> Option[u32] {
     let node = types.node(ty);
     if node.kind == TyKind::Named && node.name == syms.box_ && node.n == 1 {
         let arg_ty = types.arg(ty, 0);
         if is_object(in types, syms, arg_ty) {
-            return arg_ty;
+            return Option::Some(arg_ty);
         }
     }
-    NONE32
+    Option::None
 }
 
 pub fn is_object(in types: Types, syms: Syms, ty: u32) -> bool {
@@ -1539,23 +1550,23 @@ pub fn is_object(in types: Types, syms: Syms, ty: u32) -> bool {
     node.kind == TyKind::Named && node.name == syms.dyn_ && node.n == 1
 }
 
-// `DynObjects::vtable(object, self_ty)`: a vtable row index, or NONE32.
-pub fn vtable(inout types: Types, in calls: Calls, object: u32, self_ty: u32) -> u32 {
+// `DynObjects::vtable(object, self_ty)`: a vtable row index.
+pub fn vtable(inout types: Types, in calls: Calls, object: u32, self_ty: u32) -> Option[u32] {
     let default_object = default_type(inout types, object);
     let default_self = default_type(inout types, self_ty);
     for i in 0..calls.vtables.len() {
         let row = calls.vtable_row(i);
         if row.object == default_object && row.self_ty == default_self {
-            return n32(i);
+            return Option::Some(n32(i));
         }
     }
-    NONE32
+    Option::None
 }
 
-fn push_vtable_methods(in names: Names, in calls: Calls, vtable_index: u32, inout todo: Todo) {
-    if vtable_index == NONE32 {
+fn push_vtable_methods(in names: Names, in calls: Calls, found: Option[u32], inout todo: Todo) {
+    let Option::Some(vtable_index) = found else {
         return;
-    }
+    };
     todo.tables.push(vtable_index);
     let row = calls.vtable_row(w(vtable_index));
     for i in 0..w(row.method_count) {
@@ -1565,8 +1576,10 @@ fn push_vtable_methods(in names: Names, in calls: Calls, vtable_index: u32, inou
 
 // `world.functions[n].generics.is_empty()`.
 fn non_generic(in calls: Calls, sym: u32) -> bool {
-    let func_index = calls.function(sym);
-    func_index != NONE32 && calls.fn_info(func_index).generic_count == 0
+    match calls.function(sym) {
+        Option::Some(index) => calls.fn_info(index).generic_count == 0,
+        Option::None => false,
+    }
 }
 
 // The symbol spelling `<base>::<method>`, or NONE32 when no name does.
@@ -1601,10 +1614,13 @@ fn visit_stream_loop(
     }
     let next = names.lookup(in STREAM_STEP_METHOD.as_bytes());
     let target = method_name(in names, types.name(ty), next);
-    if target == NONE32 || calls.function(target) == NONE32 {
+    if target == NONE32 {
         return;
     }
-    let info = calls.fn_info(calls.function(target));
+    let Option::Some(target_index) = calls.function(target) else {
+        return;
+    };
+    let info = calls.fn_info(target_index);
     if info.param_count == 0 {
         return;
     }
@@ -1661,7 +1677,7 @@ fn visit_node(
     let callee = calls.expr(callee_at);
     let mut target = NONE32;
     if callee.kind == ExprKind::Name {
-        if calls.function(callee.sym) != NONE32 && expr_type(in world, callee) == NONE32 {
+        if calls.function(callee.sym).is_some() && expr_type(in world, callee) == NONE32 {
             target = callee.sym;
         }
     } else if callee.kind == ExprKind::Field {
@@ -1670,7 +1686,7 @@ fn visit_node(
         if base_ty != NONE32 {
             let recv_ty = substitute(inout types, base_ty, in subst);
             let method_sym = method_name(in names, types.name(recv_ty), callee.sym);
-            if method_sym != NONE32 && calls.function(method_sym) != NONE32 {
+            if method_sym != NONE32 && calls.function(method_sym).is_some() {
                 target = method_sym;
             }
         }
@@ -1683,8 +1699,7 @@ fn visit_node(
         let ty = expr_type(in world, expr);
         if ty != NONE32 {
             let call_ty = substitute(inout types, ty, in subst);
-            let object = boxed_object(in types, syms, call_ty);
-            if object != NONE32 {
+            if let Option::Some(object) = boxed_object(in types, syms, call_ty) {
                 let actual = expr_type(in world, calls.expr(first_arg));
                 if actual != NONE32 {
                     let actual_ty = substitute(inout types, actual, in subst);
@@ -1706,7 +1721,7 @@ fn visit_node(
     // `call_vars`
     let mut instance = ivars_new();
     let call_pairs = calls.call_row(expr.s0, expr.s1);
-    let target_info = calls.fn_info(calls.function(target));
+    let target_info = calls.record_of(calls.function(target));
     let pairs = if target_info.generic_count == 0 {
         0
     } else {
@@ -1780,10 +1795,11 @@ fn visit_node(
             let trait_ty = calls.pair_ty(add(w(dyn_pairs.pair_start), j));
             let trait_subst = substitute(inout types, trait_ty, in inst_subst);
             let object = types.named1(syms.dyn_, trait_subst);
-            let actual = instance.get(generic);
-            if actual != NONE32 && !is_object(in types, syms, actual) {
-                let vtable_index = vtable(inout types, in calls, object, actual);
-                push_vtable_methods(in names, in calls, vtable_index, inout todo);
+            if let Option::Some(actual) = instance.get(generic) {
+                if !is_object(in types, syms, actual) {
+                    let vtable_index = vtable(inout types, in calls, object, actual);
+                    push_vtable_methods(in names, in calls, vtable_index, inout todo);
+                }
             }
             erased.insert(in names, generic, object);
         }
@@ -1963,10 +1979,9 @@ fn is_scalar_constant(in names: Names, in calls: Calls, sym: u32) -> bool {
     if !names.is_constant(sym) {
         return false;
     }
-    let func_index = calls.function(sym);
-    if func_index == NONE32 {
+    let Option::Some(func_index) = calls.function(sym) else {
         return false;
-    }
+    };
     let info = calls.fn_info(func_index);
     if info.param_count != 0 || info.body == NONE32 {
         return false;
@@ -2071,13 +2086,12 @@ pub fn discover_roots(
         set_by_symbol(inout parents, key, inc32(parent));
         set_by_symbol(inout functions, key, inc32(name));
         todo.from = key;
-        let func_index = calls.function(name);
-        if func_index == NONE32 {
+        let Option::Some(func_index) = calls.function(name) else {
             found.err.extend(in "unknown function '".as_bytes());
             names.write(name, inout found.err);
             found.err.push(39);
             break;
-        }
+        };
         let func = concrete(inout types, inout names, in calls, name, in vars);
         let mut bound_any = false;
         for i in 0..vars.len() {

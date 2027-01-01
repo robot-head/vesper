@@ -290,7 +290,13 @@ fn ceiling(
     }
 }
 
-fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u32) -> bool {
+fn dependency(
+    inout r#out: ChunkSeq[u8],
+    in doc: Doc,
+    in name: Slice[u8],
+    id: u32,
+    production: bool,
+) -> bool {
     let Option::Some(fields) = doc.table_fields(id) else {
         return false;
     };
@@ -312,22 +318,26 @@ fn dependency(inout r#out: ChunkSeq[u8], in doc: Doc, in name: Slice[u8], id: u3
                 return false;
             };
             let path = same(in key, in "path");
+            let mut rebase = path;
             if path {
                 let start = value.try_get(0);
                 if start == Option::None
-                    || start == Option::Some(TextByte::Slash)
+                    || (!production && start == Option::Some(TextByte::Slash))
                     || start == Option::Some(TextByte::Backslash)
                     || value.as_slice().find_byte(TextByte::Colon) != Option::None
                 {
                     return false;
                 }
+                // A slash-rooted production dependency already resolves from
+                // the filesystem root, independently of the consumer directory.
+                rebase = start != Option::Some(TextByte::Slash);
                 has_path = true;
             } else {
                 has_version = true;
             }
             r#out.extend(in key);
             put(inout r#out, in " = ");
-            if !write_quoted(inout r#out, in value.as_slice(), path) {
+            if !write_quoted(inout r#out, in value.as_slice(), rebase) {
                 return false;
             }
         } else if same(in key, in OPTIONAL) {
@@ -376,7 +386,7 @@ fn dependencies(
         }
         if same(in name, in owner_text.as_str())
             || same(in name, in CONSUMER_NAME)
-            || !dependency(inout r#out, in config, in name, field.value)
+            || !dependency(inout r#out, in config, in name, field.value, section == LIB_DEPS)
         {
             return false;
         }
@@ -553,6 +563,75 @@ test {
         );
         let config = "[dev-dependencies]\n'@fixture/shared' = { version = '^0.1', path = '../other' }\n";
         match consumer_manifest(in production.as_slice(), in config.as_bytes(), false) {
+            Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
+            _ => false,
+        }
+    }
+
+    fn dependency_path(in text: Slice[u8], in name: Str) -> Option[ChunkSeq[u8]] {
+        let doc = parse(in text);
+        let Option::Some(root) = doc.root_id() else {
+            return Option::None;
+        };
+        let Option::Some(deps) = doc.field(root, in LIB_DEPS) else {
+            return Option::None;
+        };
+        let Option::Some(edge) = doc.field(deps, in name) else {
+            return Option::None;
+        };
+        field_string(in doc, edge, in "path")
+    }
+
+    fn path_is(in text: Slice[u8], in name: Str, in expected: Str) -> bool {
+        match dependency_path(in text, in name) {
+            Option::Some(path) => path.as_slice().eq(in expected.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn test_absolute_production_path_is_preserved_in_loose_consumer() -> bool {
+        let mut production = ChunkSeq::new[u8]();
+        production.extend(in LIBRARY.as_bytes());
+        production.extend(
+            in "[dependencies]\n'@fixture/absolute' = { version = '^0.1', path = '/fixtures/a b/../lib' }\n'@fixture/relative' = { version = '^0.1', path = '../lib' }\n"
+                .as_bytes()
+        );
+        let config = "[dev-dependencies]\n'@fixture/dev' = { version = '^0.1', path = '../dev' }\n";
+        match consumer_manifest(in production.as_slice(), in config.as_bytes(), false) {
+            Result::Ok(text) =>
+                path_is(in text.as_slice(), in "@fixture/absolute", in "/fixtures/a b/../lib")
+                    && path_is(in text.as_slice(), in "@fixture/relative", in "../../lib")
+                    && path_is(in text.as_slice(), in "@fixture/dev", in "../../dev")
+                    && path_is(in text.as_slice(), in "@vesper-test/library", in ".."),
+            Result::Err(_) => false,
+        }
+    }
+
+    fn invalid_production_path(in fields: Str) -> bool {
+        let mut production = ChunkSeq::new[u8]();
+        production.extend(in LIBRARY.as_bytes());
+        production.extend(in "[dependencies]\n'@fixture/path' = ".as_bytes());
+        production.extend(in fields.as_bytes());
+        match consumer_manifest(in production.as_slice(), in "".as_bytes(), false) {
+            Result::Err(OverlayError::InvalidProductionManifest) => true,
+            _ => false,
+        }
+    }
+
+    fn test_absolute_path_change_keeps_invalid_dependencies_refused() -> bool {
+        invalid_production_path(in "{ version = '^0.1', path = '' }")
+            && invalid_production_path(in "{ version = '^0.1', path = 'C:/lib' }")
+            && invalid_production_path(in "{ version = '^0.1', path = '\\lib' }")
+            && invalid_production_path(in "{ version = '^0.1', path = 1 }")
+            && invalid_production_path(in "{ path = '/lib' }")
+            && invalid_production_path(in "{ version = '^0.1', path = \"/bad\\u0000lib\" }")
+            && match consumer_manifest(
+                in LIBRARY.as_bytes(),
+                in "[dev-dependencies]\n'@fixture/dev' = { version = '^0.1', path = '/dev' }\n"
+                    .as_bytes(),
+                false,
+            )
+        {
             Result::Err(OverlayError::InvalidDevelopmentDependency) => true,
             _ => false,
         }

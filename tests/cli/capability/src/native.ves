@@ -1,6 +1,6 @@
 use @vesper-std/bytes::views::{ends_with, find};
 use @vesper-std/env::{os, os_linux};
-use @vesper-std/io::{Env, Fs, IoError, Process, Stdio, exists, write_stderr};
+use @vesper-std/io::{Env, Fs, IoError, Process, Stdio, exists, write, write_stderr};
 use @vesper-std/io::walk::{entry_count, entry_path, list_dir};
 use @vesper-test/blackbox::scratch::{close, open, path};
 use @vesper-test/cli::scratch_parent;
@@ -13,6 +13,11 @@ const SOURCE: Str = ".ves";
 const SELECT: Str = "consttime_select.ves";
 const REALTIME: Str = "realtime_fmod.ves";
 const STACK: Str = "realtime_stack_budget.ves";
+// An array in the frame, over the limit in one program and within it in the
+// other.
+const OVER_LIMIT_SOURCE: Str = "@stack_limit(bytes = 64)\nfn total(seed: u64) -> u64 {\n    let values = [seed; 300];\n    values[7]\n}\n\nfn main() -> u64 {\n    total(3)\n}\n";
+const WITHIN_LIMIT_SOURCE: Str = "effect Mmio {}\n\n@stack_limit(bytes = 4096)\nfn total(seed: u64) -> u64 eff [Mmio] {\n    let values = [seed; 8];\n    values[7]\n}\n\nfn main() -> u64 eff [Mmio] {\n    total(3)\n}\n";
+const OVER_LIMIT: Str = "exceeds @stack_limit(";
 const VERIFIED: Str = "emitted function(s): const-time";
 const UNKNOWN_CALLEE: Str = "error[realtime/rt-unknown-callee]";
 const OVER_BUDGET: Str = "error[realtime/rt-stack-budget]";
@@ -59,7 +64,8 @@ fn directory(in compiler: Str, in dir: Str, in repo: Str, in suite: Str) -> bool
     count != 0
 }
 
-fn verified_build(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Fs, Env, Process] {
+fn verified_build(in compiler: Str, in dir: Str, in repo: Str) -> bool
+    eff [Fs, Env, Process, Fail[IoError]] {
     let accepted = join(in repo, in ACCEPT);
     let select = join(in accepted.as_str(), in SELECT);
     let exe = join(in dir, in "ct");
@@ -113,7 +119,40 @@ fn verified_build(in compiler: Str, in dir: Str, in repo: Str) -> bool eff [Fs, 
         Option::Some(result) => result,
         Option::None => return false,
     };
+    let limited = join(in dir, in "over.ves");
+    write(in limited.as_str(), in OVER_LIMIT_SOURCE.as_bytes());
+    let over = join(in dir, in "limit");
+    let out_over = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in limited.as_str(),
+        in over.as_str(),
+        in "",
+        false,
+    ) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
+    let fitting = join(in dir, in "within.ves");
+    write(in fitting.as_str(), in WITHIN_LIMIT_SOURCE.as_bytes());
+    let fits = join(in dir, in "fits");
+    let out_fits = match build(
+        in compiler,
+        in dir,
+        in repo,
+        in fitting.as_str(),
+        in fits.as_str(),
+        in "",
+        false,
+    ) {
+        Option::Some(result) => result,
+        Option::None => return false,
+    };
     exited(in status, 0)
+        && rejected(in out_over, in OVER_LIMIT)
+        && !exists(in over.as_str())
+        && exited(in out_fits, 0)
         && rejected(in out_bad, in UNKNOWN_CALLEE)
         && !exists(in denied.as_str())
         && rejected(in out_deep, in OVER_BUDGET)

@@ -1,6 +1,6 @@
 // The structural preflight of vesper_doc::parse_query_json. Walk the
 // protocol tape before looking at a URI or opening a checked snapshot.
-use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::decoded;
 use @vesper/lsp-features::json::put_string_byte;
 use @vesper/lsp::commands::{get, kind_is, method_is, token};
 use @vesper/serde::{Doc, Kind};
@@ -90,15 +90,15 @@ fn keys(in doc: Doc, in body: Slice[u8], at: u64, role: u64, inout reason: Chunk
     !found
 }
 
-pub fn second(in doc: Doc, at: u64) -> u64 {
+pub fn second(in doc: Doc, at: u64) -> Option[u64] {
     if kind_is(in doc, at, Kind::Array) {
         let end = token(in doc, at).next;
         let first = at +% 1;
         if first < end && token(in doc, first).next < end {
-            return token(in doc, first).next;
+            return Option::Some(token(in doc, first).next);
         }
     }
-    NO_TOKEN
+    Option::None
 }
 
 pub fn exceeds(in doc: Doc, at: u64, limit: u64) -> bool {
@@ -116,11 +116,14 @@ pub fn exceeds(in doc: Doc, at: u64, limit: u64) -> bool {
 fn types(
     in doc: Doc,
     in body: Slice[u8],
-    at: u64,
+    value: Option[u64],
     depth: u64,
     pairs: bool,
     inout reason: ChunkSeq[u8],
 ) -> bool {
+    let Option::Some(at) = value else {
+        return true;
+    };
     if !kind_is(in doc, at, Kind::Array) {
         return true;
     }
@@ -130,7 +133,11 @@ fn types(
         if i >= end {
             return true;
         }
-        let child = if pairs { second(in doc, i) } else { i };
+        let child = if pairs {
+            second(in doc, i)
+        } else {
+            Option::Some(i)
+        };
         if !structural(in doc, in body, child, depth, inout reason) {
             return false;
         }
@@ -141,17 +148,19 @@ fn types(
 fn effects(
     in doc: Doc,
     in body: Slice[u8],
-    at: u64,
+    value: Option[u64],
     depth: u64,
     inout reason: ChunkSeq[u8],
 ) -> bool {
-    if at == NO_TOKEN {
+    let Option::Some(at) = value else {
         return true;
-    }
+    };
     if !keys(in doc, in body, at, Contract::Effects, inout reason) {
         return false;
     }
-    let rows = get(in doc, in body, at, in "instances");
+    let Option::Some(rows) = get(in doc, in body, at, in "instances") else {
+        return true;
+    };
     if !kind_is(in doc, rows, Kind::Array) {
         return true;
     }
@@ -179,13 +188,13 @@ fn effects(
 fn structural(
     in doc: Doc,
     in body: Slice[u8],
-    at: u64,
+    value: Option[u64],
     depth: u64,
     inout reason: ChunkSeq[u8],
 ) -> bool {
-    if at == NO_TOKEN {
+    let Option::Some(at) = value else {
         return true;
-    }
+    };
     if depth > MAX_TYPE_DEPTH {
         reason.extend(in "query type depth exceeded".as_bytes());
         return false;
@@ -214,10 +223,10 @@ fn structural(
         return types(in doc, in body, second(in doc, payload), next, false, inout reason);
     }
     if method_is(in tag.as_slice(), in "Tuple") {
-        return types(in doc, in body, payload, next, false, inout reason);
+        return types(in doc, in body, Option::Some(payload), next, false, inout reason);
     }
     if method_is(in tag.as_slice(), in "Row") {
-        return effects(in doc, in body, payload, next, inout reason);
+        return effects(in doc, in body, Option::Some(payload), next, inout reason);
     }
     if method_is(in tag.as_slice(), in "Function") {
         if !keys(in doc, in body, payload, Contract::Function, inout reason) {
@@ -243,27 +252,31 @@ fn preflight(in doc: Doc, in body: Slice[u8], query: u64, inout reason: ChunkSeq
     if !keys(in doc, in body, query, Contract::Query, inout reason) {
         return false;
     }
-    let params = get(in doc, in body, query, in "parameters");
-    if kind_is(in doc, params, Kind::Array) {
-        if exceeds(in doc, params, MAX_PARAMETERS) {
-            reason.extend(in "query parameter limit exceeded".as_bytes());
-            return false;
+    match get(in doc, in body, query, in "parameters") {
+        Option::Some(params) => {
+            if kind_is(in doc, params, Kind::Array) {
+                if exceeds(in doc, params, MAX_PARAMETERS) {
+                    reason.extend(in "query parameter limit exceeded".as_bytes());
+                    return false;
+                }
+                let mut i = params +% 1;
+                let end = token(in doc, params).next;
+                loop {
+                    if i >= end {
+                        break;
+                    }
+                    if !keys(in doc, in body, i, Contract::Parameter, inout reason) {
+                        return false;
+                    }
+                    let ty = get(in doc, in body, i, in "ty");
+                    if !structural(in doc, in body, ty, 0, inout reason) {
+                        return false;
+                    }
+                    i = token(in doc, i).next;
+                }
+            }
         }
-        let mut i = params +% 1;
-        let end = token(in doc, params).next;
-        loop {
-            if i >= end {
-                break;
-            }
-            if !keys(in doc, in body, i, Contract::Parameter, inout reason) {
-                return false;
-            }
-            let ty = get(in doc, in body, i, in "ty");
-            if !structural(in doc, in body, ty, 0, inout reason) {
-                return false;
-            }
-            i = token(in doc, i).next;
-        }
+        Option::None => {}
     }
     let result = get(in doc, in body, query, in "result");
     let ceiling = get(in doc, in body, query, in "effect_ceiling");
@@ -285,9 +298,12 @@ const COMMA_NEWLINE: u64 = 2;
 pub fn validate_query(
     in doc: Doc,
     in body: Slice[u8],
-    query: u64,
+    value: Option[u64],
     inout result: ChunkSeq[u8],
 ) -> u64 {
+    let Option::Some(query) = value else {
+        return Answer::AnsDeclined;
+    };
     if !kind_is(in doc, query, Kind::Object) {
         return Answer::AnsDeclined;
     }
