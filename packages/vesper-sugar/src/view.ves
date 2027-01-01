@@ -38,7 +38,7 @@ use self::template::push_decimal;
 const MESSAGE_SUFFIX: Str = "_msg";
 
 // The builder names the expansion imports, each under the fresh prefix.
-const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label mark_selected number row text_input view";
+const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hex hide label mark_selected number row set_monospace set_width text_input view";
 const SPACE: u8 = 32;
 // In a piece of generated text, the place of the fresh prefix.
 const MARK: u8 = 126;
@@ -317,6 +317,10 @@ copy enum Widget {
     SearchField,
     NavigationSplit,
     NavRow,
+    Table,
+    Column,
+    MonoText,
+    HexText,
 }
 
 fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
@@ -342,6 +346,14 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
         Option::Some(Widget::NavigationSplit)
     } else if leaf_is(in cst, in src, leaf, in "NavRow") {
         Option::Some(Widget::NavRow)
+    } else if leaf_is(in cst, in src, leaf, in "Table") {
+        Option::Some(Widget::Table)
+    } else if leaf_is(in cst, in src, leaf, in "Column") {
+        Option::Some(Widget::Column)
+    } else if leaf_is(in cst, in src, leaf, in "MonoText") {
+        Option::Some(Widget::MonoText)
+    } else if leaf_is(in cst, in src, leaf, in "HexText") {
+        Option::Some(Widget::HexText)
     } else {
         Option::None
     }
@@ -356,7 +368,11 @@ fn is_stack(widget: Widget) -> bool {
         | Widget::List
         | Widget::SearchField
         | Widget::NavigationSplit
-        | Widget::NavRow => false,
+        | Widget::NavRow
+        | Widget::Table
+        | Widget::Column
+        | Widget::MonoText
+        | Widget::HexText => false,
     }
 }
 
@@ -386,12 +402,14 @@ copy struct Arguments {
     on_change: Option[Span],
     enabled: Option[Span],
     hidden: Option[Span],
-    // A `List`'s item key, the name of its group, the key of the chosen
-    // item and the message that chooses one.
+    // The item key of a `List` or a `Table` and the name of its group, then a
+    // `List`'s chosen key and the message that chooses one.
     key: Option[Span],
     label: Option[Span],
     selected: Option[Span],
     on_select: Option[Span],
+    // A `Column`'s width in pixels.
+    width: Option[Span],
 }
 
 // What makes the rows of a `List` with `on_select:` choose their items.
@@ -476,6 +494,7 @@ fn read_arguments(
         label: Option::None,
         selected: Option::None,
         on_select: Option::None,
+        width: Option::None,
     };
     let leaves = leaves_of(in cst, n);
     let given = children(in cst, n, N_ARGUMENT);
@@ -523,6 +542,14 @@ fn read_arguments(
             Widget::List => true,
             _ => false,
         };
+        let is_repeated = match widget {
+            Widget::List | Widget::Table => true,
+            _ => false,
+        };
+        let is_column = match widget {
+            Widget::Column => true,
+            _ => false,
+        };
         if !named.is_empty() && leaf_is(in cst, in src, word, in named) {
             if slot_free(inout failure, in src.as_slice(), r#out.content, label) {
                 r#out.content = Option::Some(span);
@@ -531,13 +558,17 @@ fn read_arguments(
             if slot_free(inout failure, in src.as_slice(), r#out.value, label) {
                 r#out.value = Option::Some(span);
             }
-        } else if is_list && leaf_is(in cst, in src, word, in "key") {
+        } else if is_repeated && leaf_is(in cst, in src, word, in "key") {
             if slot_free(inout failure, in src.as_slice(), r#out.key, label) {
                 r#out.key = Option::Some(span);
             }
-        } else if is_list && leaf_is(in cst, in src, word, in "label") {
+        } else if is_repeated && leaf_is(in cst, in src, word, in "label") {
             if slot_free(inout failure, in src.as_slice(), r#out.label, label) {
                 r#out.label = Option::Some(span);
+            }
+        } else if is_column && leaf_is(in cst, in src, word, in "width") {
+            if slot_free(inout failure, in src.as_slice(), r#out.width, label) {
+                r#out.width = Option::Some(span);
             }
         } else if is_list && leaf_is(in cst, in src, word, in "selected") {
             if slot_free(inout failure, in src.as_slice(), r#out.selected, label) {
@@ -578,7 +609,9 @@ fn read_arguments(
     }
     let wanted = match widget {
         Widget::Text => "needs the text to show",
-        Widget::List => "needs the items to show",
+        Widget::List | Widget::Table => "needs the items to show",
+        Widget::Column => "needs its heading",
+        Widget::MonoText | Widget::HexText => "needs the number to show",
         Widget::AppShell | Widget::NavRow => "needs `title:`",
         Widget::SearchField => "needs `placeholder:`",
         _ => "needs a label",
@@ -594,6 +627,11 @@ fn read_arguments(
         Widget::List => {
             if r#out.selected.is_some() && r#out.on_select.is_none() {
                 fail_named(inout failure, in src.as_slice(), name, in "needs `on_select:`");
+            }
+        },
+        Widget::Column => {
+            if r#out.width.is_none() {
+                fail_named(inout failure, in src.as_slice(), name, in "needs `width:`");
             }
         },
         Widget::Button => {
@@ -747,9 +785,11 @@ fn put_choice(
 // The builder function that adds `widget`.
 fn builder_of(widget: Widget) -> Str {
     match widget {
-        Widget::VStack | Widget::AppShell => "group",
+        Widget::VStack | Widget::AppShell | Widget::Table | Widget::Column => "group",
         Widget::HStack | Widget::Toolbar | Widget::NavigationSplit | Widget::NavRow => "row",
         Widget::Text => "label",
+        Widget::MonoText => "number",
+        Widget::HexText => "hex",
         Widget::Button => "button",
         Widget::TextField | Widget::SearchField => "text_input",
         Widget::List => "group",
@@ -854,7 +894,12 @@ fn emit_list(
         },
     };
     if e.in_item {
-        fail_named(inout e.failure, in src.as_slice(), name, in "cannot be inside another `List`");
+        fail_named(
+            inout e.failure,
+            in src.as_slice(),
+            name,
+            in "cannot be inside a `List` or a `Table`",
+        );
         return;
     }
     let row = template.try_get(0).unwrap_or(0);
@@ -863,11 +908,7 @@ fn emit_list(
         fail_named(inout e.failure, in src.as_slice(), name, in "needs a `NavRow` item to select");
         return;
     }
-    let mut word = at_leaf(in leaves.as_slice(), pipe +% 1);
-    if leaf_k(in cst, word) == k_in() {
-        word = at_leaf(in leaves.as_slice(), pipe +% 2);
-    }
-    let binding = Span { start: leaf_s(in cst, word), end: leaf_e(in cst, word) };
+    let binding = binding_after(in cst, in leaves, pipe);
     e.site = e.site +% 1;
     let site = e.site;
     let key = Key { site, in_item: false };
@@ -896,6 +937,212 @@ fn emit_list(
     }
 }
 
+// The rest of a `MonoText` or `HexText` call: its number, in a fixed-width font.
+fn put_number_text(
+    inout o: Out,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    given: Arguments,
+    key: Key,
+) {
+    guard let Option::Some(value) = given.content else {
+        return;
+    };
+    put(inout o, in ", ");
+    put_copy(inout o, in src, value);
+    put_marked(inout o, in mark, in ");\n    ~set_monospace(inout ~tree, ");
+    put_key(inout o, in mark, key);
+    put(inout o, in ");\n");
+}
+
+// One column of a `Table`: its arguments, its heading, the item's name and
+// the element that shows an item.
+copy struct TableColumn {
+    given: Arguments,
+    name: Span,
+    binding: Span,
+    cell: u64,
+}
+
+// The `Column` in node `n`, if it is one with an item template.
+fn read_column(
+    inout failure: Dg,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+) -> Option[TableColumn] {
+    let leaves = leaves_of(in cst, n);
+    let first = at_leaf(in leaves.as_slice(), 0);
+    let name = Span { start: leaf_s(in cst, first), end: leaf_e(in cst, first) };
+    if !leaf_is(in cst, in src, first, in "Column") {
+        fail_named(
+            inout failure,
+            in src.as_slice(),
+            name,
+            in "cannot be in a `Table`; use `Column`",
+        );
+        return Option::None;
+    }
+    let given = read_arguments(inout failure, in cst, in src, n, Widget::Column, name);
+    let template = children(in cst, n, N_VIEW_ELEMENT);
+    if given.enabled.is_some() || given.hidden.is_some() {
+        fail_named(inout failure, in src.as_slice(), name, in "takes no `enabled:` or `hidden:`");
+    }
+    match template_leaf(in cst, in src, in leaves) {
+        Option::Some(pipe) if !template.is_empty() =>
+            Option::Some(TableColumn {
+                given,
+                name,
+                binding: binding_after(in cst, in leaves, pipe),
+                cell: template.try_get(0).unwrap_or(0),
+            }),
+        _ => {
+            fail_named(
+                inout failure,
+                in src.as_slice(),
+                name,
+                in "needs an item template: `Column(title, width: w) |in item| element`",
+            );
+            Option::None
+        },
+    }
+}
+
+// The name between the pipes of the template whose first `|` is `pipe`.
+fn binding_after(in cst: Cst, in leaves: ChunkSeq[u64], pipe: u64) -> Span {
+    let mut word = at_leaf(in leaves.as_slice(), pipe +% 1);
+    if leaf_k(in cst, word) == k_in() {
+        word = at_leaf(in leaves.as_slice(), pipe +% 2);
+    }
+    Span { start: leaf_s(in cst, word), end: leaf_e(in cst, word) }
+}
+
+// A cell of a column, with its width; the element in it is emitted by the
+// caller.
+fn put_cell(
+    inout body: Out,
+    inout site: u64,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    column: TableColumn,
+    row: Key,
+) -> Key {
+    site = site +% 1;
+    let cell = Key { site, in_item: row.in_item };
+    put_call(inout body, in mark, in builder_of(Widget::Column), row, cell);
+    put_borrowed(inout body, in src, Option::None);
+    put_marked(inout body, in mark, in ");\n    ~set_width(inout ~tree, ");
+    put_key(inout body, in mark, cell);
+    put(inout body, in ", ");
+    if let Option::Some(width) = column.given.width {
+        put_copy(inout body, in src, width);
+    }
+    put(inout body, in ");\n");
+    cell
+}
+
+// A `Table`: a row of headings, then a row for each item with what each
+// column's template builds for it.
+fn emit_table(
+    inout e: Emitter,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+    given: Arguments,
+    name: Span,
+    parent: Key,
+) {
+    if e.in_item {
+        fail_named(
+            inout e.failure,
+            in src.as_slice(),
+            name,
+            in "cannot be inside a `List` or a `Table`",
+        );
+        return;
+    }
+    let inner = children(in cst, n, N_VIEW_ELEMENT);
+    let mut columns = ChunkSeq::new[TableColumn]();
+    for i in 0..inner.len() {
+        match read_column(inout e.failure, in cst, in src, inner.try_get(i).unwrap_or(0)) {
+            Option::Some(column) => columns.push(column),
+            Option::None => return,
+        }
+    }
+    guard let Option::Some(first) = columns.try_get(0) else {
+        fail_named(inout e.failure, in src.as_slice(), name, in "needs `Column`s in braces");
+        return;
+    };
+    for i in 1..columns.len() {
+        let column = columns.try_get(i).unwrap_or(first);
+        if !src.as_slice()[column.binding.start..column.binding.end]
+            .eq(
+                in src.as_slice()[first.binding.start..first.binding.end],
+            )
+        {
+            fail_named(
+                inout e.failure,
+                in src.as_slice(),
+                column.binding,
+                in "must be the name every `Column` of the table gives its item",
+            );
+            return;
+        }
+    }
+    e.site = e.site +% 1;
+    let site = e.site;
+    let key = Key { site, in_item: false };
+    put_call(inout e.body, in e.mark, in builder_of(Widget::Table), parent, key);
+    put_borrowed(inout e.body, in src.as_slice(), given.label);
+    put(inout e.body, in ");\n");
+    put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
+    e.site = e.site +% 1;
+    let headings = Key { site: e.site, in_item: false };
+    put_call(inout e.body, in e.mark, in "row", key, headings);
+    put_borrowed(inout e.body, in src.as_slice(), Option::None);
+    put(inout e.body, in ");\n");
+    for i in 0..columns.len() {
+        let column = columns.try_get(i).unwrap_or(first);
+        let cell = put_cell(
+            inout e.body,
+            inout e.site,
+            in e.mark,
+            in src.as_slice(),
+            column,
+            headings,
+        );
+        e.site = e.site +% 1;
+        let heading = Key { site: e.site, in_item: false };
+        put_call(inout e.body, in e.mark, in "label", cell, heading);
+        put_borrowed(inout e.body, in src.as_slice(), column.given.content);
+        put(inout e.body, in ");\n");
+    }
+    // The message function walks the items only for a template with events.
+    let leaves = leaves_of(in cst, n);
+    let events = find_word(in cst, in src, in leaves, 1, in "on_press") < leaves.len()
+        || find_word(in cst, in src, in leaves, 1, in "on_change") < leaves.len();
+    put_loop(inout e.body, in e.mark, in src.as_slice(), given, first.binding, site);
+    if events {
+        put_loop(inout e.messages, in e.mark, in src.as_slice(), given, first.binding, site);
+    }
+    e.in_item = true;
+    e.site = e.site +% 1;
+    let row = Key { site: e.site, in_item: true };
+    put_call(inout e.body, in e.mark, in "row", key, row);
+    put_borrowed(inout e.body, in src.as_slice(), Option::None);
+    put(inout e.body, in ");\n");
+    for i in 0..columns.len() {
+        let column = columns.try_get(i).unwrap_or(first);
+        let cell = put_cell(inout e.body, inout e.site, in e.mark, in src.as_slice(), column, row);
+        emit_node(inout e, in cst, in src, column.cell, cell);
+    }
+    e.in_item = false;
+    put_loop_end(inout e.body, in e.mark, given, site);
+    if events {
+        put_loop_end(inout e.messages, in e.mark, given, site);
+    }
+}
+
 fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: Key) {
     let leaves = leaves_of(in cst, n);
     let first = at_leaf(in leaves.as_slice(), 0);
@@ -907,7 +1154,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 inout e.failure,
                 in src.as_slice(),
                 name,
-                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField, List, AppShell, Toolbar, SearchField, NavigationSplit and NavRow",
+                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField, List, AppShell, Toolbar, SearchField, NavigationSplit, NavRow, Table, MonoText and HexText",
             );
             return;
         },
@@ -920,6 +1167,14 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
         emit_list(inout e, in cst, in src, n, given, name, parent);
         return;
     }
+    when let Widget::Table = widget {
+        emit_table(inout e, in cst, in src, n, given, name, parent);
+        return;
+    }
+    when let Widget::Column = widget {
+        fail_named(inout e.failure, in src.as_slice(), name, in "goes inside a `Table`");
+        return;
+    }
     if template_leaf(in cst, in src, in leaves).is_some() {
         fail_named(inout e.failure, in src.as_slice(), name, in "takes no item template");
         return;
@@ -927,6 +1182,13 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     e.site = e.site +% 1;
     let key = Key { site: e.site, in_item: e.in_item };
     put_call(inout e.body, in e.mark, in builder_of(widget), parent, key);
+    match widget {
+        Widget::MonoText | Widget::HexText => {
+            put_number_text(inout e.body, in e.mark, in src.as_slice(), given, key);
+            return;
+        },
+        _ => {},
+    }
     // An app shell and a nav row show their titles in labels of their own.
     let titled = match widget {
         Widget::AppShell | Widget::NavRow | Widget::NavigationSplit => true,
@@ -1264,6 +1526,38 @@ test {
                     && holds(in text, in "mark_selected(inout ")
                     && holds(in text, in "return Option::Some(Msg::Pick(topic.id));"),
             Option::None => false,
+        }
+    }
+
+    fn test_a_table_shows_headings_and_a_row_for_each_item() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    Table(in m.records, key: r.offset) {\n        Column(\"Offset\", width: 110) |in r| MonoText(r.offset)\n        Column(\"CRC\", width: 100) |in r| HexText(r.crc)\n        Column(\"\", width: 60) |in r| Button(\"Open\", on_press: Msg::Open(r.offset))\n    }\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "for r in m.records {")
+                    && holds(in text, in "item = ((r.offset) +% 1) *% 65536;")
+                    && holds(in text, in ", 110);")
+                    && holds(in text, in "in \"Offset\");")
+                    && holds(in text, in ", r.offset);")
+                    && holds(in text, in ", r.crc);")
+                    && holds(in text, in "set_monospace(inout ")
+                    && holds(in text, in "return Option::Some(Msg::Open(r.offset));"),
+            Option::None => false,
+        }
+    }
+
+    fn test_columns_name_their_item_alike() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    Table(in m.records) {\n        Column(\"A\", width: 1) |in a| MonoText(a)\n        Column(\"B\", width: 1) |in b| MonoText(b)\n    }\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_a_column_outside_a_table_is_refused() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    Column(\"A\", width: 1) |in a| MonoText(a)\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
         }
     }
 

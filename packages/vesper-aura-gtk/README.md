@@ -47,7 +47,8 @@ The event loop applies it to the model and renders the view again.
 
 A `@view` function describes the same `View` as a tree of elements, and names
 the message of each event in place of a handler number (the manuscript, Section
-40.7). `List` builds an element for each item of a sequence. The guest list's
+40.7). `List` builds an element for each item of a sequence, and `Table` lays
+such elements out in columns. The guest list's
 view is written that way, in
 [`@vesper-example/aura-guest-list`](../vesper-aura/examples/guest-list); this
 package's `examples/guest-list` shows it with GTK.

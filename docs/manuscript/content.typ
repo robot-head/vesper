@@ -12184,11 +12184,26 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
     [`SearchField`], [`placeholder:` a string, `value:` and `on_change:` as for `TextField`], [a one-line text input],
     [`NavigationSplit`], [`sidebar:` an element, `detail:` an element], [the sidebar and the detail side by side],
     [`NavRow`], [`title:` a string, an optional `badge:` a `u64`], [the title and the number side by side],
+    [`Table`], [the items, optional `key:` and `label:`; `Column`s in braces], [a row of headings, then a row for each item],
+    [`Column`], [a heading, `width:` in pixels, then an item template `|in item|` and one element], [one cell of each row],
+    [`MonoText`, `HexText`], [a `u64`], [the number in decimal or hexadecimal, in a fixed-width font],
 )
 
 Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
 
 A `List` builds its template once for each item, with the item bound by the name between the pipes. The template's element and its children see that name, and so do their messages. `key:` is a `u64` that tells the items apart: a widget and its events follow an item with the same key as other items come and go. Two items of one list must not share a key. Without `key:`, an item's key is its place in the list. A `List` cannot be inside another `List`.
+
+A `Table` builds its rows the same way, with the same rules for `key:`. Each `Column` gives its cell of a row from the item, and every `Column` of a table names the item alike:
+
+```vesper
+Table(in m.records, key: record.offset) {
+    Column("Offset", width: 110) |in record| MonoText(record.offset)
+    Column("CRC32", width: 100) |in record| HexText(record.crc32)
+    Column("Bytes", width: 90) |in record| MonoText(record.byte_len)
+}
+```
+
+A table builds a row for every item it is given, so a view over a large collection passes the part of it to show. A `Table` cannot be inside a `List` or another `Table`.
 
 A `List` whose template is a `NavRow` can let its rows be chosen. `on_select:` is a function from an item's key to a message, and each row's title is then a button that sends it. `selected:` is the key of the chosen item, a `u64`, whose button the backend marks; it needs `on_select:`.
 

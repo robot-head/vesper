@@ -19,7 +19,7 @@ import SwiftUI
 
 // Codes shared with @vesper/aura (packages/vesper-aura/src/codes.ves).
 enum WidgetKind: UInt64 { case container, text, button, input }
-enum Prop: UInt64 { case text, value, enabled, visible, width, selected }
+enum Prop: UInt64 { case text, value, enabled, visible, width, selected, monospace }
 enum EventKind: UInt64 { case click, changed, focused }
 
 enum HostStatus: Int32 {
@@ -79,9 +79,9 @@ enum SlotValue: Equatable {
     return true
   }
 
-  // Unlike the other flags, a widget with no `selected` slot is not selected.
-  func selected() -> Bool {
-    if case .bool(let b)? = slots[.selected]?.value { return b }
+  // A flag that is off unless a slot turns it on, unlike `flag`.
+  func marked(_ prop: Prop) -> Bool {
+    if case .bool(let b)? = slots[prop]?.value { return b }
     return false
   }
 
@@ -213,12 +213,15 @@ struct NodeView: View {
       }
     case .text:
       Text(widget.text(.text))
+        .font(widget.marked(.monospace) ? .system(.body, design: .monospaced) : .body)
     case .button:
       Button(widget.text(.text)) { host.emit(widget, .click) }
         .focused($focused)
         .onChange(of: focused) { _, now in if now { host.emit(widget, .focused) } }
-        .background(widget.selected() ? Color.accentColor.opacity(SELECTED_OPACITY) : Color.clear)
-        .accessibilityAddTraits(widget.selected() ? .isSelected : [])
+        .background(
+          widget.marked(.selected) ? Color.accentColor.opacity(SELECTED_OPACITY) : Color.clear
+        )
+        .accessibilityAddTraits(widget.marked(.selected) ? .isSelected : [])
     case .input:
       TextField(
         widget.text(.text),
@@ -323,7 +326,7 @@ public func aura_swift_bind_slot(
       case .text, .value: .text("")
       case .enabled, .visible: .bool(true)
       case .width: .int(0)
-      case .selected: .bool(false)
+      case .selected, .monospace: .bool(false)
       }
     let s = Slot(initial)
     h.slots[slot] = (w, p, s)
