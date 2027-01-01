@@ -350,6 +350,10 @@ use self::{
     UseNode,
     VariantNode,
     WHERE_PREDICATE_NAME,
+    WIRE_GRAMMAR_DER,
+    WIRE_GRAMMAR_FIXED,
+    WIRE_GRAMMAR_LENGTH,
+    WIRE_GRAMMAR_NO_FIELD,
     WhereNode,
     ast_clone_in_heap,
     ast_with_parse_capacity,
@@ -2720,6 +2724,63 @@ fn consume_run_attr(inout l: L) -> bool {
     }
 }
 
+const WIRE_GRAMMAR_WORD: Str = "wire_grammar";
+const PAYLOAD_LEN_ARG: Str = "payload_len";
+const DER_PAYLOAD_ARG: Str = "der_payload";
+
+// `@wire_grammar` before a `wire struct`.
+fn at_wire_grammar(in l: L, offset: u64) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in WIRE_GRAMMAR_WORD)
+}
+
+// What an attribute says follows the layout.
+struct WireGrammarAttr {
+    marked: bool,
+    der: bool,
+    length_field: Option[u32],
+}
+
+// The arguments of `@wire_grammar`, which the parser has checked.
+fn wire_grammar_args(inout l: L, inout attr: WireGrammarAttr) {
+    expect(inout l, k_l_paren());
+    loop {
+        if at(in l, k_r_paren()) || at(in l, k_eof()) || l.p.halted {
+            break;
+        }
+        if at_text(in l, 0, in PAYLOAD_LEN_ARG) && nth(in l, 1) == k_eq() {
+            bump(inout l);
+            bump(inout l);
+            attr.length_field = Option::Some(lower(inout l));
+        } else {
+            if at_text(in l, 0, in DER_PAYLOAD_ARG) {
+                attr.der = true;
+            }
+            bump(inout l);
+        }
+    }
+    expect(inout l, k_r_paren());
+}
+
+// The mark of a struct with the fields `fs`.
+fn wire_grammar_mark(in a: Ast, in attr: WireGrammarAttr, fs: u32) -> u32 {
+    let Option::Some(name) = attr.length_field else {
+        return if attr.der {
+            WIRE_GRAMMAR_DER
+        } else {
+            WIRE_GRAMMAR_FIXED
+        };
+    };
+    for i in 0..list_len(in a, fs) {
+        let id = idx_from_raw[FieldNode](list_at(in a, fs, i));
+        if let Option::Some(field) = a.fields.get(id) {
+            if field.name == name {
+                return WIRE_GRAMMAR_LENGTH +% n32(i);
+            }
+        }
+    }
+    WIRE_GRAMMAR_NO_FIELD
+}
+
 fn derive_attr(inout l: L, inout requests: ChunkSeq[u32], seen: u8) -> u8 {
     bump(inout l);
     bump(inout l);
@@ -2779,6 +2840,7 @@ fn pub_item_follows(in l: L) -> bool {
         || (at_word(in l, 1, w_wire()) && nth(in l, 2) == k_struct())
         || (at_word(in l, 1, w_tiled()) && nth(in l, 2) == k_l_paren())
         || at_quotient(in l, 1)
+        || at_wire_grammar(in l, 1)
         || at_ghost_fn(in l, 1)
         || at_ghost_decl(in l, 1)
         || at_decl_mode_spec(in l, 1)
@@ -3034,6 +3096,7 @@ fn declaration(inout l: L) -> u32 {
     let mut realtime = false;
     let mut limited = false;
     let mut exported = false;
+    let mut grammar = WireGrammarAttr { marked: false, der: false, length_field: Option::None };
     let mut inspect = false;
     let mut packed = false;
     let mut xdp = false;
@@ -3100,6 +3163,15 @@ fn declaration(inout l: L) -> u32 {
         }
         if at(in l, k_at()) && at_word(in l, 1, w_derive()) {
             seen = derive_attr(inout l, inout derive_requests, seen);
+            continue;
+        }
+        if at_wire_grammar(in l, 0) {
+            bump(inout l);
+            bump(inout l);
+            if at(in l, k_l_paren()) {
+                wire_grammar_args(inout l, inout grammar);
+            }
+            grammar.marked = true;
             continue;
         }
         if !public && at_word(in l, 0, w_pub()) && pub_item_follows(in l) {
@@ -3245,7 +3317,11 @@ fn declaration(inout l: L) -> u32 {
             variants: vs,
             is_enum: false,
             tiled,
-            tile_width: tile,
+            tile_width: if wire && grammar.marked {
+                wire_grammar_mark(in l.ast, in grammar, fs)
+            } else {
+                tile
+            },
             wire,
             start: n32(start),
             end: n32(end),

@@ -1,0 +1,783 @@
+// The canonical parser and serializer of a `wire struct` marked
+// `@wire_grammar`, written as source beside its view decoder (`wire_views.ves`).
+// Parsing accepts exactly the bytes that serializing writes: every `const`
+// field holds its declared value, every `ZeroPad` byte is zero and a DER length
+// takes as few bytes as it can. A payload follows the layout as it stands.
+
+use @vesper-std/arena::idx_from_raw;
+use self::{
+    AdtNode,
+    Ast,
+    FieldNode,
+    TYPE_INT_LITERAL,
+    TYPE_TUPLE,
+    TypeNode,
+    VariantNode,
+    WIRE_BYTE_ARRAY,
+    WIRE_GRAMMAR_DER,
+    WIRE_GRAMMAR_FIXED,
+    WIRE_GRAMMAR_LENGTH,
+    WIRE_GRAMMAR_NO_FIELD,
+    WIRE_ZERO_PAD,
+    list_at,
+    list_len,
+    lit_at,
+    symbol_eq,
+    type_at,
+};
+use self::lower::push_decimal;
+use self::wire::{Integer, Order, integer};
+use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
+use self::wire_views::{Offset, byte_length, has_method, push_field, push_name, push_offset};
+
+// The methods of a marked struct.
+const LENGTH_METHOD: Str = "encoded_byte_len";
+const PARSE_METHOD: Str = "parse_canonical";
+const SERIALIZE_METHOD: Str = "serialize_canonical";
+// Parses a struct with a payload into a region.
+const REGION_PARSE_METHOD: Str = "parse_canonical_in";
+// The methods of a marked struct and of the structs one holds, which the holder
+// calls.
+const WRITE_METHOD: Str = "view_wire_write";
+const PADDING_METHOD: Str = "view_wire_padding";
+
+const BITS_PER_BYTE: u64 = 8;
+const ONE_BYTE: u64 = 1;
+const EIGHT_BYTES: u64 = 8;
+const BYTE_MASK: u64 = 255;
+// A DER length below this is one byte; from here on the first byte is this plus
+// the number of bytes that follow.
+const DER_LONG_FORM: u64 = 128;
+// The most bytes of a DER length that fits in a `u64`.
+const DER_MAX_WIDTH: u64 = 8;
+// The largest length, which a short buffer's `needed` stops at.
+const MAX_LENGTH: u64 = 18446744073709551615;
+
+fn marked_wire(adt: AdtNode) -> bool {
+    adt.wire && !adt.tiled && adt.tile_width >= WIRE_GRAMMAR_FIXED
+}
+
+// The most structs between a marked one and one it holds.
+const MAX_HELD_DEPTH: u64 = 64;
+
+// Whether `outer` is the struct `name` names or holds it, through the wire
+// structs of `a`.
+fn holds_struct(in a: Ast, outer: AdtNode, name: u32, depth: u64) -> bool {
+    if outer.name == name {
+        return true;
+    }
+    if depth > MAX_HELD_DEPTH {
+        return false;
+    }
+    for v in 0..list_len(in a, outer.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, outer.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            continue;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                continue;
+            };
+            let held = type_at(in a, field.ty).a;
+            for k in 0..a.adts.len() {
+                if let Option::Some(inner) = a.adts.at(k) {
+                    if inner.wire
+                        && inner.name == held
+                        && holds_struct(in a, inner, name, depth +% 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a marked struct of `a` is `adt` or holds it. No other struct gets
+// helpers: its fields may be of a module that writes none.
+fn needs_codec(in a: Ast, adt: AdtNode) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(outer) = a.adts.at(k) {
+            if marked_wire(outer) && holds_struct(in a, outer, adt.name, 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// What follows the layout of a marked struct.
+copy enum Framing {
+    Nothing,
+    Der,
+    // The field of this index gives the payload's length.
+    Length(u64),
+    // The checker refuses the struct.
+    Refused,
+}
+
+fn framing(adt: AdtNode) -> Framing {
+    if adt.tile_width == WIRE_GRAMMAR_FIXED {
+        Framing::Nothing
+    } else if adt.tile_width == WIRE_GRAMMAR_DER {
+        Framing::Der
+    } else if adt.tile_width == WIRE_GRAMMAR_NO_FIELD {
+        Framing::Refused
+    } else {
+        Framing::Length(widen_u64(adt.tile_width -% WIRE_GRAMMAR_LENGTH))
+    }
+}
+
+// The field that gives a payload's length: its offset, size and byte order.
+struct LengthField {
+    offset: String,
+    bytes: u64,
+    big: bool,
+}
+
+// Whether `a` declares a marked struct.
+pub fn has_wire_grammar(in a: Ast) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(k) {
+            if marked_wire(adt) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The statements that write a value's bytes, and those that find a nonzero
+// padding byte.
+struct Encoder {
+    writes: String,
+    padding: String,
+}
+
+// Whether every struct `adt` holds is declared in `a`, and so on down, which
+// makes its helpers call only helpers that are written.
+fn self_contained(in a: Ast, adt: AdtNode, depth: u64) -> bool {
+    if depth > MAX_HELD_DEPTH {
+        return false;
+    }
+    if has_method(in a, adt, WRITE_METHOD) && has_method(in a, adt, PADDING_METHOD) {
+        return true;
+    }
+    for v in 0..list_len(in a, adt.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            return false;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                return false;
+            };
+            if wire_const_type(in a, field.ty).is_some() {
+                continue;
+            }
+            let node = type_at(in a, field.ty);
+            let mut spelled = String::new();
+            push_name(inout spelled, in a, node.a);
+            if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY)
+                || symbol_eq(in a, node.a, in WIRE_ZERO_PAD)
+                || integer(in spelled.as_bytes()).is_some()
+            {
+                continue;
+            }
+            let mut local = false;
+            for k in 0..a.adts.len() {
+                if let Option::Some(inner) = a.adts.at(k) {
+                    if inner.wire && inner.name == node.a {
+                        local = self_contained(in a, inner, depth +% 1);
+                    }
+                }
+            }
+            if !local {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+// Appends to `methods` what `adt`, a struct with a decoder, does not write
+// itself. `name` names the struct and `constructed` builds it.
+pub fn push_grammar_methods(
+    inout methods: String,
+    in a: Ast,
+    adt: AdtNode,
+    in name: Str,
+    in constructed: Str,
+) {
+    // A struct that holds one of another module gets helpers only for a marked
+    // layout, as that module writes the ones they call only for its own.
+    if !needs_codec(in a, adt) && !self_contained(in a, adt, 0) {
+        return;
+    }
+    let mut body = Encoder { writes: String::new(), padding: String::new() };
+    let mut at = Offset { fixed: 0, nested: String::new() };
+    // The writes of a struct whose length field is taken from the payload.
+    let mut framed = String::new();
+    let mut length = LengthField { offset: String::new(), bytes: 0, big: true };
+    let follows = if marked_wire(adt) {
+        framing(adt)
+    } else {
+        Framing::Nothing
+    };
+    for v in 0..list_len(in a, adt.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            return;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                return;
+            };
+            let mut start = String::new();
+            push_offset(inout start, in at, 0);
+            let mut one = Encoder { writes: String::new(), padding: String::new() };
+            if !push_encoded_field(inout one, in a, field, inout at) {
+                return;
+            }
+            body.writes.push_str(in one.writes.as_str());
+            body.padding.push_str(in one.padding.as_str());
+            if let Framing::Length(index) = follows {
+                if index != f {
+                    framed.push_str(in one.writes.as_str());
+                } else {
+                    let Option::Some(found) = length_field(in a, field, sink start) else {
+                        return;
+                    };
+                    push_length_bytes(inout framed, in found);
+                    length = found;
+                }
+            }
+        }
+    }
+    if !has_method(in a, adt, WRITE_METHOD) {
+        methods.push_str(in "\n    pub fn view_wire_write(in self, inout r#out: ChunkSeq[u8]) {\n");
+        methods.push_str(in body.writes.as_str());
+        methods.push_str(in "    }\n");
+    }
+    if !has_method(in a, adt, PADDING_METHOD) {
+        methods.push_str(
+            in "\n    pub fn view_wire_padding(in bytes: Slice[u8], at: u64) -> Option[u64] {\n",
+        );
+        methods.push_str(in body.padding.as_str());
+        methods.push_str(in "        Option::None\n    }\n");
+    }
+    if !marked_wire(adt) {
+        return;
+    }
+    match follows {
+        Framing::Nothing => push_fixed(inout methods, in a, adt, in name, in constructed),
+        Framing::Der => push_der(inout methods, in a, adt, in name, in constructed),
+        Framing::Length(_) => {
+            if length.bytes != 0 {
+                push_length(
+                    inout methods,
+                    in a,
+                    adt,
+                    in name,
+                    in constructed,
+                    in length,
+                    in framed.as_str(),
+                );
+            }
+        },
+        Framing::Refused => {},
+    }
+}
+
+fn push_fixed(inout methods: String, in a: Ast, adt: AdtNode, in name: Str, in constructed: Str) {
+    if !has_method(in a, adt, LENGTH_METHOD) {
+        methods.push_str(in "\n    pub fn encoded_byte_len(in self) -> u64 {\n        ");
+        methods.push_str(in name);
+        methods.push_str(in "::view_wire_size()\n    }\n");
+    }
+    if !has_method(in a, adt, PARSE_METHOD) {
+        push_parse_head(inout methods, in name, in constructed, in ", u64");
+        methods.push_str(in "        Result::Ok((");
+        methods.push_str(in name);
+        methods.push_str(in "::view_wire_read(in bytes, 0), needed))\n    }\n");
+    }
+    if !has_method(in a, adt, SERIALIZE_METHOD) {
+        methods.push_str(
+            in "\n    pub fn serialize_canonical(in self, inout r#out: ChunkSeq[u8]) {\n",
+        );
+        methods.push_str(in "        self.view_wire_write(inout r#out);\n    }\n");
+    }
+}
+
+// A layout, a DER length and that many bytes.
+fn push_der(inout methods: String, in a: Ast, adt: AdtNode, in name: Str, in constructed: Str) {
+    if !has_method(in a, adt, LENGTH_METHOD) {
+        methods.push_str(in "\n    pub fn encoded_byte_len(in self, payload_len: u64) -> u64 {\n");
+        methods.push_str(in "        let mut header = ");
+        methods.push_str(in name);
+        methods.push_str(in "::view_wire_size() +% 1;\n        if payload_len >= ");
+        push_decimal(inout methods, DER_LONG_FORM);
+        methods.push_str(
+            in " {\n            let mut rest = payload_len;\n            for _ in 0.."
+        );
+        push_decimal(inout methods, DER_MAX_WIDTH);
+        methods.push_str(
+            in " {\n                if rest != 0 {\n                    header = header +% 1;\n                    rest = rest >> ",
+        );
+        push_decimal(inout methods, BITS_PER_BYTE);
+        methods.push_str(
+            in ";\n                }\n            }\n        }\n        header +% payload_len\n    }\n",
+        );
+    }
+    if !has_method(in a, adt, PARSE_METHOD) {
+        push_parse_head(inout methods, in name, in constructed, in ", u64, u64");
+        push_der_read(inout methods);
+        push_parse_tail(inout methods, in name);
+        if !has_method(in a, adt, REGION_PARSE_METHOD) {
+            push_region_parse(inout methods, in name, in constructed);
+        }
+    }
+    if !has_method(in a, adt, SERIALIZE_METHOD) {
+        methods.push_str(
+            in "\n    pub fn serialize_canonical(in self, in payload: Slice[u8], inout r#out: ChunkSeq[u8]) {\n",
+        );
+        methods.push_str(in "        self.view_wire_write(inout r#out);\n");
+        push_der_write(inout methods);
+        methods.push_str(in "        r#out.extend(in payload);\n    }\n");
+    }
+}
+
+// Sets `wire_length` and `wire_start` from the DER length at `needed`.
+fn push_der_read(inout text: String) {
+    text.push_str(
+        in "        if bytes.len() == needed {\n            return Result::Err(WireLayoutError::ShortBuffer { needed: needed +% 1, actual: bytes.len() });\n        }\n",
+    );
+    text.push_str(
+        in "        let first = widen_u64(bytes.try_get(needed).unwrap_or(0));\n        let mut wire_start = needed +% 1;\n        let mut wire_length = first;\n        if first >= ",
+    );
+    push_decimal(inout text, DER_LONG_FORM);
+    text.push_str(in " {\n            let width = first -% ");
+    push_decimal(inout text, DER_LONG_FORM);
+    // A width of zero is BER's indefinite length.
+    text.push_str(in ";\n            if width == 0 || width > ");
+    push_decimal(inout text, DER_MAX_WIDTH);
+    text.push_str(
+        in " {\n                return Result::Err(WireLayoutError::ConstMismatch { offset: needed });\n            }\n",
+    );
+    text.push_str(
+        in "            if width > bytes.len() -% wire_start {\n                return Result::Err(WireLayoutError::ShortBuffer { needed: wire_start +% width, actual: bytes.len() });\n            }\n",
+    );
+    text.push_str(
+        in "            wire_length = 0;\n            for i in 0..width {\n                wire_length = (wire_length << "
+    );
+    push_decimal(inout text, BITS_PER_BYTE);
+    text.push_str(
+        in ") | widen_u64(bytes.try_get(wire_start +% i).unwrap_or(0));\n            }\n"
+    );
+    text.push_str(
+        in "            if bytes.try_get(wire_start).unwrap_or(0) == 0 || wire_length < "
+    );
+    push_decimal(inout text, DER_LONG_FORM);
+    text.push_str(
+        in " {\n                return Result::Err(WireLayoutError::ConstMismatch { offset: needed });\n            }\n            wire_start = wire_start +% width;\n        }\n",
+    );
+}
+
+// The DER length of `payload`, in as few bytes as it takes.
+fn push_der_write(inout text: String) {
+    text.push_str(in "        let wire_length = payload.len();\n        if wire_length < ");
+    push_decimal(inout text, DER_LONG_FORM);
+    text.push_str(
+        in " {\n            r#out.push(wrapping_u8(wire_length));\n        } else {\n            let mut width: u64 = 1;\n            let mut rest = wire_length >> "
+    );
+    push_decimal(inout text, BITS_PER_BYTE);
+    text.push_str(in ";\n            for _ in 0..");
+    push_decimal(inout text, DER_MAX_WIDTH);
+    text.push_str(
+        in " {\n                if rest != 0 {\n                    width = width +% 1;\n                    rest = rest >> "
+    );
+    push_decimal(inout text, BITS_PER_BYTE);
+    text.push_str(in ";\n                }\n            }\n            r#out.push(wrapping_u8(");
+    push_decimal(inout text, DER_LONG_FORM);
+    text.push_str(
+        in " +% width));\n            for i in 0..width {\n                let mut high = wire_length;\n                for _ in 0..(width -% 1 -% i) {\n                    high = high >> "
+    );
+    push_decimal(inout text, BITS_PER_BYTE);
+    text.push_str(
+        in ";\n                }\n                r#out.push(wrapping_u8(high));\n            }\n        }\n"
+    );
+}
+
+// The length field of a payload, if its type can be one.
+fn length_field(in a: Ast, field: FieldNode, sink offset: String) -> Option[LengthField] {
+    if wire_const_type(in a, field.ty).is_some() {
+        return Option::None;
+    }
+    let node = type_at(in a, field.ty);
+    if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY) {
+        let Option::Some(bytes) = byte_length(in a, node.b) else {
+            return Option::None;
+        };
+        if bytes == 0 || bytes > EIGHT_BYTES {
+            return Option::None;
+        }
+        return Option::Some(LengthField { offset, bytes, big: true });
+    }
+    let mut spelled = String::new();
+    push_name(inout spelled, in a, node.a);
+    let Option::Some(t) = integer(in spelled.as_bytes()) else {
+        return Option::None;
+    };
+    if t.signed || t.pointer || t.bytes > EIGHT_BYTES {
+        return Option::None;
+    }
+    Option::Some(LengthField { offset, bytes: t.bytes, big: t.order == Order::Big })
+}
+
+// How far byte `i` of the field is from the low end of the length.
+fn length_shift(in length: LengthField, i: u64) -> u64 {
+    if length.big {
+        (length.bytes -% 1 -% i) *% BITS_PER_BYTE
+    } else {
+        i *% BITS_PER_BYTE
+    }
+}
+
+fn push_length_bytes(inout text: String, in length: LengthField) {
+    for i in 0..length.bytes {
+        text.push_str(in "        r#out.push(wrapping_u8(wire_length >> ");
+        push_decimal(inout text, length_shift(in length, i));
+        text.push_str(in "));\n");
+    }
+}
+
+// The most a field of `bytes` bytes holds, below eight.
+fn length_limit(bytes: u64) -> u64 {
+    let mut limit: u64 = 0;
+    for _ in 0..bytes {
+        limit = limit *% (BYTE_MASK +% 1) +% BYTE_MASK;
+    }
+    limit
+}
+
+// A layout and as many bytes as one of its fields gives.
+fn push_length(
+    inout methods: String,
+    in a: Ast,
+    adt: AdtNode,
+    in name: Str,
+    in constructed: Str,
+    in length: LengthField,
+    in framed: Str,
+) {
+    if !has_method(in a, adt, LENGTH_METHOD) {
+        methods.push_str(
+            in "\n    pub fn encoded_byte_len(in self, payload_len: u64) -> u64 {\n        ",
+        );
+        methods.push_str(in name);
+        methods.push_str(in "::view_wire_size() +% payload_len\n    }\n");
+    }
+    if !has_method(in a, adt, PARSE_METHOD) {
+        push_parse_head(inout methods, in name, in constructed, in ", u64, u64");
+        methods.push_str(
+            in "        let wire_start = needed;\n        let mut wire_length: u64 = 0;\n",
+        );
+        for i in 0..length.bytes {
+            methods.push_str(in "        wire_length = wire_length | (widen_u64(bytes.try_get(");
+            methods.push_str(in length.offset.as_str());
+            methods.push_str(in " +% ");
+            push_decimal(inout methods, i);
+            methods.push_str(in ").unwrap_or(0)) << ");
+            push_decimal(inout methods, length_shift(in length, i));
+            methods.push_str(in ");\n");
+        }
+        push_parse_tail(inout methods, in name);
+        if !has_method(in a, adt, REGION_PARSE_METHOD) {
+            push_region_parse(inout methods, in name, in constructed);
+        }
+    }
+    if !has_method(in a, adt, SERIALIZE_METHOD) {
+        methods.push_str(
+            in "\n    pub fn serialize_canonical(in self, in payload: Slice[u8], inout r#out: ChunkSeq[u8]) -> bool {\n",
+        );
+        methods.push_str(in "        let wire_length = payload.len();\n");
+        // Eight bytes hold any length.
+        if length.bytes < EIGHT_BYTES {
+            methods.push_str(in "        if wire_length > ");
+            push_decimal(inout methods, length_limit(length.bytes));
+            methods.push_str(in " {\n            return false;\n        }\n");
+        }
+        methods.push_str(in framed);
+        methods.push_str(in "        r#out.extend(in payload);\n        true\n    }\n");
+    }
+}
+
+// Parses as `parse_canonical` does and copies the payload into the caller's
+// region, where it outlives the input and cannot leave the region. A region
+// that has no room for it answers `None`: input does not stop a program.
+fn push_region_parse(inout text: String, in name: Str, in constructed: Str) {
+    text.push_str(
+        in "\n    pub fn parse_canonical_in[wire_region: Region](in bytes: Slice[u8])\n        -> Result[Option[(",
+    );
+    text.push_str(in constructed);
+    text.push_str(
+        in ", RegionSeq[wire_region, u8], u64)], WireLayoutError] eff [wire_region: Region] {\n        match ",
+    );
+    text.push_str(in name);
+    text.push_str(
+        in "::parse_canonical(in bytes) {\n            Result::Ok(parsed) => {\n                let (value, start, end) = parsed;\n                let mut payload = wire_region.seq[u8]();\n                if !payload.try_reserve_exact(end -% start) {\n                    return Result::Ok(Option::None);\n                }\n",
+    );
+    text.push_str(
+        in "                for i in start..end {\n                    payload.push(bytes.try_get(i).unwrap_or(0));\n                }\n                Result::Ok(Option::Some((value, payload, end)))\n            },\n            Result::Err(error) => Result::Err(error),\n        }\n    }\n",
+    );
+}
+
+// `parse_canonical` up to the checks every framing shares. `ends` spells the
+// offsets after the value in the answer.
+fn push_parse_head(inout text: String, in name: Str, in constructed: Str, in ends: Str) {
+    text.push_str(in "\n    pub fn parse_canonical(in bytes: Slice[u8]) -> Result[(");
+    text.push_str(in constructed);
+    text.push_str(in ends);
+    text.push_str(in "), WireLayoutError] {\n        let needed = ");
+    text.push_str(in name);
+    text.push_str(in "::view_wire_size();\n        if bytes.len() < needed {\n");
+    text.push_str(
+        in "            return Result::Err(WireLayoutError::ShortBuffer { needed: needed, actual: bytes.len() });\n",
+    );
+    text.push_str(in "        }\n");
+    push_refusal(inout text, in name, in "::view_wire_mismatch(in bytes, 0)");
+    push_refusal(inout text, in name, in "::view_wire_padding(in bytes, 0)");
+}
+
+// Takes the payload of `wire_length` bytes at `wire_start`.
+fn push_parse_tail(inout text: String, in name: Str) {
+    text.push_str(
+        in "        if wire_length > bytes.len() -% wire_start {\n            let wire_needed = if wire_length > "
+    );
+    push_decimal(inout text, MAX_LENGTH);
+    text.push_str(in " -% wire_start {\n                ");
+    push_decimal(inout text, MAX_LENGTH);
+    text.push_str(
+        in "\n            } else {\n                wire_start +% wire_length\n            };\n"
+    );
+    text.push_str(
+        in "            return Result::Err(WireLayoutError::ShortBuffer { needed: wire_needed, actual: bytes.len() });\n        }\n",
+    );
+    text.push_str(in "        Result::Ok((");
+    text.push_str(in name);
+    text.push_str(
+        in "::view_wire_read(in bytes, 0), wire_start, wire_start +% wire_length))\n    }\n",
+    );
+}
+
+// Fails at the offset `check` answers, if it answers one.
+fn push_refusal(inout text: String, in name: Str, in check: Str) {
+    text.push_str(in "        match ");
+    text.push_str(in name);
+    text.push_str(in check);
+    text.push_str(
+        in " {\n            Option::Some(offset) => return Result::Err(WireLayoutError::ConstMismatch { offset: offset }),\n",
+    );
+    text.push_str(in "            Option::None => {},\n        }\n");
+}
+
+// Writes the statements of one field and moves `at` past it.
+fn push_encoded_field(
+    inout body.{padding, writes}: Encoder,
+    in a: Ast,
+    field: FieldNode,
+    inout at: Offset,
+) -> bool {
+    let mut start = String::new();
+    push_offset(inout start, in at, 0);
+    // `push_field` moves `at`; the read it writes is not wanted here.
+    let mut read = String::new();
+    match wire_const_type(in a, field.ty) {
+        Option::Some(constant) => {
+            let carrier_type = list_at(in a, constant.b, WIRE_CONST_CARRIER);
+            if !push_field(inout read, in a, carrier_type, inout at) {
+                return false;
+            }
+            let carrier_node = type_at(in a, carrier_type);
+            return push_const_bytes(inout body.writes, in a, constant, carrier_node);
+        },
+        Option::None => {},
+    }
+    if !push_field(inout read, in a, field.ty, inout at) {
+        return false;
+    }
+    let mut value = String::new();
+    value.push_str(in "self.r#");
+    push_name(inout value, in a, field.name);
+    let node = type_at(in a, field.ty);
+    if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY) {
+        let Option::Some(length) = byte_length(in a, node.b) else {
+            return false;
+        };
+        push_array_bytes(inout body.writes, in value.as_str(), length);
+        return true;
+    }
+    if symbol_eq(in a, node.a, in WIRE_ZERO_PAD) {
+        let Option::Some(length) = byte_length(in a, node.b) else {
+            return false;
+        };
+        push_zeros(inout body.writes, length);
+        body.padding.push_str(in "        for pad_byte in 0..");
+        push_decimal(inout body.padding, length);
+        body.padding.push_str(in " {\n            if bytes.try_get(at +% ");
+        body.padding.push_str(in start.as_str());
+        body.padding.push_str(in " +% pad_byte).unwrap_or(0) != 0 {\n");
+        body.padding.push_str(in "                return Option::Some(at +% ");
+        body.padding.push_str(in start.as_str());
+        body.padding.push_str(in ");\n            }\n        }\n");
+        return true;
+    }
+    let mut spelled = String::new();
+    push_name(inout spelled, in a, node.a);
+    if let Option::Some(t) = integer(in spelled.as_bytes()) {
+        if t.bytes <= EIGHT_BYTES {
+            push_integer_bytes(inout body.writes, in value.as_str(), t);
+            return true;
+        }
+    }
+    body.writes.push_str(in "        ");
+    body.writes.push_str(in value.as_str());
+    body.writes.push_str(in ".view_wire_write(inout r#out);\n");
+    body.padding.push_str(in "        match ");
+    body.padding.push_str(in spelled.as_str());
+    body.padding.push_str(in "::view_wire_padding(in bytes, at +% ");
+    body.padding.push_str(in start.as_str());
+    body.padding.push_str(
+        in ") {\n            Option::Some(offset) => return Option::Some(offset),\n            Option::None => {},\n        }\n",
+    );
+    true
+}
+
+// The bytes of the tuple `value`, taken apart by a pattern, as a tuple has no
+// indexed fields.
+fn push_array_bytes(inout text: String, in value: Str, length: u64) {
+    if length == 0 {
+        return;
+    }
+    text.push_str(in "        let (");
+    for i in 0..length {
+        text.push_str(in "wire_byte_");
+        push_decimal(inout text, i);
+        text.push_str(in ", ");
+    }
+    text.push_str(in ") = ");
+    text.push_str(in value);
+    text.push_str(in ";\n");
+    for i in 0..length {
+        text.push_str(in "        r#out.push(wire_byte_");
+        push_decimal(inout text, i);
+        text.push_str(in ");\n");
+    }
+}
+
+fn push_zeros(inout text: String, length: u64) {
+    text.push_str(in "        for _ in 0..");
+    push_decimal(inout text, length);
+    text.push_str(in " {\n            r#out.push(0);\n        }\n");
+}
+
+// The bytes of the integer `value` of type `t`, in its byte order.
+fn push_integer_bytes(inout text: String, in value: Str, t: Integer) {
+    if t.bytes == ONE_BYTE && !t.signed {
+        text.push_str(in "        r#out.push(");
+        text.push_str(in value);
+        text.push_str(in ");\n");
+        return;
+    }
+    for i in 0..t.bytes {
+        let shift = if t.order == Order::Big {
+            t.bytes -% 1 -% i
+        } else {
+            i
+        };
+        text.push_str(in "        r#out.push(wrapping_u8(");
+        if t.signed {
+            text.push_str(in "wrapping_u64(");
+            text.push_str(in value);
+            text.push_str(in ")");
+        } else if t.bytes == EIGHT_BYTES && !t.pointer {
+            text.push_str(in value);
+        } else {
+            text.push_str(in "widen_u64(");
+            text.push_str(in value);
+            text.push_str(in ")");
+        }
+        text.push_str(in " >> ");
+        push_decimal(inout text, shift *% BITS_PER_BYTE);
+        text.push_str(in "));\n");
+    }
+}
+
+// The declared bytes of the `const` field type `constant`, whatever the value
+// holds: an assignment to a `const` field is not refused.
+fn push_const_bytes(
+    inout text: String,
+    in a: Ast,
+    constant: TypeNode,
+    carrier_node: TypeNode,
+) -> bool {
+    let value = if list_len(in a, constant.b) > WIRE_CONST_VALUE {
+        type_at(in a, list_at(in a, constant.b, WIRE_CONST_VALUE))
+    } else {
+        TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 }
+    };
+    if value.kind == TYPE_INT_LITERAL {
+        let mut spelled = String::new();
+        push_name(inout spelled, in a, carrier_node.a);
+        let Option::Some(t) = integer(in spelled.as_bytes()) else {
+            return false;
+        };
+        let literal = lit_at(in a, value.a);
+        let bits = if literal.neg {
+            0 -% literal.bits
+        } else {
+            literal.bits
+        };
+        for i in 0..t.bytes {
+            let shift = if t.order == Order::Big {
+                t.bytes -% 1 -% i
+            } else {
+                i
+            };
+            push_constant_byte(inout text, byte_of(bits, shift));
+        }
+        return true;
+    }
+    let Option::Some(length) = byte_length(in a, carrier_node.b) else {
+        return false;
+    };
+    if value.kind != TYPE_TUPLE {
+        push_zeros(inout text, length);
+        return true;
+    }
+    for i in 0..length {
+        let element = type_at(in a, list_at(in a, value.a, i)).a;
+        push_constant_byte(inout text, lit_at(in a, element).bits);
+    }
+    true
+}
+
+// Byte `index` of `bits`, from the low end. A shift by a computed amount can
+// fail, so the bytes below are dropped one at a time.
+fn byte_of(bits: u64, index: u64) -> u64 {
+    let mut rest = bits;
+    for _ in 0..index {
+        rest = rest >> BITS_PER_BYTE;
+    }
+    rest & BYTE_MASK
+}
+
+fn push_constant_byte(inout text: String, byte: u64) {
+    text.push_str(in "        r#out.push(");
+    push_decimal(inout text, byte);
+    text.push_str(in ");\n");
+}

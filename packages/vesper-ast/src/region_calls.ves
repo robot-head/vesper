@@ -16,6 +16,7 @@ use self::{
     FnNode,
     GenericNode,
     ItemNode,
+    TYPE_NAMED,
     TYPE_ROW,
     arg_at,
     ast_clone_in_heap,
@@ -26,11 +27,13 @@ use self::{
     type_at,
 };
 use self::clock_ops::local_callee;
-use self::merge::copy_region_function;
+use self::merge::{ITEM_IMPL, copy_region_function};
 
 const REGION: Str = "Region";
 const INSTANCE: Str = "$region$";
 const SEPARATOR: Str = ".";
+// Between a type and its associated function in a callee's name.
+const PATH_SEPARATOR: Str = "::";
 const FUNCTION_ITEM: u8 = 2;
 pub const MAX_INSTANCES: u64 = 4096;
 pub const BAD_ARITY: u8 = 1;
@@ -228,6 +231,8 @@ pub fn passes_region_argument(in a: Ast) -> bool {
     false
 }
 
+// The function `sym` names: a top-level one, or the one of an `impl` block that
+// `Type::name` names.
 fn function(in a: Ast, sym: u32) -> u32 {
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
@@ -242,6 +247,41 @@ fn function(in a: Ast, sym: u32) -> u32 {
                     }
                 },
                 Option::None => (),
+            }
+        }
+    }
+    associated(in a, sym)
+}
+
+fn associated(in a: Ast, sym: u32) -> u32 {
+    let mut wanted = String::new();
+    append_symbol(inout wanted, in a, sym);
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != ITEM_IMPL {
+            continue;
+        }
+        let Option::Some(block) = a.impls.at(widen_u64(item.node)) else {
+            continue;
+        };
+        let owner = type_at(in a, block.ty);
+        if owner.kind != TYPE_NAMED {
+            continue;
+        }
+        for j in 0..list_len(in a, block.methods) {
+            let id = list_at(in a, block.methods, j);
+            let Option::Some(f) = a.fns.at(widen_u64(id)) else {
+                continue;
+            };
+            let mut name = String::new();
+            append_symbol(inout name, in a, owner.a);
+            name.push_str(in PATH_SEPARATOR);
+            append_symbol(inout name, in a, f.name);
+            if name.as_str() == wanted.as_str() {
+                return id;
             }
         }
     }
@@ -365,7 +405,9 @@ fn rewrite(
         }
     }
     if changed {
-        let name = instance_name(inout a, f.name, in targets.as_slice());
+        // The written name keeps the type of an associated function.
+        let written = callee.a;
+        let name = instance_name(inout a, written, in targets.as_slice());
         if function(in a, name) == none() {
             if (a.fns.len() -% original.fns.len()) >= MAX_INSTANCES {
                 error.kind = TOO_MANY;
@@ -389,6 +431,7 @@ fn rewrite(
                 inout a,
                 in original,
                 id,
+                written,
                 name,
                 r,
                 shift,

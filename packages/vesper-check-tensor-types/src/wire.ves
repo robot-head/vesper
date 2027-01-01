@@ -5,7 +5,20 @@
 // implicit-padding, recursion, duplicate and width rows. A field type its message
 // would print through `Type::to_string` (a tuple, a function) is declined.
 
-use @vesper/ast::{Ast, TYPE_INT_LITERAL, TYPE_TUPLE, TypeNode, list_at, list_len, lit_at, type_at};
+use @vesper/ast::{
+    AdtNode,
+    Ast,
+    TYPE_INT_LITERAL,
+    TYPE_TUPLE,
+    TypeNode,
+    WIRE_GRAMMAR_LENGTH,
+    WIRE_GRAMMAR_NO_FIELD,
+    list_at,
+    list_len,
+    lit_at,
+    push_symbol,
+    type_at,
+};
 use @vesper/ast::wire::{Integer, Order, integer};
 use @vesper/ast::wire_consts::{
     WIRE_CONST,
@@ -43,6 +56,8 @@ const Q8_0_WEIGHT_BYTES: u64 = 32;
 const BLOCK_FIELDS: u64 = 2;
 const SCALE_FIELD: u64 = 0;
 const WEIGHTS_FIELD: u64 = 1;
+// The most bytes a payload length takes.
+const MAX_LENGTH_BYTES: u64 = 8;
 // The arguments of `ByteArray[N]` and `ZeroPad[N]`.
 const LENGTH_ARGS: u64 = 1;
 // The names the quantized scale is spelled with.
@@ -66,6 +81,8 @@ const FIELD_DECLINED: u8 = 2;
 const MAX_LAYOUT_DEPTH: u64 = 128;
 
 // The messages of `wire::check` and `LayoutError`'s `Display`.
+const MSG_NO_LENGTH_FIELD: Str = "': payload_len names no field";
+const MSG_LENGTH_FIELD: Str = "a payload length is an unsigned integer or ByteArray of 1 to 8 bytes";
 const MSG_NOT_COPY: Str = "' must be a non-generic copy struct (write `wire struct`)";
 const MSG_FIELD_ERROR: Str = "' field '";
 const MSG_ADMIT: Str = "wire struct fields must admit every bit pattern: fixed-width integers, WireFlag8, WireTag16, ByteArray[N], ZeroPad[N] or wire structs, not '";
@@ -818,6 +835,38 @@ fn seen_name(in names: ChunkSeq[u32], name: u32) -> bool {
     false
 }
 
+// The index of the field `@wire_grammar(payload_len = ..)` names.
+fn payload_length_field(adt: AdtNode) -> Option[u64] {
+    if !adt.wire
+        || adt.tile_width < WIRE_GRAMMAR_LENGTH
+        || adt.tile_width == WIRE_GRAMMAR_NO_FIELD
+    {
+        return Option::None;
+    }
+    Option::Some(widen_u64(adt.tile_width -% WIRE_GRAMMAR_LENGTH))
+}
+
+// Whether a field of this type can give a payload's length.
+fn holds_length(in ast: Ast, ty: u32, layout: WireField) -> bool {
+    if layout.size > MAX_LENGTH_BYTES {
+        return false;
+    }
+    match wire_const_type(in ast, ty) {
+        Option::Some(_) => false,
+        Option::None => {
+            if layout.kind == FIELD_BYTES {
+                return true;
+            }
+            let mut spelled = ChunkSeq::new[u8]();
+            push_symbol(in ast, type_at(in ast, ty).a, inout spelled);
+            match integer(in spelled.as_slice()) {
+                Option::Some(t) => !t.signed && !t.pointer,
+                Option::None => false,
+            }
+        },
+    }
+}
+
 // A diagnostic of `wire::check`: E0767 at the declaration's span.
 fn wire_diag(
     inout state.{diag_codes, diag_ends, diag_msg_ends, diag_msg_starts, diag_starts, diag_text}: St,
@@ -903,6 +952,15 @@ pub fn record_wires(
         }
         l.first.push(l.field_names.len());
         let mut count: u64 = 0;
+        let length_field = payload_length_field(adt);
+        if adt.wire && adt.tile_width == WIRE_GRAMMAR_NO_FIELD {
+            let mut message = ChunkSeq::new[u8]();
+            put(inout message, in "wire struct '");
+            state.names.write(name, inout message);
+            put(inout message, in MSG_NO_LENGTH_FIELD);
+            wire_diag(inout state, widen_u64(adt.start), widen_u64(adt.end), in message);
+            diagnosed = true;
+        }
         for v in 0..list_len(in ast, adt.variants) {
             let variant = variantn(in ast, list_at(in ast, adt.variants, v));
             for k in 0..list_len(in ast, variant.fields) {
@@ -912,6 +970,20 @@ pub fn record_wires(
                 let layout = field_layout(in state, in ctx, in ast, field.ty, inout error);
                 if layout.status == FIELD_DECLINED {
                     return (false, rows);
+                }
+                if layout.status == FIELD_OK
+                    && length_field == Option::Some(k)
+                    && !holds_length(in ast, field.ty, layout)
+                {
+                    let mut message = ChunkSeq::new[u8]();
+                    put(inout message, in "wire struct '");
+                    state.names.write(name, inout message);
+                    put(inout message, in MSG_FIELD_ERROR);
+                    state.names.write(field_name, inout message);
+                    put(inout message, in "': ");
+                    put(inout message, in MSG_LENGTH_FIELD);
+                    wire_diag(inout state, widen_u64(adt.start), widen_u64(adt.end), in message);
+                    diagnosed = true;
                 }
                 if layout.status == FIELD_ERROR {
                     let mut message = ChunkSeq::new[u8]();
