@@ -83,6 +83,7 @@ use @vesper/ast::simd::vector_lane_bits;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::names::{
     BLACK_BOX,
+    CONSTRUCTOR_ALIAS_MARK,
     CORE_TRAIT_PREFIX,
     GENERATOR_STREAM_PACKAGE,
     HALF_OPEN_RANGE,
@@ -3440,6 +3441,97 @@ pub fn alias_exports(in a: Ast) -> ChunkSeq[u8] {
         end_record(inout o, record, written, in BOUND_REASON);
     }
     o
+}
+
+// A constructor alias is an interface-only declaration, not a native
+// function and not an export of its owner. The marker carries the actual
+// lowered owner, source variant and facade-local identity. Only the last
+// two dollar separators are structural: lowered owners may contain dollars.
+const CONSTRUCTOR_ALIAS_KIND: Str = "constructor::";
+const CONSTRUCTOR_ALIAS_REASON: Str = "this constructor alias's canonical owner or member is not representable in this interface schema";
+
+fn put_constructor_alias(inout o: ChunkSeq[u8], in a: Ast, in marker: Slice[u8]) -> bool {
+    let start = CONSTRUCTOR_ALIAS_MARK.len();
+    let mut previous = start;
+    let mut last = start;
+    for i in start..marker.len() {
+        if marker.try_get(i) == Option::Some(b'$') {
+            previous = last;
+            last = i;
+        }
+    }
+    if previous <= start || (previous +% 1) >= last || (last +% 1) >= marker.len() {
+        return false;
+    }
+    let owner = marker[start..previous];
+    let member = marker[(previous +% 1)..last];
+    for i in 0..a.m_items.len() {
+        let it = item_node(in a, word32(in a.m_items, i));
+        if it.kind != I_ADT {
+            continue;
+        }
+        let node = adt_node(in a, it.node);
+        let name = name_text(in a, node.name);
+        if !node.is_enum || !same_text(in name.as_bytes(), in owner) {
+            continue;
+        }
+        for j in 0..list_len(in a, node.variants) {
+            let variant = variant_node(in a, list_at(in a, node.variants, j));
+            let variant_name = name_text(in a, variant.name);
+            if !same_text(in variant_name.as_bytes(), in member) {
+                continue;
+            }
+            o.extend(in "constructor ".as_bytes());
+            o.push(SIGNATURE_NAME_QUOTE);
+            o.extend(in owner);
+            o.push(SIGNATURE_NAME_QUOTE);
+            o.extend(in "::".as_bytes());
+            o.extend(in member);
+            o.extend(in ": ".as_bytes());
+            // Conservatively keep the owner's full source contract. It
+            // affects exhaustiveness, generic bounds and the payload type,
+            // but does not add the owner's type or other member keys.
+            if is_open_enum(in a, it.node) {
+                o.extend(in "open ".as_bytes());
+            }
+            return put_adt_signature(inout o, in a, node, in name.as_str());
+        }
+        return false;
+    }
+    false
+}
+
+// Read only the resolver's explicit root-interface metadata. A missing
+// owner or variant produces an unsupported declaration, never a silent
+// omission. Invalid UTF-8 or a truncated marker fails the whole interface.
+pub fn constructor_alias_exports(inout o: ChunkSeq[u8], in a: Ast, in publics: Slice[u8]) -> bool {
+    let prefix = CONSTRUCTOR_ALIAS_MARK.as_bytes();
+    let mut from: u64 = 0;
+    while from < publics.len() {
+        let mut end = from;
+        while end < publics.len() && publics.try_get(end) != Option::Some(0) {
+            end = end +% 1;
+        }
+        let marker = publics[from..end];
+        if starts_with_text(in marker, in prefix) {
+            if end == publics.len() {
+                return false;
+            }
+            let Option::Some(name) = String::from_utf8(in marker) else {
+                return false;
+            };
+            let record = begin_record(
+                inout o,
+                EXPORT_ADDED_SIGNATURE,
+                in CONSTRUCTOR_ALIAS_KIND,
+                in name.as_str(),
+            );
+            let written = put_constructor_alias(inout o, in a, in marker);
+            end_record(inout o, record, written, in CONSTRUCTOR_ALIAS_REASON);
+        }
+        from = end +% 1;
+    }
+    true
 }
 
 // For callers with a single module, collect both sets of records together.
