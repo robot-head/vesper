@@ -1,0 +1,172 @@
+// Domain 3: Modal Ownership, Disjoint Projections & FIP.
+// Workloads: disjoint_projections, fip_tree_rewrite, linear_raii_guards.
+use @vesper-std/sugar::defer;
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const PROJ_STEPS: u64 = 8192;
+const COEFF_ALPHA: u64 = 0x517cc1b727220a95;
+const COEFF_BETA: u64 = 0x9e3779b97f4a7c15;
+const MASK_LOW_U16: u64 = 0xffff;
+
+const FIP_DEPTH: u64 = 6;
+const FIP_PASSES: u64 = 128;
+const FIP_KEY_STEP: u64 = 17;
+const FIP_CHILD_MULT: u64 = 2;
+const FIP_RIGHT_OFFSET: u64 = 2;
+
+const LEASE_CYCLES: u64 = 4096;
+const LEASE_REJECT_MASK: u64 = 15;
+const LEASE_ERR_OVER_QUOTA: u64 = 0xe001;
+const LEASE_CLOSE_TAG: u64 = 0xa5a5;
+
+copy struct Tuning {
+    alpha: u64,
+    beta: u64,
+    mask: u64,
+}
+
+copy struct TelemetryFrame {
+    seq: u64,
+    digest: u64,
+}
+
+copy struct ChannelEngine {
+    left_lane: u64,
+    right_lane: u64,
+    processed: u64,
+    tuning: Tuning,
+}
+
+// Destination-passing out-parameter initialization on an `uninit` caller slot.
+fn build_frame(out frame: TelemetryFrame, seq: u64, left: u64, right: u64) {
+    frame.seq = seq;
+    frame.digest = mix_word(left ^ (right *% COEFF_ALPHA));
+}
+
+// Mutates three disjoint fields of ChannelEngine while borrowing `engine.tuning`
+// immutably in the same call without cloning.
+fn advance_channels(
+    inout engine.{left_lane, right_lane, processed}: ChannelEngine,
+    in tuning: Tuning,
+    sample: u64,
+    out frame: TelemetryFrame,
+) {
+    let l = ((engine.left_lane +% sample) *% tuning.alpha) ^ (sample & tuning.mask);
+    let r = ((engine.right_lane ^ l) +% tuning.beta) ^ (engine.processed *% COEFF_BETA);
+    engine.left_lane = l;
+    engine.right_lane = r;
+    engine.processed = engine.processed +% 1;
+    build_frame(out frame, engine.processed, l, r);
+}
+
+pub fn bench_disjoint_projections(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut engine = ChannelEngine {
+        left_lane: seed ^ COEFF_ALPHA,
+        right_lane: seed ^ COEFF_BETA,
+        processed: 0,
+        tuning: Tuning { alpha: COEFF_ALPHA, beta: COEFF_BETA, mask: MASK_LOW_U16 },
+    };
+    let mut acc: u64 = 0;
+    for _ in 0..PROJ_STEPS {
+        let sample = next_u64(inout rng);
+        let mut frame: TelemetryFrame = uninit;
+        advance_channels(inout engine, in engine.tuning, sample, out frame);
+        acc = mix_checksum(acc, frame.digest ^ frame.seq);
+    }
+    mix_checksum(acc, engine.left_lane ^ engine.right_lane)
+}
+
+affine enum FipTree {
+    FipLeaf(u64),
+    FipBranch(u64, Box[FipTree], Box[FipTree]),
+}
+
+fn build_fip_tree(depth: u64, base: u64) -> Box[FipTree] {
+    if depth == 0 {
+        Box::new(FipTree::FipLeaf(base))
+    } else {
+        let next_d = depth -% 1;
+        let left = build_fip_tree(next_d, (base *% FIP_CHILD_MULT) +% 1);
+        let right = build_fip_tree(next_d, (base *% FIP_CHILD_MULT) +% FIP_RIGHT_OFFSET);
+        Box::new(FipTree::FipBranch(base, left, right))
+    }
+}
+
+@fip
+fn rewrite_fip_tree(sink node: Box[FipTree], delta: u64) -> Box[FipTree] {
+    let Box(inner) = node;
+    match inner {
+        FipTree::FipLeaf(v) => Box::new(FipTree::FipLeaf(mix_word(v +% delta))),
+        FipTree::FipBranch(tag, left, right) => {
+            let new_right = rewrite_fip_tree(sink left, delta +% 1);
+            let new_left = rewrite_fip_tree(sink right, delta +% FIP_KEY_STEP);
+            Box::new(FipTree::FipBranch(tag ^ delta, new_left, new_right))
+        },
+    }
+}
+
+fn consume_tree_checksum(sink node: Box[FipTree]) -> u64 {
+    let Box(inner) = node;
+    match inner {
+        FipTree::FipLeaf(v) => v,
+        FipTree::FipBranch(tag, left, right) => {
+            let lv = consume_tree_checksum(sink left);
+            let rv = consume_tree_checksum(sink right);
+            mix_checksum(tag ^ lv, rv)
+        },
+    }
+}
+
+pub fn bench_fip_tree_rewrite(seed: u64) -> u64 {
+    let mut tree = build_fip_tree(FIP_DEPTH, seed & MASK_LOW_U16);
+    for pass in 0..FIP_PASSES {
+        tree = rewrite_fip_tree(sink tree, (pass *% FIP_KEY_STEP) +% 1);
+    }
+    consume_tree_checksum(sink tree)
+}
+
+linear struct ResourceLease {
+    id: u64,
+    credits: u64,
+}
+
+fn settle_lease(sink lease: ResourceLease, inout audit_log: u64) -> u64 {
+    let ResourceLease { id, credits } = lease;
+    audit_log = mix_checksum(audit_log, id ^ LEASE_CLOSE_TAG);
+    credits +% id
+}
+
+fn process_ticket(raw: Option[u64], cycle: u64, inout audit_log: u64) -> Result[u64, u64] {
+    defer {
+        audit_log = audit_log +% 1;
+    }
+    let amount = raw !? (0u64);
+    if (cycle & LEASE_REJECT_MASK) == LEASE_REJECT_MASK {
+        return Result::Err(LEASE_ERR_OVER_QUOTA);
+    }
+    let lease = ResourceLease { id: cycle +% 1, credits: mix_word(amount) };
+    let settled = settle_lease(sink lease, inout audit_log);
+    let ok: Result[u64, u64] = Result::Ok(settled);
+    ok
+}
+
+pub fn bench_linear_raii_guards(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut audit_log: u64 = 0;
+    let mut acc: u64 = 0;
+    for cycle in 0..LEASE_CYCLES {
+        let draw = next_u64(inout rng);
+        let opt = if (draw & LEASE_REJECT_MASK) == 0 {
+            Option::None
+        } else {
+            Option::Some(draw)
+        };
+        let outcome = match process_ticket(opt, cycle, inout audit_log) {
+            Result::Ok(v) => v,
+            Result::Err(code) => code,
+        };
+        acc = mix_checksum(acc, outcome);
+    }
+    mix_checksum(acc, audit_log)
+}

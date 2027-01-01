@@ -38,6 +38,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-shader:core_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -53,6 +54,7 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-ffi:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/vulkan_probe.vsys",
@@ -73,7 +75,10 @@ LOOM_CRATES = {
         struct(
             name = "core_package",
             directory = "vesper/core",
-            deps = ["//crates/vesper-ignis-shader:core_package"],
+            deps = [
+                "//crates/vesper-ignis-shader:core_package",
+                "//packages/vesper-std/sugar:package",
+            ],
         ),
         struct(
             name = "device_package",
@@ -81,6 +86,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:core_package",
                 "//packages/vesper-ffi:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/ignis_vk.vsys",
@@ -95,6 +101,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:device_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -129,6 +136,7 @@ LOOM_CRATES = {
                 "//packages/vesper-pulse:package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/display.vsys",
@@ -171,6 +179,7 @@ LOOM_CRATES = {
             deps = [
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -182,6 +191,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:scene_package",
                 "//crates/vesper-ignis:port_package",
                 "//crates/vesper-ignis:scene-contract_package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -193,6 +203,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-std/env:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -202,6 +213,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:core_package",
                 "//crates/vesper-ignis:scene-contract_package",
                 "//packages/vesper-std/fmt:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -210,6 +222,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis-vulkan:scene_package",
                 "//packages/vesper-pulse:package",
+                "//packages/vesper-std/sugar:package",
             ],
         ),
         struct(
@@ -229,6 +242,7 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = ["//packages/vesper-std/sugar:package"],
         ),
         struct(
             name = "scene-contract_package",
@@ -239,6 +253,7 @@ LOOM_CRATES = {
             directory = "vesper/shader",
             deps = [
                 "//packages/vesper-std/hash:package",
+                "//packages/vesper-std/sugar:package",
                 "//packages/vesper-vsys:package",
             ],
         ),
@@ -288,6 +303,7 @@ LOOM_CRATES = {
             deps = [
                 "//crates/vesper-ignis:shader_package",
                 "//packages/vesper-std/hash:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/ignis_wasi_win32.vsys",
@@ -297,6 +313,7 @@ LOOM_CRATES = {
         struct(
             name = "storage_package",
             directory = "vesper/storage",
+            deps = ["//packages/vesper-std/sugar:package"],
         ),
         struct(
             name = "windows_package",

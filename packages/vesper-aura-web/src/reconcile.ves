@@ -1,0 +1,1352 @@
+// Transactional retained Web DOM session, generational handle slab, ABA stale-event
+// guard, `@vesper/aura` `Prepared` patch projection, controlled-input resync,
+// template-hole binding, and early-event FIFO replay (manuscript §40.9–§40.10).
+
+use @vesper/aura::{MNode, MProp, Op, Prepared, TNode};
+use self::codes::{
+    ATTR_PLACEHOLDER,
+    ATTR_STYLE_WIDTH_PX,
+    AURA_EVT_CHANGED,
+    AURA_EVT_CLICK,
+    AURA_EVT_FOCUSED,
+    AURA_KIND_BUTTON,
+    AURA_KIND_CONTAINER,
+    AURA_KIND_INPUT,
+    AURA_KIND_TEXT,
+    AURA_OP_BIND_SLOT,
+    AURA_OP_CREATE,
+    AURA_OP_DESTROY,
+    AURA_OP_INSERT_CHILD,
+    AURA_OP_MOVE_CHILD,
+    AURA_OP_REMOVE_CHILD,
+    AURA_OP_SET_ROOT,
+    AURA_OP_SET_SLOT,
+    AURA_OP_SUBSCRIBE,
+    AURA_PROP_ENABLED,
+    AURA_PROP_TEXT,
+    AURA_PROP_VALUE,
+    AURA_PROP_VISIBLE,
+    AURA_PROP_WIDTH,
+    AURA_VAL_TEXT,
+    BATCH_FLAG_IS_RESUME,
+    BATCH_FLAG_NONE,
+    CMD_FLAG_BOOL_TRUE,
+    CMD_FLAG_NONE,
+    CMD_FLAG_TEXT_INPUT_SYNC,
+    DISPATCH_HAS_BATCH,
+    DISPATCH_OK,
+    DISPATCH_PREVENT_DEFAULT,
+    DISPATCH_STALE_HANDLE,
+    EVT_CLICK,
+    EVT_FOCUS,
+    EVT_INPUT,
+    EVT_SUBMIT,
+    INITIAL_GENERATION,
+    LISTEN_CLICK_BIT,
+    LISTEN_FOCUS_BIT,
+    LISTEN_INPUT_BIT,
+    LISTEN_SUBMIT_BIT,
+    MAX_DOM_SLOTS,
+    MAX_EARLY_EVENT_QUEUE,
+    OP_APPEND_CHILD,
+    OP_CLONE_TEMPLATE,
+    OP_CREATE_ELEM,
+    OP_MOVE_BEFORE,
+    OP_NAV_CURSOR,
+    OP_REMOVE_NODE,
+    OP_SELECT_PARENT,
+    OP_SET_ATTR,
+    OP_SET_BOOL_PROP,
+    OP_SET_EVENTS,
+    OP_SET_TEXT,
+    OP_SET_VALUE_PROP,
+    PROP_DISABLED,
+    PROP_HIDDEN,
+    ROOT_SLOT,
+    SLOT_NONE,
+    TAG_BUTTON,
+    TAG_DIV,
+    TAG_INPUT,
+    TAG_SPAN,
+    WebFault,
+    is_allowed_tag,
+};
+use self::lis::{KEYED_OP_INSERT, KEYED_OP_MOVE, KEYED_OP_REMOVE, KeyedItem, plan_keyed_edits};
+use self::ssr::append_decimal_u64;
+use self::wire::{
+    DecodedEvent,
+    WebBatchWriter,
+    WebPatchCmd,
+    batch_reset,
+    batch_writer_new,
+    finalize_batch,
+    intern_batch_str,
+    push_checked_attr_cmd,
+    push_checked_tag_cmd,
+    push_raw_cmd,
+};
+
+pub copy struct DomHandle {
+    pub slot: u32,
+    pub generation: u32,
+}
+
+pub copy struct DomSlotMeta {
+    pub generation: u32,
+    pub tag_code: u16,
+    pub listen_mask: u16,
+    pub prevent_default_mask: u16,
+    pub live: bool,
+    pub edited_by_user: bool,
+    pub last_value_hash: u64,
+    // The mounted tree, as sibling links over slot indices. `SLOT_NONE` ends a list.
+    pub parent_slot: u32,
+    pub first_child: u32,
+    pub last_child: u32,
+    pub prev_sibling: u32,
+    pub next_sibling: u32,
+}
+
+pub copy struct QueuedEarlyEvent {
+    pub event_kind: u16,
+    pub target_slot: u32,
+    pub target_gen: u32,
+    pub detail_a: u32,
+}
+
+copy struct AuraSlotBinding {
+    aura_slot: u64,
+    dom_slot: u32,
+    property: u64,
+}
+
+copy struct AuraWidgetBinding {
+    aura_id: u64,
+    handle: DomHandle,
+}
+
+pub struct WebDomSession {
+    pub slots: ChunkSeq[DomSlotMeta],
+    pub free_slots: ChunkSeq[u32],
+    pub early_events: ChunkSeq[QueuedEarlyEvent],
+    aura_widgets: ChunkSeq[AuraWidgetBinding],
+    aura_slots: ChunkSeq[AuraSlotBinding],
+    pub writer: WebBatchWriter,
+    pub revision: u32,
+    pub active_focus: DomHandle,
+}
+
+const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
+const FNV_PRIME: u64 = 0x00000100000001B3;
+
+fn pop_free_slot(inout free_slots: ChunkSeq[u32]) -> Option[u32] {
+    let n = free_slots.len();
+    if n == 0 {
+        return Option::None;
+    }
+    let last = n -% 1;
+    let val = free_slots.try_get(last);
+    free_slots.truncate(last);
+    val
+}
+
+fn hash_bytes_fnv1a(in bytes: Slice[u8]) -> u64 {
+    let mut h = FNV_OFFSET_BASIS;
+    for i in 0..bytes.len() {
+        if let Option::Some(b) = bytes.try_get(i) {
+            h = (h ^ widen_u64(b)) *% FNV_PRIME;
+        }
+    }
+    h
+}
+
+fn set_next_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, next: u32) {
+    // `slot == SLOT_NONE` stands for the head of `parent`'s child list.
+    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
+        let mut meta = found;
+        meta.next_sibling = next;
+        let _ = slots.try_set(widen_u64(slot), meta);
+    } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
+        let mut meta = found;
+        meta.first_child = next;
+        let _ = slots.try_set(widen_u64(parent), meta);
+    }
+}
+
+fn set_prev_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, prev: u32) {
+    // `slot == SLOT_NONE` stands for the tail of `parent`'s child list.
+    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
+        let mut meta = found;
+        meta.prev_sibling = prev;
+        let _ = slots.try_set(widen_u64(slot), meta);
+    } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
+        let mut meta = found;
+        meta.last_child = prev;
+        let _ = slots.try_set(widen_u64(parent), meta);
+    }
+}
+
+// Takes `child` out of its parent's child list.
+fn unlink_slot(inout slots: ChunkSeq[DomSlotMeta], child: u32) {
+    let Option::Some(found) = slots.try_get(widen_u64(child)) else {
+        return;
+    };
+    let mut meta = found;
+    if meta.parent_slot == SLOT_NONE {
+        return;
+    }
+    set_next_sibling(inout slots, meta.parent_slot, meta.prev_sibling, meta.next_sibling);
+    set_prev_sibling(inout slots, meta.parent_slot, meta.next_sibling, meta.prev_sibling);
+    meta.parent_slot = SLOT_NONE;
+    meta.prev_sibling = SLOT_NONE;
+    meta.next_sibling = SLOT_NONE;
+    let _ = slots.try_set(widen_u64(child), meta);
+}
+
+// Moves `child` under `parent`, before `anchor`, or last when `anchor` is
+// `SLOT_NONE`.
+fn link_slot(inout slots: ChunkSeq[DomSlotMeta], parent: u32, child: u32, anchor: u32) {
+    unlink_slot(inout slots, child);
+    let Option::Some(owner) = slots.try_get(widen_u64(parent)) else {
+        return;
+    };
+    let prev = match slots.try_get(widen_u64(anchor)) {
+        Option::Some(meta) => meta.prev_sibling,
+        Option::None => owner.last_child,
+    };
+    let Option::Some(found) = slots.try_get(widen_u64(child)) else {
+        return;
+    };
+    let mut meta = found;
+    meta.parent_slot = parent;
+    meta.prev_sibling = prev;
+    meta.next_sibling = anchor;
+    let _ = slots.try_set(widen_u64(child), meta);
+    set_next_sibling(inout slots, parent, prev, child);
+    set_prev_sibling(inout slots, parent, anchor, child);
+}
+
+// The slot at position `index` among `parent`'s children, or `SLOT_NONE` past
+// the end.
+fn child_slot_at(in slots: Slice[DomSlotMeta], parent: u32, index: u64) -> u32 {
+    let mut at = match slots.try_get(widen_u64(parent)) {
+        Option::Some(meta) => meta.first_child,
+        Option::None => SLOT_NONE,
+    };
+    let mut seen: u64 = 0;
+    while seen < index {
+        let Option::Some(meta) = slots.try_get(widen_u64(at)) else {
+            break;
+        };
+        at = meta.next_sibling;
+        seen = seen +% 1;
+    }
+    at
+}
+
+pub fn session_new() -> WebDomSession {
+    let mut slots = ChunkSeq::new[DomSlotMeta]();
+    // Slot 0 is reserved as ROOT_SLOT (the host mount container).
+    slots.push(DomSlotMeta {
+        generation: INITIAL_GENERATION,
+        tag_code: TAG_DIV,
+        listen_mask: 0,
+        prevent_default_mask: 0,
+        live: true,
+        edited_by_user: false,
+        last_value_hash: 0,
+        parent_slot: SLOT_NONE,
+        first_child: SLOT_NONE,
+        last_child: SLOT_NONE,
+        prev_sibling: SLOT_NONE,
+        next_sibling: SLOT_NONE,
+    });
+    WebDomSession {
+        slots,
+        free_slots: ChunkSeq::new[u32](),
+        early_events: ChunkSeq::new[QueuedEarlyEvent](),
+        aura_widgets: ChunkSeq::new[AuraWidgetBinding](),
+        aura_slots: ChunkSeq::new[AuraSlotBinding](),
+        writer: batch_writer_new(),
+        revision: 0,
+        active_focus: DomHandle { slot: SLOT_NONE, generation: 0 },
+    }
+}
+
+pub fn begin_frame(inout sess.{revision, writer}: WebDomSession, is_resume: bool) {
+    sess.revision = sess.revision +% 1;
+    let flags = if is_resume {
+        BATCH_FLAG_IS_RESUME
+    } else {
+        BATCH_FLAG_NONE
+    };
+    batch_reset(inout sess.writer, sess.revision, flags);
+}
+
+pub fn commit_frame(inout sess.{writer}: WebDomSession) -> u64 {
+    finalize_batch(inout sess.writer)
+}
+
+pub fn alloc_slot(
+    inout sess.{free_slots, slots}: WebDomSession,
+    tag_code: u16,
+) -> Result[DomHandle, WebFault] {
+    if !is_allowed_tag(tag_code) {
+        return Result::Err(WebFault::ForbiddenTag);
+    }
+    if let Option::Some(recycled) = pop_free_slot(inout sess.free_slots) {
+        if let Option::Some(found) = sess.slots.try_get(widen_u64(recycled)) {
+            let mut meta = found;
+            meta.tag_code = tag_code;
+            meta.listen_mask = 0;
+            meta.prevent_default_mask = 0;
+            meta.live = true;
+            meta.edited_by_user = false;
+            meta.last_value_hash = 0;
+            meta.parent_slot = SLOT_NONE;
+            meta.first_child = SLOT_NONE;
+            meta.last_child = SLOT_NONE;
+            meta.prev_sibling = SLOT_NONE;
+            meta.next_sibling = SLOT_NONE;
+            let gen_now = meta.generation;
+            let _ = sess.slots.try_set(widen_u64(recycled), meta);
+            return Result::Ok(DomHandle { slot: recycled, generation: gen_now });
+        }
+    }
+
+    if sess.slots.len() >= widen_u64(MAX_DOM_SLOTS) {
+        return Result::Err(WebFault::BudgetExceeded);
+    }
+    let idx = wrapping_u32(sess.slots.len());
+    sess.slots.push(DomSlotMeta {
+        generation: INITIAL_GENERATION,
+        tag_code,
+        listen_mask: 0,
+        prevent_default_mask: 0,
+        live: true,
+        edited_by_user: false,
+        last_value_hash: 0,
+        parent_slot: SLOT_NONE,
+        first_child: SLOT_NONE,
+        last_child: SLOT_NONE,
+        prev_sibling: SLOT_NONE,
+        next_sibling: SLOT_NONE,
+    });
+    Result::Ok(DomHandle { slot: idx, generation: INITIAL_GENERATION })
+}
+
+pub fn is_live_handle(in sess: WebDomSession, h: DomHandle) -> bool {
+    match sess.slots.try_get(widen_u64(h.slot)) {
+        Option::Some(meta) => meta.live && meta.generation == h.generation,
+        Option::None => false,
+    }
+}
+
+pub fn mount_element(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    tag_code: u16,
+) -> Result[DomHandle, WebFault] {
+    if !is_live_handle(in sess, parent) {
+        return Result::Err(WebFault::TruncatedWire);
+    }
+    let Result::Ok(h) = alloc_slot(inout sess, tag_code) else {
+        return Result::Err(WebFault::ForbiddenTag);
+    };
+    match push_checked_tag_cmd(inout sess.writer, OP_CREATE_ELEM, tag_code, h.slot, h.generation) {
+        Result::Ok(_) => (),
+        Result::Err(err) => return Result::Err(err),
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_APPEND_CHILD,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: parent.slot,
+            target_gen: parent.generation,
+            aux_word: h.slot,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(err) => return Result::Err(err),
+    }
+    link_slot(inout sess.slots, parent.slot, h.slot, SLOT_NONE);
+    Result::Ok(h)
+}
+
+// Clones a pre-registered static HTML `<template>` and binds a dynamic hole by
+// cursor navigation (`NAV_FIRST_CHILD` / `NAV_NEXT_SIBLING`) in one batch pass.
+pub fn clone_template_and_bind_hole(
+    inout sess.{free_slots, slots, writer.commands}: WebDomSession,
+    parent: DomHandle,
+    template_id: u16,
+    root_tag_code: u16,
+    hole_tag_code: u16,
+    nav_code: u16,
+    nav_steps: u32,
+) -> Result[(DomHandle, DomHandle), WebFault] {
+    let root_h = match alloc_slot(inout sess, root_tag_code) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let hole_h = match alloc_slot(inout sess, hole_tag_code) {
+        Result::Ok(v) => v,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_CLONE_TEMPLATE,
+            cmd_flags: CMD_FLAG_NONE,
+            code: template_id,
+            target_slot: root_h.slot,
+            target_gen: root_h.generation,
+            aux_word: 0,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_NAV_CURSOR,
+            cmd_flags: CMD_FLAG_NONE,
+            code: nav_code,
+            target_slot: hole_h.slot,
+            target_gen: hole_h.generation,
+            aux_word: nav_steps,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_APPEND_CHILD,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: parent.slot,
+            target_gen: parent.generation,
+            aux_word: root_h.slot,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    link_slot(inout sess.slots, parent.slot, root_h.slot, SLOT_NONE);
+    // A hole may sit deeper in the template; listing it under the root releases
+    // its slot with the clone.
+    link_slot(inout sess.slots, root_h.slot, hole_h.slot, SLOT_NONE);
+    Result::Ok((root_h, hole_h))
+}
+
+// Registers an interactive node emitted during SSR (`data-v="slot:gen"`) in O(1)
+// without re-creating or re-rendering any static DOM nodes.
+pub fn attach_resumed_slot(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    slot: u32,
+    generation: u32,
+    tag_code: u16,
+    listen_mask: u16,
+    prevent_default_mask: u16,
+) -> Result[DomHandle, WebFault] {
+    if slot >= MAX_DOM_SLOTS || slot == ROOT_SLOT {
+        return Result::Err(WebFault::BudgetExceeded);
+    }
+    while sess.slots.len() <= widen_u64(slot) {
+        sess.slots.push(DomSlotMeta {
+            generation: INITIAL_GENERATION,
+            tag_code: TAG_DIV,
+            listen_mask: 0,
+            prevent_default_mask: 0,
+            live: false,
+            edited_by_user: false,
+            last_value_hash: 0,
+            parent_slot: SLOT_NONE,
+            first_child: SLOT_NONE,
+            last_child: SLOT_NONE,
+            prev_sibling: SLOT_NONE,
+            next_sibling: SLOT_NONE,
+        });
+    }
+    let _ = sess.slots.try_set(
+        widen_u64(slot),
+        DomSlotMeta {
+            generation,
+            tag_code,
+            listen_mask,
+            prevent_default_mask,
+            live: true,
+            edited_by_user: false,
+            last_value_hash: 0,
+            parent_slot: SLOT_NONE,
+            first_child: SLOT_NONE,
+            last_child: SLOT_NONE,
+            prev_sibling: SLOT_NONE,
+            next_sibling: SLOT_NONE,
+        },
+    );
+    if listen_mask != 0 {
+        match push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_SET_EVENTS,
+                cmd_flags: CMD_FLAG_NONE,
+                code: listen_mask,
+                target_slot: slot,
+                target_gen: generation,
+                aux_word: widen_u32(prevent_default_mask),
+            },
+        ) {
+            Result::Ok(_) => (),
+            Result::Err(e) => return Result::Err(e),
+        }
+    }
+    Result::Ok(DomHandle { slot, generation })
+}
+
+// Unmounts a DOM slot and its descendants: each one's generation counter goes up
+// to invalidate in-flight browser events (ABA protection), and its slot returns
+// to free_slots.
+pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
+    let Option::Some(meta) = sess.slots.try_get(widen_u64(h.slot)) else {
+        return false;
+    };
+    if !meta.live || meta.generation != h.generation || h.slot == ROOT_SLOT {
+        return false;
+    }
+    release_children(inout sess, h.slot);
+    let _ = push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_REMOVE_NODE,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: h.slot,
+            target_gen: h.generation,
+            aux_word: 0,
+        },
+    );
+    unlink_slot(inout sess.slots, h.slot);
+    let Option::Some(detached) = sess.slots.try_get(widen_u64(h.slot)) else {
+        return false;
+    };
+    let mut next_meta = detached;
+    next_meta.live = false;
+    next_meta.listen_mask = 0;
+    next_meta.prevent_default_mask = 0;
+    next_meta.edited_by_user = false;
+    next_meta.generation = next_meta.generation +% 1;
+    let _ = sess.slots.try_set(widen_u64(h.slot), next_meta);
+    if sess.active_focus.slot == h.slot && sess.active_focus.generation == h.generation {
+        sess.active_focus = DomHandle { slot: SLOT_NONE, generation: 0 };
+    }
+    sess.free_slots.push(h.slot);
+    true
+}
+
+fn release_children(inout sess: WebDomSession, parent: u32) {
+    loop {
+        let Option::Some(meta) = sess.slots.try_get(widen_u64(parent)) else {
+            return;
+        };
+        let child = meta.first_child;
+        let Option::Some(found) = sess.slots.try_get(widen_u64(child)) else {
+            return;
+        };
+        let handle = DomHandle { slot: child, generation: found.generation };
+        if !unmount_element(inout sess, handle) {
+            unlink_slot(inout sess.slots, child);
+        }
+    }
+}
+
+pub fn set_text(
+    inout sess: WebDomSession,
+    h: DomHandle,
+    in text: Slice[u8],
+) -> Result[(), WebFault] {
+    if !is_live_handle(in sess, h) {
+        return Result::Err(WebFault::TruncatedWire);
+    }
+    let str_idx = match intern_batch_str(inout sess.writer, in text) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SET_TEXT,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: h.slot,
+            target_gen: h.generation,
+            aux_word: str_idx,
+        },
+    )
+}
+
+// Controlled `<input>` value reconciliation implementing `@vesper/aura`'s
+// `reconciler_edited` contract: writes `OP_SET_VALUE_PROP` when either the view's
+// value hash changed OR the user edited the field in the previous event turn.
+pub fn sync_controlled_value(
+    inout sess.{slots, writer.commands, writer.str_descs, writer.utf8_pool}: WebDomSession,
+    h: DomHandle,
+    in desired_value: Slice[u8],
+) -> Result[bool, WebFault] {
+    let Option::Some(meta) = sess.slots.try_get(widen_u64(h.slot)) else {
+        return Result::Err(WebFault::TruncatedWire);
+    };
+    if !meta.live || meta.generation != h.generation {
+        return Result::Err(WebFault::TruncatedWire);
+    }
+    let next_hash = hash_bytes_fnv1a(in desired_value);
+    if !meta.edited_by_user && meta.last_value_hash == next_hash {
+        return Result::Ok(false);
+    }
+    let mut updated = meta;
+    updated.edited_by_user = false;
+    updated.last_value_hash = next_hash;
+    let _ = sess.slots.try_set(widen_u64(h.slot), updated);
+
+    let str_idx = match intern_batch_str(inout sess.writer, in desired_value) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SET_VALUE_PROP,
+            cmd_flags: CMD_FLAG_TEXT_INPUT_SYNC,
+            code: 0,
+            target_slot: h.slot,
+            target_gen: h.generation,
+            aux_word: str_idx,
+        },
+    ) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(e),
+    }
+}
+
+pub fn set_event_subscriptions(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    h: DomHandle,
+    listen_mask: u16,
+    prevent_default_mask: u16,
+) -> Result[(), WebFault] {
+    let Option::Some(meta) = sess.slots.try_get(widen_u64(h.slot)) else {
+        return Result::Err(WebFault::TruncatedWire);
+    };
+    if !meta.live || meta.generation != h.generation {
+        return Result::Err(WebFault::TruncatedWire);
+    }
+    let mut updated = meta;
+    updated.listen_mask = listen_mask;
+    updated.prevent_default_mask = prevent_default_mask;
+    let _ = sess.slots.try_set(widen_u64(h.slot), updated);
+
+    push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SET_EVENTS,
+            cmd_flags: CMD_FLAG_NONE,
+            code: listen_mask,
+            target_slot: h.slot,
+            target_gen: h.generation,
+            aux_word: widen_u32(prevent_default_mask),
+        },
+    )
+}
+
+pub fn reconcile_keyed_children(
+    inout sess: WebDomSession,
+    parent: DomHandle,
+    in old_children: Slice[KeyedItem],
+    in new_children: Slice[KeyedItem],
+) -> Result[u32, WebFault] {
+    if !is_live_handle(in sess, parent) {
+        return Result::Err(WebFault::TruncatedWire);
+    }
+    let edits = plan_keyed_edits(in old_children, in new_children);
+    if edits.is_empty() {
+        return Result::Ok(0);
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SELECT_PARENT,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: parent.slot,
+            target_gen: parent.generation,
+            aux_word: 0,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+
+    let mut emitted: u32 = 0;
+    for i in 0..edits.len() {
+        if let Option::Some(ed) = edits.try_get(i) {
+            let slot_gen = match sess.slots.try_get(widen_u64(ed.slot)) {
+                Option::Some(m) => m.generation,
+                Option::None => INITIAL_GENERATION,
+            };
+            if ed.kind == KEYED_OP_REMOVE {
+                let _ = unmount_element(
+                    inout sess,
+                    DomHandle { slot: ed.slot, generation: slot_gen },
+                );
+                emitted = emitted +% 1;
+            } else if ed.kind == KEYED_OP_INSERT || ed.kind == KEYED_OP_MOVE {
+                match push_raw_cmd(
+                    inout sess.writer,
+                    WebPatchCmd {
+                        opcode: OP_MOVE_BEFORE,
+                        cmd_flags: CMD_FLAG_NONE,
+                        code: 0,
+                        target_slot: ed.slot,
+                        target_gen: slot_gen,
+                        aux_word: ed.anchor_slot,
+                    },
+                ) {
+                    Result::Ok(_) => (),
+                    Result::Err(e) => return Result::Err(e),
+                }
+                link_slot(inout sess.slots, parent.slot, ed.slot, ed.anchor_slot);
+                emitted = emitted +% 1;
+            }
+        }
+    }
+    Result::Ok(emitted)
+}
+
+fn aura_kind_to_web_tag(kind: u64) -> Option[u16] {
+    if kind == AURA_KIND_CONTAINER {
+        Option::Some(TAG_DIV)
+    } else if kind == AURA_KIND_TEXT {
+        Option::Some(TAG_SPAN)
+    } else if kind == AURA_KIND_BUTTON {
+        Option::Some(TAG_BUTTON)
+    } else if kind == AURA_KIND_INPUT {
+        Option::Some(TAG_INPUT)
+    } else {
+        Option::None
+    }
+}
+
+fn lookup_aura_widget(in sess: WebDomSession, aura_id: u64) -> Option[DomHandle] {
+    for i in 0..sess.aura_widgets.len() {
+        if let Option::Some(b) = sess.aura_widgets.try_get(i) {
+            if b.aura_id == aura_id {
+                return Option::Some(b.handle);
+            }
+        }
+    }
+    Option::None
+}
+
+fn upsert_aura_widget(inout sess.{aura_widgets}: WebDomSession, aura_id: u64, handle: DomHandle) {
+    for i in 0..sess.aura_widgets.len() {
+        if let Option::Some(b) = sess.aura_widgets.try_get(i) {
+            if b.aura_id == aura_id {
+                let _ = sess.aura_widgets.try_set(i, AuraWidgetBinding { aura_id, handle });
+                return;
+            }
+        }
+    }
+    sess.aura_widgets.push(AuraWidgetBinding { aura_id, handle });
+}
+
+fn lookup_aura_slot(in sess: WebDomSession, aura_slot: u64) -> Option[AuraSlotBinding] {
+    for i in 0..sess.aura_slots.len() {
+        if let Option::Some(b) = sess.aura_slots.try_get(i) {
+            if b.aura_slot == aura_slot {
+                return Option::Some(b);
+            }
+        }
+    }
+    Option::None
+}
+
+fn upsert_aura_slot(
+    inout sess.{aura_slots}: WebDomSession,
+    aura_slot: u64,
+    dom_slot: u32,
+    property: u64,
+) {
+    for i in 0..sess.aura_slots.len() {
+        if let Option::Some(b) = sess.aura_slots.try_get(i) {
+            if b.aura_slot == aura_slot {
+                let _ = sess.aura_slots
+                    .try_set(i, AuraSlotBinding { aura_slot, dom_slot, property });
+                return;
+            }
+        }
+    }
+    sess.aura_slots.push(AuraSlotBinding { aura_slot, dom_slot, property });
+}
+
+fn find_mounted_prop(in prepared: Prepared, tree_node_idx: u64, prop_code: u64) -> Option[MProp] {
+    let Option::Some(tn) = prepared.tree.nodes.try_get(tree_node_idx) else {
+        return Option::None;
+    };
+    let tnode_val: TNode = tn;
+    for mi in 0..prepared.m.nodes.len() {
+        if let Option::Some(mn) = prepared.m.nodes.try_get(mi) {
+            let mnode_val: MNode = mn;
+            if mnode_val.key == tnode_val.key {
+                for pi in 0..mnode_val.pcount {
+                    if let Option::Some(mp) = prepared.m.props.try_get(mnode_val.pstart +% pi) {
+                        if mp.property == prop_code {
+                            return Option::Some(mp);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Option::None
+}
+
+fn emit_aura_prop_patch(
+    inout sess: WebDomSession,
+    h: DomHandle,
+    tag_code: u16,
+    prop_code: u64,
+    mprop_val: MProp,
+    in prepared: Prepared,
+) -> Result[(), WebFault] {
+    if prop_code == AURA_PROP_TEXT && mprop_val.tag == AURA_VAL_TEXT {
+        let end = mprop_val.tstart +% mprop_val.tlen;
+        if end > prepared.m.text.len() {
+            return Result::Err(WebFault::TruncatedWire);
+        }
+        let slice = prepared.m.text[mprop_val.tstart..end];
+        if tag_code == TAG_INPUT {
+            return push_checked_attr_cmd(
+                inout sess.writer,
+                OP_SET_ATTR,
+                ATTR_PLACEHOLDER,
+                h.slot,
+                h.generation,
+                in slice,
+            );
+        }
+        return set_text(inout sess, h, in slice);
+    }
+    if prop_code == AURA_PROP_VALUE && mprop_val.tag == AURA_VAL_TEXT {
+        let end = mprop_val.tstart +% mprop_val.tlen;
+        if end > prepared.m.text.len() {
+            return Result::Err(WebFault::TruncatedWire);
+        }
+        let _ = sync_controlled_value(inout sess, h, in prepared.m.text[mprop_val.tstart..end]);
+        return Result::Ok(());
+    }
+    if prop_code == AURA_PROP_ENABLED {
+        let disabled_flag = if mprop_val.payload == 0 {
+            CMD_FLAG_BOOL_TRUE
+        } else {
+            CMD_FLAG_NONE
+        };
+        return push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_SET_BOOL_PROP,
+                cmd_flags: disabled_flag,
+                code: PROP_DISABLED,
+                target_slot: h.slot,
+                target_gen: h.generation,
+                aux_word: 0,
+            },
+        );
+    }
+    if prop_code == AURA_PROP_VISIBLE {
+        let hidden_flag = if mprop_val.payload == 0 {
+            CMD_FLAG_BOOL_TRUE
+        } else {
+            CMD_FLAG_NONE
+        };
+        return push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_SET_BOOL_PROP,
+                cmd_flags: hidden_flag,
+                code: PROP_HIDDEN,
+                target_slot: h.slot,
+                target_gen: h.generation,
+                aux_word: 0,
+            },
+        );
+    }
+    if prop_code == AURA_PROP_WIDTH {
+        let mut width_txt = ChunkSeq::new[u8]();
+        append_decimal_u64(inout width_txt, mprop_val.payload);
+        return push_checked_attr_cmd(
+            inout sess.writer,
+            OP_SET_ATTR,
+            ATTR_STYLE_WIDTH_PX,
+            h.slot,
+            h.generation,
+            in width_txt.as_slice(),
+        );
+    }
+    Result::Ok(())
+}
+
+// Puts `child` at position `index` of `parent` with `OP_MOVE_BEFORE`.
+fn place_child(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    parent: DomHandle,
+    child: DomHandle,
+    index: u64,
+) -> Result[(), WebFault] {
+    unlink_slot(inout sess.slots, child.slot);
+    let anchor = child_slot_at(in sess.slots.as_slice(), parent.slot, index);
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_SELECT_PARENT,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: parent.slot,
+            target_gen: parent.generation,
+            aux_word: 0,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    match push_raw_cmd(
+        inout sess.writer,
+        WebPatchCmd {
+            opcode: OP_MOVE_BEFORE,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: child.slot,
+            target_gen: child.generation,
+            aux_word: anchor,
+        },
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
+    }
+    link_slot(inout sess.slots, parent.slot, child.slot, anchor);
+    Result::Ok(())
+}
+
+// Projects a validated `@vesper/aura` `Prepared` update plan directly into the
+// current `WebDomSession` binary `AWB1` command frame (paralleling `winui.ves`).
+pub fn project_aura_prepared(
+    inout sess: WebDomSession,
+    in prepared: Prepared,
+) -> Result[u32, WebFault] {
+    if prepared.fault != Option::None {
+        return Result::Err(WebFault::BudgetExceeded);
+    }
+    let mut emitted: u32 = 0;
+    for i in 0..prepared.ops.len() {
+        if let Option::Some(patch) = prepared.ops.try_get(i) {
+            let op_val: Op = patch;
+            if op_val.tag == AURA_OP_CREATE {
+                let Option::Some(tag_code) = aura_kind_to_web_tag(op_val.b) else {
+                    return Result::Err(WebFault::ForbiddenTag);
+                };
+                let h = match alloc_slot(inout sess, tag_code) {
+                    Result::Ok(v) => v,
+                    Result::Err(e) => return Result::Err(e),
+                };
+                match push_checked_tag_cmd(
+                    inout sess.writer,
+                    OP_CREATE_ELEM,
+                    tag_code,
+                    h.slot,
+                    h.generation,
+                ) {
+                    Result::Ok(_) => (),
+                    Result::Err(e) => return Result::Err(e),
+                }
+                upsert_aura_widget(inout sess, op_val.a, h);
+                emitted = emitted +% 1;
+            } else if op_val.tag == AURA_OP_DESTROY {
+                if let Option::Some(h) = lookup_aura_widget(in sess, op_val.a) {
+                    let _ = unmount_element(inout sess, h);
+                    emitted = emitted +% 1;
+                }
+            } else if op_val.tag == AURA_OP_BIND_SLOT {
+                if let Option::Some(h) = lookup_aura_widget(in sess, op_val.a) {
+                    upsert_aura_slot(inout sess, op_val.c, h.slot, op_val.b);
+                    let tag_code = match sess.slots.try_get(widen_u64(h.slot)) {
+                        Option::Some(m) => m.tag_code,
+                        Option::None => TAG_DIV,
+                    };
+                    if let Option::Some(mp) = find_mounted_prop(in prepared, op_val.d, op_val.b) {
+                        match emit_aura_prop_patch(
+                            inout sess,
+                            h,
+                            tag_code,
+                            op_val.b,
+                            mp,
+                            in prepared,
+                        ) {
+                            Result::Ok(_) => (),
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                        emitted = emitted +% 1;
+                    }
+                }
+            } else if op_val.tag == AURA_OP_SET_SLOT {
+                if let Option::Some(sb) = lookup_aura_slot(in sess, op_val.a) {
+                    if let Option::Some(meta) = sess.slots.try_get(widen_u64(sb.dom_slot)) {
+                        let h = DomHandle { slot: sb.dom_slot, generation: meta.generation };
+                        if let Option::Some(mp) = find_mounted_prop(
+                            in prepared,
+                            op_val.d,
+                            op_val.b,
+                        ) {
+                            match emit_aura_prop_patch(
+                                inout sess,
+                                h,
+                                meta.tag_code,
+                                op_val.b,
+                                mp,
+                                in prepared,
+                            ) {
+                                Result::Ok(_) => (),
+                                Result::Err(e) => return Result::Err(e),
+                            }
+                            emitted = emitted +% 1;
+                        }
+                    }
+                }
+            } else if op_val.tag == AURA_OP_SUBSCRIBE {
+                if let Option::Some(h) = lookup_aura_widget(in sess, op_val.a) {
+                    let add_bit = if op_val.b == AURA_EVT_CLICK {
+                        LISTEN_CLICK_BIT
+                    } else if op_val.b == AURA_EVT_CHANGED {
+                        LISTEN_INPUT_BIT
+                    } else if op_val.b == AURA_EVT_FOCUSED {
+                        LISTEN_FOCUS_BIT
+                    } else {
+                        0
+                    };
+                    if add_bit != 0 {
+                        let cur_mask = match sess.slots.try_get(widen_u64(h.slot)) {
+                            Option::Some(m) => m.listen_mask,
+                            Option::None => 0,
+                        };
+                        let _ = set_event_subscriptions(inout sess, h, cur_mask | add_bit, 0);
+                        emitted = emitted +% 1;
+                    }
+                }
+            } else if op_val.tag == AURA_OP_INSERT_CHILD || op_val.tag == AURA_OP_MOVE_CHILD {
+                if let Option::Some(parent_h) = lookup_aura_widget(in sess, op_val.a) {
+                    if let Option::Some(child_h) = lookup_aura_widget(in sess, op_val.b) {
+                        // `InsertChild` carries its index in `c`, and `MoveChild` the
+                        // destination in `d`, both counted without the child itself.
+                        let index = if op_val.tag == AURA_OP_INSERT_CHILD {
+                            op_val.c
+                        } else {
+                            op_val.d
+                        };
+                        match place_child(inout sess, parent_h, child_h, index) {
+                            Result::Ok(_) => (),
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                        emitted = emitted +% 1;
+                    }
+                }
+            } else if op_val.tag == AURA_OP_REMOVE_CHILD {
+                if let Option::Some(child_h) = lookup_aura_widget(in sess, op_val.b) {
+                    unlink_slot(inout sess.slots, child_h.slot);
+                    let _ = push_raw_cmd(
+                        inout sess.writer,
+                        WebPatchCmd {
+                            opcode: OP_REMOVE_NODE,
+                            cmd_flags: CMD_FLAG_NONE,
+                            code: 0,
+                            target_slot: child_h.slot,
+                            target_gen: child_h.generation,
+                            aux_word: 0,
+                        },
+                    );
+                    emitted = emitted +% 1;
+                }
+            } else if op_val.tag == AURA_OP_SET_ROOT && op_val.a != 0 {
+                if let Option::Some(root_child) = lookup_aura_widget(in sess, op_val.b) {
+                    match push_raw_cmd(
+                        inout sess.writer,
+                        WebPatchCmd {
+                            opcode: OP_APPEND_CHILD,
+                            cmd_flags: CMD_FLAG_NONE,
+                            code: 0,
+                            target_slot: ROOT_SLOT,
+                            target_gen: INITIAL_GENERATION,
+                            aux_word: root_child.slot,
+                        },
+                    ) {
+                        Result::Ok(_) => (),
+                        Result::Err(e) => return Result::Err(e),
+                    }
+                    link_slot(inout sess.slots, ROOT_SLOT, root_child.slot, SLOT_NONE);
+                    emitted = emitted +% 1;
+                }
+            }
+        }
+    }
+    Result::Ok(emitted)
+}
+
+fn event_kind_to_bit(kind: u16) -> u16 {
+    if kind == EVT_CLICK {
+        LISTEN_CLICK_BIT
+    } else if kind == EVT_INPUT {
+        LISTEN_INPUT_BIT
+    } else if kind == EVT_SUBMIT {
+        LISTEN_SUBMIT_BIT
+    } else if kind == EVT_FOCUS {
+        LISTEN_FOCUS_BIT
+    } else {
+        0
+    }
+}
+
+// Validates generational handle identity, records `edited_by_user` on `EVT_INPUT`
+// (`reconciler_edited`), and returns synchronous `preventDefault` / batch bitmasks.
+pub fn handle_incoming_event(
+    inout sess.{slots, writer.commands}: WebDomSession,
+    ev: DecodedEvent,
+) -> u32 {
+    let Option::Some(meta) = sess.slots.try_get(widen_u64(ev.target_slot)) else {
+        return DISPATCH_STALE_HANDLE;
+    };
+    if !meta.live || meta.generation != ev.target_gen {
+        return DISPATCH_STALE_HANDLE;
+    }
+    let bit = event_kind_to_bit(ev.event_kind);
+    if bit != 0 && (meta.listen_mask & bit) == 0 {
+        return DISPATCH_OK;
+    }
+
+    if ev.event_kind == EVT_INPUT {
+        let mut edited = meta;
+        edited.edited_by_user = true;
+        let _ = sess.slots.try_set(widen_u64(ev.target_slot), edited);
+    }
+
+    let mut flags = DISPATCH_OK;
+    if bit != 0 && (meta.prevent_default_mask & bit) != 0 {
+        flags = flags | DISPATCH_PREVENT_DEFAULT;
+    }
+    if !sess.writer.commands.is_empty() {
+        flags = flags | DISPATCH_HAS_BATCH;
+    }
+    flags
+}
+
+pub fn enqueue_early_event(inout sess.{early_events}: WebDomSession, ev: QueuedEarlyEvent) -> bool {
+    if sess.early_events.len() >= widen_u64(MAX_EARLY_EVENT_QUEUE) {
+        return false;
+    }
+    sess.early_events.push(ev);
+    true
+}
+
+pub fn replay_early_events(
+    inout sess.{early_events, slots, writer.commands}: WebDomSession
+) -> u32 {
+    let mut accepted: u32 = 0;
+    for i in 0..sess.early_events.len() {
+        if let Option::Some(q) = sess.early_events.try_get(i) {
+            let status = handle_incoming_event(
+                inout sess,
+                DecodedEvent {
+                    event_kind: q.event_kind,
+                    target_slot: q.target_slot,
+                    target_gen: q.target_gen,
+                    detail_a: q.detail_a,
+                    payload_offset: 0,
+                    payload_len: 0,
+                },
+            );
+            if (status & DISPATCH_STALE_HANDLE) == 0 {
+                accepted = accepted +% 1;
+            }
+        }
+    }
+    sess.early_events.clear();
+    accepted
+}
+
+test {
+    use @vesper/aura::{reconciler_adopt, reconciler_new, reconciler_prepare, reconciler_reserve};
+
+    const TEST_SESSION_ID: u64 = 11;
+    const TEST_LIMIT_COUNT: u64 = 8;
+    const TEST_LIMIT_VAL: u64 = 32;
+    const TEST_BUTTON_KEY: u64 = 101;
+    const TEST_HANDLER_ID: u64 = 5;
+
+    @test
+    fn generational_aba_rejects_stale_event_after_recycle() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(old_btn) = mount_element(inout sess, root, TAG_BUTTON) else {
+            return false;
+        };
+        let _ = set_event_subscriptions(inout sess, old_btn, LISTEN_CLICK_BIT, 0);
+
+        let _ = unmount_element(inout sess, old_btn);
+        let Result::Ok(new_btn) = mount_element(inout sess, root, TAG_BUTTON) else {
+            return false;
+        };
+        let _ = set_event_subscriptions(inout sess, new_btn, LISTEN_CLICK_BIT, LISTEN_CLICK_BIT);
+
+        let stale_res = handle_incoming_event(
+            inout sess,
+            DecodedEvent {
+                event_kind: EVT_CLICK,
+                target_slot: old_btn.slot,
+                target_gen: old_btn.generation,
+                detail_a: 0,
+                payload_offset: 0,
+                payload_len: 0,
+            },
+        );
+        let fresh_res = handle_incoming_event(
+            inout sess,
+            DecodedEvent {
+                event_kind: EVT_CLICK,
+                target_slot: new_btn.slot,
+                target_gen: new_btn.generation,
+                detail_a: 0,
+                payload_offset: 0,
+                payload_len: 0,
+            },
+        );
+
+        old_btn.slot == new_btn.slot
+            && new_btn.generation == old_btn.generation +% 1
+            && stale_res == DISPATCH_STALE_HANDLE
+            && (fresh_res & DISPATCH_PREVENT_DEFAULT) != 0
+    }
+
+    @test
+    fn unmounting_a_parent_releases_its_descendants() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(row) = mount_element(inout sess, root, TAG_DIV) else {
+            return false;
+        };
+        let Result::Ok(cell) = mount_element(inout sess, row, TAG_SPAN) else {
+            return false;
+        };
+        let Result::Ok(dot) = mount_element(inout sess, cell, TAG_SPAN) else {
+            return false;
+        };
+        let _ = unmount_element(inout sess, row);
+        !is_live_handle(in sess, cell)
+            && !is_live_handle(in sess, dot)
+            && sess.free_slots.len() == 3
+    }
+
+    @test
+    fn children_keep_their_requested_positions() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(list) = mount_element(inout sess, root, TAG_DIV) else {
+            return false;
+        };
+        let Result::Ok(first) = mount_element(inout sess, list, TAG_SPAN) else {
+            return false;
+        };
+        let Result::Ok(second) = mount_element(inout sess, list, TAG_SPAN) else {
+            return false;
+        };
+        let _ = place_child(inout sess, list, second, 0);
+        let moved = child_slot_at(in sess.slots.as_slice(), list.slot, 0) == second.slot
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == first.slot;
+        let _ = place_child(inout sess, list, second, 1);
+        moved
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 0) == first.slot
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == second.slot
+    }
+
+    @test
+    fn controlled_input_resync_on_user_edit() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(input_h) = mount_element(inout sess, root, TAG_INPUT) else {
+            return false;
+        };
+        let _ = set_event_subscriptions(inout sess, input_h, LISTEN_INPUT_BIT, 0);
+
+        let first_write = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(true);
+        let skipped_unchanged = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(false);
+
+        let _ = handle_incoming_event(
+            inout sess,
+            DecodedEvent {
+                event_kind: EVT_INPUT,
+                target_slot: input_h.slot,
+                target_gen: input_h.generation,
+                detail_a: 0,
+                payload_offset: 0,
+                payload_len: 0,
+            },
+        );
+        let forced_resync = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Ok(true);
+        first_write && skipped_unchanged && forced_resync
+    }
+
+    @test
+    fn aura_prepared_projects_into_awb1_web_batch() -> bool {
+        let mut limits = ChunkSeq::new[u64]();
+        for _i in 0..TEST_LIMIT_COUNT {
+            limits.push(TEST_LIMIT_VAL);
+        }
+        let mut rec = reconciler_new(TEST_SESSION_ID, in limits.as_slice());
+
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in "Inspect".as_bytes());
+
+        let mut words = ChunkSeq::new[u64]();
+        words.push(TEST_BUTTON_KEY);
+        words.push(1);
+        words.push(TEST_BUTTON_KEY);
+        words.push(AURA_KIND_BUTTON);
+        words.push(1);
+        words.push(1);
+        words.push(0);
+        words.push(AURA_PROP_TEXT);
+        words.push(AURA_VAL_TEXT);
+        words.push(0);
+        words.push(0);
+        words.push(text.len());
+        words.push(AURA_EVT_CLICK);
+        words.push(TEST_HANDLER_ID);
+
+        let prep = reconciler_prepare(in rec, true, in words.as_slice(), in text.as_slice());
+        let mut web = session_new();
+        begin_frame(inout web, false);
+        let Result::Ok(count) = project_aura_prepared(inout web, in prep) else {
+            return false;
+        };
+        reconciler_reserve(inout rec, in prep);
+        reconciler_adopt(inout rec, in prep);
+        let total_bytes = commit_frame(inout web);
+        count >= 3 && total_bytes > 24
+    }
+}

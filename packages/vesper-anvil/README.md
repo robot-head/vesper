@@ -1,8 +1,9 @@
 # Anvil integration tests
 
-The native Stage 2 CLI finds `vesper-anvil` beside `vesper` or on `PATH`.
-The shipped Bazel tools include it. For a local build, use
-`vesper build packages/vesper-anvil/runner -o /absolute/bin/vesper-anvil`.
+`vesper anvil PROJECT` runs the integration suites of a project, and `vesper test`
+reaches them as the table below shows. The command line finds `vesper-anvil` beside
+`vesper` or on `PATH`. The shipped Bazel tools include it, except on Windows. For a
+local build, use `vesper build packages/vesper-anvil/runner -o /absolute/bin/vesper-anvil`.
 
 | Command | Selection |
 | --- | --- |
@@ -10,6 +11,10 @@ The shipped Bazel tools include it. For a local build, use
 | `vesper test --integration PROJECT` | Consumer suites only, including projects without a configuration file |
 | `vesper test --integration --require-all-capabilities PROJECT` | Consumer suites, with unavailable capabilities treated as failures |
 | `vesper test PROJECT --filter NAME` | Filtered unit tests |
+| `vesper anvil [--require-all-capabilities] [--engines unit|all] PROJECT` | Consumer suites only |
+| `vesper anvil --mutate PROJECT` | Mutation testing over the consumer suites |
+| `vesper anvil --plan PROJECT` | The memory reservation for the suites, without running them |
+| `vesper anvil --prewarm PROJECT` | A check of the pinned service images, without running the suites |
 
 Both integration forms accept `--engines unit` or `--engines all`. The short
 form `vesper test --require-all-capabilities PROJECT` also selects strict

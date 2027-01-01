@@ -54,7 +54,6 @@ use self::chroma_origins::{Origins, source_span};
 use self::chroma_sites::{Site, at_or_after, logical_start, site_at, sites, spelling, spells_name};
 
 const NONE: u32 = 4294967295;
-const NOT_FOUND: u64 = 18446744073709551615;
 const NO_CONSTRUCTOR: u64 = 18446744073709551615;
 const HALF_WORD_BITS: u32 = 32;
 const HALF_WORD_MASK: u64 = 4294967295;
@@ -67,7 +66,6 @@ const MODE_LINEAR: u8 = 2;
 const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
-const PASS_UNKNOWN: u8 = 255;
 
 const ITEM_FUNCTION: u8 = 2;
 const ITEM_IMPL: u8 = 4;
@@ -126,7 +124,7 @@ const HEX_LETTER_OFFSET: u8 = 87;
 // The start check excludes a generated read enclosing a real identifier.
 pub copy struct Access {
     start: u64,
-    pass: u8,
+    pass: Option[u8],
 }
 
 pub fn place_access(in program: Program, bytes: u64) -> ChunkSeq[Access] {
@@ -137,15 +135,15 @@ pub fn place_access(in program: Program, bytes: u64) -> ChunkSeq[Access] {
             continue;
         }
         if table.is_empty() {
-            table.resize(bytes, Access { start: 0, pass: PASS_UNKNOWN });
+            table.resize(bytes, Access { start: 0, pass: Option::None });
         }
         let pass = wrapping_u8(program.op(inst.a +% READ_PASS_AT));
-        table.try_set(inst.s1 -% 1, Access { start: inst.s0, pass });
+        table.try_set(inst.s1 -% 1, Access { start: inst.s0, pass: Option::Some(pass) });
     }
     table
 }
 
-fn access(in c.{reads}: Col, start: u32, end: u32) -> u8 {
+fn access(in c.{reads}: Col, start: u32, end: u32) -> Option[u8] {
     if start < end {
         if let Option::Some(read) = c.reads.try_get(w(end) -% 1) {
             if read.start == w(start) {
@@ -153,7 +151,7 @@ fn access(in c.{reads}: Col, start: u32, end: u32) -> u8 {
             }
         }
     }
-    PASS_UNKNOWN
+    Option::None
 }
 
 // The collector's state: the source, the typed world, the facts so far and
@@ -553,15 +551,12 @@ fn bind_with_buffers(
 fn find_constructor(in c: Col, in name: ChunkSeq[u8]) -> u64 {
     let mut sep: ChunkSeq[u8] = ChunkSeq::new[u8]();
     sep.extend(in PATH_SEPARATOR.as_bytes());
-    let mut first = NOT_FOUND;
-    let mut last = NOT_FOUND;
+    // The byte where the last separator starts, when `count` is not 0.
+    let mut last: u64 = 0;
     let mut count: u64 = 0;
     let limit = if name.len() >= 1 { name.len() -% 1 } else { 0 };
     for i in 0..limit {
         if spells_at(in name, i, in sep) {
-            if first == NOT_FOUND {
-                first = i;
-            }
             last = i;
             count = count +% 1;
         }
@@ -706,7 +701,7 @@ fn record_leaf(inout c: Col, start: u64, end: u64, pass: u8, in path: ChunkSeq[u
     return_vector[u8](inout c.ck.work.bytes, sink text);
 }
 
-fn field_use(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
+fn field_use(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: Option[u8]) {
     let e = expr_at(in ast, e_id);
     let mut root = expr_at(in ast, e.a);
     while root.kind == EX_FIELD {
@@ -732,32 +727,38 @@ fn field_use(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
     }
     let ty = expr_type(in c, e.start, e.end);
     let checked = access(in c, e.start, e.end);
-    let read = if checked == PASS_UNKNOWN {
-        argument
-    } else {
-        checked
+    let read = match checked {
+        Option::Some(found) => Option::Some(found),
+        Option::None => argument,
     };
     let pass = if !c.annotations {
         // The binding table reports assignment and argument syntax.
-        if write || argument == PASS_INOUT || argument == PASS_SINK {
+        if write || argument == Option::Some(PASS_INOUT) || argument == Option::Some(PASS_SINK) {
             TyPass::Inout
         } else {
             TyPass::In
         }
-    } else if read == TyPass::Sink && is_known(in c, ty) && mode(in c, ty) != MODE_COPY {
-        TyPass::Sink
-    } else if read == TyPass::Inout || read == TyPass::Out {
-        read
-    } else if read == PASS_UNKNOWN && write {
-        TyPass::Inout
     } else {
-        TyPass::In
+        match read {
+            Option::Some(found) => {
+                if found == TyPass::Sink && is_known(in c, ty) && mode(in c, ty) != MODE_COPY {
+                    TyPass::Sink
+                } else if found == TyPass::Inout || found == TyPass::Out {
+                    found
+                } else {
+                    TyPass::In
+                }
+            }
+            Option::None => {
+                if write { TyPass::Inout } else { TyPass::In }
+            }
+        }
     };
     let partitioned = match binding_for(in c, root.a, root.start) {
         Option::Some(id) => c.b_projected.try_get(w(id)).unwrap_or(false),
         Option::None => false,
     };
-    let projected = c.annotations && (partitioned || argument != PASS_UNKNOWN);
+    let projected = c.annotations && (partitioned || argument.is_some());
     let mut path = take_vector[u8](inout c.ck.work.bytes);
     let mut after_dot = false;
     for i in at_or_after(in c.tokens, w(root.start))..c.tokens.len() {
@@ -886,28 +887,29 @@ fn callee_of(in c: Col, in ast: Ast, callee_id: u32) -> Callee {
     Callee { function: NONE, offset: 0 }
 }
 
-// The passing mode of parameter `index` of function `function`, or PASS_UNKNOWN.
-fn param_pass(in c: Col, function: u32, index: u64) -> u8 {
+// The passing mode of parameter `index` of function `function`, if it has
+// that parameter.
+fn param_pass(in c: Col, function: u32, index: u64) -> Option[u8] {
     if function == NONE {
-        return PASS_UNKNOWN;
+        return Option::None;
     }
     let Option::Some(sig) = c.ck.fns.try_get(w(function)) else {
-        return PASS_UNKNOWN;
+        return Option::None;
     };
     if index >= w(sig.param_count) {
-        return PASS_UNKNOWN;
+        return Option::None;
     }
     match c.ck.params.try_get(w(sig.param_start) +% index) {
-        Option::Some(p) => p.pass,
-        Option::None => PASS_UNKNOWN,
+        Option::Some(p) => Option::Some(p.pass),
+        Option::None => Option::None,
     }
 }
 
 fn expr(inout c: Col, in ast: Ast, e_id: u32, write: bool) {
-    visit(inout c, in ast, e_id, write, PASS_UNKNOWN);
+    visit(inout c, in ast, e_id, write, Option::None);
 }
 
-fn visit(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
+fn visit(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: Option[u8]) {
     let e = expr_at(in ast, e_id);
     if e.kind == EX_NAME {
         let Option::Some(id) = binding_for(in c, e.a, e.start) else {
@@ -924,7 +926,7 @@ fn visit(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
                 c.occ_owner.push(id);
                 c.occ_start.push(site.start);
                 c.occ_end.push(site.end);
-                let consumed = access(in c, e.start, e.end) == TyPass::Sink;
+                let consumed = access(in c, e.start, e.end) == Option::Some(TyPass::Sink);
                 c.occ_consumed.push(consumed);
             }
         }
@@ -981,12 +983,11 @@ fn visit(inout c: Col, in ast: Ast, e_id: u32, write: bool, argument: u8) {
         for i in 0..list_len(in ast, e.c) {
             let a = arg_at(in ast, list_at(in ast, e.c, i));
             // An argument without a mode keyword takes its parameter's mode.
-            let mut pass: u8 = PASS_UNKNOWN;
-            if a.explicit {
-                pass = a.pass;
+            let pass = if a.explicit {
+                Option::Some(a.pass)
             } else {
-                pass = param_pass(in c, resolved.function, resolved.offset +% i);
-            }
+                param_pass(in c, resolved.function, resolved.offset +% i)
+            };
             visit(inout c, in ast, a.expr, false, pass);
             if c.annotations {
                 arg_projections(inout c, in ast, a, w(e.end));
@@ -1251,7 +1252,7 @@ fn emit_linear_with_buffers(
             c.linear_json.push(44);
         }
         c.linear_any = true;
-        let mut discharge = NOT_FOUND;
+        let mut discharge: Option[u64] = Option::None;
         uses.clear();
         let mut first = true;
         for o in 0..c.occ_owner.len() {
@@ -1268,25 +1269,24 @@ fn emit_linear_with_buffers(
                 // Multiple control-flow paths may each consume the mint.
                 // The single range in this protocol bounds those endpoints
                 // in source order, independent of the order of AST traversal.
-                if !c.annotations
-                    || c.occ_consumed.try_get(o).unwrap_or(false)
-                        && (discharge == NOT_FOUND
-                            || c.occ_end.try_get(o).unwrap_or(0)
-                                > c.occ_end.try_get(discharge).unwrap_or(0))
-                {
-                    discharge = o;
+                let later = match discharge {
+                    Option::Some(held) =>
+                        c.occ_end.try_get(o).unwrap_or(0) > c.occ_end.try_get(held).unwrap_or(0),
+                    Option::None => true,
+                };
+                if !c.annotations || c.occ_consumed.try_get(o).unwrap_or(false) && later {
+                    discharge = Option::Some(o);
                 }
             }
         }
         put_text(inout c.linear_json, "{\"discharge\":");
-        if discharge == NOT_FOUND {
-            put_text(inout c.linear_json, "null");
-        } else {
-            put_range(
+        match discharge {
+            Option::None => put_text(inout c.linear_json, "null"),
+            Option::Some(held) => put_range(
                 inout c.linear_json,
-                c.occ_start.try_get(discharge).unwrap_or(0),
-                c.occ_end.try_get(discharge).unwrap_or(0),
-            );
+                c.occ_start.try_get(held).unwrap_or(0),
+                c.occ_end.try_get(held).unwrap_or(0),
+            ),
         }
         put_text(inout c.linear_json, ",\"hover\":");
         let hover_id = c.b_hover.try_get(id).unwrap_or(NONE);

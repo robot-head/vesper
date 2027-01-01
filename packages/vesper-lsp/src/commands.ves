@@ -14,7 +14,7 @@ use @vesper-std/sugar::guard;
 use @vesper/lsp-framing::{Ascii, Le, byte, le};
 use @vesper/serde::{Doc, Error, Kind, Limits, Token, doc_parse, string_equals};
 use @vesper/serde::index::tok;
-use self::envelope::{NO_TOKEN, decoded, negative_zero, new_doc, parse_i32};
+use self::envelope::{decoded, negative_zero, new_doc, parse_i32};
 
 // `validate_input`'s bounds.
 const MAX_METHOD_BYTES: u64 = 256;
@@ -256,7 +256,15 @@ pub fn token(in doc: Doc, i: u64) -> Token {
 }
 
 pub fn kind_is(in doc: Doc, i: u64, k: Kind) -> bool {
-    i != NO_TOKEN && token(in doc, i).kind == k
+    token(in doc, i).kind == k
+}
+
+// Whether there is a value at `i` and it is a `k`.
+pub fn value_is(in doc: Doc, i: Option[u64], k: Kind) -> bool {
+    match i {
+        Option::Some(at) => kind_is(in doc, at, k),
+        Option::None => false,
+    }
 }
 
 // The member or element count of the container at `i`.
@@ -457,13 +465,16 @@ fn within_bounds(in doc: Doc, params: u64) -> bool {
 }
 
 // `validate_input`'s parameter walk over the value at `params`.
-fn validate_params(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u64) -> Refusal {
+fn validate_params(in doc: Doc, in body: Slice[u8], inout w: Walk, params: Option[u64]) -> Refusal {
     w.stack.truncate(0);
     w.depths.truncate(0);
-    if params == NO_TOKEN || within_bounds(in doc, params) {
+    let Option::Some(root) = params else {
+        return Refusal::RfNone;
+    };
+    if within_bounds(in doc, root) {
         return Refusal::RfNone;
     }
-    w.stack.push(params);
+    w.stack.push(root);
     w.depths.push(0);
     let mut enqueued: u64 = 1;
     let mut bytes: u64 = 0;
@@ -545,15 +556,15 @@ fn bad_method(in m: Slice[u8]) -> bool {
 
 // `Map::get`: the value token of key `name` in the object at `object`
 // (keys are unique: the tape refuses duplicates).
-fn field(in doc: Doc, in body: Slice[u8], object: u64, in name: Str) -> u64 {
+fn field(in doc: Doc, in body: Slice[u8], object: u64, in name: Str) -> Option[u64] {
     let end = token(in doc, object).next;
     let mut k = object +% 1;
     loop {
         if k >= end {
-            return NO_TOKEN;
+            return Option::None;
         }
         if equals(in doc, in body, k, in name) {
-            return k +% 1;
+            return Option::Some(k +% 1);
         }
         k = token(in doc, k +% 1).next;
     }
@@ -599,7 +610,10 @@ fn same(in doc: Doc, in body: Slice[u8], i: u64, in text: Slice[u8], at: u64, le
 }
 
 // `as_i64()` then `i32::try_from`: an integer token (not `-0`) in range.
-pub fn int32(in doc: Doc, in body: Slice[u8], i: u64) -> Option[i64] {
+pub fn int32(in doc: Doc, in body: Slice[u8], value: Option[u64]) -> Option[i64] {
+    let Option::Some(i) = value else {
+        return Option::None;
+    };
     if !kind_is(in doc, i, Kind::Number) {
         return Option::None;
     }
@@ -610,15 +624,20 @@ pub fn int32(in doc: Doc, in body: Slice[u8], i: u64) -> Option[i64] {
     parse_i32(in body, t)
 }
 
-// The refusal of string field `i`: missing, or not a string.
-fn string_refusal(in doc: Doc, i: u64, missing: Refusal, not_string: Refusal) -> Refusal {
-    if i == NO_TOKEN {
-        missing
-    } else if !kind_is(in doc, i, Kind::String) {
-        not_string
-    } else {
-        Refusal::RfNone
+// A string field, or the refusal for one that is missing or not a string.
+fn required_string(
+    in doc: Doc,
+    value: Option[u64],
+    missing: Refusal,
+    not_string: Refusal,
+) -> Result[u64, Refusal] {
+    let Option::Some(i) = value else {
+        return Result::Err(missing);
+    };
+    if !kind_is(in doc, i, Kind::String) {
+        return Result::Err(not_string);
     }
+    Result::Ok(i)
 }
 
 fn is_argument(in doc: Doc, in body: Slice[u8], k: u64) -> bool {
@@ -635,55 +654,68 @@ struct Open {
     version: ChunkSeq[u64],
 }
 
-// `proof_command`'s result: the URI and function tokens, the obligation,
-// or the refusal.
+// A `vesper.proofAudit` or benchmark command that has the right shape: the
+// URI, function and argument tokens and the obligation asked for.
 copy struct Proof {
-    refusal: Refusal,
     uri: u64,
     function: u64,
+    argument: u64,
     semantic: bool,
-}
-
-fn refuse(r: Refusal) -> Proof {
-    Proof { refusal: r, uri: NO_TOKEN, function: NO_TOKEN, semantic: false }
 }
 
 pub const BENCH_COMMAND: Str = "vesper.runBenchmark";
 
-pub fn is_benchmark(in doc: Doc, in body: Slice[u8], params: u64) -> bool {
-    equals(in doc, in body, field(in doc, in body, params, "command"), BENCH_COMMAND)
+pub fn is_benchmark(in doc: Doc, in body: Slice[u8], params: Option[u64]) -> bool {
+    let Option::Some(object) = params else {
+        return false;
+    };
+    match field(in doc, in body, object, "command") {
+        Option::Some(command) => equals(in doc, in body, command, BENCH_COMMAND),
+        Option::None => false,
+    }
 }
 
-fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u64) -> Proof {
+fn proof_command_shape(
+    in doc: Doc,
+    in body: Slice[u8],
+    inout w: Walk,
+    params: Option[u64],
+) -> Result[Proof, Refusal] {
     let r = validate_params(in doc, in body, inout w, params);
     if refused(r) {
-        return refuse(r);
+        return Result::Err(r);
     }
-    if !kind_is(in doc, params, Kind::Object) {
-        return refuse(Refusal::RfNotObject);
+    let Option::Some(object) = params else {
+        return Result::Err(Refusal::RfNotObject);
+    };
+    if !kind_is(in doc, object, Kind::Object) {
+        return Result::Err(Refusal::RfNotObject);
     }
-    let command = field(in doc, in body, params, "command");
-    let r = string_refusal(in doc, command, Refusal::RfMissingCommand, Refusal::RfCommandString);
-    if refused(r) {
-        return refuse(r);
-    }
+    let command = match required_string(
+        in doc,
+        field(in doc, in body, object, "command"),
+        Refusal::RfMissingCommand,
+        Refusal::RfCommandString,
+    ) {
+        Result::Ok(command) => command,
+        Result::Err(r) => return Result::Err(r),
+    };
     let benchmark = is_benchmark(in doc, in body, params);
     if !benchmark && !equals(in doc, in body, command, "vesper.proofAudit") {
-        return refuse(Refusal::RfUnknownCommand);
+        return Result::Err(Refusal::RfUnknownCommand);
     }
-    let arguments = field(in doc, in body, params, "arguments");
-    if arguments == NO_TOKEN {
-        return refuse(Refusal::RfMissingArguments);
-    }
+    let Option::Some(arguments) = field(in doc, in body, object, "arguments") else {
+        return Result::Err(Refusal::RfMissingArguments);
+    };
     if !kind_is(in doc, arguments, Kind::Array) || children(in doc, arguments, false) != 1 {
         if benchmark {
-            return refuse(Refusal::RfBenchmarkArity);
+            return Result::Err(Refusal::RfBenchmarkArity);
         }
-        return refuse(Refusal::RfOneArgument);
+        return Result::Err(Refusal::RfOneArgument);
     }
     let argument = arguments +% 1;
     if !kind_is(in doc, argument, Kind::Object) {
-        return refuse(Refusal::RfNotObject);
+        return Result::Err(Refusal::RfNotObject);
     }
     let end = token(in doc, argument).next;
     let mut k = argument +% 1;
@@ -694,57 +726,66 @@ fn proof_command_shape(in doc: Doc, in body: Slice[u8], inout w: Walk, params: u
         if benchmark
             && (!is_argument(in doc, in body, k) || equals(in doc, in body, k, "obligation"))
         {
-            return refuse(Refusal::RfBenchmarkArgument);
+            return Result::Err(Refusal::RfBenchmarkArgument);
         }
         if !is_argument(in doc, in body, k) {
-            return refuse(Refusal::RfUnknownArgument);
+            return Result::Err(Refusal::RfUnknownArgument);
         }
         k = token(in doc, k +% 1).next;
     }
-    let uri = field(in doc, in body, argument, "uri");
-    let r = string_refusal(in doc, uri, Refusal::RfMissingUri, Refusal::RfUriString);
-    if refused(r) {
-        return refuse(r);
-    }
-    let function = field(in doc, in body, argument, "function");
-    let r = string_refusal(in doc, function, Refusal::RfMissingFunction, Refusal::RfFunctionString);
-    if refused(r) {
-        return refuse(r);
-    }
+    let uri = match required_string(
+        in doc,
+        field(in doc, in body, argument, "uri"),
+        Refusal::RfMissingUri,
+        Refusal::RfUriString,
+    ) {
+        Result::Ok(uri) => uri,
+        Result::Err(r) => return Result::Err(r),
+    };
+    let function = match required_string(
+        in doc,
+        field(in doc, in body, argument, "function"),
+        Refusal::RfMissingFunction,
+        Refusal::RfFunctionString,
+    ) {
+        Result::Ok(function) => function,
+        Result::Err(r) => return Result::Err(r),
+    };
     if token(in doc, function).decoded_len > MAX_FUNCTION_NAME_BYTES {
-        return refuse(Refusal::RfFunctionTooLong);
+        return Result::Err(Refusal::RfFunctionTooLong);
     }
-    if benchmark && field(in doc, in body, argument, "version") == NO_TOKEN {
-        return refuse(Refusal::RfMissingVersion);
+    if benchmark && field(in doc, in body, argument, "version").is_none() {
+        return Result::Err(Refusal::RfMissingVersion);
     }
     let mut semantic = false;
-    let obligation = field(in doc, in body, argument, "obligation");
-    if obligation != NO_TOKEN {
-        if !kind_is(in doc, obligation, Kind::String) {
-            return refuse(Refusal::RfObligationString);
+    match field(in doc, in body, argument, "obligation") {
+        Option::Some(obligation) => {
+            if !kind_is(in doc, obligation, Kind::String) {
+                return Result::Err(Refusal::RfObligationString);
+            }
+            if equals(in doc, in body, obligation, "semantic") {
+                semantic = true;
+            } else if !equals(in doc, in body, obligation, "extraction") {
+                return Result::Err(Refusal::RfObligation);
+            }
         }
-        if equals(in doc, in body, obligation, "semantic") {
-            semantic = true;
-        } else if !equals(in doc, in body, obligation, "extraction") {
-            return refuse(Refusal::RfObligation);
-        }
+        Option::None => {}
     }
-    Proof { refusal: Refusal::RfNone, uri, function, semantic }
+    Result::Ok(Proof { uri, function, argument, semantic })
 }
 
 fn proof_command(
     in doc: Doc,
     in body: Slice[u8],
     inout w: Walk,
-    params: u64,
+    params: Option[u64],
     in blob: Slice[u8],
     in open: Open,
-) -> Proof {
-    let parsed = proof_command_shape(in doc, in body, inout w, params);
-    if refused(parsed.refusal) {
-        return parsed;
-    }
-    let argument = (field(in doc, in body, params, "arguments") +% 1);
+) -> Result[Proof, Refusal] {
+    let parsed = match proof_command_shape(in doc, in body, inout w, params) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(r) => return Result::Err(r),
+    };
     // Versions are any i32, so presence is its own flag.
     let mut found = false;
     let mut current: u64 = 0;
@@ -764,20 +805,20 @@ fn proof_command(
         }
     }
     if !found {
-        return refuse(Refusal::RfNotOpen);
+        return Result::Err(Refusal::RfNotOpen);
     }
-    let version = field(in doc, in body, argument, "version");
-    if version != NO_TOKEN {
+    let version = field(in doc, in body, parsed.argument, "version");
+    if version.is_some() {
         match int32(in doc, in body, version) {
             Option::Some(v) => {
                 if wrapping_u64(v) != current {
-                    return refuse(Refusal::RfVersionChanged);
+                    return Result::Err(Refusal::RfVersionChanged);
                 }
             }
-            Option::None => return refuse(Refusal::RfVersion),
+            Option::None => return Result::Err(Refusal::RfVersion),
         }
     }
-    parsed
+    Result::Ok(parsed)
 }
 
 // The method is `name`, compared a word at a time.
@@ -832,16 +873,43 @@ fn handled(in m: Slice[u8]) -> bool {
 }
 
 // `Value::get`: member `name` of the value at `i` when it is an object.
-pub fn get(in doc: Doc, in body: Slice[u8], i: u64, in name: Str) -> u64 {
+pub fn get(in doc: Doc, in body: Slice[u8], i: u64, in name: Str) -> Option[u64] {
     if kind_is(in doc, i, Kind::Object) {
         field(in doc, in body, i, in name)
     } else {
-        NO_TOKEN
+        Option::None
+    }
+}
+
+// `get` on a value that may itself be absent.
+pub fn child(in doc: Doc, in body: Slice[u8], value: Option[u64], in name: Str) -> Option[u64] {
+    match value {
+        Option::Some(i) => get(in doc, in body, i, in name),
+        Option::None => Option::None,
+    }
+}
+
+// The decoded text of the string token at `value`, appended to `out`;
+// nothing when there is no token.
+pub fn decoded_value(
+    in doc: Doc,
+    in body: Slice[u8],
+    value: Option[u64],
+    inout r#out: ChunkSeq[u8],
+) {
+    match value {
+        Option::Some(i) => {
+            decoded(in doc, in body, i, inout r#out);
+        }
+        Option::None => {}
     }
 }
 
 // `Value::as_bool`.
-fn as_bool(in doc: Doc, in body: Slice[u8], i: u64) -> Option[bool] {
+fn as_bool(in doc: Doc, in body: Slice[u8], value: Option[u64]) -> Option[bool] {
+    let Option::Some(i) = value else {
+        return Option::None;
+    };
     if kind_is(in doc, i, Kind::Bool) {
         Option::Some(byte(in body, token(in doc, i).start) == B_LOWER_T)
     } else {
@@ -850,7 +918,7 @@ fn as_bool(in doc: Doc, in body: Slice[u8], i: u64) -> Option[bool] {
 }
 
 // `as_bool().unwrap_or(false)`.
-fn flag(in doc: Doc, in body: Slice[u8], i: u64) -> bool {
+fn flag(in doc: Doc, in body: Slice[u8], i: Option[u64]) -> bool {
     match as_bool(in doc, in body, i) {
         Option::Some(v) => v,
         Option::None => false,
@@ -858,7 +926,7 @@ fn flag(in doc: Doc, in body: Slice[u8], i: u64) -> bool {
 }
 
 // `as_u64().filter(|ms| *ms <= MAX_CLIENT_DEBOUNCE_MS)`.
-fn debounce_ms(in doc: Doc, in body: Slice[u8], i: u64) -> Option[u64] {
+fn debounce_ms(in doc: Doc, in body: Slice[u8], i: Option[u64]) -> Option[u64] {
     bounded_u64(in doc, in body, i, MAX_DEBOUNCE_MS)
 }
 
@@ -907,34 +975,38 @@ fn background_delay(requested: Option[bool], debounce: Option[u64], kind: u64) -
 // and the lens configuration in the kind word.
 fn negotiate(in doc: Doc, in body: Slice[u8], params: u64, kind: u64) -> Negotiated {
     let capabilities = field(in doc, in body, params, "capabilities");
-    let text_document = get(in doc, in body, capabilities, "textDocument");
-    let workspace = get(in doc, in body, capabilities, "workspace");
-    let publishes = get(in doc, in body, text_document, "publishDiagnostics");
-    let symbols = get(in doc, in body, text_document, "documentSymbol");
-    let edit = get(in doc, in body, workspace, "workspaceEdit");
-    let action = get(in doc, in body, text_document, "codeAction");
-    let lens = get(in doc, in body, workspace, "codeLens");
-    let code_actions = flag(in doc, in body, get(in doc, in body, edit, "documentChanges"))
-        && kind_is(in doc, get(in doc, in body, action, "codeActionLiteralSupport"), Kind::Object);
-    let options = get(
+    let text_document = child(in doc, in body, capabilities, "textDocument");
+    let workspace = child(in doc, in body, capabilities, "workspace");
+    let publishes = child(in doc, in body, text_document, "publishDiagnostics");
+    let symbols = child(in doc, in body, text_document, "documentSymbol");
+    let edit = child(in doc, in body, workspace, "workspaceEdit");
+    let action = child(in doc, in body, text_document, "codeAction");
+    let lens = child(in doc, in body, workspace, "codeLens");
+    let code_actions = flag(in doc, in body, child(in doc, in body, edit, "documentChanges"))
+        && value_is(
+            in doc,
+            child(in doc, in body, action, "codeActionLiteralSupport"),
+            Kind::Object,
+        );
+    let options = child(
         in doc,
         in body,
         field(in doc, in body, params, "initializationOptions"),
         "vesperLens",
     );
-    let requested = as_bool(in doc, in body, get(in doc, in body, options, "backgroundProofs"));
-    let debounce = debounce_ms(in doc, in body, get(in doc, in body, options, "debounceMs"));
+    let requested = as_bool(in doc, in body, child(in doc, in body, options, "backgroundProofs"));
+    let debounce = debounce_ms(in doc, in body, child(in doc, in body, options, "debounceMs"));
     let delay = background_delay(requested, debounce, kind);
     Negotiated {
-        related: flag(in doc, in body, get(in doc, in body, publishes, "relatedInformation")),
-        help_data: flag(in doc, in body, get(in doc, in body, publishes, "dataSupport")),
+        related: flag(in doc, in body, child(in doc, in body, publishes, "relatedInformation")),
+        help_data: flag(in doc, in body, child(in doc, in body, publishes, "dataSupport")),
         hierarchical: flag(
             in doc,
             in body,
-            get(in doc, in body, symbols, "hierarchicalDocumentSymbolSupport"),
+            child(in doc, in body, symbols, "hierarchicalDocumentSymbolSupport"),
         ),
         code_actions,
-        refresh: flag(in doc, in body, get(in doc, in body, lens, "refreshSupport")),
+        refresh: flag(in doc, in body, child(in doc, in body, lens, "refreshSupport")),
         background: delay.is_some(),
         background_ms: delay.unwrap_or(0),
     }
@@ -1003,7 +1075,7 @@ fn request_row(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in version: Slice[u8],
 ) -> Refusal {
     let state = (kind >> STATE_SHIFT) & STATE_MASK;
@@ -1011,10 +1083,13 @@ fn request_row(
         if state != STATE_UNINITIALIZED {
             return Refusal::RfInitializeOnce;
         }
-        if !kind_is(in doc, params, Kind::Object) {
+        let Option::Some(object) = params else {
+            return Refusal::RfNotObject;
+        };
+        if !kind_is(in doc, object, Kind::Object) {
             return Refusal::RfNotObject;
         }
-        let n = negotiate(in doc, in body, params, kind);
+        let n = negotiate(in doc, in body, object, kind);
         put(inout o, in "I ");
         put_flag(inout o, n.related);
         put_flag(inout o, n.help_data);
@@ -1039,11 +1114,15 @@ fn request_row(
     }
     if method_is(in method, "shutdown") {
         // No parameters, `null` or `{}`.
-        if params != NO_TOKEN
-            && !kind_is(in doc, params, Kind::Null)
-            && !(kind_is(in doc, params, Kind::Object) && children(in doc, params, true) == 0)
-        {
-            return Refusal::RfShutdownParams;
+        match params {
+            Option::Some(value) => {
+                if !kind_is(in doc, value, Kind::Null)
+                    && !(kind_is(in doc, value, Kind::Object) && children(in doc, value, true) == 0)
+                {
+                    return Refusal::RfShutdownParams;
+                }
+            }
+            Option::None => {}
         }
         put(inout o, in "S");
         return Refusal::RfNone;
@@ -1051,7 +1130,7 @@ fn request_row(
     if !handled(in method) {
         return Refusal::RfMethodNotFound;
     }
-    if !kind_is(in doc, params, Kind::Object) {
+    if !value_is(in doc, params, Kind::Object) {
         return Refusal::RfNotObject;
     }
     put(inout o, in "H");
@@ -1060,7 +1139,10 @@ fn request_row(
 
 // `as_u64` of a number token at most `bound`: digits alone (`-0`, a
 // fraction or an exponent make a float).
-pub fn bounded_u64(in doc: Doc, in body: Slice[u8], i: u64, bound: u64) -> Option[u64] {
+pub fn bounded_u64(in doc: Doc, in body: Slice[u8], value: Option[u64], bound: u64) -> Option[u64] {
+    let Option::Some(i) = value else {
+        return Option::None;
+    };
     if !kind_is(in doc, i, Kind::Number) {
         return Option::None;
     }
@@ -1079,22 +1161,10 @@ pub fn bounded_u64(in doc: Doc, in body: Slice[u8], i: u64, bound: u64) -> Optio
     Option::Some(v)
 }
 
-// `string(field(object, name)?, name)?` as a refusal.
-fn string_field(
-    in doc: Doc,
-    in body: Slice[u8],
-    object: u64,
-    in name: Str,
-    missing: Refusal,
-    not_string: Refusal,
-) -> Refusal {
-    string_refusal(in doc, field(in doc, in body, object, in name), missing, not_string)
-}
-
 // `version(field(doc, "version")?)?` as a refusal.
 fn version_refusal(in doc: Doc, in body: Slice[u8], text_document: u64) -> Refusal {
     let v = field(in doc, in body, text_document, "version");
-    if v == NO_TOKEN {
+    if v.is_none() {
         return Refusal::RfMissingVersion;
     }
     match int32(in doc, in body, v) {
@@ -1104,18 +1174,17 @@ fn version_refusal(in doc: Doc, in body: Slice[u8], text_document: u64) -> Refus
 }
 
 // The `textDocument` object of `params`, or its refusal.
-fn text_document(in doc: Doc, in body: Slice[u8], params: u64) -> (u64, Refusal) {
+fn text_document(in doc: Doc, in body: Slice[u8], params: u64) -> Result[u64, Refusal] {
     if !kind_is(in doc, params, Kind::Object) {
-        return (NO_TOKEN, Refusal::RfNotObject);
+        return Result::Err(Refusal::RfNotObject);
     }
-    let td = field(in doc, in body, params, "textDocument");
-    if td == NO_TOKEN {
-        return (NO_TOKEN, Refusal::RfMissingTextDocument);
-    }
+    let Option::Some(td) = field(in doc, in body, params, "textDocument") else {
+        return Result::Err(Refusal::RfMissingTextDocument);
+    };
     if !kind_is(in doc, td, Kind::Object) {
-        return (NO_TOKEN, Refusal::RfNotObject);
+        return Result::Err(Refusal::RfNotObject);
     }
-    (td, Refusal::RfNone)
+    Result::Ok(td)
 }
 
 // `position(field(range, name)?)?` as a refusal.
@@ -1126,22 +1195,21 @@ fn position_refusal(
     in name: Str,
     missing: Refusal,
 ) -> Refusal {
-    let p = field(in doc, in body, range, in name);
-    if p == NO_TOKEN {
+    let Option::Some(p) = field(in doc, in body, range, in name) else {
         return missing;
-    }
+    };
     if !kind_is(in doc, p, Kind::Object) {
         return Refusal::RfNotObject;
     }
     let line = field(in doc, in body, p, "line");
-    if line == NO_TOKEN {
+    if line.is_none() {
         return Refusal::RfMissingLine;
     }
     if bounded_u64(in doc, in body, line, U32_MAX).is_none() {
         return Refusal::RfLineU32;
     }
     let character = field(in doc, in body, p, "character");
-    if character == NO_TOKEN {
+    if character.is_none() {
         return Refusal::RfMissingCharacter;
     }
     if bounded_u64(in doc, in body, character, U32_MAX).is_none() {
@@ -1156,25 +1224,37 @@ fn change_refusal(in doc: Doc, in body: Slice[u8], change: u64) -> Refusal {
     if !kind_is(in doc, change, Kind::Object) {
         return Refusal::RfNotObject;
     }
-    let range = field(in doc, in body, change, "range");
-    if range != NO_TOKEN && !kind_is(in doc, range, Kind::Null) {
-        if !kind_is(in doc, range, Kind::Object) {
-            return Refusal::RfNotObject;
+    match field(in doc, in body, change, "range") {
+        Option::Some(range) => {
+            if !kind_is(in doc, range, Kind::Null) {
+                if !kind_is(in doc, range, Kind::Object) {
+                    return Refusal::RfNotObject;
+                }
+                let r = position_refusal(in doc, in body, range, "start", Refusal::RfMissingStart);
+                if refused(r) {
+                    return r;
+                }
+                let r = position_refusal(in doc, in body, range, "end", Refusal::RfMissingEnd);
+                if refused(r) {
+                    return r;
+                }
+            }
         }
-        let r = position_refusal(in doc, in body, range, "start", Refusal::RfMissingStart);
-        if refused(r) {
-            return r;
-        }
-        let r = position_refusal(in doc, in body, range, "end", Refusal::RfMissingEnd);
-        if refused(r) {
-            return r;
-        }
+        Option::None => {}
     }
     let length = field(in doc, in body, change, "rangeLength");
-    if length != NO_TOKEN && bounded_u64(in doc, in body, length, U32_MAX).is_none() {
+    if length.is_some() && bounded_u64(in doc, in body, length, U32_MAX).is_none() {
         return Refusal::RfRangeLengthU32;
     }
-    string_field(in doc, in body, change, "text", Refusal::RfMissingText, Refusal::RfTextString)
+    match required_string(
+        in doc,
+        field(in doc, in body, change, "text"),
+        Refusal::RfMissingText,
+        Refusal::RfTextString,
+    ) {
+        Result::Ok(_) => Refusal::RfNone,
+        Result::Err(r) => r,
+    }
 }
 
 // `manifests::is_manifest`: the decoded URI ends in `/Loom.toml`.
@@ -1194,17 +1274,29 @@ fn manifest(in doc: Doc, in body: Slice[u8], uri: u64) -> bool {
     method_is(in body[(end -% n)..end], in MANIFEST_SUFFIX)
 }
 
-fn put_number(inout o: ChunkSeq[u8], in doc: Doc, in body: Slice[u8], object: u64, in name: Str) {
+fn put_number(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    object: Option[u64],
+    in name: Str,
+) {
     o.push(B_SPACE);
     put_u64(
         inout o,
-        bounded_u64(in doc, in body, field(in doc, in body, object, in name), U32_MAX).unwrap_or(0),
+        bounded_u64(in doc, in body, child(in doc, in body, object, in name), U32_MAX).unwrap_or(0),
     );
 }
 
 // The manifest flag, version and URI of a read document.
-fn put_document(inout o: ChunkSeq[u8], in doc: Doc, in body: Slice[u8], td: u64, versioned: bool) {
-    let uri = field(in doc, in body, td, "uri");
+fn put_document(
+    inout o: ChunkSeq[u8],
+    in doc: Doc,
+    in body: Slice[u8],
+    td: u64,
+    uri: u64,
+    versioned: bool,
+) {
     put_flag(inout o, manifest(in doc, in body, uri));
     o.push(B_SPACE);
     if versioned {
@@ -1224,7 +1316,7 @@ fn note_row(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Refusal {
     let state = (kind >> STATE_SHIFT) & STATE_MASK;
     if method_is(in method, "exit") {
@@ -1245,17 +1337,25 @@ fn note_row(
         put(inout o, in "N");
         return Refusal::RfNone;
     }
-    let (td, r) = text_document(in doc, in body, params);
-    if refused(r) {
-        return r;
-    }
-    let r = string_field(in doc, in body, td, "uri", Refusal::RfMissingUri, Refusal::RfUriString);
-    if refused(r) {
-        return r;
-    }
+    let Option::Some(object) = params else {
+        return Refusal::RfNotObject;
+    };
+    let td = match text_document(in doc, in body, object) {
+        Result::Ok(td) => td,
+        Result::Err(r) => return r,
+    };
+    let uri = match required_string(
+        in doc,
+        field(in doc, in body, td, "uri"),
+        Refusal::RfMissingUri,
+        Refusal::RfUriString,
+    ) {
+        Result::Ok(uri) => uri,
+        Result::Err(r) => return r,
+    };
     if close {
         put(inout o, in "D ");
-        put_document(inout o, in doc, in body, td, false);
+        put_document(inout o, in doc, in body, td, uri, false);
         return Refusal::RfNone;
     }
     let r = version_refusal(in doc, in body, td);
@@ -1263,27 +1363,24 @@ fn note_row(
         return r;
     }
     if open {
-        let r = string_field(
+        let text = match required_string(
             in doc,
-            in body,
-            td,
-            "text",
+            field(in doc, in body, td, "text"),
             Refusal::RfMissingText,
             Refusal::RfTextString,
-        );
-        if refused(r) {
-            return r;
-        }
+        ) {
+            Result::Ok(text) => text,
+            Result::Err(r) => return r,
+        };
         put(inout o, in "O ");
-        put_document(inout o, in doc, in body, td, true);
+        put_document(inout o, in doc, in body, td, uri, true);
         o.push(B_SPACE);
-        put_string(inout o, in doc, in body, field(in doc, in body, td, "text"));
+        put_string(inout o, in doc, in body, text);
         return Refusal::RfNone;
     }
-    let changes = field(in doc, in body, params, "contentChanges");
-    if changes == NO_TOKEN {
+    let Option::Some(changes) = field(in doc, in body, object, "contentChanges") else {
         return Refusal::RfMissingContentChanges;
-    }
+    };
     if !kind_is(in doc, changes, Kind::Array) {
         return Refusal::RfChangesArray;
     }
@@ -1304,7 +1401,7 @@ fn note_row(
         c = token(in doc, c).next;
     }
     put(inout o, in "C ");
-    put_document(inout o, in doc, in body, td, true);
+    put_document(inout o, in doc, in body, td, uri, true);
     o.push(B_SPACE);
     put_u64(inout o, count);
     c = changes +% 1;
@@ -1313,10 +1410,10 @@ fn note_row(
             break;
         }
         let range = field(in doc, in body, c, "range");
-        if range != NO_TOKEN && !kind_is(in doc, range, Kind::Null) {
+        if range.is_some() && !value_is(in doc, range, Kind::Null) {
             put(inout o, in " R");
-            let start = field(in doc, in body, range, "start");
-            let finish = field(in doc, in body, range, "end");
+            let start = child(in doc, in body, range, "start");
+            let finish = child(in doc, in body, range, "end");
             put_number(inout o, in doc, in body, start, "line");
             put_number(inout o, in doc, in body, start, "character");
             put_number(inout o, in doc, in body, finish, "line");
@@ -1325,14 +1422,19 @@ fn note_row(
             put(inout o, in " -");
         }
         let length = field(in doc, in body, c, "rangeLength");
-        if length != NO_TOKEN {
+        if length.is_some() {
             put(inout o, in " L ");
             put_u64(inout o, bounded_u64(in doc, in body, length, U32_MAX).unwrap_or(0));
         } else {
             put(inout o, in " -");
         }
         o.push(B_SPACE);
-        put_string(inout o, in doc, in body, field(in doc, in body, c, "text"));
+        match field(in doc, in body, c, "text") {
+            Option::Some(text) => {
+                put_string(inout o, in doc, in body, text);
+            }
+            Option::None => {}
+        }
         c = token(in doc, c).next;
     }
     Refusal::RfNone
@@ -1373,7 +1475,7 @@ pub fn gate_request(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Refusal {
     if bad_method(in method) {
         return Refusal::RfMethodLabel;
@@ -1395,7 +1497,7 @@ pub fn gate_note(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Refusal {
     if bad_method(in method) {
         return Refusal::RfMethodLabel;
@@ -1415,7 +1517,7 @@ pub fn gate_execute_command(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Refusal {
     if bad_method(in method) {
         return Refusal::RfMethodLabel;
@@ -1426,13 +1528,12 @@ pub fn gate_execute_command(
     if state != STATE_RUNNING {
         return Refusal::RfShutDown;
     }
-    let parsed = proof_command_shape(in doc, in body, inout g.w, params);
-    if refused(parsed.refusal) {
-        return parsed.refusal;
-    }
-    let argument = (field(in doc, in body, params, "arguments") +% 1);
-    let version = field(in doc, in body, argument, "version");
-    if version != NO_TOKEN {
+    let parsed = match proof_command_shape(in doc, in body, inout g.w, params) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(r) => return r,
+    };
+    let version = field(in doc, in body, parsed.argument, "version");
+    if version.is_some() {
         match int32(in doc, in body, version) {
             Option::Some(_) => {}
             Option::None => return Refusal::RfVersion,
@@ -1448,7 +1549,7 @@ pub fn gate_execute_command(
 pub fn proof_arguments(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout uri: ChunkSeq[u8],
     inout function: ChunkSeq[u8],
     inout semantic: bool,
@@ -1456,17 +1557,16 @@ pub fn proof_arguments(
     inout version: i64,
 ) -> bool {
     let mut g = gate_new();
-    let parsed = proof_command_shape(in doc, in body, inout g.w, params);
-    if refused(parsed.refusal) {
-        return false;
-    }
+    let parsed = match proof_command_shape(in doc, in body, inout g.w, params) {
+        Result::Ok(parsed) => parsed,
+        Result::Err(_) => return false,
+    };
     decoded(in doc, in body, parsed.uri, inout uri);
     decoded(in doc, in body, parsed.function, inout function);
     semantic = parsed.semantic;
-    let argument = (field(in doc, in body, params, "arguments") +% 1);
-    let expected = field(in doc, in body, argument, "version");
+    let expected = field(in doc, in body, parsed.argument, "version");
     has_version = false;
-    if expected != NO_TOKEN {
+    if expected.is_some() {
         match int32(in doc, in body, expected) {
             Option::Some(v) => {
                 has_version = true;
@@ -1492,40 +1592,43 @@ const DEFAULT_LENS_CONFIG: u64 = 0;
 pub fn initialize_result(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in version: Slice[u8],
     in token_legend: Slice[u8],
     inout o: ChunkSeq[u8],
 ) -> bool {
-    if !kind_is(in doc, params, Kind::Object) {
+    let Option::Some(object) = params else {
+        return false;
+    };
+    if !kind_is(in doc, object, Kind::Object) {
         return false;
     }
-    let options = get(
+    let options = child(
         in doc,
         in body,
-        field(in doc, in body, params, "initializationOptions"),
+        field(in doc, in body, object, "initializationOptions"),
         "vesperLens",
     );
-    if options != NO_TOKEN {
+    if options.is_some() {
         return false;
     }
-    let n = negotiate(in doc, in body, params, DEFAULT_LENS_CONFIG);
-    let text_document = get(
+    let n = negotiate(in doc, in body, object, DEFAULT_LENS_CONFIG);
+    let text_document = child(
         in doc,
         in body,
-        field(in doc, in body, params, "capabilities"),
+        field(in doc, in body, object, "capabilities"),
         "textDocument",
     );
     // An empty capability object accepts the basic provider. When the
     // client names its request types, it must accept full documents.
     // A full object with delta support also accepts a full response.
-    let tokens = get(in doc, in body, text_document, "semanticTokens");
-    let requests = get(in doc, in body, tokens, "requests");
-    let full = get(in doc, in body, requests, "full");
-    if kind_is(in doc, tokens, Kind::Object)
-        && (requests == NO_TOKEN
+    let tokens = child(in doc, in body, text_document, "semanticTokens");
+    let requests = child(in doc, in body, tokens, "requests");
+    let full = child(in doc, in body, requests, "full");
+    if value_is(in doc, tokens, Kind::Object)
+        && (requests.is_none()
             || flag(in doc, in body, full)
-            || kind_is(in doc, full, Kind::Object))
+            || value_is(in doc, full, Kind::Object))
     {
         put_initialize_result(inout o, n, in version, in token_legend);
     } else {
@@ -1545,8 +1648,11 @@ pub const SESSION_HIERARCHICAL: u64 = 4;
 pub const SESSION_CODE_ACTIONS: u64 = 8;
 pub const SESSION_LENS_REFRESH: u64 = 16;
 
-pub fn session_flags(in doc: Doc, in body: Slice[u8], params: u64) -> u64 {
-    let n = negotiate(in doc, in body, params, DEFAULT_LENS_CONFIG);
+pub fn session_flags(in doc: Doc, in body: Slice[u8], params: Option[u64]) -> u64 {
+    let Option::Some(object) = params else {
+        return 0;
+    };
+    let n = negotiate(in doc, in body, object, DEFAULT_LENS_CONFIG);
     let mut flags: u64 = 0;
     if n.related {
         flags = flags | PUBLICATION_RELATED;
@@ -1566,25 +1672,28 @@ pub fn session_flags(in doc: Doc, in body: Slice[u8], params: u64) -> u64 {
     flags
 }
 
-pub fn is_hierarchical_symbols(in doc: Doc, in body: Slice[u8], params: u64) -> bool {
-    let capabilities = field(in doc, in body, params, "capabilities");
-    let text_document = get(in doc, in body, capabilities, "textDocument");
-    let symbols = get(in doc, in body, text_document, "documentSymbol");
-    flag(in doc, in body, get(in doc, in body, symbols, "hierarchicalDocumentSymbolSupport"))
+pub fn is_hierarchical_symbols(in doc: Doc, in body: Slice[u8], params: Option[u64]) -> bool {
+    let Option::Some(object) = params else {
+        return false;
+    };
+    let capabilities = field(in doc, in body, object, "capabilities");
+    let text_document = child(in doc, in body, capabilities, "textDocument");
+    let symbols = child(in doc, in body, text_document, "documentSymbol");
+    flag(in doc, in body, child(in doc, in body, symbols, "hierarchicalDocumentSymbolSupport"))
 }
 
 pub fn request_position(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout line_out: u32,
     inout char_out: u32,
 ) -> bool {
-    let p = get(in doc, in body, params, "position");
+    let p = child(in doc, in body, params, "position");
     guard let Option::Some(line) = bounded_u64(
         in doc,
         in body,
-        get(in doc, in body, p, "line"),
+        child(in doc, in body, p, "line"),
         U32_MAX,
     ) else {
         return false;
@@ -1592,7 +1701,7 @@ pub fn request_position(
     guard let Option::Some(character) = bounded_u64(
         in doc,
         in body,
-        get(in doc, in body, p, "character"),
+        child(in doc, in body, p, "character"),
         U32_MAX,
     ) else {
         return false;
@@ -1605,10 +1714,12 @@ pub fn request_position(
 pub fn request_query(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout query_out: ChunkSeq[u8],
 ) -> bool {
-    let q = get(in doc, in body, params, "query");
+    let Option::Some(q) = child(in doc, in body, params, "query") else {
+        return false;
+    };
     if !kind_is(in doc, q, Kind::String) {
         return false;
     }
@@ -1695,7 +1806,7 @@ fn check_row(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout w: Walk,
     in blob: Slice[u8],
     in open: Open,
@@ -1731,18 +1842,28 @@ fn check_row(
             put(inout o, in ".");
         }
     } else if check == CHECK_CANCEL {
-        let id = if kind_is(in doc, params, Kind::Object) {
-            field(in doc, in body, params, "id")
+        let id = if value_is(in doc, params, Kind::Object) {
+            child(in doc, in body, params, "id")
         } else {
-            NO_TOKEN
+            Option::None
         };
-        if kind_is(in doc, id, Kind::String)
-            && token(in doc, id).decoded_len <= MAX_CANCEL_ID_BYTES
-        {
-            put(inout o, in "s ");
-            put_string(inout o, in doc, in body, id);
-        } else {
-            match int32(in doc, in body, id) {
+        let name: Option[u64] = match id {
+            Option::Some(at) =>
+                if kind_is(in doc, at, Kind::String)
+                    && token(in doc, at).decoded_len <= MAX_CANCEL_ID_BYTES
+            {
+                id
+            } else {
+                Option::None
+            },
+            Option::None => Option::None,
+        };
+        match name {
+            Option::Some(at) => {
+                put(inout o, in "s ");
+                put_string(inout o, in doc, in body, at);
+            }
+            Option::None => match int32(in doc, in body, id) {
                 Option::Some(v) => {
                     put(inout o, in "i ");
                     put_i64(inout o, v);
@@ -1750,20 +1871,23 @@ fn check_row(
                 Option::None => {
                     r = Refusal::RfCancel;
                 }
-            }
+            },
         }
     } else if check == CHECK_PROOF {
-        let p = proof_command(in doc, in body, inout w, params, in blob, in open);
-        r = p.refusal;
-        if !refused(r) {
-            put(inout o, in "P ");
-            put_string(inout o, in doc, in body, p.uri);
-            o.push(B_SPACE);
-            put_string(inout o, in doc, in body, p.function);
-            if p.semantic {
-                put(inout o, in " 1");
-            } else {
-                put(inout o, in " 0");
+        match proof_command(in doc, in body, inout w, params, in blob, in open) {
+            Result::Ok(p) => {
+                put(inout o, in "P ");
+                put_string(inout o, in doc, in body, p.uri);
+                o.push(B_SPACE);
+                put_string(inout o, in doc, in body, p.function);
+                if p.semantic {
+                    put(inout o, in " 1");
+                } else {
+                    put(inout o, in " 0");
+                }
+            }
+            Result::Err(refusal) => {
+                r = refusal;
             }
         }
     }
@@ -1772,14 +1896,19 @@ fn check_row(
     }
 }
 
+// The parameter start of a check that has no parameters.
+@allow(adhoc_sentinel_protocol, reason = "a word of the command checks input")
+const NO_PARAMS_AT: u64 = 18446744073709551615;
+
 // Task "commands": `command_checks_input` in tests/self_host_lsp_core.rs.
 // The input words are the word count W, the rounds, the open document
 // count, the check count, the server version's start and length, three
 // words per document (URI start and length in the blob, version as an
 // i64) and five per check (kind, method start and length, parameter start
-// and length, start `NO_TOKEN` when there are none), offsets from the
+// and length, start `NO_PARAMS_AT` when there are none), offsets from the
 // blob, which starts at byte W * 8. Each check runs `rounds` times and
 // the result is its last rows' text.
+@allow(adhoc_sentinel_protocol, reason = "decodes a word of the command checks input")
 pub fn command_checks(in b: Slice[u8]) -> ChunkSeq[u8] {
     let words = le(in b, 0, H_WORDS);
     let rounds = le(in b, 0, H_ROUNDS);
@@ -1820,13 +1949,13 @@ pub fn command_checks(in b: Slice[u8]) -> ChunkSeq[u8] {
         let p_at = le(in b, 0, w0 +% C_PARAMS_AT);
         let mut b_at: u64 = 0;
         let mut b_end: u64 = 0;
-        let mut params = NO_TOKEN;
+        let mut params: Option[u64] = Option::None;
         let mut json = true;
-        if p_at != NO_TOKEN {
+        if p_at != NO_PARAMS_AT {
             b_at = base +% p_at;
             b_end = b_at +% le(in b, 0, w0 +% C_PARAMS_LEN);
             json = parse(inout doc, in b[b_at..b_end]);
-            params = 0;
+            params = Option::Some(0);
         }
         if !json {
             put_refusal(inout r#out, Refusal::RfJson);
@@ -1875,7 +2004,7 @@ test {
         if !initialize_result(
             in doc,
             in params.as_bytes(),
-            0,
+            Option::Some(0),
             in "0".as_bytes(),
             in "[]".as_bytes(),
             inout reply,

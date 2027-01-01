@@ -522,10 +522,10 @@ impl Cx {
     pub fn field(inout self, ty: u32, name: u32) -> (u64, u32) eff [Fail[WErr]] {
         let shape = self.shape(ty);
         if shape.kind == SH_TUPLE {
-            let i = self.decimal(name);
-            if i == 18446744073709551615 {
+            let Option::Some(i) = self.decimal(name) else {
                 Fail::raise(werr(K_INVALID, 0, 20));
-            }
+                return (0, 0);
+            };
             if i >= self.types.arity(shape.ty) {
                 Fail::raise(werr(K_INVALID, 0, 21));
             }
@@ -551,21 +551,21 @@ impl Cx {
         (0, 0)
     }
 
-    // The value of decimal name `sym_id` (`str::parse::<usize>`), or u64::MAX.
-    pub fn decimal(in self, sym_id: u32) -> u64 {
+    // The value of decimal name `sym_id` (`str::parse::<usize>`).
+    pub fn decimal(in self, sym_id: u32) -> Option[u64] {
         let n = self.names.size(sym_id);
         if n == 0 {
-            return 18446744073709551615;
+            return Option::None;
         }
         let mut value: u64 = 0;
         for i in 0..n {
             let digit = self.names.byte(sym_id, i);
             if digit < 48 || digit > 57 {
-                return 18446744073709551615;
+                return Option::None;
             }
             value = (value *% 10) +% widen_u64(digit -% 48);
         }
-        value
+        Option::Some(value)
     }
 
     // `layout::slots`: the slot count of a struct or tuple block.
@@ -632,18 +632,18 @@ impl Cx {
         self.intern(in text)
     }
 
-    // The index of field `name` in variant `variant_index` of shape `shape`, or NONE.
-    pub fn field_index(in self, shape: Shape, variant_index: u64, name: u32) -> u64 {
+    // The index of field `name` in variant `variant_index` of shape `shape`.
+    pub fn field_index(in self, shape: Shape, variant_index: u64, name: u32) -> Option[u64] {
         let n = self.field_count(shape, variant_index);
         let adt = self.world.adt(shape.adt);
         let variant = self.world.variant(add(w(adt.va), variant_index));
         for i in 0..n {
             let field = self.world.field(add(w(variant.fa), i));
             if field.name == name {
-                return i;
+                return Option::Some(i);
             }
         }
-        18446744073709551615
+        Option::None
     }
 
     // The function's signature in the world: a sig index + 1, or 0.
@@ -732,13 +732,18 @@ impl TVars {
         u32_at(in self.vals, i)
     }
 
-    pub fn get(in self, key: u32) -> u32 {
+    pub fn get(in self, key: u32) -> Option[u32] {
         for i in 0..self.keys.len() {
             if u32_at(in self.keys, i) == key {
-                return u32_at(in self.vals, i);
+                let ty = u32_at(in self.vals, i);
+                return if ty == NONE32 {
+                    Option::None
+                } else {
+                    Option::Some(ty)
+                };
             }
         }
-        NONE32
+        Option::None
     }
 
     // `insert`, keeping name order.
@@ -1003,19 +1008,19 @@ impl Plan {
         r#out
     }
 
-    // The callee key of call `dest` in instance `inst`, or NONE32.
-    pub fn callee(in self, inst: Inst, dest: u64) -> u32 {
+    // The callee key of call `dest` in instance `inst`.
+    pub fn callee(in self, inst: Inst, dest: u64) -> Option[u32] {
         for k in 0..inst.cn {
             match self.calls.try_get(add(inst.c0, k)) {
                 Option::Some(call) => {
                     if call.dest == dest {
-                        return call.callee;
+                        return Option::Some(call.callee);
                     }
                 },
                 Option::None => {},
             }
         }
-        NONE32
+        Option::None
     }
 
     pub fn has_label(in self, inst: Inst, label: u32) -> bool {
@@ -1093,7 +1098,7 @@ fn call_vars(
     };
     for gen_index in 0..n {
         let generic = ctx.facts.gen(add(sig.gen_start, gen_index));
-        if !generic.row && vars.get(generic.name) == NONE32 {
+        if !generic.row && vars.get(generic.name).is_none() {
             let explicit = n32(ctx.ir.word(add(inc(types_at), gen_index)));
             let ty = ctx.subst(explicit, in outer_vars);
             vars.set(in ctx.names, generic.name, ty);
@@ -1104,8 +1109,10 @@ fn call_vars(
         if generic.row {
             continue;
         }
-        let ty = vars.get(generic.name);
-        if ty == NONE32 || ctx.mentions_generic(ty) {
+        let Option::Some(ty) = vars.get(generic.name) else {
+            return tvars_new();
+        };
+        if ctx.mentions_generic(ty) {
             return tvars_new();
         }
         let resolved = ctx.default_ty(ty);
@@ -1124,30 +1131,38 @@ const HANDLER_POOL_OFFSET: u64 = 2;
 // source-level name inside the specialization.
 pub struct SlotSources {
     ids: ChunkSeq[u32],
-    names: ChunkSeq[u32],
+    names: ChunkSeq[Option[u32]],
 }
 
 fn empty_slots() -> SlotSources {
-    SlotSources { ids: ChunkSeq::new[u32](), names: ChunkSeq::new[u32]() }
+    SlotSources { ids: ChunkSeq::new[u32](), names: ChunkSeq::new[Option[u32]]() }
 }
 
 impl SlotSources {
     fn record(inout self.{names, ids}, id: u32, label: u32) {
         for i in 0..self.ids.len() {
             if u32_at(in self.ids, i) == id {
-                let ok = self.names.try_set(i, label);
+                let name = if label == NONE32 {
+                    Option::None
+                } else {
+                    Option::Some(label)
+                };
+                let ok = self.names.try_set(i, name);
                 return;
             }
         }
     }
 
-    fn source(in self, id: u32) -> u32 {
+    fn source(in self, id: u32) -> Option[u32] {
         for i in 0..self.ids.len() {
             if u32_at(in self.ids, i) == id {
-                return u32_at(in self.names, i);
+                return match self.names.try_get(i) {
+                    Option::Some(name) => name,
+                    Option::None => Option::None,
+                };
             }
         }
-        NONE32
+        Option::None
     }
 
     pub fn uses(in self, id: u32) -> bool {
@@ -1158,19 +1173,21 @@ impl SlotSources {
         id != NONE32 && (names.byte(id, 0) != INTERNAL_NAME_PREFIX || self.uses(id))
     }
 
-    pub fn alias(in self, in ctx: Cx, sig: Sig, index: u64) -> u32 {
+    pub fn alias(in self, in ctx: Cx, sig: Sig, index: u64) -> Option[u32] {
         let id = ctx.facts.eff(add(sig.eff_start, index)).label;
-        let candidate = self.source(id);
-        if candidate == NONE32 || ctx.names.byte(candidate, 0) == INTERNAL_NAME_PREFIX {
-            return NONE32;
+        let Option::Some(candidate) = self.source(id) else {
+            return Option::None;
+        };
+        if ctx.names.byte(candidate, 0) == INTERNAL_NAME_PREFIX {
+            return Option::None;
         }
         for i in 0..sig.eff_count {
             let other = ctx.facts.eff(add(sig.eff_start, i)).label;
-            if i != index && (other == candidate || self.source(other) == candidate) {
-                return NONE32;
+            if i != index && (other == candidate || self.source(other) == Option::Some(candidate)) {
+                return Option::None;
             }
         }
-        candidate
+        Option::Some(candidate)
     }
 }
 
@@ -1189,7 +1206,7 @@ fn slot_sources(in ctx: Cx) -> SlotSources {
             && !slots.uses(id)
         {
             slots.ids.push(id);
-            slots.names.push(NONE32);
+            slots.names.push(Option::None);
         }
     }
     // A closure has no signature in a single file's facts: its type's row
@@ -1213,7 +1230,7 @@ fn slot_sources(in ctx: Cx) -> SlotSources {
                 && !slots.uses(id)
             {
                 slots.ids.push(id);
-                slots.names.push(NONE32);
+                slots.names.push(Option::None);
             }
         }
     }
@@ -1252,17 +1269,17 @@ pub fn formal_slot(
     base: u32,
     i: u64,
     eff: EffInst,
-) -> u32 {
+) -> Option[u32] {
     if ctx.facts.builtin_region && eff.name == ctx.known.region && eff.label != NONE32 {
-        return function_region_name(inout ctx.names, base, i);
+        return Option::Some(function_region_name(inout ctx.names, base, i));
     }
     if !slots.ids.is_empty() {
         let id = function_region_lookup(in ctx.names, base, i);
         if slots.uses(id) {
-            return id;
+            return Option::Some(id);
         }
     }
-    NONE32
+    Option::None
 }
 
 // The labels a function's own effect row binds (`eff [l: E]`).
@@ -1277,13 +1294,11 @@ fn row_labels(inout ctx: Cx, in slots: SlotSources, inout r#out: ChunkSeq[u32], 
         let effect = ctx.facts.eff(add(sig.eff_start, i));
         if slots.binds_label(in ctx.names, effect.label) {
             sorted_insert_from(in ctx.names, inout r#out, effect.label, start);
-            let alias = slots.alias(in ctx, sig, i);
-            if alias != NONE32 {
+            if let Option::Some(alias) = slots.alias(in ctx, sig, i) {
                 sorted_insert_from(in ctx.names, inout r#out, alias, start);
             }
         }
-        let identity = formal_slot(inout ctx, in slots, base, i, effect);
-        if identity != NONE32 {
+        if let Option::Some(identity) = formal_slot(inout ctx, in slots, base, i, effect) {
             sorted_insert_from(in ctx.names, inout r#out, identity, start);
         }
     }
@@ -1299,8 +1314,7 @@ fn formal_row_keys(inout ctx: Cx, in slots: SlotSources, inout keys: ChunkSeq[u3
             let row = ctx.facts.sig(sig -% 1);
             for j in 0..row.eff_count {
                 let effect = ctx.facts.eff(add(row.eff_start, j));
-                let identity = formal_slot(inout ctx, in slots, base, j, effect);
-                if identity != NONE32 {
+                if let Option::Some(identity) = formal_slot(inout ctx, in slots, base, j, effect) {
                     let key = prefixed_key(inout ctx, true, identity);
                     sorted_insert(in ctx.names, inout keys, key);
                 }
@@ -1685,15 +1699,15 @@ fn check_prefix(in ctx: Cx, fn_index: u64, in caps: ChunkSeq[u32]) eff [Fail[WEr
 }
 
 // The alias of `name` in an instruction's alias pairs `ops[a..a+2n]`
-// (closure and handler `aliases`), or NONE32.
-pub fn alias_of(in ctx: Cx, pairs_at: u64, n: u64, name: u32) -> u32 {
+// (closure and handler `aliases`).
+pub fn alias_of(in ctx: Cx, pairs_at: u64, n: u64, name: u32) -> Option[u32] {
     for i in 0..n {
         let pair_at = add(pairs_at, i *% 2);
         if n32(ctx.ir.word(pair_at)) == name {
-            return n32(ctx.ir.word(inc(pair_at)));
+            return Option::Some(n32(ctx.ir.word(inc(pair_at))));
         }
     }
-    NONE32
+    Option::None
 }
 
 // `analysis::captures`: the free names (`free[f0..f0+fc]`, sorted) that
@@ -1709,9 +1723,10 @@ pub fn captures(
     let mut r#out = ChunkSeq::new[u32]();
     for i in 0..fc {
         let name = ctx.facts.free_at(add(f0, i));
-        let alias = alias_of(in ctx, pairs_at, n, name);
-        if alias != NONE32 && ctx.ir.has_local(outer, alias) {
-            r#out.push(name);
+        if let Option::Some(alias) = alias_of(in ctx, pairs_at, n, name) {
+            if ctx.ir.has_local(outer, alias) {
+                r#out.push(name);
+            }
         }
     }
     r#out
@@ -2451,15 +2466,15 @@ impl Plan {
     }
 
     // The handler of the `handle` instruction `dest` in instance `site`
-    // (`handler_at`), or NONE64.
-    pub fn handler_at(in self, site: u32, dest: u64) -> u64 {
+    // (`handler_at`).
+    pub fn handler_at(in self, site: u32, dest: u64) -> Option[u64] {
         for i in 0..self.handlers.len() {
             let handler_row = self.handler(i);
             if handler_row.site == site && handler_row.dest == dest {
-                return i;
+                return Option::Some(i);
             }
         }
-        NONE64
+        Option::None
     }
 
     // The clause of operation `op` in handler `handler_index`.
@@ -2495,9 +2510,10 @@ fn captures_h(
     let mut r#out = ChunkSeq::new[u32]();
     for i in 0..n {
         let name = n32(hop(in ctx, add(names_at, i)));
-        let alias = alias_of(in ctx, aliases_at, n_aliases, name);
-        if alias != NONE32 && ctx.ir.has_local(outer, alias) {
-            r#out.push(name);
+        if let Option::Some(alias) = alias_of(in ctx, aliases_at, n_aliases, name) {
+            if ctx.ir.has_local(outer, alias) {
+                r#out.push(name);
+            }
         }
     }
     r#out
@@ -2520,15 +2536,15 @@ fn open_type(in ctx: Cx, ty: u32) -> bool {
     false
 }
 
-// `numeric::instance_key(name, args)`: `$effect:E[T, ..]`, or NONE32
-// when there are no arguments or one is open.
-pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> u32 {
+// `numeric::instance_key(name, args)`: `$effect:E[T, ..]`, or none when
+// there are no arguments or one is open.
+pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> Option[u32] {
     if args.is_empty() {
-        return NONE32;
+        return Option::None;
     }
     for i in 0..args.len() {
         if open_type(in ctx, u32_at(in args, i)) {
-            return NONE32;
+            return Option::None;
         }
     }
     let mut text = ChunkSeq::new[u8]();
@@ -2544,7 +2560,7 @@ pub fn instance_key(inout ctx: Cx, name: u32, in args: ChunkSeq[u32]) -> u32 {
         ctx.show(resolved, inout text);
     }
     text.push(93);
-    ctx.intern(in text)
+    Option::Some(ctx.intern(in text))
 }
 
 // Records a nested function's lexical parent once: every instance of the
@@ -2747,11 +2763,13 @@ fn handler(
         if has_state == 0 {
             Fail::raise(werr(K_INVALID, 0, 49));
         }
-        let ty = ctx.ir.value_type(outer, state_val);
-        if ty == NONE32 {
-            Fail::raise(werr(K_INVALID, 0, 50));
+        match ctx.ir.value_type(outer, state_val) {
+            Option::Some(ty) => ctx.subst(ty, in outer_vars),
+            Option::None => {
+                Fail::raise(werr(K_INVALID, 0, 50));
+                0
+            },
         }
-        ctx.subst(ty, in outer_vars)
     } else {
         NONE32
     };
@@ -2892,7 +2910,7 @@ fn handler(
     p_hw.push(by_name);
     let exact = instance_key(inout ctx, effect_name, in args);
     recycle(inout work.ids, sink args);
-    if exact != NONE32 {
+    if let Option::Some(exact) = exact {
         p_hw.push(exact);
     }
     if label != NONE32 {
@@ -3210,7 +3228,7 @@ fn analyze_resume(
                 for i in 0..fact.free_count {
                     let name = ctx.facts.free_at(add(fact.free_start, i));
                     let alias = alias_of(in ctx, aliases_at, n_aliases, name);
-                    if alias == resume || (alias == NONE32 && name == resume) {
+                    if alias == Option::Some(resume) || (alias.is_none() && name == resume) {
                         if ctx.facts.stack_switching {
                             captured = true;
                             continue;
