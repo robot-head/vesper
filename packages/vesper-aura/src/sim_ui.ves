@@ -1,0 +1,1144 @@
+// The simulated UI backend of manuscript §40.6: windows over one keyed Aura
+// view tree, a semantic accessibility tree, keyboard input, asynchronous
+// completions and the linear close protocol, with no display server.
+//
+// A test that makes a `SimAura` has the `UiThread` effect. `vesper test` runs it
+// under every order that `UiThread::next_event` can deliver the pending events
+// in, up to the engine's bound, and `vesper test --sim-ui` runs those tests
+// alone.
+use self::codes::{Event, Prop, ValueTag, WidgetKind};
+use self::{
+    Prepared,
+    Query,
+    Reconciler,
+    Recorder,
+    ViewFault,
+    prepared_fault,
+    reconciler_adopt,
+    reconciler_edited,
+    reconciler_new,
+    reconciler_prepare,
+    reconciler_reserve,
+    reconciler_subscription,
+    reconciler_widget,
+    recorder_edited,
+    recorder_new,
+    sim_audit,
+    sim_focusable,
+};
+use self::recording::{rslot, widget_slot};
+use self::util::{inc, tprop};
+use self::winui::{winui_publish, winui_stage_prepared};
+
+// The capability to drive the UI thread. `attach` takes it for a new desktop
+// and answers that desktop's number, and `next_event` picks which of `pending` events the event loop delivers: a
+// number below `pending`.
+pub effect UiThread {
+    fn attach() -> u64;
+    fn next_event(pending: u64) -> u64;
+}
+
+// A node key is `window << WINDOW_SHIFT | key`, so windows number their
+// nodes on their own. Key 0 of a window is its root, and key 0 of window 0
+// is the desktop that holds the windows.
+const WINDOW_SHIFT: u64 = 32;
+const KEY_LIMIT: u64 = 1 << 32;
+const DESKTOP_KEY: u64 = 0;
+// The session every simulated backend commits under.
+const SIM_SESSION: u64 = 1;
+// The budgets of the simulated backend, in `Lim` order: nodes, children,
+// depth, properties, subscriptions, text, total text and patches.
+const LIMIT_NODES: u64 = 4096;
+const LIMIT_CHILDREN: u64 = 4096;
+const LIMIT_DEPTH: u64 = 64;
+const LIMIT_PROPERTIES: u64 = 16384;
+const LIMIT_SUBSCRIPTIONS: u64 = 4096;
+const LIMIT_TEXT: u64 = 65536;
+const LIMIT_TOTAL_TEXT: u64 = 1048576;
+const LIMIT_PATCHES: u64 = 65536;
+// The words of one finding in a WCAG audit answer.
+const AUDIT_WORDS: u64 = 3;
+
+pub copy enum Role {
+    Window,
+    Group,
+    Label,
+    Button,
+    TextInput,
+}
+
+pub copy enum Key {
+    Tab,
+    ShiftTab,
+    Enter,
+    Space,
+    NextWindow,
+}
+
+pub copy enum UiEventKind {
+    Click,
+    Changed,
+    Completed,
+}
+
+// An event for the application: the window and node that raised it, the
+// handler the view or the request named, and a completion's value.
+pub copy struct UiEvent {
+    pub kind: UiEventKind,
+    pub window: u64,
+    pub key: u64,
+    pub handler: u64,
+    pub value: u64,
+}
+
+// A node of the accessibility tree, in pre-order. `parent` is the key of its
+// parent within the window, `depth` is 0 for the window itself, and a node
+// inherits `enabled` and `hidden` from its ancestors.
+pub copy struct AccessNode {
+    pub key: u64,
+    pub parent: u64,
+    pub depth: u64,
+    pub role: Role,
+    pub enabled: bool,
+    pub hidden: bool,
+    pub focused: bool,
+}
+
+// A window's close request. It is linear: every path answers it with
+// `veto` or `allow_close`.
+pub linear struct CloseDecision {
+    desktop: u64,
+    window: u64,
+}
+
+// The window a close request belongs to.
+pub fn close_window(in decision: CloseDecision) -> u64 {
+    decision.window
+}
+
+copy struct Node {
+    window: u64,
+    key: u64,
+    parent: u64,
+    role: Role,
+    label_start: u64,
+    label_len: u64,
+    value_start: u64,
+    value_len: u64,
+    handler: Option[u64],
+    enabled: bool,
+    hidden: bool,
+}
+
+// The widgets of one window, as the application's view function builds them.
+// Parent 0 is the window itself. A key is nonzero and names one node.
+pub struct View {
+    nodes: ChunkSeq[Node],
+    text: ChunkSeq[u8],
+}
+
+pub fn view() -> View {
+    View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() }
+}
+
+fn add_node(
+    inout v: View,
+    parent: u64,
+    key: u64,
+    role: Role,
+    in label: Slice[u8],
+    in value: Slice[u8],
+    handler: Option[u64],
+) {
+    let label_start = v.text.len();
+    v.text.extend(in label);
+    let value_start = v.text.len();
+    v.text.extend(in value);
+    v.nodes.push(
+        Node {
+            window: 0,
+            key,
+            parent,
+            role,
+            label_start,
+            label_len: label.len(),
+            value_start,
+            value_len: value.len(),
+            handler,
+            enabled: true,
+            hidden: false,
+        },
+    );
+}
+
+pub fn group(inout v: View, parent: u64, key: u64, in name: Str) {
+    let none: Option[u64] = Option::None;
+    add_node(inout v, parent, key, Role::Group, in name.as_bytes(), in "".as_bytes(), none);
+}
+
+pub fn label(inout v: View, parent: u64, key: u64, in text: Str) {
+    let none: Option[u64] = Option::None;
+    add_node(inout v, parent, key, Role::Label, in text.as_bytes(), in "".as_bytes(), none);
+}
+
+pub fn button(inout v: View, parent: u64, key: u64, in name: Str, handler: u64) {
+    add_node(
+        inout v,
+        parent,
+        key,
+        Role::Button,
+        in name.as_bytes(),
+        in "".as_bytes(),
+        Option::Some(handler),
+    );
+}
+
+pub fn text_input(
+    inout v: View,
+    parent: u64,
+    key: u64,
+    in name: Str,
+    in value: Slice[u8],
+    handler: u64,
+) {
+    add_node(
+        inout v,
+        parent,
+        key,
+        Role::TextInput,
+        in name.as_bytes(),
+        in value,
+        Option::Some(handler),
+    );
+}
+
+fn view_index(in v: View, key: u64) -> Option[u64] {
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            if node.key == key {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Disables the node and everything under it.
+pub fn disable(inout v: View, key: u64) {
+    if let Option::Some(i) = view_index(in v, key) {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let mut changed = node;
+            changed.enabled = false;
+            let _ = v.nodes.try_set(i, changed);
+        }
+    }
+}
+
+// Hides the node and everything under it.
+pub fn hide(inout v: View, key: u64) {
+    if let Option::Some(i) = view_index(in v, key) {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let mut changed = node;
+            changed.hidden = true;
+            let _ = v.nodes.try_set(i, changed);
+        }
+    }
+}
+
+// Why the backend refused an update. The mounted tree is unchanged.
+pub copy enum UiFault {
+    View(ViewFault),
+    Backend,
+    UnknownWindow,
+    KeyOutOfRange(u64),
+}
+
+copy struct Window {
+    id: u64,
+    open: bool,
+    closing: bool,
+    title_start: u64,
+    title_len: u64,
+    focus: Option[u64],
+}
+
+// The operations an application performs on its UI, so that its code is the
+// same over any backend that offers them.
+pub trait UiBackend {
+    fn open_window(inout self, in title: Str) -> u64;
+    fn render(inout self, window: u64, in v: View) -> Option[UiFault];
+    fn request(inout self, window: u64, handler: u64, value: u64);
+    fn next_event(inout self) -> Option[UiEvent] eff [UiThread];
+    fn request_close(inout self, window: u64) -> Option[CloseDecision];
+    fn veto(inout self, sink decision: CloseDecision);
+    fn allow_close(inout self, sink decision: CloseDecision);
+}
+
+// The simulated desktop.
+pub struct SimAura {
+    // What `UiThread::attach` numbered this desktop.
+    desktop: u64,
+    core: Reconciler,
+    screen: Recorder,
+    windows: ChunkSeq[Window],
+    titles: ChunkSeq[u8],
+    nodes: ChunkSeq[Node],
+    text: ChunkSeq[u8],
+    // What the user has typed into an input since its window was last
+    // rendered: `value_start` and `value_len` are a range of `typed`.
+    edits: ChunkSeq[Node],
+    typed: ChunkSeq[u8],
+    input: ChunkSeq[UiEvent],
+    // The subscription each event of `input` was raised on.
+    input_subscriptions: ChunkSeq[u64],
+    input_head: u64,
+    completions: ChunkSeq[UiEvent],
+    active: u64,
+}
+
+fn limits() -> ChunkSeq[u64] {
+    let mut limits = ChunkSeq::new[u64]();
+    limits.push(LIMIT_NODES);
+    limits.push(LIMIT_CHILDREN);
+    limits.push(LIMIT_DEPTH);
+    limits.push(LIMIT_PROPERTIES);
+    limits.push(LIMIT_SUBSCRIPTIONS);
+    limits.push(LIMIT_TEXT);
+    limits.push(LIMIT_TOTAL_TEXT);
+    limits.push(LIMIT_PATCHES);
+    limits
+}
+
+pub fn sim_aura() -> SimAura eff [UiThread] {
+    let desktop = UiThread::attach();
+    let budgets = limits();
+    SimAura {
+        desktop,
+        core: reconciler_new(SIM_SESSION, in budgets.as_slice()),
+        screen: recorder_new(in budgets.as_slice()),
+        windows: ChunkSeq::new[Window](),
+        titles: ChunkSeq::new[u8](),
+        nodes: ChunkSeq::new[Node](),
+        text: ChunkSeq::new[u8](),
+        edits: ChunkSeq::new[Node](),
+        typed: ChunkSeq::new[u8](),
+        input: ChunkSeq::new[UiEvent](),
+        input_subscriptions: ChunkSeq::new[u64](),
+        input_head: 0,
+        completions: ChunkSeq::new[UiEvent](),
+        active: 0,
+    }
+}
+
+fn global(window: u64, key: u64) -> u64 {
+    (window << WINDOW_SHIFT) | key
+}
+
+fn window_of(in ui: SimAura, id: u64) -> Option[Window] {
+    if id == 0 {
+        return Option::None;
+    }
+    ui.windows.try_get(id -% 1)
+}
+
+fn set_window(inout ui.{windows}: SimAura, window: Window) {
+    let _ = ui.windows.try_set(window.id -% 1, window);
+}
+
+fn is_open_window(in ui: SimAura, id: u64) -> bool {
+    match window_of(in ui, id) {
+        Option::Some(window) => window.open,
+        Option::None => false,
+    }
+}
+
+fn node_index(in ui: SimAura, window: u64, key: u64) -> Option[u64] {
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window == window && node.key == key {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn kind_of(role: Role) -> u64 {
+    match role {
+        Role::Window | Role::Group => WidgetKind::Container,
+        Role::Label => WidgetKind::Text,
+        Role::Button => WidgetKind::Button,
+        Role::TextInput => WidgetKind::Input,
+    }
+}
+
+fn push_property(
+    inout words: ChunkSeq[u64],
+    property: u64,
+    tag: u64,
+    payload: u64,
+    at: u64,
+    len: u64,
+) {
+    words.push(property);
+    words.push(tag);
+    words.push(payload);
+    words.push(at);
+    words.push(len);
+}
+
+// One node of the encoded tree (`view::decode`): its header, its properties,
+// its subscription and its child keys.
+fn push_node(inout words: ChunkSeq[u64], key: u64, in node: Node, in children: Slice[u64]) {
+    words.push(key);
+    words.push(kind_of(node.role));
+    let is_input = node.role == Role::TextInput;
+    // A container has no text property: a window's title and a group's name
+    // are kept by the accessibility tree alone.
+    let named = node.role != Role::Window && node.role != Role::Group;
+    let mut properties: u64 = 0;
+    if named {
+        properties = inc(properties);
+    }
+    if is_input {
+        properties = inc(properties);
+    }
+    if !node.enabled {
+        properties = inc(properties);
+    }
+    if node.hidden {
+        properties = inc(properties);
+    }
+    words.push(properties);
+    words.push(if node.handler.is_some() { 1 } else { 0 });
+    words.push(children.len());
+    if named {
+        push_property(inout words, Prop::Text, ValueTag::Text, 0, node.label_start, node.label_len);
+    }
+    if is_input {
+        push_property(
+            inout words,
+            Prop::Value,
+            ValueTag::Text,
+            0,
+            node.value_start,
+            node.value_len,
+        );
+    }
+    if !node.enabled {
+        push_property(inout words, Prop::Enabled, ValueTag::Bool, 0, 0, 0);
+    }
+    if node.hidden {
+        push_property(inout words, Prop::Visible, ValueTag::Bool, 0, 0, 0);
+    }
+    if let Option::Some(handler) = node.handler {
+        words.push(
+            if is_input {
+                Event::Changed
+            } else {
+                Event::Click
+            }
+        );
+        words.push(handler);
+    }
+    words.extend(in children);
+}
+
+fn child_keys(in ui: SimAura, window: u64, parent: u64) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window == window && node.parent == parent {
+                keys.push(global(window, node.key));
+            }
+        }
+    }
+    keys
+}
+
+// A window or the desktop, whose names the encoded tree does not carry.
+fn plain(role: Role) -> Node {
+    Node {
+        window: 0,
+        key: 0,
+        parent: 0,
+        role,
+        label_start: 0,
+        label_len: 0,
+        value_start: 0,
+        value_len: 0,
+        handler: Option::None,
+        enabled: true,
+        hidden: false,
+    }
+}
+
+// Commits the desktop with every open window to the backend.
+fn commit(inout ui: SimAura) -> Option[UiFault] {
+    let mut words = ChunkSeq::new[u64]();
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in ui.text.as_slice());
+    let mut count: u64 = 1;
+    let mut roots = ChunkSeq::new[u64]();
+    for w in 0..ui.windows.len() {
+        if let Option::Some(window) = ui.windows.try_get(w) {
+            if window.open {
+                roots.push(global(window.id, 0));
+                count = inc(count);
+            }
+        }
+    }
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if is_open_window(in ui, node.window) {
+                count = inc(count);
+            }
+        }
+    }
+    words.push(DESKTOP_KEY);
+    words.push(count);
+    let desktop = plain(Role::Group);
+    push_node(inout words, DESKTOP_KEY, in desktop, in roots.as_slice());
+    for w in 0..ui.windows.len() {
+        if let Option::Some(window) = ui.windows.try_get(w) {
+            if window.open {
+                let root = plain(Role::Window);
+                let children = child_keys(in ui, window.id, 0);
+                push_node(inout words, global(window.id, 0), in root, in children.as_slice());
+            }
+        }
+    }
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if is_open_window(in ui, node.window) {
+                let children = child_keys(in ui, node.window, node.key);
+                push_node(
+                    inout words,
+                    global(node.window, node.key),
+                    in node,
+                    in children.as_slice(),
+                );
+            }
+        }
+    }
+    let prepared: Prepared = reconciler_prepare(
+        in ui.core,
+        true,
+        in words.as_slice(),
+        in text.as_slice(),
+    );
+    if let Option::Some(fault) = prepared_fault(in prepared) {
+        return Option::Some(UiFault::View(fault));
+    }
+    reconciler_reserve(inout ui.core, in prepared);
+    let Result::Ok(staged) = winui_stage_prepared(in ui.screen, in prepared) else {
+        return Option::Some(UiFault::Backend);
+    };
+    if winui_publish(inout ui.screen, in staged).is_some() {
+        return Option::Some(UiFault::Backend);
+    }
+    reconciler_adopt(inout ui.core, in prepared);
+    drop_stale_input(inout ui);
+    Option::None
+}
+
+// Drops the queued keyboard events whose subscription the last commit ended,
+// as a native backend never delivers them.
+fn drop_stale_input(inout ui.{core, input, input_subscriptions, input_head}: SimAura) {
+    let mut events = ChunkSeq::new[UiEvent]();
+    let mut subscriptions = ChunkSeq::new[u64]();
+    for i in ui.input_head..ui.input.len() {
+        if let Option::Some(event) = ui.input.try_get(i) {
+            let raised_on = ui.input_subscriptions.try_get(i);
+            let code = if event.kind == UiEventKind::Changed {
+                Event::Changed
+            } else {
+                Event::Click
+            };
+            let live = reconciler_subscription(in ui.core, global(event.window, event.key), code);
+            if live == raised_on {
+                if let Option::Some(subscription) = live {
+                    events.push(event);
+                    subscriptions.push(subscription);
+                }
+            }
+        }
+    }
+    ui.input.clear();
+    ui.input.extend(in events.as_slice());
+    ui.input_subscriptions.clear();
+    ui.input_subscriptions.extend(in subscriptions.as_slice());
+    ui.input_head = 0;
+}
+
+// Replaces the nodes of `window` with `source`'s, keeping the other windows'.
+fn replace_nodes(inout ui.{nodes, text}: SimAura, window: u64, in source: View) {
+    let mut nodes = ChunkSeq::new[Node]();
+    let mut text = ChunkSeq::new[u8]();
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window != window {
+                let mut kept = node;
+                kept.label_start = text.len();
+                text.extend(in ui.text[node.label_start..(node.label_start +% node.label_len)]);
+                kept.value_start = text.len();
+                text.extend(in ui.text[node.value_start..(node.value_start +% node.value_len)]);
+                nodes.push(kept);
+            }
+        }
+    }
+    for i in 0..source.nodes.len() {
+        if let Option::Some(node) = source.nodes.try_get(i) {
+            let mut added = node;
+            added.window = window;
+            added.label_start = text.len();
+            text.extend(in source.text[node.label_start..(node.label_start +% node.label_len)]);
+            added.value_start = text.len();
+            text.extend(in source.text[node.value_start..(node.value_start +% node.value_len)]);
+            nodes.push(added);
+        }
+    }
+    ui.nodes.clear();
+    ui.nodes.extend(in nodes.as_slice());
+    ui.text.clear();
+    ui.text.extend(in text.as_slice());
+}
+
+fn drop_edits(inout ui.{edits}: SimAura, window: u64) {
+    let mut kept = ChunkSeq::new[Node]();
+    for i in 0..ui.edits.len() {
+        if let Option::Some(edit) = ui.edits.try_get(i) {
+            if edit.window != window {
+                kept.push(edit);
+            }
+        }
+    }
+    ui.edits.clear();
+    ui.edits.extend(in kept.as_slice());
+}
+
+fn check_keys(in v: View) -> Option[UiFault] {
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            if node.key == 0 || node.key >= KEY_LIMIT {
+                return Option::Some(UiFault::KeyOutOfRange(node.key));
+            }
+            if node.parent != 0 && view_index(in v, node.parent).is_none() {
+                return Option::Some(UiFault::KeyOutOfRange(node.parent));
+            }
+        }
+    }
+    Option::None
+}
+
+// Opens a window and makes it the one the keyboard acts on. The answer is
+// its id, or 0 when the backend refuses another window.
+pub fn open_window(inout ui: SimAura, in title: Str) -> u64 {
+    let id = inc(ui.windows.len());
+    let title_start = ui.titles.len();
+    ui.titles.extend(in title.as_bytes());
+    ui.windows.push(
+        Window {
+            id,
+            open: true,
+            closing: false,
+            title_start,
+            title_len: title.len(),
+            focus: Option::None,
+        },
+    );
+    if commit(inout ui).is_some() {
+        let _ = ui.windows.pop();
+        return 0;
+    }
+    ui.active = id;
+    id
+}
+
+// Shows `v` as the contents of `window`.
+pub fn render(inout ui: SimAura, window: u64, in v: View) -> Option[UiFault] {
+    if !is_open_window(in ui, window) {
+        return Option::Some(UiFault::UnknownWindow);
+    }
+    if let Option::Some(fault) = check_keys(in v) {
+        return Option::Some(fault);
+    }
+    let mut previous = View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() };
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window == window {
+                let mut kept = node;
+                kept.label_start = previous.text.len();
+                previous.text.extend(
+                    in ui.text[node.label_start..(node.label_start +% node.label_len)],
+                );
+                kept.value_start = previous.text.len();
+                previous.text.extend(
+                    in ui.text[node.value_start..(node.value_start +% node.value_len)],
+                );
+                previous.nodes.push(kept);
+            }
+        }
+    }
+    replace_nodes(inout ui, window, in v);
+    if let Option::Some(fault) = commit(inout ui) {
+        replace_nodes(inout ui, window, in previous);
+        return Option::Some(fault);
+    }
+    drop_edits(inout ui, window);
+    drop_lost_focus(inout ui, window);
+    Option::None
+}
+
+// Clears the focus of `window` when its control was removed, hidden or
+// disabled.
+fn drop_lost_focus(inout ui: SimAura, window: u64) {
+    let Option::Some(w) = window_of(in ui, window) else {
+        return;
+    };
+    let Option::Some(key) = w.focus else {
+        return;
+    };
+    let keys = focus_keys(in ui, window);
+    if index_of(in keys.as_slice(), key).is_none() {
+        let mut changed = w;
+        changed.focus = Option::None;
+        set_window(inout ui, changed);
+    }
+}
+
+// Starts an asynchronous operation of `window`. Its completion reaches the
+// application as a `Completed` event carrying `value`, before or after any
+// other pending event.
+pub fn request(inout ui.{completions}: SimAura, window: u64, handler: u64, value: u64) {
+    ui.completions.push(UiEvent { kind: UiEventKind::Completed, window, key: 0, handler, value });
+}
+
+// How many events wait for delivery.
+pub fn pending_events(in ui: SimAura) -> u64 {
+    let typed: u64 = if ui.input_head < ui.input.len() { 1 } else { 0 };
+    typed +% ui.completions.len()
+}
+
+// The next event of the UI thread's loop, or none when nothing is pending.
+// Keyboard events keep their order; a completion may arrive at any point.
+pub fn next_event(inout ui: SimAura) -> Option[UiEvent] eff [UiThread] {
+    let pending = pending_events(in ui);
+    if pending == 0 {
+        return Option::None;
+    }
+    let choice = if pending == 1 {
+        0
+    } else {
+        UiThread::next_event(pending)
+    };
+    let has_input = ui.input_head < ui.input.len();
+    if has_input && choice == 0 {
+        let event = ui.input.try_get(ui.input_head);
+        ui.input_head = inc(ui.input_head);
+        return event;
+    }
+    let index = if has_input { choice -% 1 } else { choice };
+    let event = ui.completions.try_get(index);
+    let mut rest = ChunkSeq::new[UiEvent]();
+    for i in 0..ui.completions.len() {
+        if let Option::Some(completion) = ui.completions.try_get(i) {
+            if i != index {
+                rest.push(completion);
+            }
+        }
+    }
+    ui.completions.clear();
+    ui.completions.extend(in rest.as_slice());
+    event
+}
+
+pub fn active_window(in ui: SimAura) -> u64 {
+    ui.active
+}
+
+pub fn is_open(in ui: SimAura, window: u64) -> bool {
+    is_open_window(in ui, window)
+}
+
+pub fn focused_key(in ui: SimAura) -> Option[u64] {
+    let window = window_of(in ui, ui.active)?;
+    window.focus
+}
+
+// The focusable nodes of `window`, in Tab order.
+fn focus_keys(in ui: SimAura, window: u64) -> ChunkSeq[u64] {
+    let order: Query = sim_focusable(in ui.screen);
+    let mut keys = ChunkSeq::new[u64]();
+    for i in 0..order.items.len() {
+        let serial = order.items.try_get(i).unwrap_or(0);
+        for n in 0..ui.nodes.len() {
+            if let Option::Some(node) = ui.nodes.try_get(n) {
+                if node.window == window
+                    && reconciler_widget(in ui.core, global(window, node.key))
+                        == Option::Some(serial)
+                {
+                    keys.push(node.key);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn index_of(in keys: Slice[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if keys.try_get(i) == Option::Some(key) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+// The position after `at` in a ring of `count`, or the one before it.
+fn beside(at: u64, count: u64, forward: bool) -> u64 {
+    if forward {
+        if inc(at) == count { 0 } else { inc(at) }
+    } else {
+        if at == 0 { count -% 1 } else { at -% 1 }
+    }
+}
+
+fn move_focus(inout ui: SimAura, forward: bool) {
+    let Option::Some(window) = window_of(in ui, ui.active) else {
+        return;
+    };
+    let keys = focus_keys(in ui, window.id);
+    let count = keys.len();
+    let mut changed = window;
+    if count == 0 {
+        changed.focus = Option::None;
+    } else {
+        let at = match window.focus {
+            Option::Some(key) => index_of(in keys.as_slice(), key),
+            Option::None => Option::None,
+        };
+        let next = match at {
+            Option::Some(at) => beside(at, count, forward),
+            Option::None => if forward { 0 } else { count -% 1 },
+        };
+        changed.focus = keys.try_get(next);
+    }
+    set_window(inout ui, changed);
+}
+
+fn next_window(inout ui: SimAura) {
+    let count = ui.windows.len();
+    let mut id = ui.active;
+    for step in 0..count {
+        id = if id >= count { 1 } else { inc(id) };
+        if is_open_window(in ui, id) {
+            ui.active = id;
+            return;
+        }
+    }
+}
+
+// The focused node of the active window, while it can still take input.
+fn focused_node(in ui: SimAura) -> Option[Node] {
+    let window = window_of(in ui, ui.active)?;
+    let key = window.focus?;
+    let keys = focus_keys(in ui, window.id);
+    let _ = index_of(in keys.as_slice(), key)?;
+    let index = node_index(in ui, window.id, key)?;
+    ui.nodes.try_get(index)
+}
+
+fn activate(inout ui: SimAura) {
+    if let Option::Some(node) = focused_node(in ui) {
+        if node.role == Role::Button {
+            if let Option::Some(handler) = node.handler {
+                if let Option::Some(subscription) = reconciler_subscription(
+                    in ui.core,
+                    global(node.window, node.key),
+                    Event::Click,
+                ) {
+                    ui.input_subscriptions.push(subscription);
+                    ui.input.push(
+                        UiEvent {
+                            kind: UiEventKind::Click,
+                            window: node.window,
+                            key: node.key,
+                            handler,
+                            value: 0,
+                        },
+                    );
+                }
+            }
+        }
+    }
+}
+
+// One key press by the user.
+pub fn press(inout ui: SimAura, key: Key) {
+    match key {
+        Key::Tab => move_focus(inout ui, true),
+        Key::ShiftTab => move_focus(inout ui, false),
+        Key::Enter | Key::Space => activate(inout ui),
+        Key::NextWindow => next_window(inout ui),
+    }
+}
+
+// The value an input shows: what the user typed since the window was
+// rendered, else what the view set.
+fn input_value(in ui: SimAura, window: u64, key: u64) -> ChunkSeq[u8] {
+    let mut value = ChunkSeq::new[u8]();
+    for i in 0..ui.edits.len() {
+        if let Option::Some(edit) = ui.edits.try_get(i) {
+            if edit.window == window && edit.key == key {
+                value.extend(
+                    in ui.typed[edit.value_start..(edit.value_start +% edit.value_len)],
+                );
+                return value;
+            }
+        }
+    }
+    let Option::Some(serial) = reconciler_widget(in ui.core, global(window, key)) else {
+        return value;
+    };
+    let Option::Some(at) = widget_slot(in ui.screen.st, serial, Prop::Value) else {
+        return value;
+    };
+    let slot = rslot(in ui.screen.st.slots, at);
+    value.extend(in ui.screen.st.text[slot.tstart..(slot.tstart +% slot.tlen)]);
+    value
+}
+
+// Types `text` into the focused input. The answer is false when the focus is
+// on no input.
+pub fn type_text(inout ui: SimAura, in text: Str) -> bool {
+    let Option::Some(node) = focused_node(in ui) else {
+        return false;
+    };
+    if node.role != Role::TextInput {
+        return false;
+    }
+    let mut value = input_value(in ui, node.window, node.key);
+    value.extend(in text.as_bytes());
+    let mut kept = ChunkSeq::new[Node]();
+    for i in 0..ui.edits.len() {
+        if let Option::Some(edit) = ui.edits.try_get(i) {
+            if edit.window != node.window || edit.key != node.key {
+                kept.push(edit);
+            }
+        }
+    }
+    let mut edit = node;
+    edit.value_start = ui.typed.len();
+    edit.value_len = value.len();
+    ui.typed.extend(in value.as_slice());
+    kept.push(edit);
+    ui.edits.clear();
+    ui.edits.extend(in kept.as_slice());
+    if let Option::Some(subscription) = reconciler_subscription(
+        in ui.core,
+        global(node.window, node.key),
+        Event::Changed,
+    ) {
+        reconciler_edited(inout ui.core, subscription);
+        recorder_edited(inout ui.screen, subscription);
+        if let Option::Some(handler) = node.handler {
+            ui.input_subscriptions.push(subscription);
+            ui.input.push(
+                UiEvent {
+                    kind: UiEventKind::Changed,
+                    window: node.window,
+                    key: node.key,
+                    handler,
+                    value: 0,
+                },
+            );
+        }
+    }
+    true
+}
+
+// The value of a text input.
+pub fn value(in ui: SimAura, window: u64, key: u64) -> ChunkSeq[u8] {
+    input_value(in ui, window, key)
+}
+
+// The accessible name of a node: its title, label or text.
+pub fn accessible_name(in ui: SimAura, window: u64, key: u64) -> ChunkSeq[u8] {
+    let mut name = ChunkSeq::new[u8]();
+    if key == 0 {
+        if let Option::Some(w) = window_of(in ui, window) {
+            if w.open {
+                name.extend(in ui.titles[w.title_start..(w.title_start +% w.title_len)]);
+            }
+        }
+    } else if let Option::Some(i) = node_index(in ui, window, key) {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            name.extend(in ui.text[node.label_start..(node.label_start +% node.label_len)]);
+        }
+    }
+    name
+}
+
+// The key of the first node of `window` with `role` and accessible name
+// `name`.
+pub fn find(in ui: SimAura, window: u64, role: Role, in name: Str) -> Option[u64] {
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window == window
+                && node.role == role
+                && ui.text[node.label_start..(node.label_start +% node.label_len)].eq(
+                    in name.as_bytes(),
+                )
+            {
+                return Option::Some(node.key);
+            }
+        }
+    }
+    Option::None
+}
+
+// Appends the children of `parent` and everything under them.
+fn walk(
+    in ui: SimAura,
+    window: u64,
+    parent: AccessNode,
+    focus: Option[u64],
+    inout tree: ChunkSeq[AccessNode],
+) {
+    for i in 0..ui.nodes.len() {
+        if let Option::Some(node) = ui.nodes.try_get(i) {
+            if node.window == window && node.parent == parent.key {
+                let entry = AccessNode {
+                    key: node.key,
+                    parent: parent.key,
+                    depth: inc(parent.depth),
+                    role: node.role,
+                    enabled: parent.enabled && node.enabled,
+                    hidden: parent.hidden || node.hidden,
+                    focused: focus == Option::Some(node.key),
+                };
+                tree.push(entry);
+                walk(in ui, window, entry, focus, inout tree);
+            }
+        }
+    }
+}
+
+// The accessibility tree of an open window, or nothing.
+pub fn accessibility(in ui: SimAura, window: u64) -> ChunkSeq[AccessNode] {
+    let mut tree = ChunkSeq::new[AccessNode]();
+    let Option::Some(w) = window_of(in ui, window) else {
+        return tree;
+    };
+    if !w.open {
+        return tree;
+    }
+    let root = AccessNode {
+        key: 0,
+        parent: 0,
+        depth: 0,
+        role: Role::Window,
+        enabled: true,
+        hidden: false,
+        focused: ui.active == window,
+    };
+    tree.push(root);
+    walk(in ui, window, root, w.focus, inout tree);
+    tree
+}
+
+// The number of WCAG findings on the desktop: an unlabelled visible control,
+// or a hidden one that still has a handler.
+pub fn audit(in ui: SimAura) -> u64 {
+    let findings: Query = sim_audit(in ui.screen);
+    findings.items.len() / AUDIT_WORDS
+}
+
+// The user asks to close `window`. The application answers the decision
+// it gets; a window already being closed or not open gives none.
+pub fn request_close(inout ui: SimAura, window: u64) -> Option[CloseDecision] {
+    let Option::Some(w) = window_of(in ui, window) else {
+        return Option::None;
+    };
+    if !w.open || w.closing {
+        return Option::None;
+    }
+    let mut changed = w;
+    changed.closing = true;
+    set_window(inout ui, changed);
+    Option::Some(CloseDecision { desktop: ui.desktop, window })
+}
+
+// Keeps the window open. A decision of another desktop is ignored.
+pub fn veto(inout ui: SimAura, sink decision: CloseDecision) {
+    let CloseDecision { desktop, window } = decision;
+    if desktop != ui.desktop {
+        return;
+    }
+    if let Option::Some(w) = window_of(in ui, window) {
+        let mut changed = w;
+        changed.closing = false;
+        set_window(inout ui, changed);
+    }
+}
+
+// Closes the window and removes its widgets. A decision of another desktop
+// is ignored.
+pub fn allow_close(inout ui: SimAura, sink decision: CloseDecision) {
+    let CloseDecision { desktop, window } = decision;
+    if desktop != ui.desktop {
+        return;
+    }
+    let Option::Some(w) = window_of(in ui, window) else {
+        return;
+    };
+    let mut changed = w;
+    changed.open = false;
+    changed.closing = false;
+    changed.focus = Option::None;
+    set_window(inout ui, changed);
+    replace_nodes(
+        inout ui,
+        window,
+        in View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() },
+    );
+    drop_edits(inout ui, window);
+    let _ = commit(inout ui);
+    if ui.active == window {
+        next_window(inout ui);
+        if ui.active == window {
+            ui.active = 0;
+        }
+    }
+}
+
+impl UiBackend for SimAura {
+    fn open_window(inout self, in title: Str) -> u64 {
+        open_window(inout self, in title)
+    }
+
+    fn render(inout self, window: u64, in v: View) -> Option[UiFault] {
+        render(inout self, window, in v)
+    }
+
+    fn request(inout self, window: u64, handler: u64, value: u64) {
+        request(inout self, window, handler, value)
+    }
+
+    fn next_event(inout self) -> Option[UiEvent] eff [UiThread] {
+        next_event(inout self)
+    }
+
+    fn request_close(inout self, window: u64) -> Option[CloseDecision] {
+        request_close(inout self, window)
+    }
+
+    fn veto(inout self, sink decision: CloseDecision) {
+        veto(inout self, sink decision)
+    }
+
+    fn allow_close(inout self, sink decision: CloseDecision) {
+        allow_close(inout self, sink decision)
+    }
+}

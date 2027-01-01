@@ -304,10 +304,10 @@ fn keep_entry(
 // `effect` as the handler sees it: unlabelled, or under the capability of the
 // handler at `handler` or of the function the code is in. The capability of
 // another handler of the effect stays.
-fn row_past(inout l.{ctx}: L, row_id: u32, effect: u32, handler: Ex) -> u32 {
+fn row_past(inout l.{ctx}: L, row_id: u32, effect: u32, handler: Ex) -> Option[u32] {
     let row = l.ctx.types.row(row_id);
     if row.tail != 0 {
-        return NONE32;
+        return Option::None;
     }
     let own = suffixed(inout l, CAPABILITY_PREFIX, handler);
     let mut kept = ChunkSeq::new[EffNode]();
@@ -323,7 +323,7 @@ fn row_past(inout l.{ctx}: L, row_id: u32, effect: u32, handler: Ex) -> u32 {
         }
         keep_entry(inout l, eff, inout kept, inout args);
     }
-    l.ctx.types.mk_row(in kept, in args, 0)
+    Option::Some(l.ctx.types.mk_row(in kept, in args, 0))
 }
 
 // The row `row_id` with `Fail[ty]`.
@@ -398,18 +398,18 @@ fn starts_with(in text: Slice[u8], prefix: Str) -> bool {
 }
 
 // The number of calls of `k` with `arity` arguments that end the paths of
-// `id`, or NONE when a path ends another way.
-fn resumes(in l: L, id: u64, k: u32, arity: u64) -> u64 {
+// `id`, when no path ends another way.
+fn resumes(in l: L, id: u64, k: u32, arity: u64) -> Option[u64] {
     if id == NONE64 {
-        return NONE64;
+        return Option::None;
     }
     let ex = l.ast.ex(id);
     if ex.kind == X_CALL {
         let callee = l.ast.ex(ex.a);
         return if callee.kind == X_NAME && n32(callee.a) == k && ex.n == arity {
-            1
+            Option::Some(1)
         } else {
-            NONE64
+            Option::None
         };
     }
     if ex.kind == X_BLOCK {
@@ -418,11 +418,13 @@ fn resumes(in l: L, id: u64, k: u32, arity: u64) -> u64 {
     if ex.kind == X_IF {
         let then = resumes(in l, ex.b, k, arity);
         let otherwise = resumes(in l, ex.c, k, arity);
-        return if then == NONE64 || otherwise == NONE64 {
-            NONE64
-        } else {
-            add(then, otherwise)
+        guard let Option::Some(then) = then else {
+            return Option::None;
         };
+        guard let Option::Some(otherwise) = otherwise else {
+            return Option::None;
+        };
+        return Option::Some(add(then, otherwise));
     }
     if ex.kind == X_MATCH {
         let mut total: u64 = 0;
@@ -430,15 +432,19 @@ fn resumes(in l: L, id: u64, k: u32, arity: u64) -> u64 {
             if !l.ast.first_match_row(ex, arm) {
                 continue;
             }
-            let count = resumes(in l, l.ast.match_body(ex, arm), k, arity);
-            if count == NONE64 {
-                return NONE64;
-            }
+            guard let Option::Some(count) = resumes(
+                in l,
+                l.ast.match_body(ex, arm),
+                k,
+                arity,
+            ) else {
+                return Option::None;
+            };
             total = add(total, count);
         }
-        return total;
+        return Option::Some(total);
     }
-    NONE64
+    Option::None
 }
 
 fn resumption(in l: L, id: u64, k: u32) -> bool {
@@ -451,15 +457,15 @@ fn resumption(in l: L, id: u64, k: u32) -> bool {
 }
 
 // The resumption `id` evaluates before anything else, or NONE64.
-fn first_resumption(in l: L, id: u64, k: u32) -> u64 {
+fn first_resumption(in l: L, id: u64, k: u32) -> Option[u64] {
     if resumption(in l, id, k) {
-        return id;
+        return Option::Some(id);
     }
     let ex = l.ast.ex(id);
     if ex.kind == X_BINARY || ex.kind == X_UNARY {
         first_resumption(in l, ex.b, k)
     } else {
-        NONE64
+        Option::None
     }
 }
 
@@ -468,11 +474,9 @@ fn first_resumption(in l: L, id: u64, k: u32) -> u64 {
 fn post_of(in l: L, body: u64, k: u32) -> Post {
     let ex = l.ast.ex(body);
     if ex.kind != X_BLOCK {
-        let call = first_resumption(in l, body, k);
-        return if call == NONE64 {
-            no_post()
-        } else {
-            Post { call, work: body, bound: NONE32 }
+        return match first_resumption(in l, body, k) {
+            Option::None => no_post(),
+            Option::Some(call) => Post { call, work: body, bound: NONE32 },
         };
     }
     if ex.c != 0 || ex.m != 0 || ex.b == NONE64 {
@@ -488,11 +492,9 @@ fn post_of(in l: L, body: u64, k: u32) -> Post {
             }
         }
     }
-    let call = first_resumption(in l, ex.b, k);
-    if call == NONE64 {
-        no_post()
-    } else {
-        Post { call, work: ex.b, bound: NONE32 }
+    match first_resumption(in l, ex.b, k) {
+        Option::None => no_post(),
+        Option::Some(call) => Post { call, work: ex.b, bound: NONE32 },
     }
 }
 
@@ -1042,7 +1044,7 @@ fn leaves(inout l: L, clause: Cl, op: Eop, own: u32, stateful: bool) -> Leaves {
         return Leaves::NeverResumes;
     }
     let arity = if stateful { STATE_RESUME_ARITY } else { 1 };
-    if resumes(in l, clause.body, k, arity) == uses {
+    if resumes(in l, clause.body, k, arity) == Option::Some(uses) {
         Leaves::ResumesLast
     } else if !stateful && uses == 1 {
         Leaves::ResumesThen
@@ -1052,13 +1054,13 @@ fn leaves(inout l: L, clause: Cl, op: Eop, own: u32, stateful: bool) -> Leaves {
 }
 
 // The name the clause binds its continuation to, or NONE32.
-fn continuation_name(in l: L, clause: Cl) -> u32 {
+fn continuation_name(in l: L, clause: Cl) -> Option[u32] {
     let last = add(clause.pattern_start, clause.pattern_count -% 1);
     let resume = l.ast.pt(l.ast.x(last));
     if resume.kind == Pat::Bind {
-        n32(resume.a)
+        Option::Some(n32(resume.a))
     } else {
-        NONE32
+        Option::None
     }
 }
 
@@ -1394,8 +1396,7 @@ fn let_through_without(inout l: L, root: u64, effect: u32, handler: Ex) {
         if outgoing.kind != TyKind::Row {
             continue;
         }
-        let row = row_past(inout l, outgoing.r2, effect, handler);
-        if row != NONE32 {
+        if let Option::Some(row) = row_past(inout l, outgoing.r2, effect, handler) {
             h.outgoing = l.ctx.types.row_type(row);
             let _set = l.ast.hds.try_set(node.a, h);
         }
@@ -1870,7 +1871,7 @@ fn interned(inout l.{ctx.names}: L, text: Str) -> u32 {
 
 // The handler's type where the rewrite can raise it, or NONE: a value the
 // handle can return from anywhere, so no borrowed view or function.
-fn raised_type(inout l.{ctx.types, ctx.world}: L, at: Ex, h: Hd) -> u32 {
+fn raised_type(inout l.{ctx.types, ctx.world}: L, at: Ex, h: Hd) -> Option[u32] {
     let written = hd_out_ty(h);
     let found = if written == NONE32 {
         l.ctx.world.expr_type(at.s0, at.s1)
@@ -1878,15 +1879,15 @@ fn raised_type(inout l.{ctx.types, ctx.world}: L, at: Ex, h: Hd) -> u32 {
         written
     };
     if found == NONE32 || found == l.ctx.types.infer {
-        return NONE32;
+        return Option::None;
     }
     let ty = default_type(inout l.ctx.types, found);
     let kind = l.ctx.types.kind(ty);
     if kind == TyKind::Tuple {
-        return ty;
+        return Option::Some(ty);
     }
     if kind != TyKind::Named {
-        return NONE32;
+        return Option::None;
     }
     let k = l.ctx.world.k;
     let name = l.ctx.types.name(ty);
@@ -1896,9 +1897,9 @@ fn raised_type(inout l.{ctx.types, ctx.world}: L, at: Ex, h: Hd) -> u32 {
         || name == k.region_ref
         || name == k.region_slice
     {
-        return NONE32;
+        return Option::None;
     }
-    ty
+    Option::Some(ty)
 }
 
 // Whether the row `row_id` has a `Fail` that a handler of `Fail[ty]` would
@@ -2372,21 +2373,6 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
     if !calls_itself && !lent && !expands_widely(inout l, h.body, in locals, effect.name) {
         return;
     }
-    // A stateful or lending handler is removed, so every perform under it has
-    // to be one the rewrite can retarget.
-    if h.has_state || lent {
-        if holds_value_performing(inout l, from, h.body, effect.name) {
-            return;
-        }
-        for i in 0..reached.len() {
-            if let Option::Some(row) = reached.try_get(i) {
-                let g = l.ast.function(row.function);
-                if holds_value_performing(inout l, g, g.body, effect.name) {
-                    return;
-                }
-            }
-        }
-    }
     // A function that holds a handler is rewritten where it is, so only the
     // calls rewritten here may name it. Any other function that only they name
     // is moved too: an original left behind still names what it calls, which
@@ -2433,14 +2419,19 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
                 if h.has_state {
                     return;
                 }
-                aborts = raised_type(inout l, at, h);
-                if aborts == NONE32 || catches_other(in l, h, in reached.as_slice(), fail, aborts) {
+                guard let Option::Some(ty) = raised_type(inout l, at, h) else {
+                    return;
+                };
+                if catches_other(in l, h, in reached.as_slice(), fail, ty) {
                     return;
                 }
-                raised = aborts;
+                aborts = ty;
+                raised = ty;
             },
             Leaves::ResumesThen => {
-                let k = continuation_name(in l, l.ast.clause(found));
+                guard let Option::Some(k) = continuation_name(in l, l.ast.clause(found)) else {
+                    return;
+                };
                 if deferred != NONE64 || !counted_value(inout l, id) || !defers(inout l, found, k) {
                     return;
                 }
@@ -2469,6 +2460,22 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         || (unexpanded && !h.has_state && (raised == NONE32 || forwarding));
     if removed && return_reads_body(inout l, from, h) {
         return;
+    }
+    // A stateful or lending handler, and any that is removed, needs every
+    // perform under it to be one the rewrite can retarget. A function value left
+    // behind would find the handler around this one.
+    if h.has_state || lent || removed {
+        if holds_value_performing(inout l, from, h.body, effect.name) {
+            return;
+        }
+        for i in 0..reached.len() {
+            if let Option::Some(row) = reached.try_get(i) {
+                let g = l.ast.function(row.function);
+                if holds_value_performing(inout l, g, g.body, effect.name) {
+                    return;
+                }
+            }
+        }
     }
     let mut values = ChunkSeq::new[Capture]();
     if !clause_captures(inout l, from, h, inout values) {
@@ -2560,8 +2567,9 @@ fn copy_under(inout l: L, from: FnR, id: u64, in nodes: ChunkSeq[u64], exports_a
         catch_raised(inout l, id, h, !removed, fail, raised);
     }
     if deferred != NONE64 {
-        let k = continuation_name(in l, l.ast.clause(deferred));
-        defer_work(inout l, id, at, deferred, k, pending, in values.as_slice());
+        if let Option::Some(k) = continuation_name(in l, l.ast.clause(deferred)) {
+            defer_work(inout l, id, at, deferred, k, pending, in values.as_slice());
+        }
     }
     snapshot(inout l.ast, id, in values.as_slice());
 }

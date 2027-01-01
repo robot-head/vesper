@@ -4266,6 +4266,8 @@ The expression `cmd"producer" | cmd"consumer"` consumes two commands to form a l
 
 A script can derive a parser from a structure. A field named `out_path` gives `--out-path` and, when its initial is unique, `-o`. The letter `h` is reserved for help. Boolean fields are switches, `Option` permits omission, and integer conversion checks the type's range and any declared inclusive bounds. Positional values fill available non-switch fields. `--` ends option recognition. Use `String` for a UTF-8 argument and `OsStr` for a native byte value.
 
+Like `cmd`, `@cli` works only in a script that `vesper` runs. A package cannot use it, and `vesper check` and `vesper build` report `E0002`.
+
 Save the following as `stamp.ves` and run it inside a Git checkout with a commit. The unfenced script uses the native libraries of #link(<ch-10-7>)[Section 11.7].
 
 #block(breakable: false)[
@@ -8809,7 +8811,7 @@ theorem paired_additive_drift_difference (a b commonDrift : Int) :
 <ch-tempest>
 #chapter-deck[Symmetry-Reduced Actor Exploration, Pure Fault Generators, WGL Linearizability, and Elle Cycle Detection]
 
-*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster. Running unmodified production modules under interchangeable handlers and `vesper test --tempest` remain part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
+*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster. `vesper test --tempest` selects the tests marked for Tempest (#link(<ch-tempest-5>)[Section 25.5]). Running unmodified production modules under interchangeable handlers remains part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
 
 Distributed systems verification has historically split across two incompatible approaches. Embedded white-box model checkers such as #link("https://docs.rs/stateright")[Stateright `0.31.0`] (#link("https://github.com/stateright/stateright")[GitHub]) improve on standalone specification languages (#link("https://www.stateright.rs/comparison-with-tlaplus.html")[TLA+/TLC]) by verifying executable Rust #link("https://docs.rs/stateright/latest/stateright/trait.Model.html")[`Model`] and #link("https://docs.rs/stateright/latest/stateright/actor/index.html")[`ActorModel`] code via exhaustive BFS/DFS and canonical #link("https://docs.rs/stateright/latest/stateright/trait.Representative.html")[`Representative`] symmetry reduction. In Rust, however, actors must be rewritten around copy-on-write state (`&mut Cow<Self::State>`) and deferred #link("https://docs.rs/stateright/latest/stateright/actor/struct.Out.html")[`Out<Self>`] command buffers because ambient network and disk effects cannot be intercepted transparently. Explicit-state exploration also blows up past 3–5 replicas, nondeterministic `HashMap` iteration corrupts action-index counterexample paths, and Stateright `0.31.0`'s acyclic bitset tracker (#link("https://docs.rs/stateright/latest/stateright/struct.Property.html")[`Property::eventually`]) silently misses liveness violations along cycle-closing edges (#link("https://docs.rs/stateright/latest/src/stateright/checker.rs.html")[`checker.rs`]).
 
@@ -9130,7 +9132,9 @@ The history module classifies errors and encodes the 40-byte little-endian wire 
 
 `vesper tempest serve` runs the Maelstrom node over standard input and output. `vesper tempest check register HISTORY` and `vesper tempest check list-append HISTORY [--model MODEL]` judge a JSON-lines client history. The exit status is 0 for a consistent history, 1 for a violation, 2 for a usage or input error and 3 when the check cannot decide.
 
-`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover and Quarry's write-ahead log on `NightmareFs`. `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect. Running an unmodified production module under the three tiers, the `@test(tempest = ...)` forms and `vesper test --tempest` remain part of the design.
+`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover and Quarry's write-ahead log on `NightmareFs`. `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect.
+
+`vesper test --tempest PATH` runs only the tests whose `@test` carries a `tempest = ...` plan, and fails when it finds none. The plan marks a test and is otherwise not read: each test calls its own checker. Plan settings such as `cases` and `shrink_vchrono`, and running an unmodified production module under the three tiers, remain part of the design.
 
 === 25.6 Nightmare-Mode Storage Fault Injection: Inode Amnesia, `fsyncgate`, and Correlated Power Cuts
 <ch-tempest-6>
@@ -11458,7 +11462,9 @@ The Prism packages are Vesper-only, with no Rust crate counterparts.
 
 `@vesper/prism` (`packages/vesper-prism`) is the server a program starts. It serves HTTP/1.1, HTTP/2 and RFC 6455 WebSocket over TCP on Linux and macOS, many connections on one thread, with limits on the number of connections, on how long a request may take to arrive and on how long a connection may be silent. `server_listen` opens it. `serve`, or one `server_step` at a time, calls the program's handler with the decoded request and a `linear` `Responder[HeadersPending]`, which the handler turns into the `ResponseSent` it returns. An abortable effect cannot be performed while the responder is live (`E0402`). `examples/prism-server` is a complete program.
 
-A connection that opens with the HTTP/2 client preface is served as HTTP/2 without TLS (RFC 9113 section 3.3, prior knowledge), and any other as HTTP/1.1, so one port and one handler serve both. The handler is called once for each stream's whole request, with `:authority` as its `Host` field and the `cookie` fields joined. Request bodies and response bodies respect the flow-control windows, `max_streams` bounds the requests a connection has open, and a response that closes the connection sends `GOAWAY`. `@vesper/prism-http2` holds the connection, without I/O, and `@vesper/beacon-arrow-grpc` shares its frame writers. The server does not push, does not take the `h2c` upgrade, and carries no WebSocket over HTTP/2 (RFC 8441); without TLS, browsers do not speak HTTP/2 to it.
+A connection that opens with the HTTP/2 client preface is served as HTTP/2, and any other as HTTP/1.1, so one port and one handler serve both. The handler is called once for each stream's whole request, with `:authority` as its `Host` field and the `cookie` fields joined. Request bodies and response bodies respect the flow-control windows, `max_streams` bounds the requests a connection has open, and a response that closes the connection sends `GOAWAY`. `@vesper/prism-http2` holds the connection, without I/O, and `@vesper/beacon-arrow-grpc` shares its frame writers. The server does not push, does not take the `h2c` upgrade, and carries no WebSocket over HTTP/2 (RFC 8441).
+
+`server_listen` serves plain TCP, on which a client speaks HTTP/2 by prior knowledge (RFC 9113 section 3.3), as browsers do not. `@vesper/prism-tls` serves the same handlers over TLS 1.3, over which they do. `secure_listen` takes a server identity, which `server_identity` reads from a certificate chain and its PKCS\#8 private key in PEM, and `secure_step` and `secure_serve` stand for `server_step` and `serve`, with a counterpart for each of their WebSocket and streaming forms. ALPN agrees `h2` with a client that offers it, and `http/1.1` with one that offers that and not `h2`. A client that offers only other protocols is refused, and one that names none is served whichever it speaks. The TLS is `@vesper/tls-server`: the suite is `TLS_AES_128_GCM_SHA256` and the key exchange X25519, so a client without X25519 is refused, and one that sent no share for it is asked once to retry. There is no session resumption, and a server has one identity whatever name a client asks for. `server_require_clients` asks each client for a certificate. A handshake has `request_ms`. A program that uses the package links the `vesper_crypto_sys` and `vesper_warp_keys` libraries. The package encrypts and decrypts between the socket and the server, through `server_pump`, so `@vesper/prism` itself links no crypto library.
 
 An HTTP/1.1 request may name its target in absolute form, whose authority then stands for the `Host` field, may follow one empty line, and may hold empty elements in `Connection`. The server answers `Expect: 100-continue` with `100 Continue` while the body is still arriving, after the responses it owes first, and refuses any other expectation with `417`. An HTTP/1.0 request needs no `Host` field. The server closes the connection after answering it, and sends it a streamed response without chunk framing, ended by the close. A path may begin `//`, as `//x` does. Its first segment is then empty, and no route matches it, because a route parameter does not capture an empty segment. A handler that copies such a path into a URL must keep it from being read as a host. An empty segment anywhere else is refused with `400`.
 
@@ -12202,7 +12208,7 @@ fn aura_swift_unmount_root(sink host: SwiftHost);
 
 === 40.6 Headless SimAura Testing, Lean 4 WCAG Proofs, and Self-Hosted Core (`@vesper/aura`)
 <ch-37-6>
-`vesper test --sim-ui` implements `UiBackend` over an in-memory semantic widget and AccessKit tree paired with `SimPulse` (#link(<ch-14>)[Chapter 15]), testing multi-window keyboard navigation, async network races, and `CloseDecision` crash consistency in milliseconds without a display server.
+`SimAura` (`@vesper/aura::sim_ui`) implements `UiBackend` over an in-memory retained widget tree and the accessibility tree derived from it. `sim_aura()` takes `eff [UiThread]`, and `vesper test --sim-ui` runs the tests that have that effect, paired with `SimPulse` (#link(<ch-14>)[Chapter 15]): it runs each one under every order its pending events can arrive in (keyboard events in the order they are sent, async completions in any order) and under the fault positions of its `@test(fault_profile = ...)`. The exploration is bounded to 4096 orders under one fault position: a test with more passes on the orders tried, and its report says `delivery orders bounded`. Multi-window keyboard navigation, async network races and `CloseDecision` crash consistency are so tested in milliseconds without a display server.
 
 In Lean, `lean/InspectorUiSpecs.lean` checks that every modeled interactive control has a nonempty accessible label and that a successful modeled close commits an unsaved bookmark transaction:
 
@@ -12236,6 +12242,395 @@ theorem close_never_drops_uncommitted_txn
 ```
 
 `@vesper/aura` (`packages/vesper-aura`) is Vesper-only, encoding widget trees into padding-free 16-byte `NodeOp` wire instructions (`kind_tag`, `child_count`, `prop_slot_base`, `event_action_id`, `layout_flags`) and tracking reactive property deltas in `AuraSlotTable` so `set_slot` queues native GTK 4, WinUI 3, SwiftUI `ObservationRegistrar`, or `SimAura` patches only when a slot value changes.
+
+=== 40.7 Scholarly Foundations for WebAssembly Frontend Systems
+<ch-37-7>
+
+*Vesper Aura Web* (`@vesper/aura-web`, Vesper-only in `packages/vesper-aura-web` paired with `website/aura-web-host.js`) extends Aura's view-delta and accessibility contracts to browser WebAssembly guests and *Vesper Prism* (#link(<ch-33>)[Chapter 36]) streaming HTTP/2/3 servers. Six research streams shape its reactive calculus, binary DOM boundary, and server-to-client resumability design:
+
+#figure(
+  table(
+    columns: (21%, 27%, 52%),
+    align: (left, left, left),
+    table.header([*Research stream*], [*Source*], [*Application in Vesper Aura Web*]),
+    [Push-pull signals & IVM],
+    [#link("https://doi.org/10.1145/2594291.2594324")[_Adapton_], #link("https://doi.org/10.1145/2814270.2814305")[_Nominal Adapton_], #link("https://doi.org/10.1017/S0956796820000088")[_Build Systems à la Carte_], #link("https://doi.org/10.14778/3587136.3587137")[_DBSP_], #link("https://milomg.dev/2022-12-01/reactivity")[_Reactively_], #link("https://github.com/stackblitz/alien-signals")[_alien-signals_], #link("https://tc39.es/")[_TC39 Signals_]],
+    [Scalar state uses a three-color (`Clean`, `Check`, `Dirty`) push-pull arena over four-way intrusive `Link` slots with `deps_tail` cursor reuse and `purge_trailing_deps` branch pruning. Bulk table projections stream through `@vesper/flux` DBSP Z-Set deltas, while lexical effect rows statically enforce Adapton's inner/outer purity split and TC39's frozen-notification re-entrancy ban.],
+    [Modal & substructural FRP],
+    [#link("https://doi.org/10.1145/2500365.2500588")[Krishnaswami], #link("https://doi.org/10.1145/3341713")[_Simply RaTT_], #link("https://doi.org/10.1145/3434283")[_Lively RaTT_], #link("https://doi.org/10.1007/978-3-030-71995-1_15")[_Adjoint GUI_ ($lambda_(upright("Widget"))$)], #link("https://doi.org/10.1145/3704841")[_Affect_], #link("https://doi.org/10.46298/jfp.17791")[_Async RaTT_]],
+    [Event-driven sleeping widgets incur zero idle frame ticks, alternating lexical regions reclaim transient frame scratch in $O(1)$, `Mode::Linear` scope and listener handles prevent orphaned DOM subscriptions across conditional unmounts, and `!portable` + *Affect* capture bounds stop reactive handles from escaping into multi-shot closures.],
+    [Template holes & linear tree edits],
+    [#link("https://doi.org/10.1145/3453483.3454052")[_truediff_], #link("https://doi.org/10.1145/3597503.3639148")[Falleri and Martinez], #link("https://arxiv.org/abs/2202.08409")[_Block VDOM_], _DeCo_ (OOPSLA 2026)],
+    [Static HTML skeletons register once as clonable `<template>` prototypes whose dynamic slots bind via cursor steps (`NAV_FIRST_CHILD`, `NAV_NEXT_SIBLING`), reducing steady-state updates to $O(D)$ dynamic leaves. Dynamic keyed lists trim matching ends and solve Patience Longest Increasing Subsequence (LIS) in $O(M log M)$ time to minimize DOM `insertBefore` moves while preserving live focus.],
+    [Wasm-browser boundary & capabilities],
+    [#link("https://doi.org/10.1145/3062341.3062363")[Haas et al.], #link("https://www.usenix.org/conference/atc19/presentation/jangda")[Jangda et al.], #link("https://doi.org/10.1145/3487552.3487827")[Yan et al.], #link("https://doi.org/10.1109/ASE51524.2021.9678776")[Romano et al.], #link("https://doi.org/10.1145/3611643.3616311")[Romano and Wang], #link("https://doi.org/10.1145/3442381.3450138")[Hilbig et al.], #link("https://www.w3.org/TR/wasm-js-api-2/")[Wasm 3.0], #link("https://www.w3.org/TR/trusted-types/")[Trusted Types]],
+    [Batches DOM mutations into 4 KiB-aligned `AWB1` linear-memory frames flushed in one Wasm-to-JS call per turn, deduplicates UTF-8 strings into one columnar pool decoded once per batch, refreshes JS views across `memory.grow` detachment, preserves call boundaries so browser JITs tier up hot loops, and eliminates `innerHTML`/`eval`/`on*` XSS sinks under `trusted-types 'none'`.],
+    [Tierless choreographies & $O(K)$ resumability],
+    [#link("https://doi.org/10.1007/978-3-540-74792-5_12")[_Links_], #link("https://doi.org/10.1145/2676726.2677004")[_Ur/Web_], #link("https://doi.org/10.1145/3276499")[_ScalaLoci_], #link("https://arxiv.org/abs/1901.11411")[_Eliom_], #link("https://doi.org/10.1145/3498684")[_Pirouette_], #link("https://doi.org/10.1145/3607849")[_HasChor_], #link("https://doi.org/10.1145/3632398")[_Choral_], #link("https://arxiv.org/abs/2504.03884")[Modular Streaming SSR]],
+    [`@vesper/prism` streams HTML from an immutable `state_epoch` snapshot, stamping `data-v="slot:gen"` strictly on the $K$ interactive or dynamic leaves ($K lt.double N$) alongside a `\u003c`-escaped JSON resume sidecar. An inline pre-Wasm root listener buffers early inputs and replays them deterministically upon $O(K)$ guest attachment.],
+    [Formal DOM & WCAG 2.2 verification],
+    [#link("https://isa-afp.org/entries/Core_DOM.html")[_Core_DOM_], #link("https://www.w3.org/TR/WCAG22/")[WCAG 2.2], #link("https://www.w3.org/TR/wai-aria-1.2/")[WAI-ARIA 1.2], #link("https://www.w3.org/TR/html-aria/")[ARIA in HTML], #link("https://doi.org/10.5220/0015045700004015")[_NavA11y_]],
+    [Separates static structural invariants proved in Lean 4 (non-empty accessible labels on interactive controls, prohibited interactive nesting, forbidden `<script>`/`<iframe>` tags) from dynamic `SimAura` runtime audits (focus retention across keyed LIS moves, keyboard Tab reachability, and WCAG 2.4 focus-obscuration checks).],
+  ),
+  kind: table,
+)
+
+The table below compares `@vesper/aura-web` against three WebAssembly frontend designs across shared operational dimensions:
+
+#figure(
+  table(
+    columns: (20%, 20%, 20%, 19%, 21%),
+    align: (left, left, left, left, left),
+    table.header(
+      [*Dimension*],
+      [*Arena VDOM Wasm* (_Dodrio_ / _Yew_)],
+      [*Closure Signal Wasm* (_Leptos_)],
+      [*WasmGC + JS Strings* (_MoonBit_)],
+      [*`@vesper/aura-web` Contract*],
+    ),
+    [*Update Complexity*],
+    [$O(N)$ VDOM diff + batched change list],
+    [$O(Delta)$ per-signal heap closures],
+    [$O(Delta)$ or VDOM over engine GC heap],
+    [$O(Delta)$ flat `u32` `Link` arena + DBSP Z-Sets],
+    [*Wasm↔JS Crossings*],
+    [1 batch flush; per-string decode],
+    [1 per mutated DOM leaf via `wasm-bindgen`],
+    [Direct `wasm:js-string` host calls],
+    [*1 batch flush* + 1 columnar UTF-8 pool],
+    [*SSR Boot Cost*],
+    [$O(N)$ full VDOM hydration],
+    [$O(N)$ template walk + listener bind],
+    [$O(N)$ client mount],
+    [*$O(K)$* `data-v` interactive resume + early queue],
+    [*Listener & Stale Safety*],
+    [`Rc`/`RefCell`; ABA possible on slab reuse],
+    [Arena `Owner`; runtime borrow checks],
+    [GC-managed closures],
+    [`Mode::Linear` scopes + `(slot, gen)` ABA guard],
+    [*Target Portability*],
+    [Browser JS glue required],
+    [Browser `wasm-bindgen` required],
+    [JS-host coupled (`wasm:js-string`)],
+    [Zero-import `wasm32` core + `SimAura` / WASI 0.2],
+  ),
+  kind: table,
+)
+
+*Revisit boundaries:* Linear-memory UTF-8 batching trades one columnar `TextDecoder` pass per frame for portable, zero-GC execution across browser guests, `SimAura`, and WASI 0.2 verification hosts. For browser-only targets where string-heavy views cross Safari 26.2+, Chrome 130+, and Firefox 134+ without WASI parity requirements, layering W3C `wasm:js-string` imported string constants over the static string table removes UTF-8-to-UTF-16 transcoding on static labels.
+
+=== 40.8 Modal Push-Pull Signal Calculus and Inner/Outer Effect Separation
+<ch-37-8>
+
+Reactive frameworks in garbage-collected or `RefCell`-backed languages face four recurring soundness hazards: diamond glitches (evaluating a join node twice or on mixed-epoch inputs), zombie children (running a child selector on deleted state before its parent's conditional branch unmounts it), re-entrant signal writes inside derived computations or notification observers, and leaked subscriptions in switched conditional branches.
+
+Aura Web encodes reactive state and derivations in a flat `u32`-indexed `SignalGraph` (`packages/vesper-aura-web/src/signals.ves`) governed by two distinct lexical capabilities—`effect ReactiveRead` (inner pure tracking) and `effect ReactiveWrite` (outer state mutation)—confined to the UI thread via `!portable` and `eff [UiThread]`:
+
+#_infer(
+  "[T-SignalRead]",
+  $(r : upright("Cap")_(upright("linear")) [upright("ReactiveRead")]) in Sigma quad Delta ; Sigma ; Phi ; Gamma tack.r s : upright("Signal")[tau] @ (1, upright("copy") + upright("pinned")) divides emptyset$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r upright("read_signal")(s) : tau @ (1, bold(m)_tau) divides { r : upright("ReactiveRead")^(upright("linear")) }$,
+)
+
+#_infer(
+  "[T-SignalWrite]",
+  $(w : upright("Cap")_(upright("linear")) [upright("ReactiveWrite")]) in Sigma quad r in.not upright("dom")(Sigma) \ Delta ; Sigma ; Phi ; Gamma_1 tack.r s : upright("Signal")[tau] @ (1, upright("copy") + upright("pinned")) divides emptyset quad Delta ; Sigma ; Phi ; Gamma_2 tack.r v : tau @ (1, bold(m)_tau) divides emptyset$,
+  $Delta ; Sigma ; Phi ; Gamma_1 convolve.o Gamma_2 tack.r upright("write_signal")(s, v) : upright("Unit") @ (1, upright("copy")) divides { w : upright("ReactiveWrite")^(upright("linear")) }$,
+)
+
+#_infer(
+  "[T-MemoPull]",
+  $u(bold(m)_tau) = upright("copy") quad w in.not upright("dom")(Sigma) \ Delta ; (Sigma, r : upright("Cap")_(upright("linear")) [upright("ReactiveRead")]) ; Phi ; Gamma tack.r e : tau @ (1, bold(m)_tau) divides { r : upright("ReactiveRead")^(upright("linear")) }$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r upright("memo")(|upright("cap") med r| med e) : upright("Memo")[tau] @ (1, upright("copy") + upright("pinned")) divides emptyset$,
+)
+
+#_infer(
+  "[T-ScopeMount]",
+  $Delta ; (Sigma, l : upright("Cap")_(upright("linear")) [upright("UiThread")]) ; Phi ; Gamma tack.r e : (upright("DomHandle"), upright("ReactiveScope")) @ (1, upright("linear") + upright("pinned")) divides { l : upright("UiThread")^(upright("linear")) }$,
+  $Delta ; Sigma ; Phi ; Gamma tack.r upright("mount_scope")(e) : upright("MountedScope") @ (1, upright("linear") + upright("pinned")) divides emptyset$,
+)
+
+Four operational invariants connect these rules to the arena runtime:
+
++ *Zero-allocation push coloring and lazy pull early cutoff:* Mutating a `KIND_STATE` node (`write_state`) pushes `COLOR_DIRTY` (`2`) to direct subscribers and `COLOR_CHECK` (`1`) to transitive dependents without allocating closures or invoking user derivations. Reading a `COLOR_CHECK` memo (`pull_node`) pulls upstream dependencies in link order first; if every upstream value compares equal after recomputation, the memo resets to `COLOR_CLEAN` (`0`) without re-running its body.
++ *Four-way intrusive `Link` cursor reuse (`deps_tail`):* Each edge slot in `SignalGraph.links` threads both `dep`'s subscriber list (`prev_sub`, `next_sub`) and `sub`'s dependency list (`prev_dep`, `next_dep`). Re-evaluating a node rewinds `deps_tail`; matching reads advance the cursor in place with zero allocation, and `purge_trailing_deps` unlinks any stale tail edges left behind by untaken `if`/`match` branches into `free_links`.
++ *Compile-time inner/outer purity and top-down ownership flushing:* Because `[T-MemoPull]` binds `ReactiveRead` while excluding `ReactiveWrite` (and `[T-SignalWrite]` requires `r in.not dom(Sigma)`), derived memos and TC39-style frozen flush observers cannot mutate signals re-entrantly (`E0401`, backed dynamically by `PHASE_PULLING_MEMO` / `PHASE_FROZEN_NOTIFY`). `flush_effects` drains queued effect nodes in non-decreasing `owner_depth` order so parent conditional branches call `dispose_node` on unmounted children before child effects run, preventing zombie-child evaluations.
++ *Two-tier scalar vs. relational reactivity:* Scalar controls use `SignalGraph`, whereas sorted, filtered, or joined table views bind directly to *Vesper Flux* (#link(<ch-36>)[Chapter 39]) `TiledSeq` Z-Set delta streams (`+1` insert, `-1` retract), feeding `@vesper/aura`'s keyed reconciler without allocating one signal node per table cell.
+
+=== 40.9 Non-Malleable Binary DOM Command Protocol, Template Holes, and Generational Handles
+<ch-37-9>
+
+Crossing the WebAssembly-to-JavaScript FFI once per DOM call incurs trampoline overhead, repeated `TextDecoder` setup, and GC wrapper churn, whereas aggressive whole-program function inlining can prevent browser baseline compilers from tiering up hot loops (Romano and Wang, ESEC/FSE 2023). `@vesper/aura-web` keeps hot graph-pull, LIS-planning, and wire-encoding loops in distinct non-inlined functions and emits one non-malleable little-endian binary frame (`BATCH_MAGIC = 0x41574231`, `"AWB1"`) per flush in 4 KiB-minimum linear-memory buffers (`packages/vesper-aura-web/src/wire.ves`):
+
+#_compact-listing[
+```vesper
+// 24-byte non-malleable batch header (total frame bytes = 24 + 16*cmd_count + 8*str_count + utf8_len):
+wire struct WebBatchHeader {
+    magic: u32le,        // 0x41574231 ("AWB1")
+    version: u16le,      // PROTOCOL_VERSION = 1
+    batch_flags: u16le,  // Bit 0 = BATCH_FLAG_IS_RESUME, Bit 1 = BATCH_FLAG_HAS_FOCUS
+    cmd_count: u32le,
+    str_count: u32le,
+    utf8_len: u32le,
+    revision: u32le,
+}
+
+// 16-byte fixed-stride DOM command record (0 implicit padding):
+wire struct WebPatchCmdWire {
+    opcode: u8,          // OP_CREATE_ELEM..OP_FOCUS_NODE (1..16)
+    cmd_flags: u8,       // Bit 0 = CMD_FLAG_TEXT_INPUT_SYNC, Bit 1 = CMD_FLAG_BOOL_TRUE
+    code: u16le,         // Closed ElemTag (1..18), AttrKey (1..17), TemplateId, or ListenMask
+    target_slot: u32le,  // Dense slab index (0 = ROOT_SLOT)
+    target_gen: u32le,   // Monotonic slot generation counter (ABA guard)
+    aux_word: u32le,     // Child/anchor slot, string-pool index, or cursor step count
+}
+
+// 24-byte delegated browser event ingress header ("AWE1", followed by payload_len UTF-8 bytes):
+wire struct WebEventWire {
+    magic: u32le,        // 0x41574531 ("AWE1")
+    version: u16le,
+    event_kind: u16le,   // EVT_CLICK..EVT_BLUR (1..7)
+    target_slot: u32le,
+    target_gen: u32le,
+    detail_a: u32le,     // Key code or pointer coordinate word
+    payload_len: u32le,  // Bounded by MAX_EVENT_PAYLOAD_BYTES (4096)
+}
+```
+]
+
+The browser host (`website/aura-web-host.js`) pairs with `packages/vesper-aura-web/src/reconcile.ves` and `src/lis.ves` around five systems invariants:
+
++ *Detachment-safe views and columnar UTF-8 decoding:* Because `WebAssembly.Memory.prototype.grow` detaches prior `ArrayBuffer` instances, `AuraWebHost.refreshMemoryViews` checks `exports.memory.buffer !== cachedBuffer` on every ingress write and batch flush. Strings are interned per batch (`intern_batch_str`), decoding short ASCII labels ($lt.eq 24$ bytes) inline and multi-byte UTF-8 spans through one shared `TextDecoder` instance.
++ *Static `<template>` cloning and $O(M log M)$ LIS moves:* Static subtrees register once via `OP_REGISTER_TEMPLATE`, mount in one `cloneNode(true)` call (`OP_CLONE_TEMPLATE`), and bind dynamic holes via 16-byte `OP_NAV_CURSOR` steps (`NAV_FIRST_CHILD`, `NAV_NEXT_SIBLING`). Keyed lists (`plan_keyed_edits`) trim matching prefixes and suffixes, solve Patience LIS over the unsorted middle, and emit right-to-left `OP_MOVE_BEFORE` operations ($M - |upright("LIS")|$ moves) so surviving DOM nodes retain focus, CSS transitions, and scroll offsets.
++ *Generational `(slot, generation)` slab and ABA protection:* Unmounting a slot (`OP_REMOVE_NODE`) removes the DOM node, clears its slot reference for browser GC, pushes `slot` onto `free_slots`, and increments `generation`. Late queued browser events (`blur`, `click`, async `transitionend`) carrying an older generation fail `meta.generation == ev.target_gen` and return `DISPATCH_STALE_HANDLE` without touching the new occupant.
++ *Synchronous `preventDefault` and controlled `<input>` caret retention:* Single-root delegated listeners invoke `aura_web_dispatch_event` synchronously inside the DOM event tick, honoring `DISPATCH_PREVENT_DEFAULT` and `DISPATCH_STOP_PROPAGATION` bitmasks before control returns to the browser. On `EVT_INPUT`, `reconcile.ves` marks `edited_by_user = true` (Aura's `reconciler_edited` contract) so `sync_controlled_value` emits `OP_SET_VALUE_PROP` with `CMD_FLAG_TEXT_INPUT_SYNC` even when the canonical model string is unchanged; the host clamps and restores `{selectionStart, selectionEnd, selectionDirection}` exclusively on selectable text input types (`text`, `search`, `url`, `tel`, `password`).
++ *XSS elimination and Trusted Types compliance:* Both `wire.ves` and `aura-web-host.js` restrict elements to `TAG_DIV..TAG_A` (`1..18`, excluding `script`, `iframe`, `object`, and `embed`), restrict attributes to `ATTR_CLASS..ATTR_ARIA_CHECKED` (`1..18`, excluding all `on*` inline handlers), and validate `href` payloads with `is_safe_uri_bytes` (rejecting `javascript:`, `vbscript:`, and `data:` case-insensitively, ignoring leading control bytes and spaces and any embedded tab or line break). Because the host invokes only `createElement`, `createTextNode`, `textContent`, and allowlisted `setAttribute`, the runtime requires zero `innerHTML` or `eval` sinks and executes under `Content-Security-Policy: script-src 'self' 'wasm-unsafe-eval'; require-trusted-types-for 'script'; trusted-types 'none'`.
+
+=== 40.10 Streaming SSR, $O(K)$ Resumable Attachment, and Early Event Replay with Prism
+<ch-37-10>
+
+Full-tree client hydration re-executes component templates over all $N$ DOM nodes, duplicating server work and spiking Interaction to Next Paint (INP > 200 ms) while Wasm instantiates. `packages/vesper-aura-web/src/ssr.ves` integrates directly with *Vesper Prism*'s linear `Responder[StreamingBody]` (#link(<ch-33-2>)[Section 36.2]):
+
++ *Epoch-consistent streaming snapshots:* At stream start, the Prism route handler captures an immutable `state_epoch: u64` view (or `SeqSnap[T]` snapshot, #link(<ch-12-5>)[Section 13.5]) so chunked HTML flushing across asynchronous boundaries never observes torn state mutations.
++ *Interactive-only `data-v` markers ($O(K)$ resume):* `render_resumable_ssr` emits `data-v="slot:gen"` attributes *only* on the $K$ nodes carrying non-zero `event_mask` subscriptions or reactive `dynamic_binding` slots. Static containers and prose carry zero hydration attributes and zero client Wasm template code.
++ *Breakout-proof JSON sidecar:* The resume manifest serializes inside `<script type="application/vnd.vesper-resume+json">` through `append_safe_json_str`, escaping `<` (`\u003c`), `>` (`\u003e`), `&` (`\u0026`), quotes, backslashes, and every control byte so user strings containing `</script>` cannot close the script element prematurely.
++ *Pre-Wasm early-event FIFO replay:* `createEarlyEventBuffer` installs a root listener prior to `WebAssembly.instantiateStreaming`, capturing up to `MAX_EARLY_EVENT_QUEUE` (`256`) bubbling interactions on `[data-v]` ancestors. Once Wasm instantiates, `AuraWebHost.attachResumable` binds the $K$ marked DOM nodes into the generational slab in one `[data-v]` index pass and replays queued events in arrival order through `aura_web_dispatch_event`.
+
+=== 40.11 Mechanized Lean 4 Web UI Invariants and Self-Hosted Package (`@vesper/aura-web`)
+<ch-37-11>
+
+In Lean 4, `lean/AuraWebSpecs.lean` checks four core properties of the Aura Web design: two-phase push-pull diamond glitch-freedom (including early cutoff when intermediate values remain equal), generational DOM handle rejection of stale ABA events across unmount and slot reuse, the $O(K) lt.eq N$ interactive marker bound for resumable SSR attachment, and soundness of the combined XSS tag-exclusion and WCAG 2.2 AA interactive-control gate:
+
+#_compact-listing[
+```lean
+-- lean/AuraWebSpecs.lean
+-- Mechanized models for Vesper Aura Web (@vesper/aura-web, manuscript §40.7–§40.11):
+-- 1. Two-phase push-pull 3-color diamond glitch freedom with early cutoff.
+-- 2. Generational DOM handle slab ABA rejection across unmount and slot reuse.
+-- 3. O(K) resumable SSR attachment bound over interactive markers.
+-- 4. XSS tag exclusion and WCAG 2.2 AA interactive accessibility structural gate.
+
+namespace Vesper.AuraWeb
+
+inductive SignalColor where
+  | clean
+  | check
+  | dirty
+  deriving DecidableEq, Repr
+
+structure DiamondGraph where
+  src : Nat
+  cachedB : Nat
+  cachedC : Nat
+  cachedD : Nat
+  colorB : SignalColor
+  colorC : SignalColor
+  colorD : SignalColor
+  deriving DecidableEq, Repr
+
+def WellFormedDiamond
+    (bFn cFn : Nat → Nat)
+    (dFn : Nat → Nat → Nat)
+    (g : DiamondGraph) : Prop :=
+  g.cachedB = bFn g.src ∧
+  g.cachedC = cFn g.src ∧
+  g.cachedD = dFn g.cachedB g.cachedC
+
+def pushSource (g : DiamondGraph) (newSrc : Nat) : DiamondGraph :=
+  { g with
+    src := newSrc
+    colorB := .dirty
+    colorC := .dirty
+    colorD := .check }
+
+def pullDiamond
+    (bFn cFn : Nat → Nat)
+    (dFn : Nat → Nat → Nat)
+    (g : DiamondGraph) : DiamondGraph :=
+  let b' := match g.colorB with
+    | .dirty => bFn g.src
+    | _ => g.cachedB
+  let c' := match g.colorC with
+    | .dirty => cFn g.src
+    | _ => g.cachedC
+  let d' := match g.colorD with
+    | .clean => g.cachedD
+    | _ =>
+        if b' = g.cachedB ∧ c' = g.cachedC then
+          g.cachedD
+        else
+          dFn b' c'
+  { src := g.src
+    cachedB := b'
+    cachedC := c'
+    cachedD := d'
+    colorB := .clean
+    colorC := .clean
+    colorD := .clean }
+
+theorem push_pull_diamond_no_glitch
+    (bFn cFn : Nat → Nat)
+    (dFn : Nat → Nat → Nat)
+    (g : DiamondGraph)
+    (newSrc : Nat)
+    (hwf : WellFormedDiamond bFn cFn dFn g) :
+    let out := pullDiamond bFn cFn dFn (pushSource g newSrc)
+    out.cachedD = dFn (bFn newSrc) (cFn newSrc) ∧
+    WellFormedDiamond bFn cFn dFn out ∧
+    out.colorD = .clean := by
+  dsimp [pullDiamond, pushSource, WellFormedDiamond]
+  by_cases hcut : bFn newSrc = g.cachedB ∧ cFn newSrc = g.cachedC
+  · rw [if_pos hcut]
+    rcases hwf with ⟨_, _, hd⟩
+    rcases hcut with ⟨hb, hc⟩
+    rw [hd, ← hb, ← hc]
+    exact ⟨rfl, ⟨rfl, rfl, rfl⟩, rfl⟩
+  · rw [if_neg hcut]
+    exact ⟨rfl, ⟨rfl, rfl, rfl⟩, rfl⟩
+
+structure DomHandle where
+  slot : Nat
+  generation : Nat
+  deriving DecidableEq, Repr
+
+structure DomSlotEntry where
+  generation : Nat
+  live : Bool
+  listenerMask : Nat
+  deriving DecidableEq, Repr
+
+def unmountSlot (e : DomSlotEntry) : DomSlotEntry :=
+  { generation := e.generation + 1
+    live := false
+    listenerMask := 0 }
+
+def remountSlot (e : DomSlotEntry) (mask : Nat) : DomSlotEntry :=
+  { generation := e.generation
+    live := true
+    listenerMask := mask }
+
+def lookupSlot : List DomSlotEntry → Nat → Option DomSlotEntry
+  | [], _ => none
+  | x :: _, 0 => some x
+  | _ :: xs, n + 1 => lookupSlot xs n
+
+def updateSlot : List DomSlotEntry → Nat → (DomSlotEntry → DomSlotEntry) → List DomSlotEntry
+  | [], _, _ => []
+  | x :: xs, 0, f => f x :: xs
+  | x :: xs, n + 1, f => x :: updateSlot xs n f
+
+def validateEventTarget (table : List DomSlotEntry) (h : DomHandle) : Bool :=
+  match lookupSlot table h.slot with
+  | some e => e.live && decide (e.generation = h.generation)
+  | none => false
+
+theorem lookupSlot_updateSlot_same :
+    ∀ (xs : List DomSlotEntry) (idx : Nat) (e : DomSlotEntry) (f : DomSlotEntry → DomSlotEntry),
+      lookupSlot xs idx = some e →
+      lookupSlot (updateSlot xs idx f) idx = some (f e)
+  | [], _, _, _, h => by cases h
+  | _ :: _, 0, _, _, h => by
+      cases h
+      rfl
+  | _ :: xs, idx + 1, e, f, h =>
+      lookupSlot_updateSlot_same xs idx e f h
+
+theorem gen_handle_rejects_stale_event
+    (table : List DomSlotEntry)
+    (h : DomHandle)
+    (e : DomSlotEntry)
+    (mask : Nat)
+    (hlookup : lookupSlot table h.slot = some e)
+    (hgen : e.generation = h.generation) :
+    let recycled := updateSlot table h.slot (fun s => remountSlot (unmountSlot s) mask)
+    validateEventTarget recycled h = false := by
+  dsimp [validateEventTarget]
+  rw [lookupSlot_updateSlot_same table h.slot e (fun s => remountSlot (unmountSlot s) mask) hlookup]
+  dsimp [remountSlot, unmountSlot]
+  have hne : ¬ (e.generation + 1 = h.generation) := by omega
+  simp [hne]
+
+structure SsrNode where
+  nodeId : Nat
+  interactive : Bool
+  deriving DecidableEq, Repr
+
+def resumeMarkers (nodes : List SsrNode) : List Nat :=
+  (nodes.filter (fun n => n.interactive)).map (fun n => n.nodeId)
+
+theorem resume_attaches_only_interactive_slots (nodes : List SsrNode) :
+    (resumeMarkers nodes).length ≤ nodes.length := by
+  dsimp [resumeMarkers]
+  rw [List.length_map]
+  exact List.length_filter_le (fun n => n.interactive) nodes
+
+inductive ElemKind where
+  | div
+  | span
+  | button
+  | input
+  | nav
+  | main
+  | script
+  | iframe
+  deriving DecidableEq, Repr
+
+def isAllowedTag : ElemKind → Bool
+  | .script => false
+  | .iframe => false
+  | _ => true
+
+def checkNodeSafety
+    (tag : ElemKind)
+    (interactive : Bool)
+    (hasAccessibleLabel : Bool)
+    (insideInteractive : Bool) : Bool :=
+  isAllowedTag tag && (!interactive || (hasAccessibleLabel && !insideInteractive))
+
+theorem accepted_node_safe_and_accessible
+    (tag : ElemKind)
+    (interactive hasAccessibleLabel insideInteractive : Bool)
+    (hok : checkNodeSafety tag interactive hasAccessibleLabel insideInteractive = true) :
+    tag ≠ .script ∧
+    tag ≠ .iframe ∧
+    (interactive = true → hasAccessibleLabel = true ∧ insideInteractive = false) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro hscr
+    subst hscr
+    cases hok
+  · intro hifr
+    subst hifr
+    cases hok
+  · intro hint
+    subst hint
+    cases hasAccessibleLabel <;> cases insideInteractive <;> simp [checkNodeSafety] at hok
+    exact ⟨rfl, rfl⟩
+
+end Vesper.AuraWeb
+```
+]
+
+`@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
@@ -14455,7 +14850,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "home_cons", "place_tables", "field_tables", "home_tables", "place_shape", "field_width", chapter: 1)],
   [The reader appends the raw fields, the place triples and paths, and the leading keys in order. The number of field words is the record count times the stride modulo the word range.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "word_cons", "word_split", "read_places", "read_homes", "packed_homes", "packed_lookup", chapter: 1)],
-  [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key or the absent sentinel. The next unread word follows the last path.],
+  [For a complete packet with accurate counts, bounded cursor and initially empty field table, the emitted lookup returns the offset of the first matching field key, or nothing. The next unread word follows the last path.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "tables_preserve_graph", "graph_homes", "graph_home_lookup", chapter: 1)],
   [These calls consume adjacent block-count and home records. The block layout and register capacity survive the home updates. The nested local declarations and preheader views before register setup still require separate proofs.],
   [#_matrix-citations("", "ArenaCorrespondence", "Resumption.Vesper.Scalar", "lookup_loop", "lookup_local_exact", "slot_origin", "slot_presence", chapter: 1)],

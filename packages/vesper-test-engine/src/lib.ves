@@ -189,7 +189,9 @@ use self::tests::{
     ROW_SPAN_START,
     ROW_SPEC_END,
     ROW_SPEC_START,
+    ROW_TEMPEST,
     ROW_TIMEOUT,
+    ROW_UI,
     ROW_WORDS,
     discover_unit,
     function_name,
@@ -386,6 +388,7 @@ fn file_error(in display: Slice[u8], sink message: ChunkSeq[u8]) -> FileReport {
 
 // What a run says when it has tests and none of them could run.
 const NOTHING_RAN: Str = "no selected Vesper unit test could run";
+const NO_UI_TESTS: Str = "no selected test drives the simulated UI; a UI test has the `UiThread` effect";
 
 // A run of `cases` tests of which `not_run` could not run does not pass when
 // that is all of them.
@@ -424,6 +427,40 @@ fn finish(in o: Options, in files: ChunkSeq[FileReport]) -> Run {
     Run { declined: false, stdout, error }
 }
 
+const SINGLE_QUOTE: u8 = 39;
+const NO_UNIT_MATCH: Str = "no Vesper unit tests matched filter '";
+const NO_TEMPEST_MATCH: Str = "no `@test(tempest = ...)` tests matched filter '";
+const NO_TEMPEST: Str = "no `@test(tempest = ...)` tests found in ";
+
+// Why a run whose files all passed fails for holding none of the tests the
+// options select.
+pub fn nothing_selected(in o: Options, cases: u64) -> Option[ChunkSeq[u8]] {
+    if cases != 0 {
+        return Option::None;
+    }
+    if o.sim_ui {
+        return Option::Some(text_of(in NO_UI_TESTS));
+    }
+    if o.has_filter {
+        let mut message = text_of(
+            in if o.tempest {
+                NO_TEMPEST_MATCH
+            } else {
+                NO_UNIT_MATCH
+            }
+        );
+        message.extend(in o.filter.as_slice());
+        message.push(SINGLE_QUOTE);
+        return Option::Some(message);
+    }
+    if o.tempest {
+        let mut message = text_of(in NO_TEMPEST);
+        message.extend(in o.path.as_slice());
+        return Option::Some(message);
+    }
+    Option::None
+}
+
 // The result once every file ran (`run_unit_suite`): a suite whose files
 // all passed but held no test, or none that the filter selects, fails.
 fn conclude(in o: Options, in files: ChunkSeq[FileReport], discovered: u64) -> Run {
@@ -433,10 +470,7 @@ fn conclude(in o: Options, in files: ChunkSeq[FileReport], discovered: u64) -> R
             message.extend(in o.path.as_slice());
             return failed_run(in o, in message.as_slice());
         }
-        if o.has_filter && total_cases(in files) == 0 {
-            let mut message = text_of(in "no Vesper unit tests matched filter '");
-            message.extend(in o.filter.as_slice());
-            message.push(39);
+        if let Option::Some(message) = nothing_selected(in o, total_cases(in files)) {
             return failed_run(in o, in message.as_slice());
         }
     }
@@ -691,7 +725,17 @@ fn package_verdict(
             guard let Option::Some(text) = dh_session_text(in session) else {
                 return Negative::NegativeUnanswered;
             };
-            match package_check(in session, in ChunkSeq::new[u64]().as_slice(), false) {
+            guard let Option::Some(module) = lowered_session(in session, in text.as_str()) else {
+                return Negative::NegativeUnanswered;
+            };
+            let uncapped = ChunkSeq::new[u64]();
+            match package_check(
+                in session,
+                in text.as_str(),
+                in module,
+                in uncapped.as_slice(),
+                false,
+            ) {
                 Result::Ok(ModuleChecks::ModuleAnswered(count, fields)) =>
                     expectation_verdict(in text.as_bytes(), in spec, count, in fields.as_slice()),
                 _ => Negative::NegativeUnanswered,
@@ -718,7 +762,7 @@ fn package_digest(in root: Slice[u8], in whole: Slice[u8]) -> ChunkSeq[u8] eff [
     put_part(inout all, in whole);
     let manifest = join(in root, in MANIFEST.as_bytes(), false);
     if let Source::SourceText(text) = read_source(in manifest.as_slice()) {
-        put_part(inout all, in text.as_str().as_bytes());
+        put_part(inout all, in text.as_bytes());
     }
     let mut digest: ChunkSeq[u8] = ChunkSeq::new[u8]();
     digest.extend(in key_name(in all.as_slice()).as_bytes());
@@ -1444,6 +1488,12 @@ fn file_step_on(
         let at = t *% ROW_WORDS;
         let name_start = rows.try_get(at +% ROW_NAME).unwrap_or(0);
         let entry_start = rows.try_get(at +% ROW_ENTRY_START).unwrap_or(0);
+        if o.tempest && rows.try_get(at +% ROW_TEMPEST) != Option::Some(1) {
+            continue;
+        }
+        if o.sim_ui && rows.try_get(at +% ROW_UI) != Option::Some(1) {
+            continue;
+        }
         if !o.has_filter
             || contains(in name_bytes[name_start..entry_start], in o.filter.as_slice())
         {
@@ -2345,8 +2395,12 @@ pub fn collect_package(
                 in why,
             ));
         }
-        if let Option::Some(report) = package_errors(in production, in root, false, in scope) {
-            return Result::Err(failed_run(in o, in report.error.as_slice()));
+        match package_errors(in production, in root, false, in scope) {
+            PackageCheck::PackageClean => (),
+            PackageCheck::PackageReported(report) =>
+                return Result::Err(failed_run(in o, in report.error.as_slice())),
+            PackageCheck::PackageUnanswered =>
+                return Result::Err(declined_run(in o, PACKAGE_DECLINED)),
         }
     }
     let mut plain = host_session_new();
@@ -2418,7 +2472,7 @@ pub fn collect_package(
         for i in 0..negative_sources.len() {
             if let Option::Some(file) = negative_sources.try_get(i) {
                 let display = file.display.as_slice();
-                if wrapped_text(in wrapped.as_slice(), in display).is_none() {
+                if !has_wrapped_file(in wrapped.as_slice(), in display) {
                     both.push(
                         SourceOverlay {
                             path: join(in root, in display, false),
@@ -2447,14 +2501,13 @@ pub fn collect_package(
         reloaded
     };
     let mut files: ChunkSeq[FileReport] = ChunkSeq::new[FileReport]();
-    if let Option::Some(report) = package_errors(
-        in session,
-        in shown.as_slice(),
-        blanked,
-        in scope,
-    ) {
-        files.push(sink report);
-        return Result::Ok(PackageBatch { files, discovered: 0, roots: listing, graph });
+    match package_errors(in session, in shown.as_slice(), blanked, in scope) {
+        PackageCheck::PackageClean => (),
+        PackageCheck::PackageReported(report) => {
+            files.push(sink report);
+            return Result::Ok(PackageBatch { files, discovered: 0, roots: listing, graph });
+        },
+        PackageCheck::PackageUnanswered => return Result::Err(declined_run(in o, PACKAGE_DECLINED)),
     }
     let mut discovered: u64 = 0;
     let mut matched = false;
@@ -2536,7 +2589,9 @@ pub fn collect_package(
     if !matched {
         return Result::Err(declined_run(in o, "the file is no module of the package"));
     }
-    Result::Ok(PackageBatch { files, discovered, roots: listing, graph })
+    let mut roots = ChunkSeq::new[u8]();
+    roots.extend(in listed);
+    Result::Ok(PackageBatch { files, discovered, roots, graph })
 }
 
 // A configured project can have only consumer tests. Anvil still has to
@@ -2565,6 +2620,17 @@ const EXPECT_ERROR: Str = "expect_error";
 // the package is checked whatever the text mentions.
 const ALWAYS_CHECKED_BYTES: u64 = 8388608;
 
+// What the check of a package's assembled modules found.
+enum PackageCheck {
+    // No diagnostics, or a package this check does not read.
+    PackageClean,
+    PackageReported(FileReport),
+    // The checker does not answer these modules yet.
+    PackageUnanswered,
+}
+
+const PACKAGE_DECLINED: Str = "the checker does not answer the package";
+
 // The module of a loaded package. A package with `.vsys` libraries is the
 // module its Bridge lowering produced.
 fn lowered_session(in session: HostSession, in text: Str) -> Option[Ast] {
@@ -2575,26 +2641,21 @@ fn lowered_session(in session: HostSession, in text: Str) -> Option[Ast] {
     }
 }
 
-// The checker's answer of the loaded package. A package with `dyn` objects
-// that the check of its run lowering does not answer is checked over its
-// typed module, as its tests then run as programs of their own. When that does
-// not answer either, each test's own run checks the package.
+// The checker's answer of the assembled modules. A package with `dyn` objects
+// that the check of its run lowering does not answer is checked over its typed
+// module, as its tests then run as programs of their own.
 fn package_check(
     in session: HostSession,
+    in text: Str,
+    in module: Ast,
     in capped: Slice[u64],
     enforce: bool,
 ) -> Result[ModuleChecks, ChunkSeq[u8]] {
-    guard let Option::Some(text) = dh_session_text(in session) else {
-        return Result::Ok(ModuleChecks::ModuleUnanswered);
-    };
-    guard let Option::Some(module) = lowered_session(in session, in text.as_str()) else {
-        return Result::Ok(ModuleChecks::ModuleUnanswered);
-    };
     // Check transitive heap growth using the same graph pass as vesper
     // check. An explicit effect row alone cannot reveal a growing sequence.
     if !capped.is_empty() {
         let mut retry = false;
-        match checked_all_for_graph(in text.as_str(), in module, in capped, inout retry) {
+        match checked_all_for_graph(in text, in module, in capped, inout retry) {
             CheckedFields::Fields(n, fields) => if n != 0 {
                 return Result::Ok(ModuleChecks::ModuleAnswered(n, fields));
             },
@@ -2605,9 +2666,9 @@ fn package_check(
             },
         }
     }
-    let checks = check_fields(in text.as_str(), in module, false);
+    let checks = check_fields(in text, in module, false);
     if is_unanswered(in checks) && dh_writes_objects(in session) {
-        return Result::Ok(check_fields(in text.as_str(), in module, true));
+        return Result::Ok(check_fields(in text, in module, true));
     }
     Result::Ok(checks)
 }
@@ -2619,48 +2680,62 @@ fn is_unanswered(in checks: ModuleChecks) -> bool {
     }
 }
 
-// The report of the first error of the package's code, its test blocks
-// included, or none when it checks. The load assembles the modules, without
-// the package's `expect_error` functions (`blanked` says it found some), and
-// finds only the errors of the package itself. `scope` caps what the package's
-// sources may allocate under the test sandbox. A package that the checker does
-// not answer goes on without a report, and so does a closure larger than
-// `ALWAYS_CHECKED_BYTES` that mentions `expect_error` without declaring any:
-// the compiler's own closure does, and its check does not finish. The file is
-// named below `root`, as its tests are.
+// The check of the package's code, its test blocks included, with the report
+// of the first error. The load assembles the modules, without the package's
+// `expect_error` functions (`blanked` says it found some), and finds only the
+// errors of the package itself. `scope` caps what the package's sources may
+// allocate under the test sandbox. A closure larger than
+// `ALWAYS_CHECKED_BYTES` that mentions `expect_error` without declaring any
+// goes on unchecked: the compiler's own closure does, and its check does not
+// finish. The file is named below `root`, as its tests are.
 fn package_errors(
     in session: HostSession,
     in root: Slice[u8],
     blanked: bool,
     in scope: TestScope,
-) -> Option[FileReport] {
+) -> PackageCheck {
     let capped = match graph_limits(in scope, in session) {
         Result::Ok(ranges) => ranges,
         Result::Err(problem) => {
             let file = problem.file.as_slice();
             let below = below_root(in root, in file).unwrap_or(0);
-            return Option::Some(file_error(in file[below..file.len()], sink problem.message));
+            return PackageCheck::PackageReported(
+                file_error(in file[below..file.len()], sink problem.message),
+            );
         },
     };
-    let text = dh_session_text(in session)?;
+    guard let Option::Some(text) = dh_session_text(in session) else {
+        return PackageCheck::PackageClean;
+    };
     if !blanked
         && text.len() > ALWAYS_CHECKED_BYTES
         && contains(in text.as_bytes(), in EXPECT_ERROR.as_bytes())
     {
-        return Option::None;
+        return PackageCheck::PackageClean;
     }
-    let checks = match package_check(in session, in capped.as_slice(), scope.active) {
+    guard let Option::Some(module) = lowered_session(in session, in text.as_str()) else {
+        return PackageCheck::PackageClean;
+    };
+    let answered = package_check(
+        in session,
+        in text.as_str(),
+        in module,
+        in capped.as_slice(),
+        scope.active,
+    );
+    let checks = match answered {
         Result::Ok(checks) => checks,
-        Result::Err(message) => return Option::Some(file_error(in root, sink message)),
+        Result::Err(message) =>
+            return PackageCheck::PackageReported(file_error(in root, sink message)),
     };
     let fields = match checks {
         ModuleChecks::ModuleAnswered(count, fields) => {
             if count == 0 {
-                return Option::None;
+                return PackageCheck::PackageClean;
             }
             fields
         },
-        ModuleChecks::ModuleUnanswered => return Option::None,
+        ModuleChecks::ModuleUnanswered => return PackageCheck::PackageUnanswered,
     };
     let localized = dh_localize_fields(in session, in fields.as_slice());
     let bytes = localized.as_slice();
@@ -2674,7 +2749,9 @@ fn package_errors(
     first.extend(in bytes[file_end..bytes.len()]);
     let error = first_error(in SEMANTIC, count, in first);
     let below = below_root(in root, in bytes[file_start..file_end]).unwrap_or(0);
-    Option::Some(file_error(in bytes[(file_start +% below)..file_end], sink error))
+    PackageCheck::PackageReported(
+        file_error(in bytes[(file_start +% below)..file_end], sink error),
+    )
 }
 
 const UNDERSCORE: u8 = 95;
@@ -2777,6 +2854,14 @@ pub fn entry_prefix(in name: Slice[u8], in shown: Slice[u8]) -> ChunkSeq[u8] {
 struct WrappedFile {
     display: ChunkSeq[u8],
     text: String,
+}
+
+// Whether `wrapped` holds the file `display`.
+fn has_wrapped_file(in wrapped: Slice[WrappedFile], in display: Slice[u8]) -> bool {
+    match wrapped_text(in wrapped, in display) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
 }
 
 fn wrapped_text(in wrapped: Slice[WrappedFile], in display: Slice[u8]) -> Option[String] {
@@ -3023,10 +3108,10 @@ fn load_overlaid(
         }
         return Option::Some(detail);
     }
-    if listed_name(in session, in root, in display.as_slice()).is_none() {
-        return Option::Some(text_of(in "the file is no module of the package"));
+    match listed_name(in session, in root, in display.as_slice()) {
+        Option::Some(_) => Option::None,
+        Option::None => Option::Some(text_of(in "the file is no module of the package")),
     }
-    Option::None
 }
 
 // The program of the package at `root`, with `text`, unless empty, as the
@@ -3304,10 +3389,7 @@ fn conclude_kept(
             message.extend(in o.path.as_slice());
             return failed_run(in o, in message.as_slice());
         }
-        if o.has_filter && kept_cases(in tally) == 0 {
-            let mut message = text_of(in "no Vesper unit tests matched filter '");
-            message.extend(in o.filter.as_slice());
-            message.push(39);
+        if let Option::Some(message) = nothing_selected(in o, kept_cases(in tally)) {
             return failed_run(in o, in message.as_slice());
         }
     }

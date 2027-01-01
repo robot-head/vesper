@@ -925,7 +925,7 @@ pub fn quic_tls_server_flight(
         in flight,
         ServerAuthentication::PinnedLeaf,
         in empty,
-        self::wire::NO_SIGNATURE,
+        Option::None,
         in "".as_bytes(),
         in trust,
         in trusted_der,
@@ -1039,7 +1039,7 @@ pub fn quic_tls_verified_with_store(
         in flight,
         ServerAuthentication::TrustedChain,
         in empty,
-        self::wire::NO_SIGNATURE,
+        Option::None,
         in "".as_bytes(),
         in trust,
         in "".as_bytes(),
@@ -1100,7 +1100,7 @@ pub fn quic_tls_mutual_server_flight(
         in flight,
         ServerAuthentication::TrustedChain,
         in chain,
-        server_scheme(signature),
+        Option::Some(server_scheme(signature)),
         in key,
         in trust,
         in "".as_bytes(),
@@ -1133,7 +1133,7 @@ pub fn channel_verify_with_store(
     let empty = server_chain_new();
     verify_server_flight(
         in empty,
-        self::wire::NO_SIGNATURE,
+        Option::None,
         in "".as_bytes(),
         inout c,
         inout tls,
@@ -1162,7 +1162,7 @@ pub fn channel_verify_mutual(
     ] {
     verify_server_flight(
         in chain,
-        server_scheme(signature),
+        Option::Some(server_scheme(signature)),
         in key,
         inout c,
         inout tls,
@@ -1173,7 +1173,7 @@ pub fn channel_verify_mutual(
 
 fn verify_server_flight(
     in client_chain: ServerChain,
-    client_scheme: u64,
+    client_scheme: Option[u64],
     in client_key: Slice[u8],
     inout c: Channel,
     inout tls: QuicTls,
@@ -1277,7 +1277,7 @@ fn authenticate_server(
     in flight: Slice[u8],
     authentication: ServerAuthentication,
     in client_chain: ServerChain,
-    client_scheme: u64,
+    client_scheme: Option[u64],
     in client_key: Slice[u8],
     in trust: TrustStore,
     in trusted_der: Slice[u8],
@@ -1334,7 +1334,7 @@ fn authenticate_server(
         let request = next_message(in flight, inout at);
         self::wire::parse_certificate_request(in request.as_slice(), client_scheme);
         tls.transcript.extend(in request.as_slice());
-    } else if client_scheme != self::wire::NO_SIGNATURE {
+    } else if client_scheme.is_some() {
         Fail::raise(HandshakeError::CertificateRequired);
     }
     if !tls.session.resumed {
@@ -1356,7 +1356,7 @@ fn authenticate_server(
                 tls.cipher,
                 in initial.as_slice(),
                 in tls.alpn.as_slice(),
-                cv.scheme,
+                Option::Some(cv.scheme),
             );
             if offered_name != (hello.name.len() > 0) {
                 Fail::raise(HandshakeError::UntrustedCertificate);
@@ -1423,22 +1423,22 @@ fn authenticate_server(
     if requested {
         // A server can request an optional certificate. An empty reply
         // must not mark the client as having sent a proof of identity.
-        tls.session.client_auth = client_scheme != self::wire::NO_SIGNATURE;
+        tls.session.client_auth = client_scheme.is_some();
         tls.session.supports_tickets = false;
         let cert = self::wire::client_certificate(in client_chain);
         append_message(inout tls.transcript, inout reply, in cert.as_slice());
-        if client_scheme != self::wire::NO_SIGNATURE {
+        if let Option::Some(scheme) = client_scheme {
             if client_chain.count == 0 {
                 Fail::raise(HandshakeError::CertificateRequired);
             }
             let proof = self::schedule::sign_certificate_for(
                 tls.cipher,
-                client_scheme,
+                scheme,
                 false,
                 in client_key,
                 in tls.transcript.as_slice(),
             );
-            let cv = certificate_verify(client_scheme, in proof.as_slice());
+            let cv = certificate_verify(scheme, in proof.as_slice());
             append_message(inout tls.transcript, inout reply, in cv.as_slice());
         }
     }
@@ -1673,7 +1673,7 @@ fn server_with_identity(
     }
     let _ = params_decode(in params, true);
     let scheme = server_scheme(signature);
-    let peer = parse_client_hello_for(cipher, in hello, in alpn, scheme);
+    let peer = parse_client_hello_for(cipher, in hello, in alpn, Option::Some(scheme));
     let mut session = session_new();
     session.client_auth = client_auth;
     answer_client(
@@ -1696,7 +1696,7 @@ fn server_offer(
     in c: Channel,
     cipher: Cipher,
     in alpn: Slice[u8],
-    scheme: u64,
+    scheme: Option[u64],
     inout transcript: ChunkSeq[u8],
 ) -> ClientHello eff [Fail[WireError], Fail[ChannelError]] {
     let start = c.retry_offset;
@@ -1791,7 +1791,13 @@ fn accept_peer(
             self::channel::server_parameters(in c, in local);
             let scheme = server_scheme(signature);
             let mut transcript = ChunkSeq::new[u8]();
-            let peer = server_offer(in c, tls.cipher, in alpn, scheme, inout transcript);
+            let peer = server_offer(
+                in c,
+                tls.cipher,
+                in alpn,
+                Option::Some(scheme),
+                inout transcript,
+            );
             if peer.share.try_get(0) == Option::None {
                 self::channel::request_share(inout c, tls.cipher, peer.group);
             } else {
@@ -1963,13 +1969,7 @@ fn resume_channel_offer(
     let mut flight = ChunkSeq::new[u8]();
     self::channel::server_parameters(in c, in local);
     let mut transcript = ChunkSeq::new[u8]();
-    let peer = server_offer(
-        in c,
-        cipher,
-        in alpn.as_slice(),
-        self::wire::NO_SIGNATURE,
-        inout transcript,
-    );
+    let peer = server_offer(in c, cipher, in alpn.as_slice(), Option::None, inout transcript);
     if peer.share.try_get(0) == Option::None {
         // The normal server negotiation queues the one permitted HRR.
         // Leave the ticket available to verify the second binder.
@@ -2058,7 +2058,7 @@ pub fn quic_tls_resume_server(
     }
     let _ = params_decode(in params, true);
     let cipher = ticket.cipher;
-    let peer = parse_client_hello_for(cipher, in hello, in alpn, self::wire::NO_SIGNATURE);
+    let peer = parse_client_hello_for(cipher, in hello, in alpn, Option::None);
     resume_offer(
         inout ticket,
         in peer,

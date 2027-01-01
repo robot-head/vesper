@@ -149,12 +149,12 @@ use self::sets::{
 };
 use self::types::{
     adt_name,
+    aliases_scalar,
     max_types,
     named_adt,
     plain_adt,
     put_types,
     put_visuals,
-    scalar_alias,
     sorted_adts,
 };
 use self::walk::{
@@ -501,7 +501,7 @@ fn type_mode(in a: Ast, gens: u32, t: u32) -> Option[u8] {
     let name = name_text(in a, n.a);
     let argc = list_len(in a, n.b);
     if argc == 0 {
-        if is_scalar(in name.as_bytes()) || scalar_alias(in a, n.a).is_some() {
+        if is_scalar(in name.as_bytes()) || aliases_scalar(in a, n.a) {
             return Option::Some(MODE_COPY);
         }
         if let Option::Some(bound) = generic_bound(in a, gens, n.a) {
@@ -660,7 +660,7 @@ pub fn pass_text(pass: u8) -> Str {
     "Sink"
 }
 
-// The `in`, `inout` or `sink` keyword of a signature.
+// The passing-mode keyword of a signature.
 pub fn pass_keyword(pass: u8) -> Str {
     if pass == TyPass::Escrow {
         return "escrow";
@@ -670,6 +670,9 @@ pub fn pass_keyword(pass: u8) -> Str {
     }
     if pass == PASS_INOUT {
         return "inout";
+    }
+    if pass == PASS_OUT {
+        return "out";
     }
     "sink"
 }
@@ -847,6 +850,18 @@ pub fn param_type(in a: Ast, param: u32, receiver: u32) -> u32 {
     p.ty
 }
 
+// Reports cover unprojected builtin scalar destination parameters. Compound
+// destinations need a separate review of their ownership and FieldTree facts.
+fn scalar_out_reported(
+    kind: u8,
+    argument_count: u64,
+    projection_count: u64,
+    op: bool,
+    in name: Slice[u8],
+) -> bool {
+    !op && kind == TYPE_NAMED && argument_count == 0 && projection_count == 0 && is_scalar(in name)
+}
+
 fn plain_function(in a: Ast, id: u32, op: bool, receiver: u32, search: bool) -> bool {
     let f = fn_node(in a, id);
     if f.fip || f.name == none() || f.result == none() {
@@ -886,8 +901,21 @@ fn plain_function(in a: Ast, id: u32, op: bool, receiver: u32, search: bool) -> 
         {
             return false;
         }
-        if p.pass != TyPass::Escrow && p.pass > (if search { PASS_OUT } else { PASS_SINK }) {
+        if p.pass != TyPass::Escrow && p.pass > PASS_OUT {
             return false;
+        }
+        if !search && p.pass == PASS_OUT {
+            let ty = type_at(in a, param_type(in a, list_at(in a, f.params, i), receiver));
+            let name = name_text(in a, ty.a);
+            if !scalar_out_reported(
+                ty.kind,
+                list_len(in a, ty.b),
+                list_len(in a, p.projections),
+                op,
+                in name.as_bytes(),
+            ) {
+                return false;
+            }
         }
         for k in 0..list_len(in a, p.projection_passes) {
             if list_at(in a, p.projection_passes, k) != wrapping_u32(widen_u64(p.pass)) {
@@ -936,7 +964,7 @@ fn has_opaque_alias(in a: Ast) -> bool {
         let Option::Some(alias) = a.type_aliases.at(i) else {
             continue;
         };
-        if scalar_alias(in a, alias.name).is_none() {
+        if !aliases_scalar(in a, alias.name) {
             return true;
         }
     }
@@ -1399,7 +1427,7 @@ pub fn access_of(pass: u8, ctx: u8) -> u8 {
     if pass == PASS_IN {
         return ACCESS_READ;
     }
-    if pass == PASS_INOUT {
+    if pass == PASS_INOUT || pass == PASS_OUT {
         return ACCESS_WRITE;
     }
     ACCESS_CONSUME
@@ -1685,7 +1713,7 @@ fn arg_ctx(pass: u8) -> u8 {
     if pass == PASS_IN {
         return CTX_ARG_IN;
     }
-    if pass == PASS_INOUT {
+    if pass == PASS_INOUT || pass == PASS_OUT {
         return CTX_ARG_INOUT;
     }
     CTX_ARG_SINK
@@ -4357,4 +4385,38 @@ pub fn write_matches(
         }
     }
     put(inout result, in "]}");
+}
+
+test {
+    fn test_reported_scalar_out_scope() -> bool {
+        scalar_out_reported(TYPE_NAMED, 0, 0, false, in "u64".as_bytes())
+            && scalar_out_reported(TYPE_NAMED, 0, 0, false, in "bool".as_bytes())
+            && scalar_out_reported(TYPE_NAMED, 0, 0, false, in "f32".as_bytes())
+            && !scalar_out_reported(TYPE_NAMED, 0, 0, false, in "Packet".as_bytes())
+            && !scalar_out_reported(TYPE_NAMED, 1, 0, false, in "u64".as_bytes())
+            && !scalar_out_reported(TYPE_NAMED, 0, 1, false, in "u64".as_bytes())
+            && !scalar_out_reported(TYPE_NAMED, 0, 0, true, in "u64".as_bytes())
+            && !scalar_out_reported(TYPE_TUPLE, 0, 0, false, in "u64".as_bytes())
+    }
+
+    fn test_reported_out_keyword_and_access() -> bool {
+        pass_keyword(PASS_OUT) == "out"
+            && pass_text(PASS_OUT) == "Out"
+            && arg_ctx(PASS_OUT) == CTX_ARG_INOUT
+            && access_of(PASS_OUT, CTX_RECEIVER) == ACCESS_WRITE
+            && access_of(PASS_OUT, arg_ctx(PASS_OUT)) == ACCESS_WRITE
+    }
+
+    fn test_reported_other_passes_keep_distinct_access() -> bool {
+        pass_keyword(PASS_IN) == "in"
+            && pass_keyword(PASS_INOUT) == "inout"
+            && pass_keyword(PASS_SINK) == "sink"
+            && access_of(PASS_IN, CTX_RECEIVER) == ACCESS_READ
+            && access_of(PASS_INOUT, CTX_RECEIVER) == ACCESS_WRITE
+            && access_of(PASS_SINK, CTX_RECEIVER) == ACCESS_CONSUME
+            && arg_ctx(PASS_IN) == CTX_ARG_IN
+            && arg_ctx(PASS_SINK) == CTX_ARG_SINK
+            && access_of(PASS_SINK, arg_ctx(PASS_SINK)) == ACCESS_CONSUME
+            && access_of(PASS_OUT, CTX_VALUE) == ACCESS_READ
+    }
 }

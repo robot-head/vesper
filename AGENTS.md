@@ -22,6 +22,10 @@ Name every magic value. A number or string whose meaning isn't plain where it's 
 
 Documentation describes the current state only, for human readers. This covers Markdown anywhere in the repository, the manuscript under `docs/manuscript/`, and the website. Write in the present tense about what the code does now. Leave out how it got here: waves, rounds, lanes, ports and migrations, "previously", "no longer" or "now" set against the past, pull request and issue numbers as history, decision dates, run logs and progress reports. Pull request descriptions, commit messages and issues are the record of the work; a link to an open issue that tracks a current gap is fine. When a change makes a document wrong, update the document in the same pull request.
 
+# Vesper authoring
+
+When writing or modifying `.ves` source, load the [Vesper authoring skill](.agents/skills/vesper-authoring/SKILL.md) and the relevant feature recipes. The skill explains how to choose language features, interpret compiler and lint guidance, and verify the result without weakening semantics. It supplements the repository rules in this file.
+
 # Workflow and pull requests
 
 Check open pull requests (`gh pr list --state open`) and issues (`gh issue list --state open`) for collisions before starting work, and open or claim a GitHub issue for your slice first. Target `main` directly from a fresh `origin/main` branch; CI refuses pull requests that carry commits from an unmerged pull request or conflict with `main`.

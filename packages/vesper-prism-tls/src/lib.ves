@@ -1,0 +1,378 @@
+// @vesper/prism-tls: a `@vesper/prism` server that speaks TLS 1.3, so that
+// browsers speak HTTP/2 to it. ALPN agrees `h2` with a client that offers it
+// and `http/1.1` with one that does not; a client that offers neither is
+// refused, and one that offers nothing is served whichever it speaks.
+//
+// The handlers are those of `@vesper/prism`, and each function here is its
+// namesake there with `secure_` for `server_`. A program links the
+// `vesper_crypto_sys` and `vesper_warp_keys` libraries.
+//
+//     let identity = server_identity(in certificate_pem, in key_pem);
+//     // .. `identity` is `Option::Some`
+//     match secure_listen(in loopback(8443), server_config(), sink identity) {
+//         Result::Ok(listening) => {
+//             let mut server = listening;
+//             let _ = secure_serve(inout server, inout app, answer);
+//         },
+//         Result::Err(error) => ..,
+//     }
+pub use @vesper/tls-server::{ServerIdentity, server_identity, server_require_clients};
+use @vesper/flux-tls::TlsError;
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism::pipe::{Pipe, pipe_drained};
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent, StreamingBody};
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    ServerError,
+    server_answer,
+    server_answer_all,
+    server_answer_streaming,
+    server_answer_websocket,
+    server_carry,
+    server_close,
+    server_flush,
+    server_listen,
+    server_port,
+    server_pump,
+    server_receive,
+};
+use @vesper/prism::stream::{BodyEvent, BodyReply};
+use @vesper/prism::websocket::{WsEvent, WsReply, WsSession};
+use @vesper/tcp::{Address, socket_now_secs};
+use @vesper/tls-server::{
+    TlsServer,
+    tls_server,
+    tls_server_close,
+    tls_server_closed,
+    tls_server_connected,
+    tls_server_drain,
+    tls_server_fallback,
+    tls_server_feed,
+    tls_server_half_close,
+    tls_server_mid_message,
+    tls_server_peer_closed,
+    tls_server_send,
+};
+
+// The ALPN names of HTTP/2, which is preferred, and HTTP/1.1.
+const ALPN_HTTP2: Str = "h2";
+const ALPN_HTTP1: Str = "http/1.1";
+// The longest one turn of `secure_serve` waits, so that timeouts are noticed.
+const SERVE_WAIT_MS: i32 = 100;
+
+// The TLS side of one connection.
+struct Session {
+    // The connection's number in the server.
+    id: u64,
+    tls: TlsServer,
+}
+
+struct Layer {
+    identity: ServerIdentity,
+    // The sessions, oldest connection first.
+    sessions: ChunkSeq[Session],
+    // While the connections are gone through: the sessions not yet reached,
+    // the oldest on top.
+    ahead: ChunkSeq[Session],
+}
+
+pub struct SecureServer {
+    // For what `@vesper/prism` does with a server outside a turn, such as
+    // `server_send_text`. Turn it through this package.
+    pub server: Server,
+    layer: Layer,
+}
+
+// Listen on `address` as the server `identity` names. Port zero takes a free
+// one, which `secure_port` gives.
+pub fn secure_listen(
+    in address: Address,
+    config: ServerConfig,
+    sink identity: ServerIdentity,
+) -> Result[SecureServer, ServerError] eff [Ffi[TcpNet]] {
+    match server_listen(in address, config) {
+        Result::Ok(listening) => {
+            let mut server = listening;
+            server_carry(inout server);
+            Result::Ok(
+                SecureServer {
+                    server,
+                    layer: Layer {
+                        identity,
+                        sessions: ChunkSeq::new[Session](),
+                        ahead: ChunkSeq::new[Session](),
+                    },
+                },
+            )
+        },
+        Result::Err(error) => Result::Err(error),
+    }
+}
+
+pub fn secure_port(in secure: SecureServer) -> u16 {
+    server_port(in secure.server)
+}
+
+// Close the listener and every connection, sent or not.
+pub fn secure_close(inout secure.{server.clients, server.listener, layer.sessions}: SecureServer)
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    server_close(inout secure.server);
+    loop {
+        match secure.layer.sessions.pop() {
+            Option::Some(session) => forget(sink session),
+            Option::None => break,
+        }
+    }
+}
+
+pub fn secure_step[S, e: eff](
+    inout secure: SecureServer,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto], e] {
+    match secure_receive(inout secure, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_answer(inout secure.server, inout state, handler);
+    secure_write(inout secure);
+    Result::Ok(())
+}
+
+pub fn secure_step_websocket[S, e: eff](
+    inout secure: SecureServer,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto], e] {
+    match secure_receive(inout secure, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_answer_websocket(inout secure.server, inout state, handler, on_event);
+    secure_write(inout secure);
+    Result::Ok(())
+}
+
+pub fn secure_step_streaming[S, e: eff](
+    inout secure: SecureServer,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto], e] {
+    match secure_receive(inout secure, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_answer_streaming(inout secure.server, inout state, handler, on_body);
+    secure_write(inout secure);
+    Result::Ok(())
+}
+
+pub fn secure_step_all[S, e: eff](
+    inout secure: SecureServer,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    in on_event: fn(inout S, in WsEvent, sink WsSession) -> WsReply eff [e],
+    in on_body: fn(inout S, BodyEvent, sink Responder[StreamingBody]) -> BodyReply eff [e],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto], e] {
+    match secure_receive(inout secure, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    server_answer_all(inout secure.server, inout state, handler, on_event, on_body);
+    secure_write(inout secure);
+    Result::Ok(())
+}
+
+// Serve until waiting on the sockets fails.
+pub fn secure_serve[S, e: eff](
+    inout secure: SecureServer,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto], e] {
+    loop {
+        match secure_step(inout secure, inout state, handler, SERVE_WAIT_MS) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// Wait, read, and decrypt what arrived.
+fn secure_receive(
+    inout secure.{
+        layer,
+        server.accept_after_ms,
+        server.carried,
+        server.clients,
+        server.config,
+        server.listener,
+        server.next_id,
+        server.served,
+        server.set
+    }: SecureServer,
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[TcpNet], Ffi[Crypto]] {
+    match server_receive(inout secure.server, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    pump(inout secure.server, inout secure.layer);
+    Result::Ok(())
+}
+
+// Encrypt what the turn queued, and send it.
+fn secure_write(inout secure.{layer, server.clients, server.served}: SecureServer)
+    eff [Ffi[TcpNet], Ffi[Crypto]] {
+    pump(inout secure.server, inout secure.layer);
+    server_flush(inout secure.server);
+}
+
+// Go through the connections with their sessions beside them, and forget the
+// sessions whose connections are gone.
+fn pump(inout server.{clients, served}: Server, inout layer: Layer) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    loop {
+        match layer.sessions.pop() {
+            Option::Some(session) => layer.ahead.push(sink session),
+            Option::None => break,
+        }
+    }
+    server_pump(inout server, inout layer, carry);
+    loop {
+        match layer.ahead.pop() {
+            Option::Some(session) => forget(sink session),
+            Option::None => break,
+        }
+    }
+}
+
+// The session of connection `id`, or a new one. The connections come oldest
+// first, so the sessions of those passed over are of connections that are gone.
+fn session_of(inout layer.{ahead}: Layer, id: u64) -> Session eff [Ffi[TcpNet], Ffi[Crypto]] {
+    loop {
+        match layer.ahead.pop() {
+            Option::Some(session) => {
+                if session.id == id {
+                    return session;
+                }
+                if session.id > id {
+                    layer.ahead.push(sink session);
+                    break;
+                }
+                forget(sink session);
+            },
+            Option::None => break,
+        }
+    }
+    let mut tls = tls_server(socket_now_secs());
+    tls_server_fallback(inout tls, in ALPN_HTTP1.as_bytes());
+    // A client that has said goodbye may still be reading its responses.
+    tls_server_half_close(inout tls);
+    Session { id, tls }
+}
+
+fn carry(inout layer: Layer, id: u64, inout pipe: Pipe) eff [Ffi[TcpNet], Ffi[Crypto]] {
+    let mut session = session_of(inout layer, id);
+    session_carry(inout session, in layer.identity, inout pipe);
+    layer.sessions.push(sink session);
+}
+
+// Turn what the socket brought into plaintext, and the plaintext the server
+// queued into records.
+fn session_carry(inout session.{tls}: Session, in identity: ServerIdentity, inout pipe: Pipe)
+    eff [Ffi[Crypto]] {
+    // Records are made only once the last ones have left, so that a peer that
+    // does not read holds little.
+    let drained = pipe_drained(in pipe);
+    if !pipe.received.is_empty() && !tls_server_closed(in session.tls) {
+        match decrypt(inout session.tls, in identity, in pipe.received.as_slice()) {
+            Option::Some(plain) => pipe.decoded.extend(in plain.as_slice()),
+            // The alert that says why is waiting to leave.
+            Option::None => {
+                pipe.failed = true;
+            },
+        }
+    }
+    pipe.received.clear();
+    if tls_server_connected(in session.tls) {
+        pipe.ready = true;
+        if drained && !pipe.queued.is_empty() {
+            if !encrypt(inout session.tls, in pipe.queued.as_slice()) {
+                pipe.failed = true;
+            }
+            pipe.queued.clear();
+        }
+    }
+    // The peer's goodbye ends its side as the end of its stream would, and what
+    // it is owed still goes unless the handshake was not over.
+    let over = tls_server_closed(in session.tls);
+    if !pipe.failed && !pipe.ending && (over || tls_server_peer_closed(in session.tls)) {
+        pipe.heard_end = true;
+    }
+    if over {
+        // Nothing more can be said.
+        pipe.queued.clear();
+    } else if pipe.ending && pipe.queued.is_empty() {
+        close(inout session.tls);
+    }
+    pipe.partial = tls_server_mid_message(in session.tls);
+    let records = tls_server_drain(inout session.tls);
+    pipe.wire.extend(in records.as_slice());
+}
+
+// The plaintext in `bytes`, or nothing if the connection failed.
+fn decrypt(
+    inout tls: TlsServer,
+    in identity: ServerIdentity,
+    in bytes: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        Option::Some(tls_server_feed(inout tls, in identity, in ALPN_HTTP2.as_bytes(), in bytes))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Make the records that carry `plain`. False if that failed.
+fn encrypt(inout tls: TlsServer, in plain: Slice[u8]) -> bool eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        tls_server_send(inout tls, in plain);
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+// Say goodbye, if there is a connection to say it on, and wipe the keys.
+fn close(inout tls: TlsServer) eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        tls_server_close(inout tls);
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    };
+}
+
+// Drop the session of a connection that is gone.
+fn forget(sink session: Session) eff [Ffi[Crypto]] {
+    let mut gone = session;
+    close(inout gone.tls);
+}
