@@ -36,8 +36,8 @@ const PARSE_METHOD: Str = "parse_canonical";
 const SERIALIZE_METHOD: Str = "serialize_canonical";
 // Parses a struct with a payload into a region.
 const REGION_PARSE_METHOD: Str = "parse_canonical_in";
-// The methods of every struct beside a marked one, which a marked struct that
-// holds it calls.
+// The methods of a marked struct and of the structs one holds, which the holder
+// calls.
 const WRITE_METHOD: Str = "view_wire_write";
 const PADDING_METHOD: Str = "view_wire_padding";
 
@@ -55,6 +55,57 @@ const MAX_LENGTH: u64 = 18446744073709551615;
 
 fn marked_wire(adt: AdtNode) -> bool {
     adt.wire && !adt.tiled && adt.tile_width >= WIRE_GRAMMAR_FIXED
+}
+
+// The most structs between a marked one and one it holds.
+const MAX_HELD_DEPTH: u64 = 64;
+
+// Whether `outer` is the struct `name` names or holds it, through the wire
+// structs of `a`.
+fn holds_struct(in a: Ast, outer: AdtNode, name: u32, depth: u64) -> bool {
+    if outer.name == name {
+        return true;
+    }
+    if depth > MAX_HELD_DEPTH {
+        return false;
+    }
+    for v in 0..list_len(in a, outer.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, outer.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            continue;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                continue;
+            };
+            let held = type_at(in a, field.ty).a;
+            for k in 0..a.adts.len() {
+                if let Option::Some(inner) = a.adts.at(k) {
+                    if inner.wire
+                        && inner.name == held
+                        && holds_struct(in a, inner, name, depth +% 1)
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+// Whether a marked struct of `a` is `adt` or holds it. No other struct gets
+// helpers: its fields may be of a module that writes none.
+fn needs_codec(in a: Ast, adt: AdtNode) -> bool {
+    for k in 0..a.adts.len() {
+        if let Option::Some(outer) = a.adts.at(k) {
+            if marked_wire(outer) && holds_struct(in a, outer, adt.name, 0) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // What follows the layout of a marked struct.
@@ -105,6 +156,53 @@ struct Encoder {
     padding: String,
 }
 
+// Whether every struct `adt` holds is declared in `a`, and so on down, which
+// makes its helpers call only helpers that are written.
+fn self_contained(in a: Ast, adt: AdtNode, depth: u64) -> bool {
+    if depth > MAX_HELD_DEPTH {
+        return false;
+    }
+    if has_method(in a, adt, WRITE_METHOD) && has_method(in a, adt, PADDING_METHOD) {
+        return true;
+    }
+    for v in 0..list_len(in a, adt.variants) {
+        let row = idx_from_raw[VariantNode](list_at(in a, adt.variants, v));
+        let Option::Some(variant) = a.variants.get(row) else {
+            return false;
+        };
+        for f in 0..list_len(in a, variant.fields) {
+            let id = idx_from_raw[FieldNode](list_at(in a, variant.fields, f));
+            let Option::Some(field) = a.fields.get(id) else {
+                return false;
+            };
+            if wire_const_type(in a, field.ty).is_some() {
+                continue;
+            }
+            let node = type_at(in a, field.ty);
+            let mut spelled = String::new();
+            push_name(inout spelled, in a, node.a);
+            if symbol_eq(in a, node.a, in WIRE_BYTE_ARRAY)
+                || symbol_eq(in a, node.a, in WIRE_ZERO_PAD)
+                || integer(in spelled.as_bytes()).is_some()
+            {
+                continue;
+            }
+            let mut local = false;
+            for k in 0..a.adts.len() {
+                if let Option::Some(inner) = a.adts.at(k) {
+                    if inner.wire && inner.name == node.a {
+                        local = self_contained(in a, inner, depth +% 1);
+                    }
+                }
+            }
+            if !local {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Appends to `methods` what `adt`, a struct with a decoder, does not write
 // itself. `name` names the struct and `constructed` builds it.
 pub fn push_grammar_methods(
@@ -114,6 +212,11 @@ pub fn push_grammar_methods(
     in name: Str,
     in constructed: Str,
 ) {
+    // A struct that holds one of another module gets helpers only for a marked
+    // layout, as that module writes the ones they call only for its own.
+    if !needs_codec(in a, adt) && !self_contained(in a, adt, 0) {
+        return;
+    }
     let mut body = Encoder { writes: String::new(), padding: String::new() };
     let mut at = Offset { fixed: 0, nested: String::new() };
     // The writes of a struct whose length field is taken from the payload.
