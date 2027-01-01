@@ -80,7 +80,6 @@ const PASS_IN: u8 = 0;
 const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
 
-const INT_NONE: u8 = 0;
 const INT_I8: u8 = 1;
 const INT_I16: u8 = 2;
 const INT_I32: u8 = 3;
@@ -92,10 +91,20 @@ const INT_U32: u8 = 8;
 const INT_U64: u8 = 9;
 const INT_USIZE: u8 = 10;
 
-const VAL_SWITCH: u8 = 0;
-const VAL_TEXT: u8 = 1;
-const VAL_OS_STRING: u8 = 2;
-const VAL_INTEGER: u8 = 3;
+// What a `@cli` field holds: a switch, a string, or a machine integer of
+// one of the `INT_*` kinds.
+copy enum CliValue {
+    CliSwitch,
+    CliText,
+    CliOsString,
+    CliInteger(u8),
+}
+
+// A `@cli` field's type: its value, and whether the type is an `Option`.
+copy struct CliFieldType {
+    value: CliValue,
+    optional: bool,
+}
 
 const SPACE: u8 = 32;
 const TAB: u8 = 9;
@@ -169,8 +178,7 @@ copy struct SpanRange {
 
 copy struct CliField {
     name_sym: u32,
-    kind: u8,
-    int_kind: u8,
+    value: CliValue,
     optional: bool,
     short_byte: u8,
     has_range: bool,
@@ -277,29 +285,29 @@ fn alias_name(index: u64) -> Str {
     }
 }
 
-fn integer_kind_of(in a: Ast, sym: u32) -> u8 {
+fn integer_kind_of(in a: Ast, sym: u32) -> Option[u8] {
     if symbol_eq(in a, sym, in "i8") {
-        INT_I8
+        Option::Some(INT_I8)
     } else if symbol_eq(in a, sym, in "i16") {
-        INT_I16
+        Option::Some(INT_I16)
     } else if symbol_eq(in a, sym, in "i32") {
-        INT_I32
+        Option::Some(INT_I32)
     } else if symbol_eq(in a, sym, in "i64") {
-        INT_I64
+        Option::Some(INT_I64)
     } else if symbol_eq(in a, sym, in "isize") {
-        INT_ISIZE
+        Option::Some(INT_ISIZE)
     } else if symbol_eq(in a, sym, in "u8") {
-        INT_U8
+        Option::Some(INT_U8)
     } else if symbol_eq(in a, sym, in "u16") {
-        INT_U16
+        Option::Some(INT_U16)
     } else if symbol_eq(in a, sym, in "u32") {
-        INT_U32
+        Option::Some(INT_U32)
     } else if symbol_eq(in a, sym, in "u64") {
-        INT_U64
+        Option::Some(INT_U64)
     } else if symbol_eq(in a, sym, in "usize") {
-        INT_USIZE
+        Option::Some(INT_USIZE)
     } else {
-        INT_NONE
+        Option::None
     }
 }
 
@@ -595,36 +603,58 @@ fn find_field_source(
     Option::None
 }
 
-fn field_kind_of(in a: Ast, ty: u32) -> (bool, u8, u8, bool) {
+fn field_type_of(in a: Ast, ty: u32) -> Option[CliFieldType] {
     let node = type_at(in a, ty);
     if node.kind != TY_NAMED {
-        return (false, 0, INT_NONE, false);
+        return Option::None;
     }
     let argc = list_len(in a, node.b);
     if argc == 0 {
         if symbol_eq(in a, node.a, in "bool") {
-            return (true, VAL_SWITCH, INT_NONE, false);
+            return Option::Some(CliFieldType { value: CliValue::CliSwitch, optional: false });
         }
         if symbol_eq(in a, node.a, in "String") {
-            return (true, VAL_TEXT, INT_NONE, false);
+            return Option::Some(CliFieldType { value: CliValue::CliText, optional: false });
         }
         if symbol_eq(in a, node.a, in "OsStr") {
-            return (true, VAL_OS_STRING, INT_NONE, false);
+            return Option::Some(CliFieldType { value: CliValue::CliOsString, optional: false });
         }
-        let ik = integer_kind_of(in a, node.a);
-        if ik != INT_NONE {
-            return (true, VAL_INTEGER, ik, false);
-        }
-        return (false, 0, INT_NONE, false);
+        let Option::Some(kind) = integer_kind_of(in a, node.a) else {
+            return Option::None;
+        };
+        return Option::Some(CliFieldType { value: CliValue::CliInteger(kind), optional: false });
     }
     if argc == 1 && symbol_eq(in a, node.a, in "Option") {
         let inner = list_at(in a, node.b, 0);
-        let (ok, vk, ik, inner_opt) = field_kind_of(in a, inner);
-        if ok && !inner_opt && vk != VAL_SWITCH {
-            return (true, vk, ik, true);
+        let Option::Some(found) = field_type_of(in a, inner) else {
+            return Option::None;
+        };
+        if !found.optional && !is_switch(found.value) {
+            return Option::Some(CliFieldType { value: found.value, optional: true });
         }
     }
-    (false, 0, INT_NONE, false)
+    Option::None
+}
+
+fn integer_of(value: CliValue) -> Option[u8] {
+    match value {
+        CliValue::CliInteger(kind) => Option::Some(kind),
+        _ => Option::None,
+    }
+}
+
+fn is_os_string(value: CliValue) -> bool {
+    match value {
+        CliValue::CliOsString => true,
+        _ => false,
+    }
+}
+
+fn is_switch(value: CliValue) -> bool {
+    match value {
+        CliValue::CliSwitch => true,
+        _ => false,
+    }
 }
 
 fn is_valid_snake_name(in name: Slice[u8]) -> bool {
@@ -747,8 +777,7 @@ fn build_help(
         let f = fields.try_get(i)
             .unwrap_or(CliField {
                 name_sym: 0,
-                kind: 0,
-                int_kind: 0,
+                value: CliValue::CliSwitch,
                 optional: false,
                 short_byte: 0,
                 has_range: false,
@@ -765,7 +794,7 @@ fn build_help(
             push_str(inout help, in ", ");
         }
         push_long_flag(in a, f.name_sym, inout help);
-        if f.kind != VAL_SWITCH {
+        if !is_switch(f.value) {
             push_str(inout help, in " <");
             push_symbol(in a, f.name_sym, inout help);
             push_str(inout help, in ">");
@@ -805,7 +834,7 @@ fn write_field_code(
     in status: Slice[u8],
     inout r#out: ChunkSeq[u8],
 ) {
-    if f.kind == VAL_SWITCH {
+    if is_switch(f.value) {
         push_str(inout r#out, in "let ");
         r#out.extend(in prefix);
         push_str(inout r#out, in "field_");
@@ -829,80 +858,85 @@ fn write_field_code(
     if f.optional {
         push_str(inout r#out, in "Option::Some(");
     }
-    if f.kind == VAL_TEXT {
-        push_str(
-            inout r#out,
-            in "match String::from_utf8(in raw.as_slice()) {\n            Option::Some(text) => text,\n            Option::None => return ",
-        );
-        r#out.extend(in status);
-        push_str(inout r#out, in "(");
-        r#out.extend(in prefix);
-        push_str(inout r#out, in "usage_error(in ");
-        push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-        push_str(inout r#out, in ")),\n        }");
-    } else if f.kind == VAL_OS_STRING {
-        r#out.extend(in prefix);
-        push_str(inout r#out, in "os_bytes(in raw.as_slice())");
-    } else {
-        let parse_fn = if integer_is_signed(f.int_kind) {
-            "parse_i64"
-        } else {
-            "parse_u64"
-        };
-        let (base_signed, base_min_mag, base_max_mag) = if integer_is_signed(f.int_kind) {
-            integer_bounds(INT_I64)
-        } else {
-            integer_bounds(INT_U64)
-        };
-        let (has_range, min_neg, min_mag, max_neg, max_mag) = if f.has_range {
-            (true, f.min_neg, f.min_mag, f.max_neg, f.max_mag)
-        } else {
-            let (s, lo, hi) = integer_bounds(f.int_kind);
-            (false, s, lo, false, hi)
-        };
-        let _ = has_range;
-        let cmp_min = min_neg != base_signed || min_mag != base_min_mag;
-        let cmp_max = max_neg || max_mag != base_max_mag;
-
-        push_str(inout r#out, in "{\n                let number = match ");
-        r#out.extend(in prefix);
-        push_str(inout r#out, in parse_fn);
-        push_str(
-            inout r#out,
-            in "(in raw.as_slice()) {\n                    Result::Ok(number) => number,\n                    Result::Err(_) => return ",
-        );
-        r#out.extend(in status);
-        push_str(inout r#out, in "(");
-        r#out.extend(in prefix);
-        push_str(inout r#out, in "usage_error(in ");
-        push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-        push_str(inout r#out, in ")),\n                };\n                ");
-        if cmp_min || cmp_max {
-            push_str(inout r#out, in "if ");
-            if cmp_min {
-                push_str(inout r#out, in "number < (");
-                push_bound(inout r#out, min_neg, min_mag);
-                push_str(inout r#out, in ")");
-                if cmp_max {
-                    push_str(inout r#out, in " || ");
-                }
-            }
-            if cmp_max {
-                push_str(inout r#out, in "number > (");
-                push_bound(inout r#out, max_neg, max_mag);
-                push_str(inout r#out, in ")");
-            }
-            push_str(inout r#out, in " { return ");
+    match f.value {
+        CliValue::CliSwitch => {},
+        CliValue::CliText => {
+            push_str(
+                inout r#out,
+                in "match String::from_utf8(in raw.as_slice()) {\n            Option::Some(text) => text,\n            Option::None => return ",
+            );
             r#out.extend(in status);
             push_str(inout r#out, in "(");
             r#out.extend(in prefix);
             push_str(inout r#out, in "usage_error(in ");
             push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-            push_str(inout r#out, in ")); }");
-        }
-        push_str(inout r#out, in "\n                wrapping_");
-        push_str(inout r#out, in integer_name(f.int_kind));
-        push_str(inout r#out, in "(number)\n            }");
+            push_str(inout r#out, in ")),\n        }");
+        },
+        CliValue::CliOsString => {
+            r#out.extend(in prefix);
+            push_str(inout r#out, in "os_bytes(in raw.as_slice())");
+        },
+        CliValue::CliInteger(int_kind) => {
+            let parse_fn = if integer_is_signed(int_kind) {
+                "parse_i64"
+            } else {
+                "parse_u64"
+            };
+            let (base_signed, base_min_mag, base_max_mag) = if integer_is_signed(int_kind) {
+                integer_bounds(INT_I64)
+            } else {
+                integer_bounds(INT_U64)
+            };
+            let (has_range, min_neg, min_mag, max_neg, max_mag) = if f.has_range {
+                (true, f.min_neg, f.min_mag, f.max_neg, f.max_mag)
+            } else {
+                let (s, lo, hi) = integer_bounds(int_kind);
+                (false, s, lo, false, hi)
+            };
+            let _ = has_range;
+            let cmp_min = min_neg != base_signed || min_mag != base_min_mag;
+            let cmp_max = max_neg || max_mag != base_max_mag;
+
+            push_str(inout r#out, in "{\n                let number = match ");
+            r#out.extend(in prefix);
+            push_str(inout r#out, in parse_fn);
+            push_str(
+                inout r#out,
+                in "(in raw.as_slice()) {\n                    Result::Ok(number) => number,\n                    Result::Err(_) => return ",
+            );
+            r#out.extend(in status);
+            push_str(inout r#out, in "(");
+            r#out.extend(in prefix);
+            push_str(inout r#out, in "usage_error(in ");
+            push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
+            push_str(inout r#out, in ")),\n                };\n                ");
+            if cmp_min || cmp_max {
+                push_str(inout r#out, in "if ");
+                if cmp_min {
+                    push_str(inout r#out, in "number < (");
+                    push_bound(inout r#out, min_neg, min_mag);
+                    push_str(inout r#out, in ")");
+                    if cmp_max {
+                        push_str(inout r#out, in " || ");
+                    }
+                }
+                if cmp_max {
+                    push_str(inout r#out, in "number > (");
+                    push_bound(inout r#out, max_neg, max_mag);
+                    push_str(inout r#out, in ")");
+                }
+                push_str(inout r#out, in " { return ");
+                r#out.extend(in status);
+                push_str(inout r#out, in "(");
+                r#out.extend(in prefix);
+                push_str(inout r#out, in "usage_error(in ");
+                push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
+                push_str(inout r#out, in ")); }");
+            }
+            push_str(inout r#out, in "\n                wrapping_");
+            push_str(inout r#out, in integer_name(int_kind));
+            push_str(inout r#out, in "(number)\n            }");
+        },
     }
 
     if f.optional {
@@ -1010,8 +1044,7 @@ fn write_wrapper(
         let f = fields.try_get(i)
             .unwrap_or(CliField {
                 name_sym: 0,
-                kind: 0,
-                int_kind: 0,
+                value: CliValue::CliSwitch,
                 optional: false,
                 short_byte: 0,
                 has_range: false,
@@ -1031,7 +1064,7 @@ fn write_wrapper(
         push_short_flag(f.short_byte, inout r#out);
         r#out.push(QUOTE);
         push_str(inout r#out, in ", ");
-        if f.kind == VAL_SWITCH {
+        if is_switch(f.value) {
             push_str(inout r#out, in "true");
         } else {
             push_str(inout r#out, in "false");
@@ -1065,8 +1098,7 @@ fn write_wrapper(
         let f = fields.try_get(i)
             .unwrap_or(CliField {
                 name_sym: 0,
-                kind: 0,
-                int_kind: 0,
+                value: CliValue::CliSwitch,
                 optional: false,
                 short_byte: 0,
                 has_range: false,
@@ -1086,8 +1118,7 @@ fn write_wrapper(
         let f = fields.try_get(i)
             .unwrap_or(CliField {
                 name_sym: 0,
-                kind: 0,
-                int_kind: 0,
+                value: CliValue::CliSwitch,
                 optional: false,
                 short_byte: 0,
                 has_range: false,
@@ -1452,7 +1483,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     let res_ty = type_at(in a, entry.result);
     let res_ok = (res_ty.kind == TY_NAMED
         && list_len(in a, res_ty.b) == 0
-        && integer_kind_of(in a, res_ty.a) != INT_NONE)
+        && integer_kind_of(in a, res_ty.a) != Option::None)
         || type_is_unit(in a, entry.result);
     if !param_valid || list_len(in a, entry.generics) != 0 || effs.tail != none() || !res_ok {
         return invalid_cli(
@@ -1503,14 +1534,13 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         ) else {
             return invalid_cli(attr_start, attr_end, in "could not locate @cli field");
         };
-        let (ok, vk, ik, opt) = field_kind_of(in a, field.ty);
-        if !ok {
+        let Option::Some(found) = field_type_of(in a, field.ty) else {
             return invalid_cli(
                 meta.span_start,
                 meta.span_end,
                 in "@cli fields require bool, String, OsStr, a machine integer, or Option of a value type",
             );
-        }
+        };
         let fname = source[meta.name_start..meta.name_end];
         if !is_valid_snake_name(in fname) {
             return invalid_cli(
@@ -1520,14 +1550,14 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             );
         }
         if meta.has_range {
-            if vk != VAL_INTEGER {
+            let Option::Some(kind) = integer_of(found.value) else {
                 return invalid_cli(
                     meta.span_start,
                     meta.span_end,
                     in "@cli range refinements require an integer field",
                 );
-            }
-            let (signed, lo_mag, hi_mag) = integer_bounds(ik);
+            };
+            let (signed, lo_mag, hi_mag) = integer_bounds(kind);
             if !bound_le(meta.min_neg, meta.min_mag, meta.max_neg, meta.max_mag)
                 || !bound_le(signed, lo_mag, meta.min_neg, meta.min_mag)
                 || !bound_le(meta.max_neg, meta.max_mag, false, hi_mag)
@@ -1549,9 +1579,8 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         }
         cli_fields.push(CliField {
             name_sym: field.name,
-            kind: vk,
-            int_kind: ik,
-            optional: opt,
+            value: found.value,
+            optional: found.optional,
             short_byte,
             has_range: meta.has_range,
             min_neg: meta.min_neg,
@@ -1595,8 +1624,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             .try_get(fi)
             .unwrap_or(CliField {
                 name_sym: 0,
-                kind: 0,
-                int_kind: 0,
+                value: CliValue::CliSwitch,
                 optional: false,
                 short_byte: 0,
                 has_range: false,
@@ -1607,7 +1635,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
                 doc_start: 0,
                 doc_end: 0,
             });
-        if f.kind == VAL_OS_STRING {
+        if is_os_string(f.value) {
             needs_os_bytes = true;
             break;
         }
