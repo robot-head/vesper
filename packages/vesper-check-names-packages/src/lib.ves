@@ -203,6 +203,9 @@ impl GraphKeys {
 }
 
 test {
+    use self::resolve::sugar_use;
+    use self::state::find_module;
+
     fn fixture_word(inout graph: ChunkSeq[u8], value: u64) {
         let offset = graph.len();
         graph.resize(offset +% 8, 0);
@@ -546,6 +549,108 @@ test {
         let metadata = assembly_metadata(sink assembly);
         metadata.diagnostic_rows.len() == 6
             && metadata.diagnostic_rows.try_get(1) == Option::Some(expected)
+    }
+
+    fn guard_loaded_import(in graph: Slice[u8]) -> bool {
+        // The exact import-only graph parser/collector used by the existing
+        // pre-enforestation horizon, not pre-supplied St rows.
+        let mut loader = st_new();
+        decode_bytes(inout loader, in graph);
+        collect_imports_bytes(inout loader, in graph);
+        if loader.parse_errors != 0 || at32(in loader.mod_use_len, 0) != 1 {
+            return false;
+        }
+        let row = at32(in loader.mod_use_first, 0);
+        if !sugar_use(in loader, w(row)) {
+            return false;
+        }
+        let start = at32(in loader.use_start, w(row));
+        let end = at32(in loader.use_end, w(row));
+        let mut shown = String::new();
+        let target = use_module(inout loader, 0, row, inout shown);
+        target == none()
+            && loader.err_code == 114
+            && loader.err_start == start
+            && loader.err_end == end
+            && start < end
+            && resolve_sugar_imports_bytes(in graph).is_empty()
+    }
+
+    fn guard_source(in root: Str) -> bool {
+        let graph = exclusion_graph(in root);
+        guard_loaded_import(in graph.as_slice())
+    }
+
+    fn test_sugar_syntax_graph_guard() -> bool {
+        guard_source(in "use sugar self::b::inc;")
+            && guard_source(in "use sugar self::b::{inc as on_fail, f as _, ..};")
+            && guard_source(in "use sugar self::b::..;")
+            && guard_source(in "pub use sugar self::b::..;")
+            && guard_source(in "use sugar sys::os::..;")
+            && guard_source(in "use sugar self::b::inc as Upper;")
+            && guard_source(in "use sugar self::b::Point;")
+    }
+
+    fn forged_graph() -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "fabricated.ves");
+        fixture_word(inout graph, 256);
+        fixture_word(inout graph, 2);
+        fixture_module(inout graph, 0, in "", in "use sugar self::f as chosen;");
+        fixture_module(inout graph, 1, in "$sugar_import", in "pub fn f() -> u64 { 42 }");
+        fixture_word(inout graph, 0);
+        // A real public sugar declaration suffix in the fabricated module. If
+        // the marker were treated as an ordinary path, the old horizon could
+        // resolve and activate this declaration.
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "f");
+        fixture_word(inout graph, 1);
+        graph
+    }
+
+    fn test_fabricated_marker_is_not_ordinary_module() -> bool {
+        let graph = forged_graph();
+        let mut loader = st_new();
+        decode_bytes(inout loader, in graph.as_slice());
+        collect_imports_bytes(inout loader, in graph.as_slice());
+        let Option::Some(marker) = loader.interner.lookup(in "$sugar_import") else {
+            return false;
+        };
+        let mut path = ChunkSeq::new[u32]();
+        path.push(marker.id());
+        if find_module(in loader, 0, in path) != 1 {
+            return false;
+        }
+        guard_loaded_import(in graph.as_slice())
+    }
+
+    fn test_ordinary_sugar_import_compatibility() -> bool {
+        let named = exclusion_graph(in "use self::b::inc as chosen;");
+        let imports = resolve_sugar_imports_bytes(in named.as_slice());
+        if imports.len() != 1 {
+            return false;
+        }
+        let selected = match imports.try_get(0) {
+            Option::Some(binding) =>
+                binding.caller_module == 0
+                    && binding.definition_module == 1
+                    && binding.local_name.as_str() == "chosen"
+                    && binding.definition_name.as_str() == "inc",
+            Option::None => false,
+        };
+        let rest = exclusion_graph(in "use self::b::..;");
+        let omitted = exclusion_graph(in "use self::b::{inc as _, ..};");
+        selected
+            && resolve_sugar_imports_bytes(in rest.as_slice()).is_empty()
+            && resolve_sugar_imports_bytes(in omitted.as_slice()).is_empty()
     }
 
     fn test_exclusions_refuse_missing_private_and_module_aliases() -> bool {
