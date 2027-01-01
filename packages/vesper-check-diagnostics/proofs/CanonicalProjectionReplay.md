@@ -80,7 +80,7 @@ on that exact emission using `--trust=0`; the original 51 baseline statements
 and six selected mutation statements audited only standard
 `propext, Classical.choice, Quot.sound`, no sorry or admissions. The additive
 replay rechecked the 51 baseline statements and adds 26 kernel/audit
-statements, for 77 baseline statements; see below.
+statements, for 77 baseline statements at the second head; the final complete enumeration extension adds another 22 audited kernel statements (99 total). See below.
 No hosted CI run claimed.
 
 - **28 concrete actual emitted observation equations** with independent
@@ -166,9 +166,10 @@ additional Lean modules (26 audited statements). They establish:
   interpretation as a nonwrapping packed offset requires the existing
   word/representation premise.
 
-These theorems do **not** prove the entire read_modes outer call and
-argument enumeration: block21's actual argument_projection return
-value and the incoming modes are premises. The exact selected argument
+At the second head these theorems did not prove the entire read_modes
+outer call and argument enumeration: block21's actual argument_projection
+return value and the incoming modes were premises. The final extension
+below discharges that particular selection/iteration premise. The exact selected argument
 path begins with that real result, not a guessed mode stream. The full
 arbitrary callee resolution/parser/root identity, global packed wire
 encoding/decoder, stable version and physical representation remain
@@ -185,6 +186,110 @@ both returned respectively 115, 117, 100, 118, 112, 120, 100, 100.
 The other twelve source mutations and three mutated Lean emission
 pairs below refer to the original exact-source validation, not a new
 rerun. No CI or production code change.
+
+## Complete arbitrary canonical source mode enumeration
+
+The final extension retains the same exact 47,892-byte Vesper source
+and the same normal emitted Lean module, and adds five modules (22
+kernel/audit statements):
+
+- **ArgumentProjection (3):** actual direct unqualified canonical
+  callee resolution via fn_index (zero entry means unresolved; otherwise
+  entry minus one), actual declaration-span selection and count check,
+  and complete arbitrary argument_projection replay for any finite
+  supplied rows. The independent model exactly rejects non-name or
+  shadowed callee, absent function, effectful signature, wrong signature
+  arity or index, unprojected formal, explicit pass mismatch, missing
+  formal span, or mismatched declared path count. The implicit argument
+  does not require an explicit pass equality. This only uses the
+  adapter's direct canonical name mapping; no claim about arbitrary
+  qualified/generic/dynamic resolution or lexical source binding.
+- **ModeStep (2):** explicit monotone sufficient-fuel premise and
+  actual read_modes block20 transition, using the proved actual
+  argument_projection result rather than assuming the parameter.
+  Ordinary or absent projected selection skips, invalid selected
+  modes refuse, homogeneous flags skip, and actual accepted mixed Read
+  selection publishes one typed row and advances or refuses on invalid
+  or duplicate offset. The model does not confuse lack of a projection
+  in this producer with source checker validity.
+- **ModeFold (6):** arbitrary actual nested argument and expression
+  iteration loops, actual non-Call skip, call arity bound, argument
+  index advance, source expression index advance, and the actual
+  block11 initialization. Fuel costs reflect each emitted continuation;
+  sufficient fuel is a conservative explicit condition for real
+  subcalls and every reached prefix state.
+- **ReadModesComplete (5):** actual multiple_projections finite
+  traversal, skipped lowering refusal, no-multiple empty output, and
+  the actual public read_modes function. The nontrivial case takes the
+  actual emitted projections_of subcall returning `(proj, ck')` at
+  the computed parent fuel as an explicit premise (not an arbitrary
+  supplied result without a real subcall). The resulting `proj.valid`
+  gate refuses or traverses the updated checker rows. The theorem is
+  conditional on this declaration producer, not a proof of arbitrary
+  parser or full projections_of extraction.
+- **ModeStream (6):** independent ordered list of all selected mixed
+  argument entries from the finite source-expression index list and
+  each actual call's argument-index list. Each entry's operand is the
+  read-selection model and its mode words are the declared path passes.
+  For every successful actual emitted read_modes call under the
+  stated premises, the returned `reads` and `passes` are exactly the
+  independently flattened entries and their cumulative prior-prefix
+  offset rows, starting from zero. The actual compiler outer and inner
+  loops are not replaced by an unproved source-order assumption.
+
+The final public theorem is `read_modes_complete_stream`. It proves
+the complete canonical enumeration and ordered publication conditional
+on the actual declaration result, canonical resolved typed rows, exact
+fuel, and finite word/accessor bounds. Its readiness predicate is
+defined recursively over reached prefix states; it supplies sufficient
+arithmetic fuel for subcalls, not their semantic result. The prior
+argument_projection premise is now derived by the real emitted
+argument_projection theorem. A source expression index must also fit
+u32 to interpret the model's actual n32 conversion as identity. Offsets
+are actual u64 conversions; interpretation as nonwrapping offsets and
+the previous-mode duplicate-refusal guarantee require the existing
+representation/sentinel bounds. The emitted helper's span/path
+comparison is **not** root identity (case21); the actual upstream
+root/alias/version/physical heap/source-to-PCG mapping and packed wire
+encoding/decoder still need independent evidence. This is not a proof
+of the full Chapter 1 criterion.
+
+Final replay validation on the exact unchanged source: JSON checker [],
+28 complete independent runtime states, evaluator42 and Linux native
+exit42. Fresh normal emission SHA unchanged; all previous 77 and new 22
+kernel statements replayed (99 total). Every axiom report was checked:
+only subsets of `propext, Classical.choice, Quot.sound`, no errors,
+warnings or `sorryAx`. Eight affected previous actual source mutants
+9/11/13/14/15/17/18/19 again checked []/built and produced changed
+evaluator and native results 115/117/100/118/112/120/100/100. Three new
+actual source mutations (each single occurrence, unchanged fixture and
+oracle) independently check [], build, and change both outcomes:
+
+| Mutation | Exact old → new fragment | Evaluator and native exit |
+| --- | --- | --- |
+| Argument selection shadow | `if callee.kind != E_NAME || ex_site(in ck, ex.x) != NONE64 {` → `if callee.kind != E_NAME {` | 107 |
+| Argument selection arity | `if sig.effect != NONE32 || sig.param_count != ex.n || i >= widen_u64(sig.param_count) {` → `if sig.effect != NONE32 || i >= widen_u64(sig.param_count) {` | 109 |
+| Actual call traversal | Exact block below | 100 |
+
+Old:
+```vesper
+if call.kind != E_CALL {
+            continue;
+        }
+        for i in 0..w(call.n) {
+```
+New:
+```vesper
+if call.kind == E_CALL {
+            continue;
+        }
+        for i in 0..w(call.n) {
+```
+
+These three mutations are runtime/evaluator evidence, not separate
+mutated kernel emission audits. The original three kernel mutant
+pairs and other prior mutation controls below remain historical
+exact-source evidence. No hosted CI or compiler production change.
 
 ## Independent complete fixture cases
 
@@ -524,6 +629,10 @@ for name in AllBranches OuterScan SelectedMode Classify ProjectedAt Composition;
   cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
 done
 for name in ReadPath ModeAppend AllBranches OuterScan SelectedMode Classify ProjectedAt Composition; do
+  LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
+done
+for name in ArgumentProjection ModeStep ModeFold ReadModesComplete ModeStream; do
+  cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
   LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
 done
 ```
