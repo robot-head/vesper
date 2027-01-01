@@ -80,7 +80,7 @@ on that exact emission using `--trust=0`; the original 51 baseline statements
 and six selected mutation statements audited only standard
 `propext, Classical.choice, Quot.sound`, no sorry or admissions. The additive
 replay rechecked the 51 baseline statements and adds 26 kernel/audit
-statements, for 77 baseline statements at the second head; the final complete enumeration extension adds another 22 audited kernel statements (99 total). See below.
+statements, for 77 baseline statements at the second head; the complete enumeration extension added another 22 audited kernel statements (99 total). The declaration producer extension below adds 28 distinct kernel statements (127 total). See below.
 No hosted CI run claimed.
 
 - **28 concrete actual emitted observation equations** with independent
@@ -189,7 +189,7 @@ rerun. No CI or production code change.
 
 ## Complete arbitrary canonical source mode enumeration
 
-The final extension retains the same exact 47,892-byte Vesper source
+The complete enumeration extension retains the same exact 47,892-byte Vesper source
 and the same normal emitted Lean module, and adds five modules (22
 kernel/audit statements):
 
@@ -237,7 +237,7 @@ kernel/audit statements):
   offset rows, starting from zero. The actual compiler outer and inner
   loops are not replaced by an unproved source-order assumption.
 
-The final public theorem is `read_modes_complete_stream`. It proves
+The complete enumeration theorem `read_modes_complete_stream` proves
 the complete canonical enumeration and ordered publication conditional
 on the actual declaration result, canonical resolved typed rows, exact
 fuel, and finite word/accessor bounds. Its readiness predicate is
@@ -254,7 +254,7 @@ root/alias/version/physical heap/source-to-PCG mapping and packed wire
 encoding/decoder still need independent evidence. This is not a proof
 of the full Chapter 1 criterion.
 
-Final replay validation on the exact unchanged source: JSON checker [],
+Complete enumeration replay validation on the exact unchanged source: JSON checker [],
 28 complete independent runtime states, evaluator42 and Linux native
 exit42. Fresh normal emission SHA unchanged; all previous 77 and new 22
 kernel statements replayed (99 total). Every axiom report was checked:
@@ -290,6 +290,139 @@ These three mutations are runtime/evaluator evidence, not separate
 mutated kernel emission audits. The original three kernel mutant
 pairs and other prior mutation controls below remain historical
 exact-source evidence. No hosted CI or compiler production change.
+
+## Actual full declaration producer and validation linked to read_modes
+
+The next extension discharges the previous arbitrary declaration
+generation subcall premise. It adds five exact checked Lean modules
+(28 distinct kernel/audit statements) without changing the source
+or the normal Lean emission. The remaining direct-argument binding
+premise is explicit: for each visited AST argument with written
+projections, the actual emitted `direct_argument$fuel` subcall must
+return the given direct row at sufficient fuel. It is not a proof
+of the arbitrary root/alias/name resolver.
+
+- **DeclGeneration (5):** actual `projections_of` blocks1–27, nested
+  arbitrary parameter/path/component loops; actual zero-count skip,
+  mode count mismatch refusal with prefix rows retained, default formal
+  pass when the written mode list is empty, explicit mode byte from
+  the supplied mode list otherwise, ordered canonical symbols, and
+  exact param/path prefix offsets. The emitted name adapter leaves
+  checker state unchanged; it does not prove the real spelling interner.
+- **DeclValidation (6):** full actual argument validation blocks28–44.
+  Ordinary arguments with no written projections skip. The actual
+  direct_argument subcall result is an input equality premise at each
+  visited projected argument; a missing place or nonexplicit marker
+  invalidates and clears accumulated mismatches, and returns. Otherwise
+  the already proved actual argument_projection and complete
+  argument_matches execute at sufficient fuel, including absent or
+  wrong branch-word count refusal. A mismatch invalidates and appends
+  that exact place; valid matches continue. Declaration storage is
+  preserved. All actual prefix-state and finite fuel requirements
+  are explicit in `validationReady`.
+- **DeclProducerComposition (5):** actual `projections_of$fuel`
+  equals the complete model under the direct-row premise. It supplies
+  the exact emitted declaration producer result required by
+  `read_modes_complete_stream`. The resulting
+  `read_modes_from_producer` theorem composes the actual full
+  declaration and argument-validation traversal with the actual
+  complete source mode enumeration at compatible sufficient fuel.
+  Separate logical pairwise nonoverlap implies distinct mode/path
+  rows, not a theorem of the entire projections_sound checker.
+- **DeclEncoding (6):** independently enumerated AST parameter entries
+  and per-parameter branches in source list order; exact flattened
+  canonical symbol lists, path records (symbol prefix count, length,
+  declared mode) and formal parameter records (span, path prefix count,
+  count). Successful complete producer preserves these exact list
+  encodings despite subsequent argument validation.
+- **DeclValidity (6):** actual producer validity establishes that
+  every reached AST argument validates, with no recovery to valid
+  after mismatch/refusal; a successful selected argument with written
+  branches satisfies the earlier actual branch permutation theorem
+  under the separate nonoverlap and nonwrapping count premise. This
+  is distinct from mere declaration generation: case23 permits
+  duplicate declaration rows and still requires the separate actual
+  projections_sound overlap guard.
+
+For the actual `read_modes_from_producer` composition, the given
+direct rows occur in the premises as equalities to the real
+`direct_argument$fuel` subcalls at every relevant visited argument,
+not as an unconstrained guessed result. The actual parser, lexical
+root/alias identity, arbitrary direct_argument resolver proof, real
+interner, full projections_sound, packed wire encoding/decoder,
+version stability and physical ownership correspondence remain
+external. UInt32/UInt8 conversion wrap semantics are retained; source
+identity and nonwrapping offsets/mode words require the admitted
+typed-row and representation bounds. No proof of the complete Chapter
+1 criterion is claimed.
+
+Final validation: all 99 previous distinct baseline kernel statements
+rechecked against a fresh byte-identical normal emitted module plus
+28 distinct new statements (127 total). Every axiom report checked
+only standard subsets of `propext, Classical.choice, Quot.sound`;
+no warnings, errors or sorry. The old Permutation module and the
+existing AllBranches module both define a private theorem-side helper
+named branchPath. For the new composition only, the exact existing
+Permutation proof is imported via a reproducible namespace-only
+scratch copy (below). All 13 statements of this copy also replayed,
+not counted anew. No original proof is edited. The same 28 complete
+independent runtime cases pass checker JSON[], evaluator 42, Linux
+native exit42. Four new exact single-hunk actual source mutations
+check clean, build and distinguish both evaluator and native results:
+
+| Mutation | Evaluator and native exit |
+| --- | --- |
+| Ignore declaration mode count mismatch | 124 |
+| Invert default/explicit declaration mode selection | 100 |
+| Shift first projected path offset by one | 100 |
+| Keep validity after argument branch mismatch | 102 |
+
+Exact old → new fragments (each occurs once):
+
+```vesper
+if modes != 0 && modes != count {
+```
+→
+```vesper
+if false {
+```
+
+```vesper
+let pass = if modes == 0 {
+                p.pass
+```
+→
+```vesper
+let pass = if modes != 0 {
+                p.pass
+```
+
+```vesper
+first: paths.len(),
+            count,
+```
+→
+```vesper
+first: paths.len() +% 1,
+            count,
+```
+
+```vesper
+if !argument_matches(inout ck, in a, in proj, arg, pi) {
+                proj.valid = false;
+```
+→
+```vesper
+if !argument_matches(inout ck, in a, in proj, arg, pi) {
+                proj.valid = true;
+```
+
+These four mutations are new actual runtime/evaluator checks, not
+mutated kernel emission audits. Earlier source mutations and mutated
+Lean pairs refer to prior runs with the same source bytes; they were
+not re-executed in this final extension. No hosted CI or production
+compiler change. All nine production source blob locks rechecked
+against current main and unchanged.
 
 ## Independent complete fixture cases
 
@@ -632,6 +765,15 @@ for name in ReadPath ModeAppend AllBranches OuterScan SelectedMode Classify Proj
   LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
 done
 for name in ArgumentProjection ModeStep ModeFold ReadModesComplete ModeStream; do
+  cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
+  LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
+done
+# The original exact permutation proof remains unchanged; isolate its
+# Lean namespace mechanically to avoid the duplicate branchPath name.
+sed 's/Vesper\.CanonicalProjection/Vesper.CanonicalPermutation/g' \
+  "$proofs/CanonicalProjectionPermutationProof.lean" >PermutationLinked.lean
+LEAN_PATH="$work" "$LEAN" --trust=0 -o PermutationLinked.olean PermutationLinked.lean
+for name in DeclGeneration DeclValidation DeclProducerComposition DeclEncoding DeclValidity; do
   cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
   LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
 done
