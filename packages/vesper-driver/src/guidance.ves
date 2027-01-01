@@ -2,6 +2,23 @@
 // catalog shared by `vesper lint`, `vesper check`, and the frontend diagnostic
 // enricher. Contains no I/O and no ambient state.
 
+test {
+    fn test_region_checkpoint_guidance_preserves_selected_value() -> bool {
+        let Option::Some(feature) = feature_entry(9) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "regions-and-fip")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let first = scratch.box(a); let second = scratch.box(b); if scratch.get(first) == target { scratch.get(first) } else { scratch.get(second) } } }",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let mark = scratch.checkpoint(); let first = scratch.box(a); let selected = scratch.get(first); scratch.rewind(sink mark); if selected == target { selected } else { let keep = scratch.checkpoint(); let second = scratch.box(b); let value = scratch.get(second); scratch.commit(sink keep); value } } }",
+            )
+    }
+}
+
 const CONTEXT_BEFORE: u64 = 48;
 const CONTEXT_AFTER: u64 = 48;
 const MAX_IDENT_BYTES: u64 = 64;
@@ -646,10 +663,10 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "regions-and-fip",
             title: "Lexical Regions & FIP Reuse",
             codes: "L0204, L0205, L0611, L0612",
-            summary: "Scoped arenas (`region r { ... }`) demote heap `Alloc` effects into bounded lexical memory, and FIP reuses matched constructor cells in place.",
-            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
-            after: "let mut xs = ChunkSeq::with_capacity[u64](n); for i in 0..n { xs.push(i); }",
-            agent_hint: "Reserve capacity before bounded loops (L0611), fuse single-use temporary sequences (L0612), and scope scratch allocations inside `region` (L0204).",
+            summary: "Bounded lexical `region r(bytes) { ... }` scopes scratch storage; LIFO checkpoints can rewind speculative allocations or commit them. FIP reuses matched constructor cells in place.",
+            before: "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let first = scratch.box(a); let second = scratch.box(b); if scratch.get(first) == target { scratch.get(first) } else { scratch.get(second) } } }",
+            after: "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let mark = scratch.checkpoint(); let first = scratch.box(a); let selected = scratch.get(first); scratch.rewind(sink mark); if selected == target { selected } else { let keep = scratch.checkpoint(); let second = scratch.box(b); let value = scratch.get(second); scratch.commit(sink keep); value } } }",
+            agent_hint: "Reserve capacity before bounded loops and fuse single-use temporary sequences only when resource and effect contracts permit. For bounded non-escaping scratch values, `checkpoint()` creates a linear LIFO mark: consume it exactly once with `commit(sink mark)` or `rewind(sink mark)`, newest first and acquired/consumed directly in the same block. Copy the needed result before rewind; never keep invalidated handles or discard live linear resources. This example preserves the selected value but intentionally changes which scratch allocations occur and their watermark; apply only when that policy change is acceptable. Use checked `@fip` for matching constructor reuse, not a general allocation guarantee.",
         }),
         10 => Option::Some(FeatureDoc {
             slug: "generics-syntax",
