@@ -17,7 +17,7 @@ Write Vesper in its own language model, not a transliteration of Rust. Select la
    - `vesper doc --help`, `vesper emit --help` and the actual installed package's declaration/export source to discover an API or inspect lowering. Do not invent a method, import, CLI flag, or assumed backend capability.
 3. If the installed compiler lacks an option or rejects a listed idiom, read its version-specific help and a passing in-repository fixture. Distinguish unsupported features, checker declines, syntax errors, unrelated failures, and an actual semantic bug. Never quietly substitute an unchecked or Rust implementation to make progress.
 
-For a specific feature, consult [feature-recipes.md](references/feature-recipes.md) for source anchors and the decision conditions. Open only the relevant examples, then use the same package/import context and verify the target backend. A rejected/decline fixture is evidence of a boundary, not a template for success.
+For a specific feature, consult [feature-recipes.md](references/feature-recipes.md) for source anchors and the decision conditions. Open only the relevant examples, then use the same package/import context and verify the target backend. A rejected/decline fixture is evidence of a boundary, not a template for success. When a source-linked arithmetic proof fails, consult [proof normalization](references/proof-normalization.md) for the emitted predicate, word arithmetic, and effectful-result proof patterns.
 
 ## Choose a feature before reaching for a workaround
 
