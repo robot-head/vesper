@@ -31,6 +31,7 @@ use self::idioms::{IdiomFinding, add_finding, ast_symbol_is, expression_walk};
 use self::pedantic_util::NO_FUNCTION;
 
 /// The code numbers of the two rules.
+@allow(adhoc_sentinel_protocol, reason = "the number of the rule")
 pub const ADHOC_SENTINEL: u64 = 607;
 pub const MAGIC_LITERAL: u64 = 634;
 
@@ -74,6 +75,8 @@ const WORDS_ABSENCE: u8 = 0;
 const WORDS_MAXIMUM: u8 = 1;
 const WORDS_LATER: u8 = 2;
 const PATH_SEPARATOR: Str = "__";
+// What parts an enum from the name of one of its values.
+const VARIANT_SEPARATOR: Str = "::";
 // Distance between an ASCII capital and its lower-case letter.
 const ASCII_CASE_GAP: u8 = 32;
 // What a finding of L0607 saw.
@@ -132,7 +135,7 @@ pub fn sentinel_findings(
         return;
     }
     adhoc_sentinel(in ast, f, fi, inout r#out);
-    sentinel_comparisons(in ast, f, fi, inout r#out);
+    sentinel_comparisons(in ast, in bytes, f, fi, inout r#out);
     magic_literals(in ast, in bytes, f, fi, inout r#out);
 }
 
@@ -573,11 +576,32 @@ fn is_extreme(in ast: Ast, id: u32) -> bool {
     is_extreme_literal(in ast, id) || (e.kind == EX_NAME && names_extreme(in ast, e.a))
 }
 
+// Whether `id` is written `Type::Value`, a value of an enum. An untyped one is
+// already its number in the tree, so the source is what says so.
+fn spells_variant(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    let e = expr_at(in ast, id);
+    let (from, to) = (widen_u64(e.start), widen_u64(e.end));
+    let first = bytes.try_get(from).unwrap_or(ASCII_SPACE);
+    if first < ASCII_UPPER_A || first > ASCII_UPPER_Z {
+        return false;
+    }
+    for i in from..to {
+        if starts_at(in bytes, i, in VARIANT_SEPARATOR.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
 // Whether `id` is a value that only marks an absence when something is tested
 // against it: an extreme one, written out or as a constant. A constant that
 // names an absence is reported where it is declared, and one that names a
-// maximum is the limit an overflow check tests.
-fn is_marker(in ast: Ast, id: u32) -> bool {
+// maximum is the limit an overflow check tests. An enum's named value, such as
+// `Index::Missing`, is the typed form the rule asks for.
+fn is_marker(in ast: Ast, in bytes: Slice[u8], id: u32) -> bool {
+    if spells_variant(in ast, in bytes, id) {
+        return false;
+    }
     if is_extreme_literal(in ast, id) {
         return true;
     }
@@ -592,17 +616,63 @@ fn is_marker(in ast: Ast, id: u32) -> bool {
         && names_extreme(in ast, e.a)
 }
 
-fn sentinel_comparisons(in ast: Ast, f: FnNode, fi: u64, inout r#out: ChunkSeq[IdiomFinding]) {
+fn is_comparison(in ast: Ast, operator: u32) -> bool {
+    ast_symbol_is(in ast, operator, in "==") || ast_symbol_is(in ast, operator, in "!=")
+}
+
+// Whether the source of the two expressions is the same.
+fn spelled_alike(in ast: Ast, in bytes: Slice[u8], left: u32, right: u32) -> bool {
+    let (a, b) = (expr_at(in ast, left), expr_at(in ast, right));
+    let length = widen_u64(a.end -% a.start);
+    if widen_u64(b.end -% b.start) != length {
+        return false;
+    }
+    for i in 0..length {
+        if bytes.try_get(widen_u64(a.start) +% i) != bytes.try_get(widen_u64(b.start) +% i) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the function also compares `operand` with 1 by `operator`, which
+// makes its comparison with -1 one half of a test for a unit.
+fn tests_unit(in ast: Ast, in bytes: Slice[u8], f: FnNode, operator: u32, operand: u32) -> bool {
+    let one = Reserved { signed: false, max: 1 };
     let mut walk = expression_walk(in ast, true);
     walk.start(f.body);
     while let Option::Some(id) = walk.next(in ast) {
         let e = expr_at(in ast, id);
-        if e.kind != EX_BINARY
-            || !(ast_symbol_is(in ast, e.a, in "==") || ast_symbol_is(in ast, e.a, in "!="))
+        if e.kind == EX_BINARY
+            && e.a == operator
+            && is_reserved_literal(in ast, e.c, one)
+            && spelled_alike(in ast, in bytes, e.b, operand)
         {
+            return true;
+        }
+    }
+    false
+}
+
+fn sentinel_comparisons(
+    in ast: Ast,
+    in bytes: Slice[u8],
+    f: FnNode,
+    fi: u64,
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    let negative = Reserved { signed: true, max: 0 };
+    let mut walk = expression_walk(in ast, true);
+    walk.start(f.body);
+    while let Option::Some(id) = walk.next(in ast) {
+        let e = expr_at(in ast, id);
+        if e.kind != EX_BINARY || !is_comparison(in ast, e.a) {
             continue;
         }
-        if is_marker(in ast, e.b) || is_marker(in ast, e.c) {
+        if is_reserved_literal(in ast, e.c, negative) && tests_unit(in ast, in bytes, f, e.a, e.b) {
+            continue;
+        }
+        if is_marker(in ast, in bytes, e.b) || is_marker(in ast, in bytes, e.c) {
             let (from, to) = (widen_u64(e.start), widen_u64(e.end));
             add_finding(inout r#out, ADHOC_SENTINEL, fi, from, to, VARIANT_COMPARED);
         }

@@ -30,7 +30,6 @@ use @vesper/check-core-typing::exprs::{
     ctor_of,
     effect_decl,
     ex_site,
-    field_path,
     fn_index,
     frozen_fact,
     is_box_new,
@@ -75,6 +74,7 @@ use @vesper/check-data::names::{
     TILED_WITH_REGION,
 };
 use @vesper/check-data::types::{
+    EffNode,
     GENERATED_REPLACE_NAME,
     TyKind,
     TyMode,
@@ -85,6 +85,7 @@ use @vesper/check-data::types::{
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
 use self::ownership::lent_in_argument;
+use self::projections::field_path_at;
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -218,6 +219,8 @@ copy struct Bound {
     capture_copy: bool,
     owned: bool,
     consumed: bool,
+    // The fields with a destructor moved out one at a time, one bit each.
+    parts: u64,
     start: u64,
     end: u64,
     // The use that moved the binding (valid once `consumed`).
@@ -1109,7 +1112,8 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
         for i in 0..widen_u64(ex.n) {
             match ck.stmts.try_get(widen_u64(ex.a) +% i) {
                 Option::Some(s) => {
-                    if !s.is_let && never_of(in ck, s.value) {
+                    // A `let` whose value jumps (`let-else`'s failure) does too.
+                    if never_of(in ck, s.value) {
                         return true;
                     }
                 },
@@ -1171,6 +1175,7 @@ fn bound_at(in st: Proof, i: u64) -> Bound {
             capture_copy: false,
             owned: true,
             consumed: false,
+            parts: 0,
             start: 0,
             end: 0,
             moved_start: 0,
@@ -1917,6 +1922,10 @@ fn join(
         } else {
             b.drop
         };
+        // Paths that moved different fields are not followed.
+        if a.parts != b.parts {
+            st.ok = false;
+        }
         if lin != LIN_NO && a.consumed != b.consumed {
             if !report
                 || !a.owned
@@ -1937,6 +1946,7 @@ fn join(
             capture_copy: a.capture_copy && b.capture_copy,
             owned: a.owned,
             consumed: a.consumed || b.consumed,
+            parts: a.parts,
             start: a.start,
             end: a.end,
             moved_start: if a.consumed && b.consumed && a.moved_start != b.moved_start {
@@ -2010,13 +2020,16 @@ fn join(
     st.binds = r#out;
 }
 
-// How many bindings are consumed (a change shows a move).
+// A number that changes with every move: of a binding or of one of its
+// fields.
 fn consumed_count(in st: Proof) -> u64 {
     let mut n: u64 = 0;
     for i in 0..st.binds.len() {
-        if bound_at(in st, i).consumed {
+        let b = bound_at(in st, i);
+        if b.consumed {
             n = n +% 1;
         }
+        n = n +% b.parts;
     }
     n
 }
@@ -2136,11 +2149,64 @@ fn earlier_in_call(
         {
             continue;
         }
-        if names_binding_inside(in ck, root, ex_site(in ck, e), around.start, moved.start) {
+        if names_lent_inside(in ck, root, e, around) {
             return true;
         }
     }
     false
+}
+
+// `names_binding_inside` of the part of the call `around` before the use `e`,
+// without the names whose statement has finished by then.
+fn names_lent_inside(in ck: Ck, root: u32, e: u32, around: Ex) -> bool {
+    let moved = ck.ex(e);
+    let site = ex_site(in ck, e);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind != E_NAME || ex.x != root || ex.start < around.start || ex.end > moved.start {
+            continue;
+        }
+        let other = ex_site(in ck, wrapping_u32(i));
+        if (site == NONE64 || other == NONE64 || other == site)
+            && !in_finished_statement(in ck, ex, around, moved)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `used` lies in a statement, of a block inside the call `around`, that
+// finishes before `moved`: a loan it took ended with the statement.
+fn in_finished_statement(in ck: Ck, used: Ex, around: Ex, moved: Ex) -> bool {
+    let mut link = ck.first_around(used.start);
+    loop {
+        let k = ck.next_around(inout link, used.start, used.end);
+        if k == NONE32 {
+            return false;
+        }
+        let block = ck.ex(k);
+        if block.kind != E_BLOCK
+            || block.start < around.start
+            || block.end > around.end
+            || block.start > moved.start
+            || block.end < moved.end
+        {
+            continue;
+        }
+        for i in 0..widen_u64(block.n) {
+            let Option::Some(s) = ck.stmts.try_get(widen_u64(block.a) +% i) else {
+                continue;
+            };
+            let value = ck.ex(s.value);
+            if value.start <= used.start && used.end <= value.end && value.end <= moved.start {
+                return true;
+            }
+        }
+    }
 }
 
 // Whether an expression inside `start..end` names `root` as the binding
@@ -2215,6 +2281,11 @@ fn use_name(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
         return;
     }
     let mut b = bound_at(in st, i);
+    // The whole of a partly moved binding is not followed.
+    if b.parts != 0 {
+        st.ok = false;
+        return;
+    }
     if b.lin == LIN_UNKNOWN || (b.lin == LIN_NO && b.drop == DROP_UNKNOWN) {
         let ety = ex_type(in ck, e);
         if b.lin == LIN_UNKNOWN {
@@ -2534,6 +2605,30 @@ fn add_abortable(in ck: Ck, inout bound.{count, effect}: BoundRow, effect: u32) 
     }
 }
 
+// Whether a parameter's declared row names `actual` itself. The callee's
+// signature answers for that effect, so the row variable does not take it.
+fn row_supplies(in ck: Ck, declared: u32, actual: EffNode) -> bool {
+    let row = ck.ctx.types.row(declared);
+    for i in 0..widen_u64(row.n) {
+        let eff = ck.ctx.types.effect_at(widen_u64(row.a) +% i);
+        if eff.name != actual.name || eff.label != actual.label || eff.n != actual.n {
+            continue;
+        }
+        let mut same = true;
+        for k in 0..widen_u64(eff.n) {
+            if u32_at(in ck.ctx.types.items, widen_u64(eff.a) +% k)
+                != u32_at(in ck.ctx.types.items, widen_u64(actual.a) +% k)
+            {
+                same = false;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
 // The abortable effects the call `ex` of `fns[f]` runs when its row
 // variable `open_var` is bound by its function-value arguments, whose first
 // pairs with parameter `first`. Not known when anything else could bind the
@@ -2590,11 +2685,13 @@ fn bound_row(in ck: Ck, f: u32, ex: Ex, first: u64, open_var: u32) -> BoundRow {
             return unknown;
         }
         for i in 0..widen_u64(row.n) {
-            let name = ck.ctx.types.effect_at(widen_u64(row.a) +% i).name;
-            if ck.ctx.types.is_row_var_effect(name) {
+            let effect = ck.ctx.types.effect_at(widen_u64(row.a) +% i);
+            if ck.ctx.types.is_row_var_effect(effect.name) {
                 return unknown;
             }
-            add_abortable(in ck, inout bound, name);
+            if !row_supplies(in ck, node.r2, effect) {
+                add_abortable(in ck, inout bound, effect.name);
+            }
         }
         taken = true;
     }
@@ -2950,7 +3047,7 @@ fn call(inout ck: Ck, inout st: Proof, ex: Ex) {
                     find(in st, root)
                 };
                 if at != NONE64 {
-                    let held = field_path(inout ck, bound_at(in st, at).ty, in path);
+                    let held = field_path_at(inout ck, ex.start, bound_at(in st, at).ty, in path);
                     if let Option::Some(held_ty) = held {
                         receiver_ty = held_ty;
                     }
@@ -3461,6 +3558,7 @@ fn bind_pattern(inout ck: Ck, inout st: Proof, pat: u32, ty: u32, may_lin: bool,
             capture_copy: false,
             owned,
             consumed: false,
+            parts: 0,
             start: x.start,
             end: x.end,
             moved_start: 0,
@@ -4344,6 +4442,7 @@ fn push_parameter(inout ck: Ck, inout st.{binds, scope}: Proof, index: u64) {
             && snapshots(in ck, p.ty, p.start),
         owned: p.pass == P_SINK,
         consumed: false,
+        parts: 0,
         start: p.start,
         end: p.end,
         moved_start: 0,
@@ -4376,6 +4475,11 @@ fn opaque(inout ck: Ck, inout st: Proof, e: u32, ex: Ex) {
         // A linear binding the body does not name is not captured.
         if b.lin != LIN_NO && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
             linear = true;
+        }
+        // A closure is not followed over a partly moved binding.
+        if b.parts != 0 && names_binding_inside(in ck, b.name, NONE64, ex.start, ex.end) {
+            st.ok = false;
+            return;
         }
         // An affine droppable handle named in a closure may be moved into it;
         // decline until closure captures track droppable handles.
@@ -4940,6 +5044,137 @@ fn linear_forwarder(in ck: Ck, in st: Proof, ex: Ex, ty: u32) -> bool {
     false
 }
 
+// The fields `Bound.parts` has bits for.
+const PARTS_WIDTH: u64 = 64;
+
+// The bit of the field `name` of a value of type `ty`, and the bits of all its
+// fields with a destructor. The first is 0 for any other field, and both are 0
+// for a type whose fields are not moved out one at a time: not a plain struct,
+// or one with a `Drop`.
+fn drop_field_bits(inout ck: Ck, ty: u32, name: u32) -> (u64, u64) {
+    if ty == NONE32 || ck.ctx.types.node(ty).kind != TyKind::Named {
+        return (0, 0);
+    }
+    let named = ck.ctx.types.node(ty).name;
+    let index = ck.ctx.world.lookup(named);
+    if index == NONE32 || has_drop_import(inout ck, named) {
+        return (0, 0);
+    }
+    let adt = ck.ctx.world.adt(index);
+    if adt.is_enum || adt.tile != 0 || adt.vn != 1 {
+        return (0, 0);
+    }
+    let variant = ck.ctx.world.variant(widen_u64(adt.va));
+    if !variant.named || widen_u64(variant.fc) > PARTS_WIDTH {
+        return (0, 0);
+    }
+    // A generic struct's fields are judged at the binding's type arguments.
+    let vars = ck.ctx.world.vars_of(in ck.ctx.types, adt, ty);
+    let mut bit: u64 = 0;
+    let mut all: u64 = 0;
+    // The bit of field `i`: the native build has no shift by a variable.
+    let mut mask: u64 = 1;
+    for i in 0..widen_u64(variant.fc) {
+        let field = ck.ctx.world.field(widen_u64(variant.fa) +% i);
+        let field_ty = substitute(inout ck.ctx.types, field.ty, in vars);
+        let drop = drop_of(inout ck, field_ty);
+        if drop == DROP_UNKNOWN {
+            return (0, 0);
+        }
+        if drop == DROP_YES {
+            all = all | mask;
+            if field.name == name {
+                bit = mask;
+            }
+        }
+        mask = mask *% 2;
+    }
+    (bit, all)
+}
+
+// Whether a handler is open that the binding at `i` is outside of.
+fn under_handler(in st: Proof, i: u64) -> bool {
+    for k in 0..st.frame_floors.len() {
+        if i < u64_at(in st.frame_floors, k) {
+            return true;
+        }
+    }
+    false
+}
+
+// A field of an affine binding that has several fields with a destructor
+// (`pair.handle`): the walk follows which of them it still owes. `false` when
+// `e` is not one, for the walk to take it as a part of the whole binding.
+fn field_of_parts(inout ck: Ck, inout st: Proof, e: u32, own: bool) -> bool {
+    let ex = ck.ex(e);
+    let base = ck.ex(ex.x);
+    if base.kind != E_NAME || base.y != 0 {
+        return false;
+    }
+    let i = find(in st, base.x);
+    if i == NONE64 {
+        return false;
+    }
+    let mut b = bound_at(in st, i);
+    if b.parts == 0 {
+        if !own || !b.owned || b.consumed {
+            return false;
+        }
+        let lin = if b.lin == LIN_UNKNOWN {
+            lin_of(in ck, st.scope, b.ty)
+        } else {
+            b.lin
+        };
+        let drop = if b.drop == DROP_UNKNOWN {
+            drop_of(inout ck, b.ty)
+        } else {
+            b.drop
+        };
+        if lin != LIN_NO || drop != DROP_YES {
+            return false;
+        }
+        b.lin = lin;
+        b.drop = drop;
+    }
+    let (bit, all) = drop_field_bits(inout ck, b.ty, ex.y);
+    // `only_droppable_field` answers a struct with one such field.
+    if b.parts == 0 && (bit == 0 || bit == all) {
+        return false;
+    }
+    if bit == 0 {
+        // A field with no destructor: reading it leaves the binding as it is.
+        let ty = ex_type(in ck, e);
+        if own && (ty == NONE32 || mode_at(in ck, ty, st.scope) != TyMode::Copy) {
+            st.ok = false;
+        }
+        return true;
+    }
+    if b.parts & bit != 0 {
+        st.ok = false;
+        return true;
+    }
+    if !own {
+        return b.parts != 0;
+    }
+    // A loop, a handler or a clause can run the move again or skip it.
+    if (st.loop_floor != NONE64 && i < st.loop_floor)
+        || st.no_jump
+        || under_handler(in st, i)
+        || earlier_in_call(in ck, e, base.x, b.start, b.end, st.scope, st.scope_end)
+    {
+        st.ok = false;
+        return true;
+    }
+    b.parts = b.parts | bit;
+    // What is left owes nothing once the last destructor's field is gone.
+    if b.parts == all {
+        b.drop = DROP_NO;
+    }
+    set_bound(inout st, i, b);
+    note_part_move(inout st, i);
+    true
+}
+
 // Walks `e`, a value the context owns (`Usage::Own`) when `own`, else a
 // borrowed one.
 fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
@@ -4965,7 +5200,7 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
     }
     if k == E_NAME {
         use_name(inout ck, inout st, e, own);
-    } else if k == E_FIELD {
+    } else if k == E_FIELD && field_of_parts(inout ck, inout st, e, own) {} else if k == E_FIELD {
         // field_expr checks a non-place base with Usage::Own and emits
         // E0306 for a linear temporary. Projecting a copy field does not
         // turn that temporary into a borrowed binding.
@@ -5149,6 +5384,10 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             }
             part_write(inout ck, inout st, ex.x);
             walk(inout ck, inout st, ex.x, false);
+        }
+        // A new value over a binding whose fields are moving is not followed.
+        if held != NONE64 && bound_at(in st, held).parts != 0 {
+            st.ok = false;
         }
         if k == E_ASSIGN && target.kind == E_NAME && target.y == 0 {
             let fill = sequence_fill(in ck, in st, ex.z);

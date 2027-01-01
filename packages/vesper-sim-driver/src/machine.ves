@@ -13,18 +13,26 @@
 // canonical order of the enabled processes (fibers, deliveries, clock).
 use self::validate::text_of;
 use @vesper/check-data::names::{PULSE_ASYNC, PULSE_CANCEL, PULSE_CLOCK, PULSE_SCHEDULER};
-use @vesper/json-doc::json::{ARRAY, BOOL, Doc, OBJECT, STRING, failed, parse, put, put_u64};
-use @vesper/json-doc::raw::{
-    NONE,
+use @vesper/json-doc::json::{
+    ARRAY,
+    BOOL,
+    Doc,
+    Node,
+    OBJECT,
+    STRING,
     entries,
     entry_key,
     entry_value,
+    failed,
     field,
     is_true,
     item,
     items,
     kind,
+    parse,
+    put,
     put_str_of,
+    put_u64,
     root,
     str_is,
     u64_value,
@@ -1532,33 +1540,33 @@ fn reply_step(
 }
 
 // The wire value `{"t":[]}`.
-fn value_is_unit(in doc: Doc, node: u64) -> bool {
+fn value_is_unit(in doc: Doc, node: Node) -> bool {
     if kind(in doc, node) != OBJECT {
         return false;
     }
     let t = field(in doc, node, in MEMBER_TUPLE);
-    t != NONE && kind(in doc, t) == ARRAY && items(in doc, t) == 0
+    t.is_some() && kind(in doc, t) == ARRAY && items(in doc, t) == 0
 }
 
 // The wire value `{"b":expected}`.
-fn value_is_bool(in doc: Doc, node: u64, expected: bool) -> bool {
+fn value_is_bool(in doc: Doc, node: Node, expected: bool) -> bool {
     if kind(in doc, node) != OBJECT {
         return false;
     }
     let b = field(in doc, node, in MEMBER_BOOL);
-    if b == NONE {
+    if b.is_none() {
         return false;
     }
     kind(in doc, b) == BOOL && is_true(in doc, b) == expected
 }
 
 // The wire value `{"u":[N,64]}`: its number.
-fn uint_arg(in doc: Doc, node: u64) -> Option[u64] {
+fn uint_arg(in doc: Doc, node: Node) -> Option[u64] {
     if kind(in doc, node) != OBJECT {
         return Option::None;
     }
     let u = field(in doc, node, in MEMBER_UINT);
-    if u == NONE || kind(in doc, u) != ARRAY || items(in doc, u) != UINT_ITEMS {
+    if u.is_none() || kind(in doc, u) != ARRAY || items(in doc, u) != UINT_ITEMS {
         return Option::None;
     }
     match u64_value(in doc, item(in doc, u, 1)) {
@@ -1574,7 +1582,7 @@ fn uint_arg(in doc: Doc, node: u64) -> Option[u64] {
 
 // A typed child delivers its value through the unique join. In particular
 // false is data here, whereas false returned by a test is a failure.
-fn child_result(in doc: Doc, node: u64, expected: u64) -> Option[u64] {
+fn child_result(in doc: Doc, node: Node, expected: u64) -> Option[u64] {
     if expected == EXPECT_WORD {
         return uint_arg(in doc, node);
     }
@@ -1610,9 +1618,9 @@ fn put_joined(inout value: ChunkSeq[u8], child: Child) -> bool {
     true
 }
 
-fn join_index(in doc: Doc, handle: u64) -> Option[u64] {
+fn join_index(in doc: Doc, handle: Node) -> Option[u64] {
     let data = field(in doc, handle, in MEMBER_DATA);
-    if data == NONE {
+    if data.is_none() {
         return uint_arg(in doc, handle);
     }
     if items(in doc, data) != DATA_ITEMS
@@ -1632,7 +1640,7 @@ fn suspend(
     in facts: Doc,
     i: u64,
     in doc: Doc,
-    request: u64,
+    request: Node,
 ) -> bool {
     let mut effect = take_vector[u8](inout z.work.bytes);
     let mut operation = take_vector[u8](inout z.work.bytes);
@@ -1661,7 +1669,7 @@ fn suspend_with_buffers(
     in facts: Doc,
     i: u64,
     in doc: Doc,
-    request: u64,
+    request: Node,
     inout effect: ChunkSeq[u8],
     inout operation: ChunkSeq[u8],
     inout name: ChunkSeq[u8],
@@ -1674,16 +1682,19 @@ fn suspend_with_buffers(
     let args = field(in doc, request, in MEMBER_ARGUMENTS);
     let n = items(in doc, args);
     let op = operation.as_slice();
-    let from_package = world_of(in facts) == NONE;
-    let action = if from_package {
+    let from_package = world_of(in facts).is_none();
+    let found = if from_package {
         package_action(in effect.as_slice(), in op)
     } else {
         source_action(in effect.as_slice(), in op)
     };
+    let Option::Some(action) = found else {
+        return invalid(inout z.detail, in effect.as_slice(), in op);
+    };
     if is_spawn(action) && n >= 1 {
         let first = item(in doc, args, 0);
         let callback = field(in doc, first, in MEMBER_CALLBACK);
-        if action != ACTION_SPAWN && callback != NONE && n == 1 {
+        if action != ACTION_SPAWN && callback.is_some() && n == 1 {
             let result = if from_package {
                 EXPECT_PACKAGE
             } else {
@@ -1707,7 +1718,7 @@ fn suspend_with_buffers(
             set(inout z.action_a, i, result);
             return true;
         }
-        if kind(in doc, first) == OBJECT && field(in doc, first, in MEMBER_STRING) != NONE {
+        if kind(in doc, first) == OBJECT && field(in doc, first, in MEMBER_STRING).is_some() {
             name.clear();
             put_str_of(inout name, in doc, field(in doc, first, in MEMBER_STRING));
             if !check_entry(in facts, in name.as_slice(), n -% 1, inout z.detail) {
@@ -1733,7 +1744,7 @@ fn suspend_with_buffers(
             set(inout z.action, i, action);
             return true;
         }
-    } else if action != NONE && n == word_arity(action) {
+    } else if n == word_arity(action) {
         let mut next = action;
         for k in 0..n {
             let arg = item(in doc, args, k);
@@ -1868,7 +1879,7 @@ fn advance_with_buffers(
                 z.pending_result = a;
                 z.child_entry.clear();
                 z.child_arguments.clear();
-                if world_of(in facts) == NONE {
+                if world_of(in facts).is_none() {
                     // The evaluator represents a standard handle by a
                     // private value tag until its join method is called.
                     put_wire_uint(inout value, index);
@@ -2022,70 +2033,70 @@ const CHECK_MUST_BE_OPEN: Str = " must be a concrete fiber taking ";
 const CHECK_MUST_BE_CLOSE: Str = " u64 arguments and returning bool or ()";
 
 // The member `name` of the object `node`.
-fn find_member(in d: Doc, node: u64, in name: Slice[u8]) -> u64 {
-    if node == NONE || kind(in d, node) != OBJECT {
-        return NONE;
+fn find_member(in d: Doc, node: Node, in name: Slice[u8]) -> Node {
+    if node.is_none() || kind(in d, node) != OBJECT {
+        return Option::None;
     }
     for k in 0..entries(in d, node) {
         if str_is(in d, entry_key(in d, node, k), in name) {
             return entry_value(in d, node, k);
         }
     }
-    NONE
+    Option::None
 }
 
 // The `named` pair of a type: `[NAME, ARGUMENTS]`.
-fn named_pair(in d: Doc, ty: u64) -> u64 {
+fn named_pair(in d: Doc, ty: Node) -> Node {
     let pair = field(in d, ty, in MEMBER_NAMED);
-    if pair == NONE || kind(in d, pair) != ARRAY || items(in d, pair) != UINT_ITEMS {
-        return NONE;
+    if pair.is_none() || kind(in d, pair) != ARRAY || items(in d, pair) != UINT_ITEMS {
+        return Option::None;
     }
     pair
 }
 
 // `ty == Type::named(name)`.
-fn is_plain(in d: Doc, ty: u64, in name: Str) -> bool {
-    if ty == NONE || kind(in d, ty) != OBJECT {
+fn is_plain(in d: Doc, ty: Node, in name: Str) -> bool {
+    if ty.is_none() || kind(in d, ty) != OBJECT {
         return false;
     }
     let pair = named_pair(in d, ty);
-    pair != NONE
+    pair.is_some()
         && str_is(in d, item(in d, pair, 0), in name.as_bytes())
         && items(in d, item(in d, pair, 1)) == 0
 }
 
 // `ty.name() == name`: a named type's name, whatever its arguments.
-fn name_is(in d: Doc, ty: u64, in name: Str) -> bool {
-    if ty == NONE || kind(in d, ty) != OBJECT {
+fn name_is(in d: Doc, ty: Node, in name: Str) -> bool {
+    if ty.is_none() || kind(in d, ty) != OBJECT {
         return false;
     }
     let pair = named_pair(in d, ty);
-    pair != NONE && str_is(in d, item(in d, pair, 0), in name.as_bytes())
+    pair.is_some() && str_is(in d, item(in d, pair, 0), in name.as_bytes())
 }
 
 // `ty` is a named type with no arguments (`ty == Type::named(ty.name())`).
-fn is_simple(in d: Doc, ty: u64) -> bool {
-    if ty == NONE || kind(in d, ty) != OBJECT {
+fn is_simple(in d: Doc, ty: Node) -> bool {
+    if ty.is_none() || kind(in d, ty) != OBJECT {
         return false;
     }
     let pair = named_pair(in d, ty);
-    pair != NONE && items(in d, item(in d, pair, 1)) == 0
+    pair.is_some() && items(in d, item(in d, pair, 1)) == 0
 }
 
 // `ty == Type::unit()`.
-fn is_unit_type(in d: Doc, ty: u64) -> bool {
-    if ty == NONE || kind(in d, ty) != OBJECT {
+fn is_unit_type(in d: Doc, ty: Node) -> bool {
+    if ty.is_none() || kind(in d, ty) != OBJECT {
         return false;
     }
     let t = field(in d, ty, in TYPE_TUPLE);
-    t != NONE && kind(in d, t) == ARRAY && items(in d, t) == 0
+    t.is_some() && kind(in d, t) == ARRAY && items(in d, t) == 0
 }
 
-fn param_type(in d: Doc, params: u64, k: u64) -> u64 {
+fn param_type(in d: Doc, params: Node, k: u64) -> Node {
     field(in d, item(in d, params, k), in MEMBER_TY)
 }
 
-fn param_named(in d: Doc, params: u64, k: u64, in name: Str) -> bool {
+fn param_named(in d: Doc, params: Node, k: u64, in name: Str) -> bool {
     name_is(in d, param_type(in d, params, k), in name)
 }
 
@@ -2104,9 +2115,9 @@ fn fiber_effect(in effect: Slice[u8]) -> bool {
 
 // The package front end resolves aliases before the scheduler sees an
 // operation. Only calls to the standard declarations have these names.
-fn package_action(in effect: Slice[u8], in name: Slice[u8]) -> u64 {
+fn package_action(in effect: Slice[u8], in name: Slice[u8]) -> Option[u64] {
     if same(in effect, in SCENARIO.as_bytes()) && same(in name, in OP_SEED.as_bytes()) {
-        return ACTION_SEED;
+        return Option::Some(ACTION_SEED);
     }
     if same(in effect, in PULSE_ASYNC.as_bytes()) {
         return source_action(in EFFECT_ASYNC.as_bytes(), in name);
@@ -2120,71 +2131,71 @@ fn package_action(in effect: Slice[u8], in name: Slice[u8]) -> u64 {
     if same(in effect, in PULSE_SCHEDULER.as_bytes()) {
         return source_action(in EFFECT_SCOPE.as_bytes(), in name);
     }
-    NONE
+    Option::None
 }
 
 // Use the same vocabulary for signature validation and dispatch. Operations
 // with the same spelling on a different effect do not acquire its authority.
-fn source_action(in effect: Slice[u8], in name: Slice[u8]) -> u64 {
+fn source_action(in effect: Slice[u8], in name: Slice[u8]) -> Option[u64] {
     if same(in effect, in EFFECT_SCHED.as_bytes()) {
         if same(in name, in OP_SPAWN.as_bytes()) {
-            return ACTION_SPAWN;
+            return Option::Some(ACTION_SPAWN);
         }
         if same(in name, in OP_CANCEL.as_bytes()) {
-            return ACTION_CANCEL;
+            return Option::Some(ACTION_CANCEL);
         }
         if same(in name, in OP_CANCELLED.as_bytes()) {
-            return ACTION_CANCELLED;
+            return Option::Some(ACTION_CANCELLED);
         }
         if same(in name, in OP_YIELD.as_bytes()) {
-            return ACTION_YIELD;
+            return Option::Some(ACTION_YIELD);
         }
         if same(in name, in OP_SLEEP.as_bytes()) {
-            return ACTION_SLEEP;
+            return Option::Some(ACTION_SLEEP);
         }
         if same(in name, in OP_IO.as_bytes()) {
-            return ACTION_IO_EXTERNAL;
+            return Option::Some(ACTION_IO_EXTERNAL);
         }
         if same(in name, in OP_IO_AFTER.as_bytes()) {
-            return ACTION_IO_SCHEDULED;
+            return Option::Some(ACTION_IO_SCHEDULED);
         }
     } else if same(in effect, in EFFECT_SHARED.as_bytes()) {
         if same(in name, in OP_READ.as_bytes()) {
-            return ACTION_READ;
+            return Option::Some(ACTION_READ);
         }
         if same(in name, in OP_WRITE.as_bytes()) {
-            return ACTION_WRITE;
+            return Option::Some(ACTION_WRITE);
         }
     } else if same(in effect, in EFFECT_ASYNC.as_bytes()) {
         if same(in name, in OP_YIELD.as_bytes()) {
-            return ACTION_YIELD;
+            return Option::Some(ACTION_YIELD);
         }
     } else if same(in effect, in EFFECT_CLOCK.as_bytes()) {
         if same(in name, in OP_NOW.as_bytes()) {
-            return ACTION_NOW;
+            return Option::Some(ACTION_NOW);
         }
         if same(in name, in OP_SLEEP_NS.as_bytes()) {
-            return ACTION_SLEEP;
+            return Option::Some(ACTION_SLEEP);
         }
     } else if same(in effect, in EFFECT_SCOPE.as_bytes()) {
         if same(in name, in OP_SCOPED.as_bytes()) {
-            return ACTION_SCOPED;
+            return Option::Some(ACTION_SCOPED);
         }
         if same(in name, in OP_LOCAL.as_bytes()) {
-            return ACTION_LOCAL;
+            return Option::Some(ACTION_LOCAL);
         }
         if same(in name, in OP_JOIN.as_bytes()) {
-            return ACTION_JOIN;
+            return Option::Some(ACTION_JOIN);
         }
         if same(in name, in OP_CANCEL.as_bytes()) {
-            return ACTION_CANCEL;
+            return Option::Some(ACTION_CANCEL);
         }
     } else if same(in effect, in CANCEL_EFFECT.as_bytes())
         && same(in name, in OP_CHECK.as_bytes())
     {
-        return ACTION_CHECK;
+        return Option::Some(ACTION_CHECK);
     }
-    NONE
+    Option::None
 }
 
 const TWO_WORDS: u64 = 2;
@@ -2204,7 +2215,7 @@ fn word_arity(action: u64) -> u64 {
     0
 }
 
-fn expected_result(in d: Doc, action: u64, params: u64) -> u64 {
+fn expected_result(in d: Doc, action: u64, params: Node) -> u64 {
     let n = items(in d, params);
     if is_spawn(action) {
         if (n == 1 || n == TWO_WORDS)
@@ -2215,7 +2226,7 @@ fn expected_result(in d: Doc, action: u64, params: u64) -> u64 {
         }
         return EXPECT_UNSUPPORTED;
     }
-    if action == NONE || n != word_arity(action) {
+    if n != word_arity(action) {
         return EXPECT_UNSUPPORTED;
     }
     for i in 0..n {
@@ -2237,7 +2248,7 @@ fn expected_result(in d: Doc, action: u64, params: u64) -> u64 {
 }
 
 // Whether `result` is the type `expected` names.
-fn result_is(in d: Doc, result: u64, expected: u64) -> bool {
+fn result_is(in d: Doc, result: Node, expected: u64) -> bool {
     if expected == EXPECT_WORD {
         return is_plain(in d, result, in TYPE_WORD);
     }
@@ -2248,14 +2259,14 @@ fn result_is(in d: Doc, result: u64, expected: u64) -> bool {
 }
 
 // The checked world of the host's `{"loaded":W}` reply.
-pub fn world_of(in facts: Doc) -> u64 {
+pub fn world_of(in facts: Doc) -> Node {
     field(in facts, root(in facts), in MEMBER_LOADED)
 }
 
 // The row's tail variable is named.
-fn has_tail(in d: Doc, row: u64) -> bool {
+fn has_tail(in d: Doc, row: Node) -> bool {
     let tail = field(in d, row, in MEMBER_TAIL);
-    tail != NONE && kind(in d, tail) == STRING
+    tail.is_some() && kind(in d, tail) == STRING
 }
 
 // A callback's executable value never appears in the wire format. The
@@ -2286,7 +2297,7 @@ fn join_layout(in d: Doc) -> bool {
         && is_plain(in d, field(in d, index, in MEMBER_TY), in TYPE_WORD)
 }
 
-fn result_kind(in d: Doc, ty: u64) -> u64 {
+fn result_kind(in d: Doc, ty: Node) -> u64 {
     if is_plain(in d, ty, in TYPE_WORD) {
         return EXPECT_WORD;
     }
@@ -2299,7 +2310,7 @@ fn result_kind(in d: Doc, ty: u64) -> u64 {
     EXPECT_UNSUPPORTED
 }
 
-fn takes_owned(in d: Doc, params: u64) -> bool {
+fn takes_owned(in d: Doc, params: Node) -> bool {
     items(in d, params) == 1
         && str_is(in d, field(in d, item(in d, params, 0), in MEMBER_PASS), in PASS_SINK.as_bytes())
 }
@@ -2326,7 +2337,7 @@ fn joined_result(in d: Doc) -> u64 {
     EXPECT_UNSUPPORTED
 }
 
-fn callback_op(in d: Doc, action: u64, params: u64, result: u64) -> bool {
+fn callback_op(in d: Doc, action: u64, params: Node, result: Node) -> bool {
     if !takes_owned(in d, params) {
         return false;
     }
@@ -2341,7 +2352,7 @@ fn callback_op(in d: Doc, action: u64, params: u64, result: u64) -> bool {
         return false;
     }
     let callback = field(in d, param_type(in d, params, 0), in MEMBER_FUNCTION);
-    callback != NONE
+    callback.is_some()
         && items(in d, field(in d, callback, in MEMBER_PARAMS)) == 0
         && result_kind(in d, field(in d, callback, in MEMBER_RESULT)) == joined
         && name_is(in d, result, in TYPE_JOIN)
@@ -2350,14 +2361,14 @@ fn callback_op(in d: Doc, action: u64, params: u64, result: u64) -> bool {
 fn check_effect(in facts: Doc, in effect: Slice[u8], inout error: ChunkSeq[u8]) -> bool {
     let effects = field(in facts, world_of(in facts), in MEMBER_EFFECTS);
     let declared = find_member(in facts, effects, in effect);
-    if declared == NONE {
+    if declared.is_none() {
         put_text(inout error, in CHECK_UNKNOWN_EFFECT);
         error.extend(in effect);
         return false;
     }
     let checkpoint = same(in effect, in CANCEL_EFFECT.as_bytes());
     let linear = field(in facts, declared, in MEMBER_LINEAR);
-    if linear == NONE
+    if linear.is_none()
         || kind(in facts, linear) != BOOL
         || is_true(in facts, linear) == checkpoint
         || items(in facts, field(in facts, declared, in MEMBER_GENERICS)) != 0
@@ -2372,11 +2383,16 @@ fn check_effect(in facts: Doc, in effect: Slice[u8], inout error: ChunkSeq[u8]) 
         let op = item(in facts, ops, m);
         let op_name = text_of(in facts, field(in facts, op, in MEMBER_NAME));
         let op_params = field(in facts, op, in MEMBER_PARAMS);
-        let action = source_action(in effect, in op_name.as_slice());
-        if callback_op(in facts, action, op_params, field(in facts, op, in MEMBER_RESULT)) {
-            continue;
+        let found = source_action(in effect, in op_name.as_slice());
+        if let Option::Some(action) = found {
+            if callback_op(in facts, action, op_params, field(in facts, op, in MEMBER_RESULT)) {
+                continue;
+            }
         }
-        let expected = expected_result(in facts, action, op_params);
+        let expected = match found {
+            Option::Some(action) => expected_result(in facts, action, op_params),
+            Option::None => EXPECT_UNSUPPORTED,
+        };
         if expected == EXPECT_UNSUPPORTED {
             put_text(inout error, in CHECK_UNSUPPORTED_OPERATION);
             error.extend(in effect);
@@ -2412,7 +2428,7 @@ pub fn check_entry(
 ) -> bool {
     let world = world_of(in facts);
     let f = find_member(in facts, field(in facts, world, in MEMBER_FUNCTIONS), in name);
-    if f == NONE {
+    if f.is_none() {
         put_text(inout error, in CHECK_UNKNOWN_FIBER_OPEN);
         error.extend(in name);
         put_text(inout error, in DETAIL_QUOTE_CLOSE);

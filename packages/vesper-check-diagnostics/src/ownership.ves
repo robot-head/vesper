@@ -32,7 +32,6 @@ use @vesper/check-core-typing::exprs::{
     ctor_of,
     element_chain,
     ex_site,
-    field_path,
     first_span,
     fn_generics,
     fn_index,
@@ -71,6 +70,8 @@ use @vesper/check-data::names::{
     CHECKED_INDEX_MUT,
     GENERATOR_FRAME_PREFIX,
     OUT_STORAGE,
+    PULSE_SPAWN,
+    PULSE_SPAWN_LOCAL,
     SEQUENCE_IS_EMPTY,
     SEQ_LEN,
 };
@@ -85,6 +86,7 @@ use @vesper/check-data::row_slots::{
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{copy_seq, fold, return_vector, take_vector, u32_at, u64_at};
 use @vesper/check-data::world::{SpanRow, Variant, constructor, sort_span_rows};
+use self::REASON_NURSERY_LOANS;
 use self::handler_loans::handler_loan_findings;
 use self::pact_ast::{DYN_TYPE_NAME, GENERATED_PREFIX, VTABLE_STUB_PREFIX};
 use self::projections::{
@@ -94,6 +96,7 @@ use self::projections::{
     declared_path,
     field_chain,
     field_parents,
+    field_path_at,
     field_root,
     method_argument_projection,
     name_uses,
@@ -1063,6 +1066,54 @@ fn lent_argument(in ck: Ck, argument: u32) -> Lent {
         }
     }
     not_lent()
+}
+
+// Whether `call` is a `spawn` or `spawn_local` of a Pulse nursery.
+fn spawns_child(in ck: Ck, call: Ex) -> bool {
+    if call.kind != E_CALL {
+        return false;
+    }
+    let callee = ck.ex(call.x);
+    if callee.kind != E_FIELD {
+        return false;
+    }
+    let f = method_fn(in ck, ex_type(in ck, callee.x), callee.y);
+    if f == NONE32 {
+        return false;
+    }
+    let name = ck.fsig(f).name;
+    ck.ctx.names.spells(name, in PULSE_SPAWN.as_bytes())
+        || ck.ctx.names.spells(name, in PULSE_SPAWN_LOCAL.as_bytes())
+}
+
+// Whether the code at `lo..hi` spawns a Pulse child.
+fn spawns_children(in ck: Ck, lo: u64, hi: u64) -> bool {
+    for i in 0..ck.exs.len() {
+        let call = ck.ex(wrapping_u32(i));
+        if call.start >= lo && call.end <= hi && spawns_child(in ck, call) {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `e` is in a function that spawns Pulse children.
+fn spawns_around(in ck: Ck, in spans: FunctionSpans, e: u32) -> bool {
+    let (lo, hi) = function_at(in spans, ck.ex(e).start);
+    spawns_children(in ck, lo, hi)
+}
+
+// Whether the closure `literal` is the child a spawn takes. The child borrows
+// what it captures until it is joined (§15.4), and only the Stage 2 typer
+// follows those loans.
+fn nursery_child(in ck: Ck, literal: u32) -> bool {
+    for i in widen_u64(literal) +% 1..ck.holders_end(literal) {
+        let call = ck.ex(wrapping_u32(i));
+        if call.kind == E_CALL && call.n == 1 && arg_at(in ck, widen_u64(call.a)).expr == literal {
+            return spawns_child(in ck, call);
+        }
+    }
+    false
 }
 
 fn is_lent_callback_type(in ck: Ck, ty: u32) -> bool {
@@ -3560,6 +3611,30 @@ fn lends_apart(
 // Whether an expression inside `start..end` names `root` other than within an
 // argument of `call` that is a view disjoint from argument `i`, or that only
 // reads it.
+// Whether argument `j`, evaluated before the `inout` argument `i` is lent, only
+// reads places of `root` beside the one `i` lends, so no loan it holds overlaps.
+fn reads_beside_the_loan(
+    inout ck: Ck,
+    in uses: NameUses,
+    root: u32,
+    call: Ex,
+    i: u64,
+    j: u64,
+) -> bool {
+    let earlier = arg_at(in ck, widen_u64(call.a) +% j);
+    if arg_pass(inout ck, call, j, earlier) == P_INOUT
+        || !reads_only(inout ck, in uses, root, earlier.expr)
+    {
+        return false;
+    }
+    // An element or an interval lends a part of its sequence.
+    let mut lent = arg_at(in ck, widen_u64(call.a) +% i).expr;
+    while ck.ex_kind(lent) == E_INDEX {
+        lent = ck.ex(lent).x;
+    }
+    disjoint_uses_arg(inout ck, in uses, lent, earlier.expr)
+}
+
 fn names_outside_views(
     inout ck: Ck,
     in uses: NameUses,
@@ -3601,6 +3676,7 @@ fn names_outside_views(
                             || (place_root(in ck, arg.expr) == NONE32
                                 && scalar_value(in ck, ex_type(in ck, arg.expr)))))
                     || (j < i && written_before_the_loan(in ck, call, i, j, name))
+                    || (j < i && reads_beside_the_loan(inout ck, in uses, root, call, i, j))
                     || disjoint_nested_call(inout ck, in uses, in proj, root, call_id, i, j))
             {
                 covered = true;
@@ -8390,7 +8466,7 @@ fn use_place(inout ck: Ck, in callees: ChunkSeq[u8], u: u32) -> u32 {
             }
             let mut step: ChunkSeq[u32] = take_vector[u32](inout ck.work.ids);
             step.push(up.y);
-            if field_path(inout ck, receiver, in step).is_some() {
+            if field_path_at(inout ck, up.start, receiver, in step).is_some() {
                 return NONE32;
             }
             let checked_result = at;
@@ -9491,6 +9567,8 @@ pub fn maybe_ownership_error(
     skip_generator_moves: bool,
     inout generator_move: bool,
 ) -> Str {
+    // The walk met what only the typer's nursery rules settle.
+    let mut nursery_loans = false;
     let count = ck.exs.len();
     let mut borrowed: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
     let mut callees: ChunkSeq[u8] = take_vector[u8](inout ck.work.bytes);
@@ -9571,9 +9649,17 @@ pub fn maybe_ownership_error(
         if lo >= generated {
             continue;
         }
+        let proven = unwinds.len();
         if linear_function(inout ck, in facts, lo, hi)
             && !linear_proof(inout ck, in facts, in operations, lo, hi, inout unwinds)
         {
+            // A function that spawns Pulse children holds handles and loans
+            // the proof has no rules for (§15.4).
+            if spawns_children(in ck, lo, hi) {
+                unwinds.truncate(proven);
+                nursery_loans = true;
+                continue;
+            }
             for i in 0..count {
                 let ex = ck.ex(wrapping_u32(i));
                 if unproven == NONE32 && ex.start >= lo && ex.end <= hi {
@@ -9861,7 +9947,14 @@ pub fn maybe_ownership_error(
                     && !lent_inout_capture(in ck, in user, in spans, wrapping_u32(i), name)
                     && !lent_in_capture(in ck, in user, in spans, ex.start, lent, name)
                 {
-                    return OWNERSHIP_CAPTURE;
+                    // A child's captures, and those of a closure that
+                    // spawns children, are among the typer's nursery loans.
+                    if !nursery_child(in ck, wrapping_u32(i))
+                        && !spawns_children(in ck, ex.start, ex.end)
+                    {
+                        return OWNERSHIP_CAPTURE;
+                    }
+                    nursery_loans = true;
                 }
             }
         }
@@ -10009,6 +10102,10 @@ pub fn maybe_ownership_error(
             if borrowed_move_out(inout ck, in user, in spans, e, root, matched, inout found) {
                 continue;
             }
+            if spawns_around(in ck, in spans, e) {
+                nursery_loans = true;
+                continue;
+            }
             declined_expr = e;
             return OWNERSHIP_MOVE;
         }
@@ -10060,6 +10157,11 @@ pub fn maybe_ownership_error(
                 }
             }
             if generator_move_finding(inout ck, in source, e, root, inout found) {
+                continue;
+            }
+            // A child moves what it captures from the function that spawns it.
+            if spawns_around(in ck, in spans, e) {
+                nursery_loans = true;
                 continue;
             }
             generator_move = framed;
@@ -10341,7 +10443,11 @@ pub fn maybe_ownership_error(
     return_vector[u8](inout ck.work.bytes, sink scrutinees);
     return_vector[u8](inout ck.work.bytes, sink returns);
     return_vector[u8](inout ck.work.bytes, sink inert);
-    ""
+    if nursery_loans && unwinds.is_empty() {
+        REASON_NURSERY_LOANS
+    } else {
+        ""
+    }
 }
 
 // Whether the flow findings lie in one function where Rust's order by

@@ -61,6 +61,14 @@ pub use self::runtime::{
 const BPF_MAP_CREATE: i64 = 0;
 const BPF_PROG_LOAD: i64 = 5;
 const BPF_BTF_LOAD: i64 = 18;
+// `BPF_F_XDP_HAS_FRAGS`, `BPF_XDP_DEVMAP` and `BPF_XDP_CPUMAP`, with the
+// section names that ask for them.
+const BPF_F_XDP_HAS_FRAGS: u64 = 32;
+const BPF_XDP_DEVMAP: u64 = 33;
+const BPF_XDP_CPUMAP: u64 = 35;
+const XDP_FRAGS_PREFIX: Str = "xdp.frags";
+const XDP_DEVMAP_SUFFIX: Str = "/devmap";
+const XDP_CPUMAP_SUFFIX: Str = "/cpumap";
 // The prefix of `union bpf_attr` every command fills (`ATTR_SIZE`).
 pub const ATTR_SIZE: u64 = 144;
 // The verifier log of a rejected program (`LOG_SIZE`, 4 MiB).
@@ -82,7 +90,9 @@ const PROG_LICENSE_AT: u64 = 16;
 const PROG_LOG_LEVEL_AT: u64 = 24;
 const PROG_LOG_SIZE_AT: u64 = 28;
 const PROG_LOG_BUF_AT: u64 = 32;
+const PROG_FLAGS_AT: u64 = 44;
 const PROG_NAME_AT: u64 = 48;
+const PROG_EXPECTED_ATTACH_TYPE_AT: u64 = 68;
 const PROG_BTF_FD_AT: u64 = 72;
 const PROG_FUNC_INFO_REC_SIZE_AT: u64 = 76;
 const PROG_FUNC_INFO_AT: u64 = 80;
@@ -335,6 +345,9 @@ pub struct Image {
     pub license: ChunkSeq[u8],
     pub name: ChunkSeq[u8],
     pub kernel_type: u64,
+    // `prog_flags` and `expected_attach_type`, 0 for none.
+    pub flags: u64,
+    pub attach_type: u64,
     // The program BTF's descriptor with its records (`has_btf`).
     pub has_btf: bool,
     pub btf_fd: i64,
@@ -371,6 +384,12 @@ fn fill_prog_load_attr(inout a: ChunkSeq[u8], in img: Image, in addrs: ProgLoadA
     put_u32(inout a, PROG_INSN_CNT_AT, img.count);
     put_address(inout a, PROG_INSNS_AT, addrs.insns_addr);
     put_address(inout a, PROG_LICENSE_AT, addrs.license_addr);
+    if img.flags != 0 {
+        put_u32(inout a, PROG_FLAGS_AT, img.flags);
+    }
+    if img.attach_type != 0 {
+        put_u32(inout a, PROG_EXPECTED_ATTACH_TYPE_AT, img.attach_type);
+    }
     if addrs.log_len != 0 {
         put_u32(inout a, PROG_LOG_LEVEL_AT, LOG_LEVEL_REASON);
         put_u32(inout a, PROG_LOG_SIZE_AT, addrs.log_len);
@@ -523,12 +542,55 @@ fn image(
         license: lic,
         name: short,
         kernel_type: widen_u64(prog_kernel_type(ptype)),
+        flags: 0,
+        attach_type: 0,
         has_btf: false,
         btf_fd: 0,
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
         core_relos: ChunkSeq::new[u8](),
     }
+}
+
+// An XDP section name says how the kernel loads the program: `xdp.frags`
+// accepts fragmented packets, and `/devmap` and `/cpumap` run from an entry
+// of that kind of map.
+fn xdp_load_flags(in prog: Prog) -> u64 {
+    match prog.ptype {
+        ProgramType::Xdp => {
+            if starts_with(in prog.section.as_slice(), XDP_FRAGS_PREFIX) {
+                BPF_F_XDP_HAS_FRAGS
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn xdp_attach_type(in prog: Prog) -> u64 {
+    match prog.ptype {
+        ProgramType::Xdp => {
+            if ends_with(in prog.section.as_slice(), XDP_DEVMAP_SUFFIX) {
+                BPF_XDP_DEVMAP
+            } else if ends_with(in prog.section.as_slice(), XDP_CPUMAP_SUFFIX) {
+                BPF_XDP_CPUMAP
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn starts_with(in bytes: Slice[u8], in prefix: Str) -> bool {
+    let want = prefix.as_bytes();
+    bytes.len() >= want.len() && bytes[0..want.len()].eq(in want)
+}
+
+fn ends_with(in bytes: Slice[u8], in suffix: Str) -> bool {
+    let want = suffix.as_bytes();
+    bytes.len() >= want.len() && bytes[(bytes.len() -% want.len())..bytes.len()].eq(in want)
 }
 
 // `load_btf`: `BPF_BTF_LOAD` of the blob, with a log buffer for a
@@ -757,6 +819,8 @@ fn load_prog_raw(
         close_all(in owned_maps.as_slice());
         return Result::Err(found);
     }
+    img.flags = xdp_load_flags(in prog);
+    img.attach_type = xdp_attach_type(in prog);
     if has_callbacks(in prog) || kernel_ext {
         if kernel_ext && !ext_btf.is_empty() {
             let mut btf_fd: i64 = 0;
@@ -1070,6 +1134,8 @@ fn test_fill_prog_load_attr_with_ext_metadata() -> bool {
         license: ChunkSeq::new[u8](),
         name,
         kernel_type: 6,
+        flags: 0,
+        attach_type: 0,
         has_btf: true,
         btf_fd: 9,
         func_info: ChunkSeq::new[u8](),
@@ -1117,6 +1183,8 @@ fn test_fill_prog_load_attr_without_ext_leaves_zero() -> bool {
         license: ChunkSeq::new[u8](),
         name: ChunkSeq::new[u8](),
         kernel_type: 6,
+        flags: 0,
+        attach_type: 0,
         has_btf: false,
         btf_fd: 0,
         func_info: ChunkSeq::new[u8](),
