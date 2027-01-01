@@ -113,6 +113,7 @@ use self::resolve::{
     absent_rest,
     ambiguous,
     collect_module_aliases,
+    constructor_alias_marker,
     enum_member_key,
     enum_source,
     excluded_import,
@@ -912,8 +913,6 @@ test {
             && exclusion_error(in "use self::b::Point::..;", 114)
             && exclusion_error(in "use self::b::Missing::..;", 114)
             && exclusion_error(in "use self::b::Color::{Missing as _, ..};", 111)
-            && exclusion_error(in "pub use self::b::Color::..;", 114)
-            && exclusion_error(in "pub use self::b::Color::Red;", 114)
     }
 
     fn public_rest_graph(in root: Str, in b: Str, in c: Str, in d: Str) -> ChunkSeq[u8] {
@@ -1249,8 +1248,194 @@ test {
         exclusion_error(in "pub use @fixture/missing::E::..;", 114)
             && exclusion_error(in "pub use sys::os::E::..;", 114)
             && exclusion_error(in "pub use self::b::E::{Missing as _, ..};", 111)
-            && exclusion_error(in "pub use self::b::Color::..;", 114)
-            && exclusion_error(in "pub use self::b::Color::Red;", 114)
+    }
+
+    fn test_public_adt_member_identity_and_metadata() -> bool {
+        let explicit = rest_root_dump(
+            in "pub use self::b::Color::{Red, Blue}; fn f(x: self::b::Color) -> u64 { match x { Red => 1, Blue => 2 } } fn main() -> self::b::Color { Red }"
+        );
+        let rest = rest_root_dump(
+            in "pub use self::b::Color::..;          fn f(x: self::b::Color) -> u64 { match x { Red => 1, Blue => 2 } } fn main() -> self::b::Color { Red }"
+        );
+        if explicit.is_empty() || !explicit.as_slice().eq(in rest.as_slice()) {
+            return false;
+        }
+        let graph = public_rest_graph(
+            in "pub use self::b::Color::{Red as R, Blue as _, ..}; fn main() -> self::b::Color { R }",
+            in "pub copy enum Color { Red, Blue, Green }",
+            in "use super::{R,Green}; pub fn f() -> u64 { match R { R => 42, Green => 7, _ => 0 } }",
+            in "pub fn f() -> u64 { match self::R { self::R => 42, self::Green => 7, _ => 0 } }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let color = intern_str(inout assembly.loader, in "Color");
+        let r = intern_str(inout assembly.loader, in "R");
+        let green = intern_str(inout assembly.loader, in "Green");
+        let red = intern_str(inout assembly.loader, in "Red");
+        let blue = intern_str(inout assembly.loader, in "Blue");
+        let rows = public_candidates(in assembly.loader, 0, r);
+        let greens = public_candidates(in assembly.loader, 0, green);
+        if rows.len() != 1
+            || greens.len() != 1
+            || !public_candidates(in assembly.loader, 0, color).is_empty()
+            || !public_candidates(in assembly.loader, 0, red).is_empty()
+            || !public_candidates(in assembly.loader, 0, blue).is_empty()
+        {
+            return false;
+        }
+        let key = rows.try_get(0).unwrap_or(ItemKey { key: 0, kind: 0 }).key;
+        let green_key = greens.try_get(0).unwrap_or(ItemKey { key: 0, kind: 0 }).key;
+        if assembly.loader.variant_member_owner.get(key) != Option::Some(pair(1, color))
+            || assembly.loader.variant_member_owner.get(green_key) != Option::Some(pair(1, color))
+        {
+            return false;
+        }
+        let lowered = name_of(inout assembly.loader, key);
+        let owner_name = name_of(inout assembly.loader, pair(1, color));
+        if lowered != join_path(inout assembly.loader, owner_name, red) {
+            return false;
+        }
+        let r_marker = constructor_alias_marker(inout assembly.loader, 0, key, r);
+        let green_marker = constructor_alias_marker(inout assembly.loader, 0, green_key, green);
+        let r_display = intern_str(inout assembly.loader, in "@fixture/pkg::R");
+        let green_display = intern_str(inout assembly.loader, in "@fixture/pkg::Green");
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph.as_slice()) {
+                return false;
+            }
+        }
+        let meta = assembly_metadata(sink assembly);
+        meta.diagnostic_rows.is_empty()
+            && has_public_symbol(in meta.root_public_items, r_marker)
+            && has_public_symbol(in meta.root_public_items, green_marker)
+            && !has_public_symbol(in meta.public_items, r_marker)
+            && !has_public_symbol(in meta.public_items, green_marker)
+            && !has_public_symbol(in meta.root_public_items, lowered)
+            && meta.qualified.get(r_marker) == Option::Some(r_display)
+            && meta.qualified.get(green_marker) == Option::Some(green_display)
+    }
+
+    fn test_public_adt_member_late_collisions_and_dedup() -> bool {
+        let same = public_rest_graph(
+            in "pub use self::b::Color::..; pub use self::c::Shade::{Red as R, Blue as _}; pub use self::c::Shade::..;",
+            in "pub copy enum Color { Red, Blue, Green }",
+            in "pub use super::d::Later as Shade;",
+            in "pub use super::b::Color as Later;",
+        );
+        let mut assembly = assembly_begin_bytes(in same.as_slice());
+        let red = intern_str(inout assembly.loader, in "Red");
+        let blue = intern_str(inout assembly.loader, in "Blue");
+        let r = intern_str(inout assembly.loader, in "R");
+        let green = intern_str(inout assembly.loader, in "Green");
+        if assembly_has_diagnostics(in assembly)
+            || !public_candidates(in assembly.loader, 0, red).is_empty()
+            || !public_candidates(in assembly.loader, 0, blue).is_empty()
+            || public_candidates(in assembly.loader, 0, r).len() != 1
+            || public_candidates(in assembly.loader, 0, green).len() != 1
+        {
+            return false;
+        }
+        let bad = public_rest_graph(
+            in "pub use self::b::Color::..; pub use self::c::Shade::..;",
+            in "pub copy enum Color { Red }",
+            in "pub use super::d::Other as Shade;",
+            in "pub copy enum Other { Red }",
+        );
+        let reverse = public_rest_graph(
+            in "pub use self::c::Shade::..; pub use self::b::Color::..;",
+            in "pub copy enum Color { Red }",
+            in "pub use super::d::Other as Shade;",
+            in "pub copy enum Other { Red }",
+        );
+        let cycle = public_rest_graph(
+            in "pub use self::b::Color::..; pub use self::c::..;",
+            in "pub copy enum Color { Red }",
+            in "pub use super::d::..;",
+            in "pub use super::b::Color::..; pub use super::c::..;",
+        );
+        public_codes(in same.as_slice(), 0)
+            && public_codes(in bad.as_slice(), 113)
+            && public_codes(in reverse.as_slice(), 113)
+            && public_codes(in cycle.as_slice(), 0)
+    }
+
+    fn test_public_adt_members_disjoint_type_and_refusals() -> bool {
+        let disjoint = public_rest_graph(
+            in "pub type Red = u64; pub use self::b::Color::..; pub fn f(x: Red) -> u64 { match Red { Red => x, _ => 0 } }",
+            in "pub copy enum Color { Red }",
+            in "use super::Red; fn f(x: Red) -> u64 { match Red { Red => x, _ => 0 } }",
+            in "",
+        );
+        let clash = public_rest_graph(
+            in "pub const Red: u64 = 1; pub use self::b::Color::..;",
+            in "pub copy enum Color { Red }",
+            in "",
+            in "",
+        );
+        public_codes(in disjoint.as_slice(), 0)
+            && public_codes(in clash.as_slice(), 113)
+            && exclusion_error(in "pub use @fixture/missing::Color::..;", 114)
+            && exclusion_error(in "pub use sys::os::Color::..;", 114)
+            && exclusion_error(in "pub use self::b::Hidden::..;", 112)
+            && exclusion_error(in "pub use self::b::Color::Missing;", 111)
+            && exclusion_error(
+                in "pub use self::b::Color::Red as R; pub use self::b::Color::Red as Q;",
+                113,
+            )
+    }
+
+    fn public_adt_dependency_graph(in client: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "@fixture/client");
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/facade");
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "@fixture/facade");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 3);
+        fixture_string(inout graph, in "client.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "facade.ves");
+        fixture_word(inout graph, 256);
+        fixture_string(inout graph, in "hidden.ves");
+        fixture_word(inout graph, 512);
+        fixture_word(inout graph, 3);
+        fixture_module(inout graph, 0, in "", in client);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "pub use self::hidden::Color::{Red as R, Blue as _, ..};");
+        // Package-private module: constructor alias crosses the facade,
+        // not the module visibility boundary.
+        fixture_word(inout graph, 4294967297);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "hidden");
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "pub copy enum Color { Red, Blue, Green }");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        graph
+    }
+
+    fn test_public_adt_dependency_constructor_patterns() -> bool {
+        let ok = public_adt_dependency_graph(
+            in "use @fixture/facade::{R, Green}; fn main() -> u64 { match R { R => 42, Green => 7, _ => 0 } } fn qualified() -> u64 { match @fixture/facade::R { @fixture/facade::R => 42, _ => 0 } }",
+        );
+        let excluded = public_adt_dependency_graph(
+            in "use @fixture/facade::Blue; fn main() -> u64 { 42 }"
+        );
+        let hidden = public_adt_dependency_graph(
+            in "use @fixture/facade::hidden::Color; fn main() -> u64 { 42 }"
+        );
+        public_codes(in ok.as_slice(), 0)
+            && public_codes(in excluded.as_slice(), 111)
+            && public_codes(in hidden.as_slice(), 112)
     }
 
     fn test_public_rest_value_enum_groups() -> bool {
@@ -1762,14 +1947,6 @@ fn bind_enum_members(
         binding_error(inout loader, file);
         return;
     };
-    if public && selected.kind != 2 {
-        err(inout loader, invalid_rest(), start, end);
-        loader.err_msg.push_str(
-            in "public ADT constructor aliases require an exported constructor identity"
-        );
-        binding_error(inout loader, file);
-        return;
-    }
     let first = w(at32(in loader.use_names_first, use_row));
     let count = w(at32(in loader.use_names_len, use_row));
     for row in first..(first +% count) {
@@ -1900,7 +2077,11 @@ fn bind_domain_item(
         loader.names.insert(local, binding);
     }
     loader.targets.insert(item.key, 1);
-    if public && item.kind != kind_sugar() && !is_foreign(in loader, item.key) {
+    if public
+        && item.kind != kind_sugar()
+        && !is_foreign(in loader, item.key)
+        && !loader.variant_member_owner.contains_key(item.key)
+    {
         append_export(inout exported, lowered);
     }
 }
@@ -2112,7 +2293,11 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
             } else {
                 // A sugar is no item of the output, and a `.vsys` type is
                 // not a source item: a root module exports neither.
-                if public && kind != kind_sugar() && !is_foreign(in loader, key) {
+                if public
+                    && kind != kind_sugar()
+                    && !is_foreign(in loader, key)
+                    && !loader.variant_member_owner.contains_key(key)
+                {
                     exported.push(target);
                 }
                 loader.names.insert(local, Binding { definition: key, lowered: target, kind });
@@ -2126,6 +2311,7 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 && claim.kind != kind_group()
                 && claim.kind != kind_sugar()
                 && !is_foreign(in loader, claim.definition)
+                && !loader.variant_member_owner.contains_key(claim.definition)
             {
                 let lowered = name_of(inout loader, claim.definition);
                 append_export(inout exported, lowered);
@@ -2533,6 +2719,27 @@ fn assemble_module_bytes_with_buffers(
     if loader.is_root {
         loader.public_out.extend(in exported.as_slice());
         loader.root_public.extend(in exported.as_slice());
+    }
+    if external {
+        // Constructor exports name aliases without marking the owner type
+        // itself exported or treating the alias as a native function.
+        for i in 0..loader.public_claims.len() {
+            if let Option::Some(claim) = loader.public_claims.try_get(i) {
+                if claim.module == module
+                    && loader.variant_member_owner.contains_key(claim.definition)
+                {
+                    let marker = constructor_alias_marker(
+                        inout loader,
+                        module,
+                        claim.definition,
+                        claim.local,
+                    );
+                    if marker != none() {
+                        append_export(inout loader.root_public, marker);
+                    }
+                }
+            }
+        }
     }
     // The assembled module has no imports; its public names are listed
     // once for the whole program.
