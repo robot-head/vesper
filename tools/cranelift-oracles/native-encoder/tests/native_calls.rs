@@ -312,7 +312,9 @@ fn direct_tail_calls_restore_the_frame_and_preserve_register_cycles() {
 
 #[test]
 fn returning_a_callee_saved_temporary_preserves_its_value() {
-    const VALUES: usize = 12;
+    // Ten terms take every register without a spill, which puts the returned
+    // one in rbx.
+    const VALUES: usize = 10;
     const REGISTER_PRESSURE_INDEX: usize = 4;
     type Entry = unsafe extern "C" fn(*mut u64, u64) -> u64;
     let mut module = jit_module();

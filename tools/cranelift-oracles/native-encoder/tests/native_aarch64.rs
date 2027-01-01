@@ -167,11 +167,11 @@ fn aarch64_simd_uses_full_width_spills_across_calls() {
 }
 #[test]
 fn aarch64_internal_floats_cross_the_register_bank_only_for_arithmetic() {
-    const FMOV_D16_X0: u32 = 0x9e67_0010;
-    const FMOV_D17_X1: u32 = 0x9e67_0031;
-    const FADD_D16_D16_D17: u32 = 0x1e71_2a10;
+    const FMOV_D19_X0: u32 = 0x9e67_0013;
+    const FMOV_D20_X1: u32 = 0x9e67_0034;
+    const FADD_D16_D19_D20: u32 = 0x1e74_2a70;
     const FMOV_X0_D16: u32 = 0x9e66_0200;
-    const FCMP_D16_D17: u32 = 0x1e71_2200;
+    const FCMP_D19_D20: u32 = 0x1e74_2260;
     const CSET_X0_EQ: u32 = 0x9a9f_17e0;
     const CSINC_X0_X0_XZR_VC: u32 = 0x9a9f_7400;
 
@@ -185,7 +185,7 @@ fn aarch64_internal_floats_cross_the_register_bank_only_for_arithmetic() {
     ];
     assert_eq!(
         binding::aarch64_integer_leaf(&sum),
-        [FMOV_D16_X0, FMOV_D17_X1, FADD_D16_D16_D17, FMOV_X0_D16, RET]
+        [FMOV_D19_X0, FMOV_D20_X1, FADD_D16_D19_D20, FMOV_X0_D16, RET]
             .map(u32::to_le_bytes)
             .concat()
     );
@@ -199,9 +199,9 @@ fn aarch64_internal_floats_cross_the_register_bank_only_for_arithmetic() {
     assert_eq!(
         binding::aarch64_integer_leaf(&compare),
         [
-            FMOV_D16_X0,
-            FMOV_D17_X1,
-            FCMP_D16_D17,
+            FMOV_D19_X0,
+            FMOV_D20_X1,
+            FCMP_D19_D20,
             CSET_X0_EQ,
             CSINC_X0_X0_XZR_VC,
             RET
@@ -305,16 +305,13 @@ fn aarch64_direct_tail_call_shuffles_arguments_and_branches_without_linking() {
 fn aarch64_scalar_float_conversions_use_the_declared_widths() {
     const SXTB_W16_W0: u32 = 0x1300_1c10;
     const SCVTF_D16_W16: u32 = 0x1e62_0210;
-    const UCVTF_S16_X0: u32 = 0x9e23_0010;
-    const FMOV_W0_S0: u32 = 0x1e26_0000;
-    const FMOV_X0_D0: u32 = 0x9e66_0000;
-    const FMOV_S16_W0: u32 = 0x1e27_0010;
-    const FMOV_D16_X0: u32 = 0x9e67_0010;
-    const FCVT_D16_S16: u32 = 0x1e22_c210;
-    const FCVT_S16_D16: u32 = 0x1e62_4210;
-    const FMOV_W0_S16: u32 = 0x1e26_0200;
+    const UCVTF_S19_X0: u32 = 0x9e23_0013;
+    const FMOV_S19_S0: u32 = 0x1e20_4013;
+    const FMOV_D19_D0: u32 = 0x1e60_4013;
+    const FCVT_D19_S19: u32 = 0x1e22_c273;
+    const FCVT_S19_D19: u32 = 0x1e62_4273;
+    const FMOV_D0_D19: u32 = 0x1e60_4260;
     const FMOV_X0_D16: u32 = 0x9e66_0200;
-    const FMOV_D0_X0: u32 = 0x9e67_0000;
 
     #[rustfmt::skip]
     let cases: &[(&[u64], &[u32])] = &[
@@ -324,17 +321,17 @@ fn aarch64_scalar_float_conversions_use_the_declared_widths() {
         ),
         (
             &[1, 1, UNSIGNED_TO_FLOAT, 0, CELL_BITS, DWORD_BITS, FLOAT_RETURN, 0, 0, 0],
-            &[UCVTF_S16_X0, FMOV_W0_S16, FMOV_D0_X0, RET],
+            &[UCVTF_S19_X0, FMOV_D0_D19, RET],
         ),
         (
             &[0, 1, FLOAT_ARGUMENT, 0, 0, DWORD_BITS,
               FLOAT_PROMOTE, 0, DWORD_BITS, CELL_BITS, FLOAT_RETURN, 0, 0, 0],
-            &[FMOV_W0_S0, FMOV_S16_W0, FCVT_D16_S16, FMOV_X0_D16, FMOV_D0_X0, RET],
+            &[FMOV_S19_S0, FCVT_D19_S19, FMOV_D0_D19, RET],
         ),
         (
             &[0, 1, FLOAT_ARGUMENT, 0, 0, CELL_BITS,
               FLOAT_DEMOTE, 0, CELL_BITS, DWORD_BITS, FLOAT_RETURN, 0, 0, 0],
-            &[FMOV_X0_D0, FMOV_D16_X0, FCVT_S16_D16, FMOV_W0_S16, FMOV_D0_X0, RET],
+            &[FMOV_D19_D0, FCVT_S19_D19, FMOV_D0_D19, RET],
         ),
     ];
     for &(tape, expected) in cases {
@@ -364,36 +361,33 @@ fn aarch64_scalar_float_conversions_use_the_declared_widths() {
 
 #[test]
 fn aarch64_float_rounding_and_saturation_use_scalar_encodings() {
-    const FMOV_W0_S0: u32 = 0x1e26_0000;
-    const FMOV_X0_D0: u32 = 0x9e66_0000;
-    const FMOV_S16_W0: u32 = 0x1e27_0010;
-    const FMOV_D16_X0: u32 = 0x9e67_0010;
-    const FCVTZS_X0_D16: u32 = 0x9e78_0200;
-    const FCVTZU_W0_S16: u32 = 0x1e39_0200;
+    const FMOV_S19_S0: u32 = 0x1e20_4013;
+    const FMOV_D19_D0: u32 = 0x1e60_4013;
+    const FCVTZS_X0_D19: u32 = 0x9e78_0260;
+    const FCVTZU_W0_S19: u32 = 0x1e39_0260;
     const MOV_X16_255: u32 = 0xd280_1ff0;
     const CMP_W0_W16: u32 = 0x6b10_001f;
     const CSEL_W0_W0_W16_LS: u32 = 0x1a90_9000;
-    const FRINTM_D16_D16: u32 = 0x1e65_4210;
-    const FMOV_X0_D16: u32 = 0x9e66_0200;
-    const FMOV_D0_X0: u32 = 0x9e67_0000;
+    const FRINTM_D19_D19: u32 = 0x1e65_4273;
+    const FMOV_D0_D19: u32 = 0x1e60_4260;
 
     #[rustfmt::skip]
     let cases: &[(&[u64], &[u32])] = &[
         (
             &[0, 1, FLOAT_ARGUMENT, 0, 0, CELL_BITS,
               FLOAT_TO_SIGNED_SAT, 0, CELL_BITS, CELL_BITS],
-            &[FMOV_X0_D0, FMOV_D16_X0, FCVTZS_X0_D16, RET],
+            &[FMOV_D19_D0, FCVTZS_X0_D19, RET],
         ),
         (
             &[0, 1, FLOAT_ARGUMENT, 0, 0, DWORD_BITS,
               FLOAT_TO_UNSIGNED_SAT, 0, DWORD_BITS, BYTE_BITS],
-            &[FMOV_W0_S0, FMOV_S16_W0, FCVTZU_W0_S16, MOV_X16_255,
+            &[FMOV_S19_S0, FCVTZU_W0_S19, MOV_X16_255,
               CMP_W0_W16, CSEL_W0_W0_W16_LS, RET],
         ),
         (
             &[0, 1, FLOAT_ARGUMENT, 0, 0, CELL_BITS,
               FLOAT_FLOOR, 0, 0, CELL_BITS, FLOAT_RETURN, 0, 0, 0],
-            &[FMOV_X0_D0, FMOV_D16_X0, FRINTM_D16_D16, FMOV_X0_D16, FMOV_D0_X0, RET],
+            &[FMOV_D19_D0, FRINTM_D19_D19, FMOV_D0_D19, RET],
         ),
     ];
     for &(tape, expected) in cases {
@@ -412,15 +406,15 @@ fn aarch64_float_rounding_and_saturation_use_scalar_encodings() {
 
 #[test]
 fn aarch64_float_min_max_and_fma_use_the_fp_register_bank() {
-    const FMOV_D16_X0: u32 = 0x9e67_0010;
-    const FMOV_D17_X1: u32 = 0x9e67_0031;
-    const FMOV_D18_X2: u32 = 0x9e67_0052;
-    const FMIN_D16_D16_D17: u32 = 0x1e71_5a10;
-    const FMAX_D16_D16_D17: u32 = 0x1e71_4a10;
-    const FMADD_D16_D16_D17_D18: u32 = 0x1f51_4a10;
+    const FMOV_D19_X0: u32 = 0x9e67_0013;
+    const FMOV_D20_X1: u32 = 0x9e67_0034;
+    const FMOV_D21_X2: u32 = 0x9e67_0055;
+    const FMIN_D16_D19_D20: u32 = 0x1e74_5a70;
+    const FMAX_D16_D19_D20: u32 = 0x1e74_4a70;
+    const FMADD_D16_D19_D20_D21: u32 = 0x1f54_5670;
     const FMOV_X0_D16: u32 = 0x9e66_0200;
 
-    for (operation, instruction) in [(FLOAT_MIN, FMIN_D16_D16_D17), (FLOAT_MAX, FMAX_D16_D16_D17)] {
+    for (operation, instruction) in [(FLOAT_MIN, FMIN_D16_D19_D20), (FLOAT_MAX, FMAX_D16_D19_D20)] {
         #[rustfmt::skip]
         let tape = [
             2, 5,
@@ -431,7 +425,7 @@ fn aarch64_float_min_max_and_fma_use_the_fp_register_bank() {
         ];
         assert_eq!(
             binding::aarch64_integer_leaf(&tape),
-            [FMOV_D16_X0, FMOV_D17_X1, instruction, FMOV_X0_D16, RET]
+            [FMOV_D19_X0, FMOV_D20_X1, instruction, FMOV_X0_D16, RET]
                 .map(u32::to_le_bytes)
                 .concat(),
         );
@@ -448,10 +442,10 @@ fn aarch64_float_min_max_and_fma_use_the_fp_register_bank() {
     assert_eq!(
         binding::aarch64_integer_leaf(&tape(5)),
         [
-            FMOV_D16_X0,
-            FMOV_D17_X1,
-            FMOV_D18_X2,
-            FMADD_D16_D16_D17_D18,
+            FMOV_D19_X0,
+            FMOV_D20_X1,
+            FMOV_D21_X2,
+            FMADD_D16_D19_D20_D21,
             FMOV_X0_D16,
             RET,
         ]
@@ -463,11 +457,11 @@ fn aarch64_float_min_max_and_fma_use_the_fp_register_bank() {
 
 #[test]
 fn aarch64_float_arguments_and_returns_support_linear_and_labeled_functions() {
-    const FMOV_W0_S0: u32 = 0x1e26_0000;
-    const FMOV_X0_D0: u32 = 0x9e66_0000;
-    const FMOV_D0_X0: u32 = 0x9e67_0000;
-    for (width, receive) in [(DWORD_BITS, FMOV_W0_S0), (CELL_BITS, FMOV_X0_D0)] {
-        let expected = [receive, FMOV_D0_X0, RET].map(u32::to_le_bytes).concat();
+    const FMOV_S19_S0: u32 = 0x1e20_4013;
+    const FMOV_D19_D0: u32 = 0x1e60_4013;
+    const FMOV_D0_D19: u32 = 0x1e60_4260;
+    for (width, receive) in [(DWORD_BITS, FMOV_S19_S0), (CELL_BITS, FMOV_D19_D0)] {
+        let expected = [receive, FMOV_D0_D19, RET].map(u32::to_le_bytes).concat();
         #[rustfmt::skip]
         let linear = [
             0, 0,
@@ -491,7 +485,7 @@ fn aarch64_float_arguments_and_returns_support_linear_and_labeled_functions() {
 #[test]
 fn aarch64_float_calls_move_arguments_before_gp_shuffle() {
     // The float pass-through follows the call pattern in isa/aarch64/call.clif.
-    const FMOV_D0_X1: u32 = 0x9e67_0020;
+    const FMOV_D0_D19: u32 = 0x1e60_4260;
     const MOV_X1_X0: u32 = 0xaa00_03e1;
     const BL: u32 = 0x9400_0000;
     const FMOV_W16_S0: u32 = 0x1e26_0010;
@@ -513,7 +507,8 @@ fn aarch64_float_calls_move_arguments_before_gp_shuffle() {
         let packet = binding::aarch64_relocatable_block(&words);
         let (length, body) = packet.split_first_chunk::<{ size_of::<u64>() }>().unwrap();
         let (code, _) = body.split_at(u64::from_le_bytes(*length) as usize);
-        let sequence = [FMOV_D0_X1, MOV_X1_X0, BL, receive]
+        // The float parameter lives in d19.
+        let sequence = [FMOV_D0_D19, MOV_X1_X0, BL, receive]
             .map(u32::to_le_bytes)
             .concat();
         assert!(
