@@ -33,7 +33,7 @@ ceiling.
 | `@vesper-std/process` | `process/` | Child processes over `StdProcess`, plus `HostProcess` and `with_host_process` (see [its README](process/README.md)) |
 | `@vesper-std/sync` | `sync/` | Concurrency primitives (`Park`, `SpinLock`, `RawMutex`, `Mutex[T]`, `Condvar`, `RawRwLock`, `RwLock[T]`, `Once`, `OnceLock[T]`, `Barrier`, `Semaphore`, `BoundedQueue[T]`), over `StdSync` (see [its README](sync/README.md)) |
 | `@vesper-std/terminal` | `terminal/` | Terminal access, over `StdTerminal` |
-| `@vesper-std/board` | `board/` | The serial console, clock, block device and network device of a bare-metal image: `with_board` handles `Stdio` and `Clock`, `with_disk` handles `Storage`, and `with_net` handles the datagram operations of `Net`, over `VesperBoard` |
+| `@vesper-std/board` | `board/` | The serial console, clock, block device and network device of a bare-metal image: `with_board` handles `Stdio` and `Clock`, `with_disk` handles `Storage`, and `with_net` handles the datagram and TCP listener operations of `Net`, over `VesperBoard` |
 | `@vesper-std/script` | `script/` | Owned OS strings (uninterpreted bytes on POSIX, WTF-8 on Windows) for scripts |
 | `@vesper-std/cli` | `cli/` | Runtime support for a script's derived command line |
 | `@vesper-std/wasm` | `wasm/` | The linear memory of a library module of a core `wasm32` build, for the modules that export functions: `wasm_memory_copy`, `wasm_memory_address`, the heap `wasm_memory_mark`, `wasm_memory_reset` and `wasm_memory_retain`, and the state cells `wasm_memory_cell` and `wasm_memory_set_cell` |

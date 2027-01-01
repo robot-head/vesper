@@ -8,7 +8,7 @@ that needs no code emission. `@vesper/native-backend` also uses its byte, ELF an
 
 `vesper build` for one of the triples (`packages/vesper-cli/src/freestanding.ves`)
 writes a bootable ELF image for the target's QEMU board (`virt`, or for x86_64
-`microvm`), with 128 MiB of RAM and a 256 KiB stack. `main` takes no parameters, handles all of its effects
+`microvm`), with 128 MiB of RAM and a 256 KiB stack (512 KiB on RISC-V). `main` takes no parameters, handles all of its effects
 and returns `i64`, `u64`, `u32`, `u8`, `bool` or Unit. The image prints
 `vesper: main() = <value>` on the board's serial port and exits the emulator
 with status 0. A trap prints `vesper: abort: <reason>` and exits with status 3,
@@ -109,8 +109,16 @@ networking expects, 10.0.2.15/24 behind 10.0.2.2.
 UDP sockets work: bind, connect, send and receive. The image answers ARP for
 its address, and finds the hardware address it sends to, while it receives.
 A datagram carries at most 1472 bytes, since the image neither fragments nor
-reassembles. A socket holds 16 unread datagrams and drops the next. TCP and
-name resolution are unsupported.
+reassembles. A socket holds 16 unread datagrams and drops the next.
+
+TCP listeners work: bind, accept with or without a timeout, read, write,
+shutdown and close, over the endpoint of `@vesper/warp-tcp`. A service has up to
+16 connections at once, each with a 32 KiB receive window and up to 64 KiB
+written and not yet acknowledged; a listener keeps 8 that wait to be accepted.
+The image takes no interrupts, so segments arrive and timers run only while the
+service is in a `Net` operation. When the handled computation returns,
+`with_net` goes on for up to 3 seconds to deliver what was written. Making a
+connection and name resolution are unsupported.
 
 ```sh
 qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 128M -nographic -semihosting \
