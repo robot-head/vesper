@@ -8,6 +8,7 @@
 
 use @vesper-std/intern::symbol_from_id;
 use @vesper/check-data::names::{
+    CONSTRUCTOR_ALIAS_MARK,
     GENERATED_PRELUDE_FILE,
     GENERATOR_TRAIT_INTERNAL_PREFIX,
     GENERATOR_TRAIT_SOURCE_PREFIX,
@@ -347,7 +348,10 @@ fn has_other_module(in loader: St) -> bool {
 // internal const$ name. Equal priority implies overlapping domains, which
 // claim_public has already rejected.
 fn root_domain_priority(in loader: St, key: u64, kind: u8) -> u8 {
-    if kind == kind_group() || is_const_function(in loader, lo(key)) {
+    if kind == kind_group()
+        || is_const_function(in loader, lo(key))
+        || loader.variant_member_owner.contains_key(key)
+    {
         0
     } else if kind_has(kind, kind_value()) {
         3
@@ -1310,9 +1314,8 @@ fn expand_public_source(inout loader: St, module: u32, row: u64, target: u32) ->
     changed
 }
 
-// Public direct member selection currently supports value enums, whose
-// canonical members are ordinary scalar constants. ADT constructor aliases
-// require a separate exported constructor identity, not an owner rename.
+// A direct public enum member is either a canonical constant key or a
+// canonical owner+variant key. The latter never renames its owner.
 fn forward_public_members(inout loader: St, module: u32, row: u64, target: u32) -> bool {
     let display = String::new();
     let owner = at32(in loader.use_enum_owner, row);
@@ -1321,9 +1324,6 @@ fn forward_public_members(inout loader: St, module: u32, row: u64, target: u32) 
     let Option::Some(source) = selected else {
         return false;
     };
-    if source.kind != 2 {
-        return false;
-    }
     let mut changed = false;
     let first = w(at32(in loader.use_names_first, row));
     let count = w(at32(in loader.use_names_len, row));
@@ -1431,13 +1431,22 @@ fn expand_public_members(inout loader: St, module: u32, row: u64, target: u32) -
     let Option::Some(source) = selected else {
         return false;
     };
-    if source.kind != 2 {
-        return false;
-    }
     let mut members = ChunkSeq::new[u32]();
-    members.extend(in loader.result_members.as_slice());
     let mut keys = ChunkSeq::new[u64]();
-    keys.extend(in loader.result_keys.as_slice());
+    if source.kind == 2 {
+        members.extend(in loader.result_members.as_slice());
+        keys.extend(in loader.result_keys.as_slice());
+    } else if let Option::Some(index) = loader.enum_index.get(source.owner) {
+        let first = w(at32(in loader.enum_variant_first, w(index)));
+        let count = w(at32(in loader.enum_variant_len, w(index)));
+        for i in first..(first +% count) {
+            let member = at32(in loader.enum_variants, i);
+            if let Option::Some(key) = enum_member_key(inout loader, source, member) {
+                members.push(member);
+                keys.push(key);
+            }
+        }
+    }
     let origin = w(at32(in loader.use_names_first, row))
         +% w(at32(in loader.use_names_len, row))
         -% 1;
@@ -1643,6 +1652,9 @@ pub fn overrides(inout loader: St) {
 }
 
 fn root_alias_symbol(inout loader: St, key: u64, local: u32) -> u32 {
+    if loader.variant_member_owner.contains_key(key) {
+        return local;
+    }
     // Constants use their normal internal const$ symbol when a disjoint
     // public type/trait/model shares the exported source spelling. This
     // avoids marking that other namespace's symbol as a constant.
@@ -1674,6 +1686,31 @@ fn root_alias_mapping(inout loader: St, lowered: u32, local: u32) {
         let display = shown(inout loader, pair(loader.root_mod, local));
         loader.qualified.insert(lowered, display);
     }
+}
+
+// The interface-only marker is not an AST item or a native symbol. Its
+// three fields use the actual lowered owner and source variant/alias,
+// which cannot contain the reserved dollar separator in written names.
+pub fn constructor_alias_marker(inout loader: St, module: u32, key: u64, local: u32) -> u32 {
+    let Option::Some(owner) = loader.variant_member_owner.get(key) else {
+        return none();
+    };
+    let full = lo(key);
+    let cut = sym_path_split(in loader, full);
+    let member = sym_slice(inout loader, full, cut +% 2, sym_len(in loader, full));
+    let lowered = name_of(inout loader, owner);
+    let scope = mangle(inout loader, module, local);
+    let mut marker = String::new();
+    marker.push_str(in CONSTRUCTOR_ALIAS_MARK);
+    push_sym(in loader, lowered, inout marker);
+    marker.push_str(in "$");
+    push_sym(in loader, member, inout marker);
+    marker.push_str(in "$");
+    push_sym(in loader, scope, inout marker);
+    let id = intern_str(inout loader, in marker.as_str());
+    let display = shown(inout loader, pair(module, local));
+    loader.qualified.insert(id, display);
+    id
 }
 
 fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
@@ -1765,7 +1802,9 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
                     mark_const_symbol(inout loader, lowered);
                 }
                 loader.renamed.insert(item, lowered);
-                root_alias_mapping(inout loader, lowered, local);
+                if !loader.variant_member_owner.contains_key(item) {
+                    root_alias_mapping(inout loader, lowered, local);
+                }
             },
         }
     }
@@ -1799,7 +1838,9 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
                 mark_const_symbol(inout loader, lowered);
             }
             loader.renamed.insert(claim.definition, lowered);
-            root_alias_mapping(inout loader, lowered, claim.local);
+            if !loader.variant_member_owner.contains_key(claim.definition) {
+                root_alias_mapping(inout loader, lowered, claim.local);
+            }
         }
     }
 }
@@ -1815,6 +1856,11 @@ pub fn qualified(inout loader: St, cur_module: u32, path: u32, start: u32, end: 
 pub fn qualified_sugar_identity(inout loader: St, module: u32, path: u32) -> u32 {
     qualified_name(inout loader, module, path, 0, 0, true, 0)
 }
+
+// Only constructor syntax uses this selector. It is not an item kind or
+// a binding namespace: a final explicit public variant is a value, while
+// an ordinary owner-qualified constructor continues through its type.
+pub fn kind_constructor_lookup() -> u8 { 9 }
 
 pub fn qualified_domain(
     inout loader: St,
@@ -2008,6 +2054,15 @@ fn qualified_name_with_buffers(
     }
     let lookup_ns = if ns != 0 && inc(module_len) < rest {
         kind_associated()
+    } else if ns == kind_constructor_lookup() {
+        let candidates = public_candidates(in loader, module, item);
+        let mut variant = false;
+        for i in 0..candidates.len() {
+            if let Option::Some(candidate) = candidates.try_get(i) {
+                variant = variant || loader.variant_member_owner.contains_key(candidate.key);
+            }
+        }
+        if variant { kind_value() } else { kind_type() }
     } else {
         ns
     };
@@ -2381,9 +2436,6 @@ pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch
             loader.err_code = 0;
             if let Option::Some(selected) = selected {
                 if let Option::Some(key) = enum_member_key(inout loader, selected, source) {
-                    if at8(in loader.use_public, row) != 0 && selected.kind != 2 {
-                        continue;
-                    }
                     if !member_suppressed(inout loader, scope, selected, source) {
                         rest_add(inout found, key);
                     }
