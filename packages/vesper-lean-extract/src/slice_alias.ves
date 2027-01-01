@@ -8,25 +8,63 @@ use @vesper/place-ir-lower::ast::{
     BLOCK_STATEMENT_PATTERN_OFFSET,
     BLOCK_STATEMENT_VALUE_OFFSET,
     BLOCK_STATEMENT_WORDS,
+    Ex,
     X_BLOCK,
     X_CALL,
     X_FIELD,
+    X_NAME,
 };
-use @vesper/place-ir-lower::lower::{BLOCK_LET, L, all_written_names};
+use @vesper/place-ir-lower::lower::{BLOCK_LET, L, all_written_names, span_type};
+use @vesper/place-ir-lower::ops::is_sequence_owner;
 use @vesper/place-ir::codes::Pat;
 
 const MUTABLE_SLICE_METHOD: Str = "as_slice_mut";
+const MUTABLE_VIEW_METHOD: Str = "try_get_mut";
+const CHECKED_MUTABLE_INDEX_METHOD: Str = "$checked_index_mut";
 
 pub const SLICE_ALIAS_REFUSAL: Str = "Lean extraction supports as_slice_mut only to bind a slice that is never written";
 
+// Whether the call `id` takes the mutable slice of a sequence. A receiver of a
+// known type that owns no sequence has a method of its own by that name.
 fn slices_mutably(in low: L, id: u64) -> bool {
     let call = low.ast.ex(id);
     if call.kind != X_CALL {
         return false;
     }
     let callee = low.ast.ex(call.a);
-    callee.kind == X_FIELD
-        && low.ctx.names.spells(n32(callee.b), in MUTABLE_SLICE_METHOD.as_bytes())
+    if callee.kind != X_FIELD
+        || !low.ctx.names.spells(n32(callee.b), in MUTABLE_SLICE_METHOD.as_bytes())
+    {
+        return false;
+    }
+    let receiver = low.ast.ex(callee.a);
+    let receiver_type = span_type(in low, receiver.s0, receiver.s1);
+    receiver_type == low.ctx.types.infer || is_sequence_owner(in low.ctx, receiver_type)
+}
+
+// Whether `block` takes a mutable element view of `name`. The lowering does not
+// count such a view among the writes.
+fn views_mutably(in low: L, block: Ex, name: u32) -> bool {
+    for i in 0..low.ast.exs.len() {
+        let call = low.ast.ex(i);
+        if call.kind != X_CALL || call.s0 < block.s0 || call.s1 > block.s1 {
+            continue;
+        }
+        let callee = low.ast.ex(call.a);
+        if callee.kind != X_FIELD {
+            continue;
+        }
+        let receiver = low.ast.ex(callee.a);
+        if receiver.kind == X_NAME && n32(receiver.a) == name {
+            let method = n32(callee.b);
+            if low.ctx.names.spells(method, in MUTABLE_VIEW_METHOD.as_bytes())
+                || low.ctx.names.spells(method, in CHECKED_MUTABLE_INDEX_METHOD.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // The mutable slices that a `let` binds and its block never writes.
@@ -48,7 +86,7 @@ fn unwritten_slices(inout low: L) -> ChunkSeq[u64] {
                 continue;
             }
             let written = all_written_names(inout low, i);
-            let mut unwritten = true;
+            let mut unwritten = !views_mutably(in low, block, n32(bound.a));
             for w in 0..written.len() {
                 if u32_at(in written, w) == n32(bound.a) {
                     unwritten = false;
