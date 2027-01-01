@@ -1,0 +1,122 @@
+// A mutable slice borrows the storage of a sequence, but the model gives a
+// binding of the slice a copy. A write through the binding would be missing
+// from the sequence, so the only mutable slice the model keeps is one bound by
+// a `let` whose block never writes it.
+
+use @vesper/check-data::util::{add, n32, u32_at, u64_at};
+use @vesper/place-ir-lower::ast::{
+    BLOCK_STATEMENT_PATTERN_OFFSET,
+    BLOCK_STATEMENT_VALUE_OFFSET,
+    BLOCK_STATEMENT_WORDS,
+    Ex,
+    X_BLOCK,
+    X_CALL,
+    X_FIELD,
+    X_NAME,
+};
+use @vesper/place-ir-lower::lower::{BLOCK_LET, L, all_written_names, span_type};
+use @vesper/place-ir-lower::ops::is_sequence_owner;
+use @vesper/place-ir::codes::Pat;
+
+const MUTABLE_SLICE_METHOD: Str = "as_slice_mut";
+const MUTABLE_VIEW_METHOD: Str = "try_get_mut";
+const CHECKED_MUTABLE_INDEX_METHOD: Str = "$checked_index_mut";
+
+pub const SLICE_ALIAS_REFUSAL: Str = "Lean extraction supports as_slice_mut only to bind a slice that is never written";
+
+// Whether the call `id` takes the mutable slice of a sequence. A receiver of a
+// known type that owns no sequence has a method of its own by that name.
+fn slices_mutably(in low: L, id: u64) -> bool {
+    let call = low.ast.ex(id);
+    if call.kind != X_CALL {
+        return false;
+    }
+    let callee = low.ast.ex(call.a);
+    if callee.kind != X_FIELD
+        || !low.ctx.names.spells(n32(callee.b), in MUTABLE_SLICE_METHOD.as_bytes())
+    {
+        return false;
+    }
+    let receiver = low.ast.ex(callee.a);
+    let receiver_type = span_type(in low, receiver.s0, receiver.s1);
+    receiver_type == low.ctx.types.infer || is_sequence_owner(in low.ctx, receiver_type)
+}
+
+// Whether `block` takes a mutable element view of `name`. The lowering does not
+// count such a view among the writes.
+fn views_mutably(in low: L, block: Ex, name: u32) -> bool {
+    for i in 0..low.ast.exs.len() {
+        let call = low.ast.ex(i);
+        if call.kind != X_CALL || call.s0 < block.s0 || call.s1 > block.s1 {
+            continue;
+        }
+        let callee = low.ast.ex(call.a);
+        if callee.kind != X_FIELD {
+            continue;
+        }
+        let receiver = low.ast.ex(callee.a);
+        if receiver.kind == X_NAME && n32(receiver.a) == name {
+            let method = n32(callee.b);
+            if low.ctx.names.spells(method, in MUTABLE_VIEW_METHOD.as_bytes())
+                || low.ctx.names.spells(method, in CHECKED_MUTABLE_INDEX_METHOD.as_bytes())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The mutable slices that a `let` binds and its block never writes.
+fn unwritten_slices(inout low: L) -> ChunkSeq[u64] {
+    let mut kept = ChunkSeq::new[u64]();
+    for i in 0..low.ast.exs.len() {
+        let block = low.ast.ex(i);
+        if block.kind != X_BLOCK {
+            continue;
+        }
+        for s in 0..block.n {
+            let at = add(block.a, s *% BLOCK_STATEMENT_WORDS);
+            let value = low.ast.x(add(at, BLOCK_STATEMENT_VALUE_OFFSET));
+            if low.ast.x(at) != BLOCK_LET || !slices_mutably(in low, value) {
+                continue;
+            }
+            let bound = low.ast.pt(low.ast.x(add(at, BLOCK_STATEMENT_PATTERN_OFFSET)));
+            if bound.kind != Pat::Bind {
+                continue;
+            }
+            let written = all_written_names(inout low, i);
+            let mut unwritten = !views_mutably(in low, block, n32(bound.a));
+            for w in 0..written.len() {
+                if u32_at(in written, w) == n32(bound.a) {
+                    unwritten = false;
+                }
+            }
+            if unwritten {
+                kept.push(value);
+            }
+        }
+    }
+    kept
+}
+
+// Whether the module binds or passes a mutable slice whose writes the model
+// would drop.
+pub fn writes_slice_alias(inout low: L) -> bool {
+    let kept = unwritten_slices(inout low);
+    for i in 0..low.ast.exs.len() {
+        if !slices_mutably(in low, i) {
+            continue;
+        }
+        let mut modelled = false;
+        for k in 0..kept.len() {
+            if u64_at(in kept, k) == i {
+                modelled = true;
+            }
+        }
+        if !modelled {
+            return true;
+        }
+    }
+    false
+}
