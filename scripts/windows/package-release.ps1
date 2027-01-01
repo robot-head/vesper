@@ -18,6 +18,12 @@ $receiptRuntime = 'vesper-receipt-runtime.exe'
 $wasmtime = '@wasmtime//:wasmtime'
 $example = 'examples/fibonacci.ves'
 $exampleExit = 55
+# The sources a program's standard imports resolve to, as release-archive
+# lays them out (.aspect/release.axl).
+$sources = @{
+    'packages/vesper-std'  = 'share/vesper/std'
+    'packages/vesper-ffi'  = 'share/vesper/vesper-ffi'
+}
 $assets = 'target/release'
 
 function Invoke-Tool([string]$Tool, [string[]]$Arguments) {
@@ -66,6 +72,16 @@ try {
         Copy-Item -LiteralPath $receiptChecker -Destination $stage
         Copy-Item -LiteralPath (Get-BazelOutput $wasmtime) -Destination (Join-Path $stage $receiptRuntime)
 
+        foreach ($source in $sources.Keys) {
+            $files = @(& git ls-files $source)
+            if ($LASTEXITCODE -ne 0 -or !$files) { throw "git listed no files under $source" }
+            foreach ($file in $files) {
+                $target = Join-Path $stage ($sources[$source] + $file.Substring($source.Length))
+                New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
+                Copy-Item -LiteralPath $file -Destination $target
+            }
+        }
+
         $packed = Join-Path $work.FullName "$name.zip"
         Compress-Archive -Path $stage -DestinationPath $packed
 
@@ -98,3 +114,6 @@ try {
 } finally {
     Pop-Location
 }
+# The smoke test leaves $LASTEXITCODE at its expected 55, which the workflow
+# step would otherwise report as its own status.
+exit 0

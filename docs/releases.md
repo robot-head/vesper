@@ -11,8 +11,9 @@ with one archive per host and `SHA256SUMS`.
 | `vesper-wave-N-x86_64-windows.zip` | Windows x86-64 |
 
 An archive holds one folder with `vesper`, the `vesper-<tool>` programs it
-runs, and the receipt checker with its runtime. Unpack it and run `vesper`
-from that folder, or put the folder on `PATH`. `vesper build` needs the host C
+runs, the receipt checker with its runtime, and the standard library's sources
+under `share/vesper`. Unpack it and run `vesper` from that folder, or put the
+folder on `PATH`. `vesper build` needs the host C
 toolchain: GCC or Clang on Linux and macOS, the MSVC build tools on Windows.
 `vesper-anvil`, `vesper-fetch` and `vesper-registry` do not build for Windows.
 
@@ -29,7 +30,8 @@ The [`Release` workflow](../.github/workflows/release.yml) runs on a push to
 - Linux builds the object of `packages/vesper-cli` for macOS and Windows. Each
   of those hosts links it and builds the tools with the linked compiler.
 - Each host keeps its archive only if the unpacked `vesper` builds and runs
-  [`examples/fibonacci.ves`](../examples/fibonacci.ves).
+  [`examples/fibonacci.ves`](../examples/fibonacci.ves). Linux and macOS also
+  run [a script that imports a standard package](../tests/fixtures/release/std_script.ves.in).
 - The release is published when the Linux archive exists. A host that fails
   leaves its archive out, a tool that does not build on macOS or Windows is
   named in the release text, and either one fails the run.

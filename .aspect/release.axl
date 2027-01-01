@@ -49,6 +49,16 @@ _CHECKSUMS = "SHA256SUMS"
 _ASSETS = "target/release"
 _EXAMPLE = "examples/fibonacci.ves"
 _EXAMPLE_EXIT = 55
+# A script that imports a standard package. It exits as the example does.
+_STD_SCRIPT = "tests/fixtures/release/std_script.ves.in"
+# The sources a script's standard imports resolve to, and where the compiler
+# looks for them above itself (`standard_path`,
+# packages/vesper-cli/src/script_std.ves). The standard packages depend on
+# `@vesper/ffi` at `../../vesper-ffi`.
+_SOURCES = {
+    "packages/vesper-std": "share/vesper/std",
+    "packages/vesper-ffi": "share/vesper/vesper-ffi",
+}
 _EVENT_PUSH = "push"
 _EVENT_PULL_REQUEST = "pull_request"
 
@@ -201,17 +211,29 @@ release_tools = task(
     args = {"tool_args": args.trailing_var_args(description = "COMPILER DIRECTORY.")},
 )
 
+def _copy_sources(ctx, root: str, stage: str):
+    for source, installed in _SOURCES.items():
+        for path in capture(ctx, "git", ["ls-files", source], root).splitlines():
+            target = stage + "/" + installed + path.removeprefix(source)
+            ctx.std.fs.create_dir_all(target.rpartition("/")[0])
+            ctx.std.fs.copy(root + "/" + path, target)
+
+def _expect_exit(ctx, program: str, argv: list, work: str, what: str):
+    code = exit_code(command(ctx, program, argv, work).status())
+    if code != _EXAMPLE_EXIT:
+        ctx.std.process.exit(1, "%s exited %d, not %d" % (what, code, _EXAMPLE_EXIT))
+
 def _smoke(ctx, root: str, archive: str, name: str):
-    """Unpack `archive` and build and run a program with the compiler in it."""
+    """Unpack `archive`, then build a program and run a script with the compiler in it."""
     work = scratch_dir(ctx, "vesper-release-smoke-")
     check(ctx, "tar", ["-xJf", archive, "-C", work], root)
     compiler = work + "/" + name + "/" + _COMPILER
     ctx.std.fs.copy(root + "/" + _EXAMPLE, work + "/example.ves")
     check(ctx, compiler, ["--version"], work)
     check(ctx, compiler, ["build", "example.ves", "-o", "example"], work)
-    code = exit_code(command(ctx, work + "/example", [], work).status())
-    if code != _EXAMPLE_EXIT:
-        ctx.std.process.exit(1, "%s built from %s exited %d, not %d" % (_EXAMPLE, archive, code, _EXAMPLE_EXIT))
+    _expect_exit(ctx, work + "/example", [], work, _EXAMPLE + " built from " + archive)
+    ctx.std.fs.copy(root + "/" + _STD_SCRIPT, work + "/script.ves")
+    _expect_exit(ctx, compiler, ["run", "script.ves"], work, _STD_SCRIPT + " run from " + archive)
 
 def _archive(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -232,6 +254,7 @@ def _archive(ctx: TaskContext) -> int:
             fs.copy(source + "/" + spec["name"], stage + "/" + spec["name"])
         else:
             missing.append(spec["name"])
+    _copy_sources(ctx, root, stage)
     packed = work + "/" + name + _ARCHIVE_SUFFIX
     check(ctx, "tar", ["-cJf", packed, "-C", work, name], root)
     _smoke(ctx, root, packed, name)
