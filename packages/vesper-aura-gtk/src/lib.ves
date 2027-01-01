@@ -336,9 +336,12 @@ use @vesper/aura::backend_words::{
     value_of,
     word,
 };
+use @vesper/aura::builder::{Role, VIEW_ROOT, View, encode_view};
 use @vesper/ffi::{CStr, c_str};
 
 const OP_MOVE_CHILD: u64 = 10;
+// The gap in pixels between the widgets of a view's columns and rows.
+const VIEW_SPACING: u64 = 8;
 
 // The recorder's patch encoding: ten words per patch (apply.ves).
 const PATCH_WORDS: u64 = 10;
@@ -407,6 +410,8 @@ const WINDOW_DEFAULT_SIZE: i32 = -1;
 const GBOOLEAN_TRUE: i32 = 1;
 const GBOOLEAN_FALSE: i32 = 0;
 const POLL_BLOCKING: i32 = 0;
+// `may_block` of a main context iteration that sleeps until there is work.
+const ITERATION_MAY_BLOCK: i32 = 1;
 const DRAIN_ROUNDS: u64 = 1000;
 
 // Object data keys and signal names.
@@ -896,6 +901,14 @@ pub fn pump(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
         // Keep each signal's text as of the iteration that emitted it.
         collect(inout ui);
     }
+}
+
+// Sleep until GTK has something to do, then run it as `pump` does. An
+// application's event loop waits here between the events it handles.
+pub fn wait(inout ui: Gtk) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    let _ = g_main_context_iteration(NULL, ITERATION_MAY_BLOCK);
+    collect(inout ui);
+    pump(inout ui);
 }
 
 // How many GTK widgets this backend created are alive right now.
@@ -2733,6 +2746,87 @@ pub fn set_style(
         redecorate(inout ui);
     }
     Result::Ok(())
+}
+
+// The layout stored for `key`, unarranged when it has none.
+pub fn layout_of(in ui: Gtk, key: u64) -> Layout {
+    let at = deco_index(in ui, key);
+    if at >= ui.deco_key.len() {
+        return layout_none();
+    }
+    Layout {
+        kind: word(in ui.deco_layout.as_slice(), at),
+        spacing: word(in ui.deco_spacing.as_slice(), at),
+        column_spacing: word(in ui.deco_column_spacing.as_slice(), at),
+        columns: word(in ui.deco_columns.as_slice(), at),
+    }
+}
+
+// Lays out the group mounted for `key` as a row or a column, keeping its CSS
+// classes. A group already laid out that way is left alone, for `render` has
+// decorated it again.
+fn arrange(inout ui: Gtk, key: u64, across: bool) -> Result[Unit, UiFault]
+    eff [Ffi[AuraGtk], Ffi[AuraGobject]] {
+    let kind = if across { LAYOUT_HSTACK } else { LAYOUT_VSTACK };
+    let current = layout_of(in ui, key);
+    if current.kind == kind && current.spacing == VIEW_SPACING {
+        return Result::Ok(());
+    }
+    let mut classes = ChunkSeq::new[u8]();
+    let at = deco_index(in ui, key);
+    if at < ui.deco_key.len() {
+        let start = word(in ui.deco_start.as_slice(), at);
+        let len = word(in ui.deco_len.as_slice(), at);
+        classes.extend(in ui.deco_text[start..(start +% len)]);
+    }
+    let layout = Layout { kind, spacing: VIEW_SPACING, column_spacing: 0, columns: 0 };
+    set_style(inout ui, key, layout, in classes.as_slice())
+}
+
+// Shows `v` in the window: its widgets under one column, each group a column
+// or, when it is `across`, a row. A click or change reaches the application
+// through `next_event` with the handler the view named. The view decides the
+// layout of its groups; CSS classes set on a key stay.
+pub fn render_view(inout ui: Gtk, in v: View) -> Result[u64, UiFault]
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    // A key that stops being a group drops its layout before the new tree is
+    // checked against the stored ones, and takes it back if the tree is
+    // refused.
+    let mut dropped = ChunkSeq::new[u64]();
+    let mut layouts = ChunkSeq::new[u64]();
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            let at = deco_index(in ui, node.key);
+            if node.role != Role::Group && at < ui.deco_key.len() {
+                let layout = word(in ui.deco_layout.as_slice(), at);
+                if layout != LAYOUT_UNARRANGED {
+                    dropped.push(at);
+                    layouts.push(layout);
+                    put(inout ui.deco_layout, at, LAYOUT_UNARRANGED);
+                }
+            }
+        }
+    }
+    let tree = encode_view(in v);
+    let revision = match render(inout ui, true, tree.words.as_slice(), tree.text.as_slice()) {
+        Result::Ok(revision) => revision,
+        Result::Err(fault) => {
+            for i in 0..dropped.len() {
+                let at = word(in dropped.as_slice(), i);
+                put(inout ui.deco_layout, at, word(in layouts.as_slice(), i));
+            }
+            return Result::Err(fault);
+        },
+    };
+    arrange(inout ui, VIEW_ROOT, false)?;
+    for i in 0..v.nodes.len() {
+        if let Option::Some(node) = v.nodes.try_get(i) {
+            if node.role == Role::Group {
+                arrange(inout ui, node.key, node.across)?;
+            }
+        }
+    }
+    Result::Ok(revision)
 }
 
 // Every stored decoration fits the tree about to be mounted: a layout only on

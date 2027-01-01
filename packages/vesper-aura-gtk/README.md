@@ -18,6 +18,7 @@ GLib, GObject, GIO and libc directly through `.vsys` bindings
 | `src/atspi.ves` | Accessibility trees over GIO D-Bus (`org.a11y.atspi.Accessible`) |
 | `src/image.ves` | RGBA8 images, PNG encode and decode, and golden comparison under a `Tolerance` |
 | `goldens/` | Screenshot goldens |
+| `examples/guest-list/` | A window built from one view function |
 | `probe/` | The executable that runs every case against real widgets |
 | `anvil/` | The Anvil GTK activation and rendering suite |
 
@@ -34,6 +35,20 @@ GLib, GObject, GIO and libc directly through `.vsys` bindings
 `width-request`. Values above `i32::MAX` and text containing NUL are rejected
 before any change. Unbinding a property restores the GTK default. The mounted
 root is the child of one `GtkWindow` the backend owns.
+
+## Views
+
+`render_view` shows a `View` from `@vesper/aura::builder`: a function builds
+the window's widgets from the application's model, and the backend updates the
+GTK widgets whose keys, text or state changed. A group is a column, and a row
+is a horizontal box. `wait` sleeps until GTK has something to do, after which
+`next_event` gives each click or change with the handler the view named for it.
+The event loop applies it to the model and renders the view again.
+
+```sh
+vesper build packages/vesper-aura-gtk/examples/guest-list -o guest-list
+./guest-list
+```
 
 ## Transactions, host state and teardown
 
