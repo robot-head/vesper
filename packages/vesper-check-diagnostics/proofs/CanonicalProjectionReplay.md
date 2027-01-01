@@ -940,3 +940,16 @@ declaration nonoverlap premise consumed by the argument permutation chain,
 subject to the same selected formal identity. Full `projections_sound` tail,
 actual field type resolution and physical root/alias correspondence remain
 separate; no manuscript criterion is closed here.
+
+
+## Full source checker control-flow extension
+
+See [CanonicalProjectionFullSoundReplay.md](CanonicalProjectionFullSoundReplay.md)
+for the complete normal emitted `projections_sound` result theorem. The
+previous declaration-prefix success premise is now replaced by the actual
+full returned true via all pairs, including arbitrary mixed flag and complete
+diagnostic vectors. The whole checker diagnostic acceptance remains separate.
+205 unique clean kernel statements (including prior198) and 67 runtime case
+oracles (49 prior +18 new); six actual source mutations. One of the 18
+concrete full-result states is also kernel checked; the all-18 batch was
+resource-limited. No compiler or gate changes.
