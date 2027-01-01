@@ -1,0 +1,463 @@
+# Canonical projection admission and ordered mode replay (Chapter 1 item 7)
+
+Refs #7802. This replay closes a **conditional arbitrary-length projection
+permutation premise** using actual emitted production loops, and proves
+the actual mode publication and mapped-path scans over arbitrary
+bounded rows. It extends the concrete public checked-source / IR
+evidence in #12467. It does not import that queued PR or change the
+production compiler, CI, or manuscript gate.
+
+## Source lock and adapter boundary
+
+Base main `3992a8b5a015c95759ac22b2f95da9dfec8a0957`. Actual source blobs:
+
+| File | Git blob |
+| --- | --- |
+| `packages/vesper-check-diagnostics/src/projections.ves` | `adc73ca1bf06af512080977864bcf2743769aa68` |
+| `packages/vesper-check-lower-input/src/ircheck.ves` | `5714180db6f0d4bd123d20d028d6fdc48f748b4f` |
+| `packages/vesper-check-core-typing/src/exprs.ves` | `500472e2f206bc023474cddb6279a924225f51a8` |
+| `packages/vesper-ast/src/lib.ves` | `f8d1eb63c58bcd933940d3159e73c6b4afa8a43a` |
+| `packages/vesper-std/arena/src/lib.ves` | `5a7d952bc061573d8aef44981b3ff7a493b9f546` |
+| `packages/vesper-check-data/src/util.ves` | `f59de950d6c3d7f6269e5cef8f6536c6ac6b8f25` |
+| `packages/vesper-place-ir/src/lib.ves` | `2dfd7966f04bdb8c96cf72cea35e07a09c0e3814` |
+| `packages/vesper-place-ir/src/codes.ves` | `03af8da6cb8447d87e71614c7be5ad04132e18d9` |
+| `packages/vesper-check-data/src/types.ves` | `b3222345e83dff5ccdb1f3143fa49781048576cd` |
+
+The replay retains the production function bodies of
+`projections_of`, `projected_at`, `proj_param`, `path_count`,
+`path_at`, `path_pass`, `declared_path`, `field_root`,
+`direct_argument`, `argument_projection`, `argument_matches`,
+`first_mode`, `multiple_projections`, `projected_read` and
+`read_modes`. It also retains the relevant source record fields,
+list/arena accessors, core typing row readers and lowered Program
+row readers. The supplied AST, Ck and L are reduced records containing
+only accessed fields. The canonical-name adapter substitutes
+the supplied result of `name_text(...).as_bytes()` and
+`Names.intern(...)` with the canonical checker symbol; its
+identity `intern` is not a theorem about the real spelling interner.
+The direct-unqualified `callee_fn` adapter follows the real lookup
+branch. We require supplied well-formed finite list tables, valid source
+name resolution/canonical symbol agreement, admitted unqualified
+call/parameter rows and nonwrapping indexing. No full parser, world
+collection, name interning, lexical binding, arbitrary call resolution,
+or actual compiler root-alias provenance is claimed.
+
+Names and lowered numeric paths in the fixture are supplied canonical
+rows, not a capture of the opaque public compiler packed stream. Source
+spans match the real #12467 public copy control; a deliberately
+nonidentity symbol map tests the actual `projected_read` comparisons.
+`projected_read` itself checks a matching span/Read/pass/count and
+ordered path names, not root identity: case21 changes the lowered root
+without changing the observed mode result. The source binder-to-root
+relation must come from the upstream lowering (`argument_with` /
+`place` / aliasing), independently observed for concrete controls in
+#12467. This premise is not removed.
+
+`argument_matches` also assumes declarations are already separately
+admitted: case23 has duplicate declared first/first and one unrelated
+written path, and the actual inner loop accepts. The distinctness
+premise is therefore essential. `projections_sound` independently
+rejects overlapping declarations. This replay does not change that
+checker rule.
+
+## Kernel results
+
+Official bootstrap-vesper-4 executable SHA256
+`9221ead24b110205e5bc3f95bb6f670cf85be9a3c60835004060acae90adec38`
+(release source `8d49ce537fdc83b0f9ee1f9140ad4e4e300a0026`,
+Linux archive SHA256
+`ecca1b5da4fbec45fdc50794e7cdf534e6289aac01f1987c1f518e6a9a44893d`).
+Official Lean 4.37.1 release commit
+`6be762c4573d467cf3159beda61a8e74cc269a36`, archive SHA256
+`dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1`.
+
+Exact final replay source SHA256
+`9dd9df7874eeb2ede2697aa21f841420827c67faee3651d73c82494f657d52e6`
+(47,892 bytes); actual **normal** emitted Lean module SHA256
+`890df18aac64f065504cdb52496d044e5725ee86bdf0a922f4212e08bf02ae10`.
+The actual module imported successfully unchanged. All final proofs tested
+on that exact emission using `--trust=0`; all 51 baseline statements and
+six selected mutation statements audited only standard
+`propext, Classical.choice, Quot.sound`, no sorry or admissions.
+No hosted CI run claimed.
+
+- **28 concrete actual emitted observation equations** with independent
+  complete state vectors. All actual source fixtures pass `check --json []`,
+  evaluator 42 and Linux native build / exit 42. Not a JIT claim.
+- **13 symbolic theorems in PermutationProof:** arbitrary component scan
+  with exact early-exit fuel and state continuity; per-written-branch
+  mode/length/symbol comparison and hit accumulation; outer declaration
+  guards, actual outer scan; exact computed total replay of
+  `argument_matches$fuel`. The latter's accepted result under actual
+  branch-word count equality and nonwrap, plus `declRows.Nodup`, entails
+  `List.Perm` of the canonical (mode, path) rows. Declaration path
+  distinctness is a stronger source admission premise satisfying this
+  logical Nodup requirement. No arbitrary parser/Names theorem.
+- **3 symbolic ModeAppendProof statements:** actual read_modes
+  emitted blocks50/52→54 append one row keyed by operand offset with
+  first = previous pass-vector size, and append precisely declaration
+  pass words in canonical order for any bounded count. The theorem
+  describes the continuation at block54; it assumes the preceding
+  actual argument/Read selection permitted arrival at block50.
+- **7 symbolic ReadPathProof statements:** actual declared_path loop
+  publishes indexed declared symbols in order, mapped component scan
+  matches every canonical symbol via nmap against the lowered path with
+  exact success/refusal continuation fuel, and the actual per-candidate
+  projected_read gate rejects a duplicate found offset, wrong uniform
+  pass, or wrong path count; if those gates pass it enters the path
+  scan with the exact count. These are real arbitrary-length component
+  and per-candidate guard results; **full arbitrary outer instruction
+  scan and all-path composition for projected_read remain open**.
+  Neither packed wire serialization/decoder nor general source-to-model
+  PCG/root/version/physical representation correspondence is inferred.
+
+The standalone result is not the complete Chapter 1 criterion.
+It supplies the actual arbitrary admitted argument permutation and
+ordered mode publication needed for subsequent source-to-model
+composition. #12452 and #12467 concern root/place mapping, #12463
+version stability, and #12464 occurrence representation; not dependencies
+of these proofs.
+
+## Independent complete fixture cases
+
+| Case | Expected discriminator |
+| --- | --- |
+| 0 | written permutation (reordered caller branches) |
+| 1 | written permutation (declared order) |
+| 2 | wrong branch mode |
+| 3 | duplicate written branch |
+| 4 | missing written branch |
+| 5 | shorter written prefix |
+| 6 | implicit marker used with explicit branches |
+| 7 | shadowed direct callee |
+| 8 | unresolved source root |
+| 9 | signature arity mismatch |
+| 10 | formal parameter span mismatch |
+| 11 | ambiguous direct source argument |
+| 12 | wrong Read span start |
+| 13 | reordered lowered paths |
+| 14 | bad nonidentity nmap |
+| 15 | duplicate matching Read |
+| 16 | wrong uniform Read pass |
+| 17 | wrong Read count |
+| 18 | wrong instruction opcode |
+| 19 | skipped lowered program |
+| 20 | homogeneous permissions (no mixed row) |
+| 21 | root substitution (same mode result: root openness) |
+| 22 | declared Sink mode |
+| 23 | duplicate declaration with unrelated written path (outside distinctness hypothesis) |
+| 24 | malformed formal mode count |
+| 25 | empty declared path |
+| 26 | implicit whole-place argument |
+| 27 | longer written path with exact declared prefix |
+
+Cases21 and23 are deliberate limiting counterexamples, not safety rule
+changes. The 28th case distinguishes a formerly surviving length-check
+mutant: a longer written path with exact declared prefix must reject.
+
+## Actual source mutations
+
+Each is a single exact substitution in the source A selection, with
+the B oracle unchanged. All 20 final mutants separately checked clean,
+built natively, and produced the listed changed evaluator and native
+result (not compiler refusals). A source mutation only establishes a
+changed concrete observation. Exactly three independently normal-emitted
+and imported mutations also prove their complete altered result and
+inequality to the original baseline (two theorem audits each); the
+remaining 17 are native/evaluator only.
+
+| ID | Mutation | Actual evaluator and native exit |
+| --- | --- | --- |
+| 0 | allow_missing_hit | 102 |
+| 1 | ignore_written_mode | 102 |
+| 2 | ignore_path_length | 127 |
+| 3 | invert_symbol_match | 100 |
+| 4 | ignore_direct_uniqueness | 111 |
+| 5 | ignore_direct_explicit | 106 |
+| 6 | ignore_resolved_root | 108 |
+| 7 | ignore_callee_shadow | 107 |
+| 8 | ignore_direct_arity | 109 |
+| 9 | ignore_ir_uniqueness | 115 |
+| 10 | ignore_ir_pass | 116 |
+| 11 | ignore_ir_count | 117 |
+| 12 | ignore_empty_path | 125 |
+| 13 | invert_ir_name_map | 100 |
+| 14 | ignore_read_op | 118 |
+| 15 | ignore_read_start | 112 |
+| 16 | ignore_skipped | 119 |
+| 17 | allow_uniform_as_mixed | 120 |
+| 18 | reverse_passes | 100 |
+| 19 | offset_plus_one | 100 |
+
+For exact reproduction the following old → new strings occur once in
+the final replay:
+### Mutation 0: allow_missing_hit
+
+Old:
+```vesper
+if hits != 1 {
+```
+New (empty block means remove):
+```vesper
+if hits > 1 {
+```
+
+### Mutation 1: ignore_written_mode
+
+Old:
+```vesper
+if mode != widen_u32(declared.pass) || list_len(in a, path) != declared.len {
+```
+New (empty block means remove):
+```vesper
+if list_len(in a, path) != declared.len {
+```
+
+### Mutation 2: ignore_path_length
+
+Old:
+```vesper
+if mode != widen_u32(declared.pass) || list_len(in a, path) != declared.len {
+```
+New (empty block means remove):
+```vesper
+if mode != widen_u32(declared.pass) {
+```
+
+### Mutation 3: invert_symbol_match
+
+Old:
+```vesper
+if sym != u32_at(in proj.syms, declared.at +% n) {
+```
+New (empty block means remove):
+```vesper
+if sym == u32_at(in proj.syms, declared.at +% n) {
+```
+
+### Mutation 4: ignore_direct_uniqueness
+
+Old:
+```vesper
+if found != NONE32
+                || !arg.explicit
+```
+New (empty block means remove):
+```vesper
+if !arg.explicit
+```
+
+### Mutation 5: ignore_direct_explicit
+
+Old:
+```vesper
+if found != NONE32
+                || !arg.explicit
+```
+New (empty block means remove):
+```vesper
+if found != NONE32
+```
+
+### Mutation 6: ignore_resolved_root
+
+Old:
+```vesper
+                || field_root(in ck, arg.expr) == NONE32
+
+```
+New (empty block means remove):
+```vesper
+
+```
+
+### Mutation 7: ignore_callee_shadow
+
+Old:
+```vesper
+
+                || ex_site(in ck, ex.x) != NONE64
+```
+New (empty block means remove):
+```vesper
+
+```
+
+### Mutation 8: ignore_direct_arity
+
+Old:
+```vesper
+                || sig.param_count != ex.n
+                || ck.param
+```
+New (empty block means remove):
+```vesper
+                || ck.param
+```
+
+### Mutation 9: ignore_ir_uniqueness
+
+Old:
+```vesper
+if found != NONE64
+            || p.op(add(inst.a, READ_PASS))
+```
+New (empty block means remove):
+```vesper
+if p.op(add(inst.a, READ_PASS))
+```
+
+### Mutation 10: ignore_ir_pass
+
+Old:
+```vesper
+            || p.op(add(inst.a, READ_PASS)) != widen_u64(TyPass::Inout)
+
+```
+New (empty block means remove):
+```vesper
+
+```
+
+### Mutation 11: ignore_ir_count
+
+Old:
+```vesper
+            || p.op(add(inst.a, READ_COUNT)) != count
+
+```
+New (empty block means remove):
+```vesper
+
+```
+
+### Mutation 12: ignore_empty_path
+
+Old:
+```vesper
+if names.is_empty() || p.path(path).n != names.len() {
+```
+New (empty block means remove):
+```vesper
+if p.path(path).n != names.len() {
+```
+
+### Mutation 13: invert_ir_name_map
+
+Old:
+```vesper
+if nmap.try_get(symbol) != Option::Some(p.path_name(path, k)) {
+```
+New (empty block means remove):
+```vesper
+if nmap.try_get(symbol) == Option::Some(p.path_name(path, k)) {
+```
+
+### Mutation 14: ignore_read_op
+
+Old:
+```vesper
+if inst.op != Op::Read || inst.s0 != start || inst.s1 != end {
+```
+New (empty block means remove):
+```vesper
+if inst.s0 != start || inst.s1 != end {
+```
+
+### Mutation 15: ignore_read_start
+
+Old:
+```vesper
+if inst.op != Op::Read || inst.s0 != start || inst.s1 != end {
+```
+New (empty block means remove):
+```vesper
+if inst.op != Op::Read || inst.s1 != end {
+```
+
+### Mutation 16: ignore_skipped
+
+Old:
+```vesper
+if l.skipped != 0 {
+```
+New (empty block means remove):
+```vesper
+if l.skipped > 1 {
+```
+
+### Mutation 17: allow_uniform_as_mixed
+
+Old:
+```vesper
+if !shared || !exclusive {
+```
+New (empty block means remove):
+```vesper
+if !exclusive {
+```
+
+### Mutation 18: reverse_passes
+
+Old:
+```vesper
+modes.passes.push(path_pass(in proj, parameter, j));
+```
+New (empty block means remove):
+```vesper
+modes.passes.push(path_pass(in proj, parameter, (count -% 1) -% j));
+```
+
+### Mutation 19: offset_plus_one
+
+Old:
+```vesper
+modes.reads.push(MixedRead { operands: at, first: modes.passes.len() });
+```
+New (empty block means remove):
+```vesper
+modes.reads.push(MixedRead { operands: at, first: modes.passes.len() +% 1 });
+```
+
+Selected kernel mutant proofs: 2 (longer path case27), 9 (duplicate
+Read case15), 18 (reversed pass order case0).
+For cases27 and15, the changed complete state equals the original
+accepted case0 state. For case0 reversed append, the last three mode
+words change from [1,1,0] to [0,1,1].
+
+## Reproduction
+
+Use the exact Vesper release above as `VESPER`, Lean 4.37.1 as `LEAN`,
+and from the repository root (with an isolated work directory):
+```sh
+repo="$PWD"
+work="$(mktemp -d)"
+proofs="$repo/packages/vesper-check-diagnostics/proofs"
+awk '/^```vesper$/{p=1;next}/^```$/{p=0}p' \
+  "$proofs/CanonicalProjectionReplayA.md" \
+  "$proofs/CanonicalProjectionReplayB.md" > "$work/replay_final.ves"
+cd "$work"
+sha256sum replay_final.ves
+"$VESPER" check --json replay_final.ves
+"$VESPER" run replay_final.ves --fuel 100000000
+"$VESPER" build replay_final.ves -o replay_final
+./replay_final  # expected process exit 42
+"$VESPER" emit replay_final.ves --emit lean > Extract.lean
+sha256sum Extract.lean
+"$LEAN" --trust=0 -o Extract.olean Extract.lean
+for name in CanonicalProjectionObservationProof CanonicalProjectionPermutationProof CanonicalProjectionModeAppendProof CanonicalProjectionReadPathProof; do
+  LEAN_PATH="$work" "$LEAN" --trust=0 "$proofs/$name.lean"
+done
+```
+(The source SHA includes the final newline after the last blank line;
+the two segments' final blank lines intentionally preserve the original
+source bytes.) For each selected mutant create `final_mutantN.ves` by
+the exact single substitution above, verify the unchanged expected
+state oracle's changed exit, then:
+```sh
+for n in 2 9 18; do
+  "$VESPER" emit "final_mutant$n.ves" --emit lean > "Mutant$n.lean"
+  "$LEAN" --trust=0 -o "Mutant$n.olean" "Mutant$n.lean"
+  LEAN_PATH="$work" "$LEAN" --trust=0 "$proofs/CanonicalProjectionMutant${n}Proof.lean"
+done
+```
