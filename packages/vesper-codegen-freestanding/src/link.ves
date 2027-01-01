@@ -41,7 +41,7 @@ use self::obj::{
     sym_undefined,
 };
 use self::script::triple;
-use self::stub::{is_riscv, machine_of};
+use self::stub::{is_riscv, is_x86_64, machine_of};
 use self::util::{
     Span,
     add,
@@ -86,6 +86,18 @@ const META_PLACEMENT_WORDS: u64 = 5;
 const META_SYMBOL_TAIL_WORDS: u64 = 3;
 const SYM_UNRESOLVED_ADDR: u64 = Absent::Row;
 const INSN_BYTES: u64 = 4;
+// What a 32-bit x86_64 relocation can hold, unsigned or signed.
+const X86_WORD32_LIMIT: u64 = 0x100000000;
+const X86_SIGNED32_BIAS: u64 = 0x80000000;
+// The bytes before the displacement of a load from the global offset table:
+// the opcode of `mov r64, [rip + disp32]` and its ModRM byte, whose mode and
+// base name that addressing.
+const X86_LOAD_OPCODE_BACK: u64 = 2;
+const X86_LOAD_MODRM_BACK: u64 = 1;
+const X86_MOV_LOAD: u8 = 0x8b;
+const X86_LEA: u8 = 0x8d;
+const X86_MODRM_ADDRESSING: u8 = 0xc7;
+const X86_MODRM_RIP_RELATIVE: u8 = 0x05;
 const AARCH64_CALL26_ALIGN_MASK: u64 = 3;
 const AARCH64_CALL26_BIAS: u64 = 0x8000000;
 const AARCH64_CALL26_LIMIT: u64 = 0x10000000;
@@ -727,6 +739,7 @@ impl Linker {
         self.entry = linked_at(in self.linked.as_slice(), start_row).address;
         // Relocations.
         let riscv = is_riscv(self.opts.target);
+        let x86 = is_x86_64(self.opts.target);
         let mut sym_state: ChunkSeq[u8] = ChunkSeq::new[u8]();
         let mut sym_target: ChunkSeq[u64] = ChunkSeq::new[u64]();
         for obj_index in 0..self.objs.len() {
@@ -755,6 +768,7 @@ impl Linker {
                         piece_index,
                         rel_sec_index,
                         riscv,
+                        x86,
                         inout sym_state,
                         inout sym_target,
                         inout err,
@@ -1178,6 +1192,7 @@ impl Linker {
         is_rela: bool,
         is_bss: bool,
         riscv: bool,
+        x86: bool,
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
@@ -1251,6 +1266,56 @@ impl Linker {
                     return (RELOC_ERR_PAST_SEC, sym_index, r_type);
                 }
                 let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
+            } else if x86 && r_type == RelType::X86_64Abs64 {
+                if add(at, WORD_BYTES) > piece_end {
+                    return (RELOC_ERR_PAST_SEC, sym_index, r_type);
+                }
+                let _ = self.piece_data.try_write_u64_le(at, s_plus_a);
+            } else if x86
+                && (r_type == RelType::X86_64Pc32
+                    || r_type == RelType::X86_64Plt32
+                    || r_type == RelType::X86_64GotPcRel
+                    || r_type == RelType::X86_64Abs32
+                    || r_type == RelType::X86_64Abs32Signed)
+            {
+                // A static image has no global offset table: a load of a
+                // symbol's address from it becomes the `lea` of the symbol.
+                if r_type == RelType::X86_64GotPcRel {
+                    if offset < X86_LOAD_OPCODE_BACK {
+                        return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
+                    }
+                    let opcode = self.piece_data.try_get(sub(at, X86_LOAD_OPCODE_BACK));
+                    let modrm = self.piece_data.try_get(sub(at, X86_LOAD_MODRM_BACK));
+                    if opcode.unwrap_or(0) != X86_MOV_LOAD
+                        || (modrm.unwrap_or(0) & X86_MODRM_ADDRESSING) != X86_MODRM_RIP_RELATIVE
+                    {
+                        return (RELOC_ERR_UNSUPPORTED, sym_index, r_type);
+                    }
+                    let _ = self.piece_data.try_set(sub(at, X86_LOAD_OPCODE_BACK), X86_LEA);
+                }
+                // A static image has no procedure linkage table either:
+                // `PLT32` is `PC32`.
+                let relative = r_type == RelType::X86_64Pc32
+                    || r_type == RelType::X86_64Plt32
+                    || r_type == RelType::X86_64GotPcRel;
+                let value = if relative {
+                    sub(s_plus_a, place)
+                } else {
+                    s_plus_a
+                };
+                // Every form but `32` is sign-extended from its four bytes.
+                let in_range = if r_type == RelType::X86_64Abs32 {
+                    value < X86_WORD32_LIMIT
+                } else {
+                    add(value, X86_SIGNED32_BIAS) < X86_WORD32_LIMIT
+                };
+                if !in_range {
+                    return (RELOC_ERR_RANGE, sym_index, r_type);
+                }
+                if add(at, INSN_BYTES) > piece_end {
+                    return (RELOC_ERR_PAST_SEC, sym_index, r_type);
+                }
+                let _ = self.piece_data.try_write_u32_le(at, wrapping_u32(value));
             } else if riscv && (r_type == RelType::RiscvCall || r_type == RelType::RiscvCallPlt) {
                 let off = sub(s_plus_a, place);
                 if add(off, RISCV_CALL_BIAS) >= RISCV_CALL_LIMIT {
@@ -1311,6 +1376,7 @@ impl Linker {
         piece_index: u64,
         rel_sec_index: u64,
         riscv: bool,
+        x86: bool,
         inout sym_state: ChunkSeq[u8],
         inout sym_target: ChunkSeq[u64],
         inout err: ChunkSeq[u8],
@@ -1339,7 +1405,8 @@ impl Linker {
         let piece_data_len = piece.data_len;
         let piece_end = add(piece_data_at, piece_data_len);
         let is_bss = piece.out_index == Out::Bss;
-        let (code, sym_index, r_type) = if is_rela && !is_bss {
+        // x86_64 objects take the general path.
+        let (code, sym_index, r_type) = if is_rela && !is_bss && !x86 {
             if riscv {
                 self.relocate_riscv_rela(
                     in req,
@@ -1383,6 +1450,7 @@ impl Linker {
                 is_rela,
                 is_bss,
                 riscv,
+                x86,
                 inout sym_state,
                 inout sym_target,
                 inout err,
@@ -1450,13 +1518,18 @@ impl Linker {
             });
         }
         let mut file_offsets = ChunkSeq::new[u64]();
-        let payload_end = executable_layout(in secs, inout file_offsets, inout self.placements);
+        let machine = machine_of(self.opts.target);
+        let payload_end = executable_layout(
+            machine,
+            in secs,
+            inout file_offsets,
+            inout self.placements,
+        );
         push64(inout r#out, 0);
         self.put_metadata(in req, in pcs, inout r#out);
         let length_at = r#out.len();
         push64(inout r#out, 0);
         let base = r#out.len();
-        let machine = machine_of(self.opts.target);
         write_executable(
             machine,
             self.e_flags,
