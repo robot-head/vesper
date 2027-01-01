@@ -43,9 +43,9 @@ supplied recursive shape witnesses and actual arena-prefix assumptions with
 the actual parent make_product return. Pending mark, balanced label/kid
 length, capacity, ordinary dispatch and finite fuel premises are explicit.
 actual_fresh_atom_intern establishes actual scalar intern publication under
-the returned term width/kind premises. These are compositional ordinary
-binary-tree steps; they do not establish recursive totality or derive every
-shape witness from arbitrary source ASTs.
+the returned term width/kind premises. These are compositional ordinary binary-tree steps. The finite recursive
+schedule below discharges their child result/shape/prefix premises for
+ordinary admitted plans, not for arbitrary source ASTs or arbitrary fuel.
 
 init_entry_known proves the actual ordinary parameter iteration publishes
 the same named descriptor to both entry and frame locals in modes 0, 1, 2,
@@ -56,8 +56,44 @@ inducts over any finite successful row trace with actual per-row premises.
 initialized_rows_paired proves equal initial rows remain equal in the
 final entry and local frame, ordered appends are exact, and reach is
 unchanged. This is a forward trace replay, not an inverse classification of
-every successful arbitrary run. Connecting symbolic descriptors to physical
-occurrence trees and general source typing remains separate.
+every successful arbitrary run. Connecting symbolic descriptors to physical occurrence trees and general
+source typing remains separate.
+
+### Complete admitted finite ordinary recursion
+
+The independent atomTerm and atomContext model the ascending symbolic input
+bits and cursor. fresh_wire_loop inducts over the actual emitted loop for
+arbitrary nonwrapping remaining length and exact fuel; actual_fresh_dispatch
+proves its actual capacity/wrap/width/bool guards, actual_fresh_atom derives the
+term and updated context, and actual_fresh_val_atom derives the actual
+projected intern/writeback. The concrete scalar fuel threshold is
+3 * width + 24 at fresh_val; the outer ordinary fresh_typed dispatch adds 11.
+The guard requires nonzero typed width ≤128, width1 for bool, available
+capacity without wrap and a representable initial wire offset.
+
+InitSchedule is a finite recursive plan of resolved actual metadata reads at
+exact block fuel offsets, independently calculated arena states, admissible
+ordinary depth, balanced/pending and pool capacity bounds. It has **no**
+child fresh_typed-return, child shape or child prefix premise. The actual
+atomic source theorem discharges the AtomCorrespondence interface in
+ordinary_recursive_initialization, whose induction establishes the entire
+planned result descriptor, final shape and append-only pool/pending relation.
+This proves every supplied admitted plan, not existence of such a plan for
+every checker-accepted AST. Special producers and opaque leaves are excluded.
+
+PlannedEntryRows consumes these plans, including all actual row metadata/erased
+mode checks. ordinary_planned_paired_frame derives the actual phase replay,
+paired ordered snapshots and every runtime row's symbolic InitShape at the
+final pool, carrying earlier shapes through all later arena growth; ghost
+rows have exact unit values. No caller-wide source typing, solver, runtime
+physical owner or complete verifier theorem is claimed.
+
+The concrete nested_initializer_plan uses the same exact emitted fixture
+row builders with only the five needed type rows, a nonzero cursor, pre-existing
+wire prefix and pending mark. The actual recursive theorem produces a nested
+named product with exact cursor and ordered labels/wires. Six actual atomic
+observations distinguish successful bit sequences from capacity, wrap,
+malformed bool and zero-width refusals.
 
 ## Replay
 
@@ -81,7 +117,10 @@ and compile exact Full.lean to Full.olean using Lean v4.37.1 with maxRecDepth
 Copy FreshInitializerShape.lean to Shape.lean, Publish to Publish.lean,
 Recursion to Recursion.lean, Composition to Composition.lean, Entry to
 Entry.lean; kernel compile in dependency order, then check
-FreshInitializerDirect.lean. All audited statements must use only propext,
+FreshInitializerDirect.lean. Next copy FreshInitializerSchedule.lean to
+Schedule.lean, FreshInitializerAtom.lean to Atom.lean, and compile both in
+that order. Check FreshInitializerNested.lean and FreshInitializerAtomControls.lean
+against these actual modules. All audited statements must use only propext,
 Classical.choice, Quot.sound or none. Named replay fuel is finite; symbolic
 statements express exact block offsets and explicit trace assumptions.
 
@@ -144,7 +183,12 @@ source a numbered case failure. For focused kernel controls 3, 6, 15, 29,
 35 apply the same mutation to FullEmit.ves, normally emit KernelMutN.lean,
 compile exactly to KernelMutN.olean and check FreshInitializerWitnessN.lean.
 The modified observation must return and differ from the independent original
-expected state. Other mutations are native-only.
+expected state. The additional atomic witnesses for mutations 13 and 15 use
+those identical source changes on FullEmit.ves; normally emit each to
+AtomicMutN.lean, compile exact AtomicMutN.olean, then kernel-check
+FreshInitializerAtomicWitnessN.lean. The exact changed state and difference
+from the original state are both required; all remaining unlisted mutations
+are native-only.
 
 ### 0: fresh_typed
 
