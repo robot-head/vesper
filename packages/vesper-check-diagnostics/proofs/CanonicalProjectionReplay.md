@@ -928,3 +928,15 @@ for n in 2 9 18; do
   LEAN_PATH="$work" "$LEAN" --trust=0 "$proofs/CanonicalProjectionMutant${n}Proof.lean"
 done
 ```
+
+
+## Declaration-local admission extension
+
+See [CanonicalProjectionSoundReplay.md](CanonicalProjectionSoundReplay.md) for
+actual exact declaration-prefix extraction, independent controls, five runtime
+mutations and **198** total distinct clean kernel statements on expanded normal
+emission. Its accepted prefix now proves the previously separate canonical
+declaration nonoverlap premise consumed by the argument permutation chain,
+subject to the same selected formal identity. Full `projections_sound` tail,
+actual field type resolution and physical root/alias correspondence remain
+separate; no manuscript criterion is closed here.
