@@ -1,0 +1,106 @@
+// Domain 6: Lexical Regions & Tiled Columnar Memory.
+// Workloads: region_arena_table, tiled_columnar_scan.
+use @vesper-std/region-table::{entry_at, flat_table_with_region, get, length, remove, try_insert};
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const REGION_ARENA_BYTES: u64 = 262144;
+const REGION_TABLE_CAP: u64 = 1024;
+const REGION_OPS: u64 = 2048;
+const REGION_KEY_MASK: u64 = 511;
+const REGION_OP_MASK: u64 = 7;
+const REGION_DELETE_SLOT: u64 = 7;
+
+const TILED_ARENA_BYTES: u64 = 524288;
+const TILED_ROWS: u64 = 4096;
+const TILED_PASSES: u64 = 4;
+const TILED_GATE_STEP: u64 = 8;
+const HOT_LATENCY_MASK: u64 = 0xff;
+const HOT_LATENCY_SHIFT: u32 = 16;
+const HOT_ALERT_THRESHOLD: u64 = 32;
+
+tiled(8) copy struct EventRecord {
+    hot timestamp: u64,
+    hot latency: u64,
+    cold trace_id: u64,
+    cold attributes: u64,
+}
+
+pub fn bench_region_arena_table(seed: u64) -> u64 {
+    Region::scoped(REGION_ARENA_BYTES, |cap scratch| {
+        let mut table = flat_table_with_region[scratch: Region, u64, u64](REGION_TABLE_CAP);
+        let reserved_bytes = scratch.used();
+        let mut rng = seed;
+        let mut acc: u64 = 0;
+
+        for step in 0..REGION_OPS {
+            let draw = next_u64(inout rng);
+            let key = draw & REGION_KEY_MASK;
+            let kind = step & REGION_OP_MASK;
+            if kind == REGION_DELETE_SLOT {
+                let removed = remove[scratch: Region](inout table, key).unwrap_or(0);
+                acc = mix_checksum(acc, removed);
+            } else if (kind & 1) == 0 {
+                let val = mix_word(draw ^ step);
+                let prev = match try_insert[scratch: Region](inout table, key, val) {
+                    Result::Ok(Option::Some(old)) => old,
+                    Result::Ok(Option::None) => 0,
+                    Result::Err(rejected) => rejected,
+                };
+                acc = mix_checksum(acc, prev ^ val);
+            } else {
+                let hit = get[scratch: Region](in table, key).unwrap_or(0);
+                acc = mix_checksum(acc, hit);
+            }
+        }
+
+        let count = length[scratch: Region](in table);
+        let mut entry_xor: u64 = 0;
+        for idx in 0..count {
+            if let Option::Some((k, v)) = entry_at[scratch: Region](in table, idx) {
+                entry_xor = entry_xor ^ mix_word(k +% v);
+            }
+        }
+        let steady = if scratch.used() == reserved_bytes {
+            1u64
+        } else {
+            0u64
+        };
+        mix_checksum(mix_checksum(acc, count ^ steady), entry_xor)
+    })
+}
+
+pub fn bench_tiled_columnar_scan(seed: u64) -> u64 {
+    Region::scoped(TILED_ARENA_BYTES, |cap scratch| {
+        let mut rows = TiledSeq::with_region[EventRecord](in scratch, TILED_ROWS);
+        let mut rng = seed;
+        for idx in 0..TILED_ROWS {
+            let r0 = next_u64(inout rng);
+            let r1 = next_u64(inout rng);
+            rows.push(EventRecord {
+                timestamp: idx *% TILED_PASSES +% (r0 & HOT_LATENCY_MASK),
+                latency: wrapping_shr_u64(r0, HOT_LATENCY_SHIFT),
+                trace_id: r1,
+                attributes: mix_word(r0 ^ r1),
+            });
+        }
+
+        let mut acc: u64 = 0;
+        for pass in 0..TILED_PASSES {
+            let window_gate = HOT_ALERT_THRESHOLD +% (pass *% TILED_GATE_STEP);
+            let mut hot_sum: u64 = 0;
+            let mut cold_hits: u64 = 0;
+            for idx in 0..TILED_ROWS {
+                let ts = rows.col_get[@timestamp](idx);
+                let lat = rows.col_get[@latency](idx);
+                let bucket = lat & HOT_LATENCY_MASK;
+                hot_sum = hot_sum +% (ts ^ bucket);
+                if bucket < window_gate {
+                    let trace = rows.col_get[@trace_id](idx);
+                    cold_hits = cold_hits ^ trace;
+                }
+            }
+            acc = mix_checksum(acc, hot_sum ^ cold_hits);
+        }
+        acc
+    })
+}

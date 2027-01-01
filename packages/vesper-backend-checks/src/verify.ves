@@ -60,6 +60,13 @@ use self::input::{
     R_MSG_LEN,
     R_RULE_AT,
     R_RULE_LEN,
+    Report,
+    SRW,
+    SR_BUDGET,
+    SR_HAS_WORST,
+    SR_WITHIN,
+    STACK_LIMIT_BYTES_AT,
+    STACK_LIMIT_WORDS,
     V_CT,
     V_DF,
     V_RT,
@@ -78,13 +85,24 @@ use self::input::{
     fw,
     iw,
     pw,
+    report_new,
     wfw,
     world_fn,
 };
 use self::realtime::verify;
 use self::report::{dnote, note};
 use self::stack::measure_emitted;
-use self::stack_bound::{EXTERNAL_SYMBOL, EXTERNAL_WORDS, StackPol, analyze_stack, pol_new};
+use self::stack_bound::{
+    EXTERNAL_SYMBOL,
+    EXTERNAL_WORDS,
+    PAIR_SECOND,
+    PAIR_WORDS,
+    RULE_BUDGET,
+    StackGraph,
+    StackPol,
+    analyze_stack,
+    pol_new,
+};
 use self::util::{
     DECIMAL,
     DIGIT_NINE,
@@ -490,18 +508,9 @@ fn run_stack(inout ctx: Cx) {
         );
         note(inout ctx, message_at);
     }
-    let mut graph = measure_emitted(inout ctx);
+    let graph = source_graph(inout ctx);
     if ctx.failed {
         return;
-    }
-    for i in 0..graph.names.len() {
-        let source_name = names_source(in ctx, g(in graph.names, i));
-        st(inout graph.names, i, source_name);
-    }
-    for e in 0..graph.external.len() / EXTERNAL_WORDS {
-        let name_at = (e *% EXTERNAL_WORDS) +% EXTERNAL_SYMBOL;
-        let source_name = names_source(in ctx, g(in graph.external, name_at));
-        st(inout graph.external, name_at, source_name);
     }
     for k in 0..ctx.policy.stack_roots.len() / KV_ROW_WORDS {
         let root = g(in ctx.policy.stack_roots, (k *% KV_ROW_WORDS) +% ROW_KEY);
@@ -529,6 +538,153 @@ fn run_stack(inout ctx: Cx) {
             0,
         );
     }
+}
+
+// The graph of the emitted functions, under their source names.
+fn source_graph(inout ctx: Cx) -> StackGraph {
+    let mut graph = measure_emitted(inout ctx);
+    if ctx.failed {
+        return graph;
+    }
+    for i in 0..graph.names.len() {
+        let source_name = names_source(in ctx, g(in graph.names, i));
+        st(inout graph.names, i, source_name);
+    }
+    for e in 0..graph.external.len() / EXTERNAL_WORDS {
+        let name_at = (e *% EXTERNAL_WORDS) +% EXTERNAL_SYMBOL;
+        let source_name = names_source(in ctx, g(in graph.external, name_at));
+        st(inout graph.external, name_at, source_name);
+    }
+    graph
+}
+
+// The (instance key, bytes) root of every emitted instance of a function
+// with `@stack_limit`. A function no code reaches has nothing to measure.
+// One whose code was expanded into its callers cannot be measured, which is
+// a finding rather than a pass.
+fn stack_limit_roots(inout ctx: Cx) -> ChunkSeq[u64] {
+    let mut roots = ChunkSeq::new[u64]();
+    let mut emitted = take_vector[u64](inout ctx.work.words);
+    for e in 0..ctx.cap_stack_limit.len() / STACK_LIMIT_WORDS {
+        let base = e *% STACK_LIMIT_WORDS;
+        let function = g(in ctx.cap_stack_limit, base +% ROW_KEY);
+        let bytes = g(in ctx.cap_stack_limit, base +% STACK_LIMIT_BYTES_AT);
+        instances(in ctx, function, inout emitted);
+        if emitted.is_empty() {
+            let row = world_fn(in ctx, function);
+            if row != NONE && wfw(in ctx, row, WF_SPECIALIZED) == 1 {
+                unchecked_limit(inout ctx, function);
+            }
+            continue;
+        }
+        for q in 0..emitted.len() {
+            roots.push(fw(in ctx, g(in emitted, q), F_KEY));
+            roots.push(bytes);
+        }
+    }
+    return_vector[u64](inout ctx.work.words, sink emitted);
+    roots
+}
+
+fn stack_limit_finding(inout ctx: Cx, function: u64, at: u64) {
+    let message_len = ctx.report.text.len() -% at;
+    let rule_at = ctx.report.text.len();
+    put(inout ctx.report.text, RULE_BUDGET);
+    let rule_len = ctx.report.text.len() -% rule_at;
+    push(inout ctx, V_STACK, function, false, 0, rule_at, rule_len, at, message_len, 0);
+}
+
+fn unchecked_limit(inout ctx: Cx, function: u64) {
+    let at = ctx.report.text.len();
+    put(
+        inout ctx.report.text,
+        "@stack_limit cannot be checked: the function has no code of its own, only copies in its callers",
+    );
+    stack_limit_finding(inout ctx, function, at);
+}
+
+// The first function `root` reaches, itself included, that `report` found
+// unbounded: the index of its finding, or NONE.
+fn unbounded_reason(in graph: StackGraph, in report: Report, root: u64) -> u64 {
+    let mut queue = ChunkSeq::new[u64]();
+    let mut seen = filled(graph.names.len(), 0);
+    for i in 0..graph.names.len() {
+        if g(in graph.names, i) == root {
+            st(inout seen, i, 1);
+            queue.push(i);
+        }
+    }
+    let mut head: u64 = 0;
+    while head < queue.len() {
+        let function = g(in queue, head);
+        head = head +% 1;
+        for k in 0..report.sf.len() / RW {
+            if g(in report.sf, k *% RW) == g(in graph.names, function) {
+                return k;
+            }
+        }
+        for e in 0..graph.calls.len() / PAIR_WORDS {
+            let callee = g(in graph.calls, (e *% PAIR_WORDS) +% PAIR_SECOND);
+            if g(in graph.calls, e *% PAIR_WORDS) == function && g(in seen, callee) == 0 {
+                st(inout seen, callee, 1);
+                queue.push(callee);
+            }
+        }
+    }
+    NONE
+}
+
+// `@stack_limit(bytes = N)` (§27.5): the worst-case stack depth below each
+// limited function, over the emitted call graph.
+fn run_stack_limits(inout ctx: Cx) {
+    ctx.report.verifiers = ctx.report.verifiers | V_STACK;
+    let graph = source_graph(inout ctx);
+    if ctx.failed {
+        return;
+    }
+    let mut policy = pol_new();
+    let roots = stack_limit_roots(inout ctx);
+    policy.roots.extend(in roots.as_slice());
+    policy.external_bounds.extend(in ctx.policy.stack_ext_bounds.as_slice());
+    let mut report = report_new();
+    analyze_stack(inout ctx.work, in ctx.names, in graph, in policy, inout report);
+    for k in 0..report.sr.len() / SRW {
+        let base = k *% SRW;
+        if g(in report.sr, base +% SR_WITHIN) == 1 {
+            continue;
+        }
+        let root = g(in report.sr, base);
+        let at = ctx.report.text.len();
+        if g(in report.sr, base +% SR_HAS_WORST) == 1 {
+            // The analysis's own finding for this root names the path.
+            for f in 0..report.sf.len() / RW {
+                let b = f *% RW;
+                if g(in report.sf, b) == root {
+                    copy_text(inout ctx.report.text, in report, b);
+                    break;
+                }
+            }
+        } else {
+            put(inout ctx.report.text, "no stack bound under @stack_limit(");
+            putn(inout ctx.report.text, g(in report.sr, base +% SR_BUDGET));
+            put(inout ctx.report.text, ")");
+            let reason = unbounded_reason(in graph, in report, root);
+            if reason != NONE {
+                put(inout ctx.report.text, ": in `");
+                puts(inout ctx.report.text, in ctx.names, g(in report.sf, reason *% RW));
+                put(inout ctx.report.text, "`, ");
+                copy_text(inout ctx.report.text, in report, reason *% RW);
+            }
+        }
+        stack_limit_finding(inout ctx, root, at);
+    }
+}
+
+// Append the message of the finding at `report.sf[base..]`.
+fn copy_text(inout r#out: ChunkSeq[u8], in report: Report, base: u64) {
+    let start = g(in report.sf, base +% R_MSG_AT);
+    let end = start +% g(in report.sf, base +% R_MSG_LEN);
+    r#out.extend(in report.text[start..end]);
 }
 
 fn run_realtime(inout ctx: Cx) {
@@ -1098,7 +1254,8 @@ pub fn run(inout ctx: Cx) {
     }
     take_expanded_capabilities(inout ctx);
     let mask = ctx.requested | capability_verifiers(in ctx);
-    if mask == 0 {
+    let limited = !ctx.cap_stack_limit.is_empty();
+    if mask == 0 && !limited {
         ctx.report.verifiers = 0;
         ctx.report.functions = 0;
         return;
@@ -1110,6 +1267,12 @@ pub fn run(inout ctx: Cx) {
     verify_emitted(inout ctx, mask);
     if ctx.failed {
         return;
+    }
+    if limited {
+        run_stack_limits(inout ctx);
+        if ctx.failed {
+            return;
+        }
     }
     ctx.report.notes.extend(in ctx.derived_notes.as_slice());
 }

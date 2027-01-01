@@ -31,8 +31,6 @@ const SHARED_FROM_RAW: u64 = 8;
 // A `Shared` block: the variant tag, then the value.
 const SHARED_BLOCK_BYTES: u64 = 16;
 const SHARED_VALUE_OFFSET: u64 = 8;
-// `copy_bytes` of a type the value copier cannot bound.
-const UNBOUNDED: u64 = 18446744073709551615;
 // Deeper element types than this count as unbounded.
 const MAX_ELEMENT_DEPTH: u64 = 64;
 // The copier copies values at or above its mark: everything but the null block.
@@ -105,19 +103,19 @@ impl L {
         false
     }
 
-    // The bytes a deep copy of a value of `raw_ty` takes, or `UNBOUNDED`
-    // for one that holds a view, a function, a 128-bit integer or another
-    // value the copier does not size.
-    fn copy_bytes(inout self, raw_ty: u32, depth: u64) -> u64 eff [Fail[WErr]] {
+    // The bytes a deep copy of a value of `raw_ty` takes; none for one that
+    // holds a view, a function, a 128-bit integer or another value the copier
+    // does not size.
+    fn copy_bytes(inout self, raw_ty: u32, depth: u64) -> Option[u64] eff [Fail[WErr]] {
         let ty = self.ctx.default_ty(raw_ty);
         if self.is_inline_scalar(ty) {
-            return 0;
+            return Option::Some(0);
         }
         if depth >= MAX_ELEMENT_DEPTH
             || self.ctx.types.kind(ty) == TyKind::Named
                 && self.ctx.names.spells(self.ctx.types.name(ty), in "Shared".as_bytes())
         {
-            return UNBOUNDED;
+            return Option::None;
         }
         let shape = self.ctx.shape(ty);
         if shape.kind == SH_TUPLE {
@@ -130,7 +128,7 @@ impl L {
             return bytes;
         }
         if shape.kind != SH_STRUCT && shape.kind != SH_ENUM {
-            return UNBOUNDED;
+            return Option::None;
         }
         let is_enum = shape.kind == SH_ENUM;
         let variants = if is_enum {
@@ -148,29 +146,32 @@ impl L {
             let tag = if is_enum { 1 } else { 0 };
             let bytes = self.fields_bytes(in fields, tag, depth);
             recycle(inout self.cur_fn.work.ids, sink fields);
-            if bytes == UNBOUNDED {
-                return UNBOUNDED;
-            }
-            if bytes > largest {
-                largest = bytes;
+            let Option::Some(sized) = bytes else {
+                return Option::None;
+            };
+            if sized > largest {
+                largest = sized;
             }
         }
-        largest
+        Option::Some(largest)
     }
 
     // The bytes of one block of `fields` after `tag_words`, and of the blocks
     // its fields name.
-    fn fields_bytes(inout self, in fields: ChunkSeq[u32], tag_words: u64, depth: u64) -> u64
-        eff [Fail[WErr]] {
+    fn fields_bytes(
+        inout self,
+        in fields: ChunkSeq[u32],
+        tag_words: u64,
+        depth: u64,
+    ) -> Option[u64] eff [Fail[WErr]] {
         let mut bytes = WORD_BYTES *% add(fields.len(), tag_words);
         for i in 0..fields.len() {
-            let child = self.copy_bytes(u32_at(in fields, i), inc(depth));
-            if child == UNBOUNDED {
-                return UNBOUNDED;
-            }
+            let Option::Some(child) = self.copy_bytes(u32_at(in fields, i), inc(depth)) else {
+                return Option::None;
+            };
             bytes = add(bytes, child);
         }
-        bytes
+        Option::Some(bytes)
     }
 
     // What heap marks cannot see. `into_raw` hides a block's address in an
@@ -200,9 +201,9 @@ impl L {
                 let items = self.ctx.default_ty(self.ctx.types.arg(cell, 0));
                 let element = self.ctx.types.arg(items, 0);
                 let bytes = self.copy_bytes(element, 0);
-                if bytes == UNBOUNDED || bytes != 0 && self.ctx.facts.threads != 0 {
+                if bytes.is_none() || bytes != Option::Some(0) && self.ctx.facts.threads != 0 {
                     self.module_pins = true;
-                } else if bytes != 0 {
+                } else if bytes != Option::Some(0) {
                     self.module_arenas = true;
                 }
             }
@@ -222,7 +223,8 @@ impl L {
             return 0;
         }
         let items = self.ctx.default_ty(seq);
-        self.copy_bytes(self.ctx.types.arg(items, 0), 0)
+        // `plan_shared` sets `module_pins` for an element with no bound.
+        self.copy_bytes(self.ctx.types.arg(items, 0), 0).unwrap_or(0)
     }
 
     // The bytes each slot of a new sequence of type `seq` takes: its element's
