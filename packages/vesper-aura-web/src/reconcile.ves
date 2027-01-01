@@ -102,12 +102,12 @@ pub copy struct DomSlotMeta {
     pub live: bool,
     pub edited_by_user: bool,
     pub last_value_hash: u64,
-    // The mounted tree, as sibling links over slot indices. `SLOT_NONE` ends a list.
-    pub parent_slot: u32,
-    pub first_child: u32,
-    pub last_child: u32,
-    pub prev_sibling: u32,
-    pub next_sibling: u32,
+    // The mounted tree, as sibling links over slot indices.
+    pub parent_slot: Option[u32],
+    pub first_child: Option[u32],
+    pub last_child: Option[u32],
+    pub prev_sibling: Option[u32],
+    pub next_sibling: Option[u32],
 }
 
 pub copy struct QueuedEarlyEvent {
@@ -136,7 +136,7 @@ pub struct WebDomSession {
     aura_slots: ChunkSeq[AuraSlotBinding],
     pub writer: WebBatchWriter,
     pub revision: u32,
-    pub active_focus: DomHandle,
+    pub active_focus: Option[DomHandle],
 }
 
 const FNV_OFFSET_BASIS: u64 = 0xCBF29CE484222325;
@@ -163,12 +163,19 @@ fn hash_bytes_fnv1a(in bytes: Slice[u8]) -> u64 {
     h
 }
 
-fn set_next_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, next: u32) {
-    // `slot == SLOT_NONE` stands for the head of `parent`'s child list.
-    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
-        let mut meta = found;
-        meta.next_sibling = next;
-        let _ = slots.try_set(widen_u64(slot), meta);
+fn set_next_sibling(
+    inout slots: ChunkSeq[DomSlotMeta],
+    parent: u32,
+    slot: Option[u32],
+    next: Option[u32],
+) {
+    // No `slot` stands for the head of `parent`'s child list.
+    if let Option::Some(at) = slot {
+        if let Option::Some(found) = slots.try_get(widen_u64(at)) {
+            let mut meta = found;
+            meta.next_sibling = next;
+            let _ = slots.try_set(widen_u64(at), meta);
+        }
     } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
         let mut meta = found;
         meta.first_child = next;
@@ -176,12 +183,19 @@ fn set_next_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, 
     }
 }
 
-fn set_prev_sibling(inout slots: ChunkSeq[DomSlotMeta], parent: u32, slot: u32, prev: u32) {
-    // `slot == SLOT_NONE` stands for the tail of `parent`'s child list.
-    if let Option::Some(found) = slots.try_get(widen_u64(slot)) {
-        let mut meta = found;
-        meta.prev_sibling = prev;
-        let _ = slots.try_set(widen_u64(slot), meta);
+fn set_prev_sibling(
+    inout slots: ChunkSeq[DomSlotMeta],
+    parent: u32,
+    slot: Option[u32],
+    prev: Option[u32],
+) {
+    // No `slot` stands for the tail of `parent`'s child list.
+    if let Option::Some(at) = slot {
+        if let Option::Some(found) = slots.try_get(widen_u64(at)) {
+            let mut meta = found;
+            meta.prev_sibling = prev;
+            let _ = slots.try_set(widen_u64(at), meta);
+        }
     } else if let Option::Some(found) = slots.try_get(widen_u64(parent)) {
         let mut meta = found;
         meta.last_child = prev;
@@ -195,25 +209,28 @@ fn unlink_slot(inout slots: ChunkSeq[DomSlotMeta], child: u32) {
         return;
     };
     let mut meta = found;
-    if meta.parent_slot == SLOT_NONE {
+    let Option::Some(parent) = meta.parent_slot else {
         return;
-    }
-    set_next_sibling(inout slots, meta.parent_slot, meta.prev_sibling, meta.next_sibling);
-    set_prev_sibling(inout slots, meta.parent_slot, meta.next_sibling, meta.prev_sibling);
-    meta.parent_slot = SLOT_NONE;
-    meta.prev_sibling = SLOT_NONE;
-    meta.next_sibling = SLOT_NONE;
+    };
+    set_next_sibling(inout slots, parent, meta.prev_sibling, meta.next_sibling);
+    set_prev_sibling(inout slots, parent, meta.next_sibling, meta.prev_sibling);
+    meta.parent_slot = Option::None;
+    meta.prev_sibling = Option::None;
+    meta.next_sibling = Option::None;
     let _ = slots.try_set(widen_u64(child), meta);
 }
 
-// Moves `child` under `parent`, before `anchor`, or last when `anchor` is
-// `SLOT_NONE`.
-fn link_slot(inout slots: ChunkSeq[DomSlotMeta], parent: u32, child: u32, anchor: u32) {
+// Moves `child` under `parent`, before `anchor`, or last without one.
+fn link_slot(inout slots: ChunkSeq[DomSlotMeta], parent: u32, child: u32, anchor: Option[u32]) {
     unlink_slot(inout slots, child);
     let Option::Some(owner) = slots.try_get(widen_u64(parent)) else {
         return;
     };
-    let prev = match slots.try_get(widen_u64(anchor)) {
+    let next = match anchor {
+        Option::Some(at) => slots.try_get(widen_u64(at)),
+        Option::None => Option::None,
+    };
+    let prev = match next {
         Option::Some(meta) => meta.prev_sibling,
         Option::None => owner.last_child,
     };
@@ -221,24 +238,26 @@ fn link_slot(inout slots: ChunkSeq[DomSlotMeta], parent: u32, child: u32, anchor
         return;
     };
     let mut meta = found;
-    meta.parent_slot = parent;
+    meta.parent_slot = Option::Some(parent);
     meta.prev_sibling = prev;
     meta.next_sibling = anchor;
     let _ = slots.try_set(widen_u64(child), meta);
-    set_next_sibling(inout slots, parent, prev, child);
-    set_prev_sibling(inout slots, parent, anchor, child);
+    set_next_sibling(inout slots, parent, prev, Option::Some(child));
+    set_prev_sibling(inout slots, parent, anchor, Option::Some(child));
 }
 
-// The slot at position `index` among `parent`'s children, or `SLOT_NONE` past
-// the end.
-fn child_slot_at(in slots: Slice[DomSlotMeta], parent: u32, index: u64) -> u32 {
+// The slot at position `index` among `parent`'s children; none past the end.
+fn child_slot_at(in slots: Slice[DomSlotMeta], parent: u32, index: u64) -> Option[u32] {
     let mut at = match slots.try_get(widen_u64(parent)) {
         Option::Some(meta) => meta.first_child,
-        Option::None => SLOT_NONE,
+        Option::None => Option::None,
     };
     let mut seen: u64 = 0;
     while seen < index {
-        let Option::Some(meta) = slots.try_get(widen_u64(at)) else {
+        let Option::Some(slot) = at else {
+            break;
+        };
+        let Option::Some(meta) = slots.try_get(widen_u64(slot)) else {
             break;
         };
         at = meta.next_sibling;
@@ -258,11 +277,11 @@ pub fn session_new() -> WebDomSession {
         live: true,
         edited_by_user: false,
         last_value_hash: 0,
-        parent_slot: SLOT_NONE,
-        first_child: SLOT_NONE,
-        last_child: SLOT_NONE,
-        prev_sibling: SLOT_NONE,
-        next_sibling: SLOT_NONE,
+        parent_slot: Option::None,
+        first_child: Option::None,
+        last_child: Option::None,
+        prev_sibling: Option::None,
+        next_sibling: Option::None,
     });
     WebDomSession {
         slots,
@@ -272,7 +291,7 @@ pub fn session_new() -> WebDomSession {
         aura_slots: ChunkSeq::new[AuraSlotBinding](),
         writer: batch_writer_new(),
         revision: 0,
-        active_focus: DomHandle { slot: SLOT_NONE, generation: 0 },
+        active_focus: Option::None,
     }
 }
 
@@ -306,11 +325,11 @@ pub fn alloc_slot(
             meta.live = true;
             meta.edited_by_user = false;
             meta.last_value_hash = 0;
-            meta.parent_slot = SLOT_NONE;
-            meta.first_child = SLOT_NONE;
-            meta.last_child = SLOT_NONE;
-            meta.prev_sibling = SLOT_NONE;
-            meta.next_sibling = SLOT_NONE;
+            meta.parent_slot = Option::None;
+            meta.first_child = Option::None;
+            meta.last_child = Option::None;
+            meta.prev_sibling = Option::None;
+            meta.next_sibling = Option::None;
             let gen_now = meta.generation;
             let _ = sess.slots.try_set(widen_u64(recycled), meta);
             return Result::Ok(DomHandle { slot: recycled, generation: gen_now });
@@ -329,11 +348,11 @@ pub fn alloc_slot(
         live: true,
         edited_by_user: false,
         last_value_hash: 0,
-        parent_slot: SLOT_NONE,
-        first_child: SLOT_NONE,
-        last_child: SLOT_NONE,
-        prev_sibling: SLOT_NONE,
-        next_sibling: SLOT_NONE,
+        parent_slot: Option::None,
+        first_child: Option::None,
+        last_child: Option::None,
+        prev_sibling: Option::None,
+        next_sibling: Option::None,
     });
     Result::Ok(DomHandle { slot: idx, generation: INITIAL_GENERATION })
 }
@@ -374,7 +393,7 @@ pub fn mount_element(
         Result::Ok(_) => (),
         Result::Err(err) => return Result::Err(err),
     }
-    link_slot(inout sess.slots, parent.slot, h.slot, SLOT_NONE);
+    link_slot(inout sess.slots, parent.slot, h.slot, Option::None);
     Result::Ok(h)
 }
 
@@ -439,10 +458,10 @@ pub fn clone_template_and_bind_hole(
         Result::Ok(_) => (),
         Result::Err(e) => return Result::Err(e),
     }
-    link_slot(inout sess.slots, parent.slot, root_h.slot, SLOT_NONE);
+    link_slot(inout sess.slots, parent.slot, root_h.slot, Option::None);
     // A hole may sit deeper in the template; listing it under the root releases
     // its slot with the clone.
-    link_slot(inout sess.slots, root_h.slot, hole_h.slot, SLOT_NONE);
+    link_slot(inout sess.slots, root_h.slot, hole_h.slot, Option::None);
     Result::Ok((root_h, hole_h))
 }
 
@@ -468,11 +487,11 @@ pub fn attach_resumed_slot(
             live: false,
             edited_by_user: false,
             last_value_hash: 0,
-            parent_slot: SLOT_NONE,
-            first_child: SLOT_NONE,
-            last_child: SLOT_NONE,
-            prev_sibling: SLOT_NONE,
-            next_sibling: SLOT_NONE,
+            parent_slot: Option::None,
+            first_child: Option::None,
+            last_child: Option::None,
+            prev_sibling: Option::None,
+            next_sibling: Option::None,
         });
     }
     let _ = sess.slots.try_set(
@@ -485,11 +504,11 @@ pub fn attach_resumed_slot(
             live: true,
             edited_by_user: false,
             last_value_hash: 0,
-            parent_slot: SLOT_NONE,
-            first_child: SLOT_NONE,
-            last_child: SLOT_NONE,
-            prev_sibling: SLOT_NONE,
-            next_sibling: SLOT_NONE,
+            parent_slot: Option::None,
+            first_child: Option::None,
+            last_child: Option::None,
+            prev_sibling: Option::None,
+            next_sibling: Option::None,
         },
     );
     if listen_mask != 0 {
@@ -544,8 +563,10 @@ pub fn unmount_element(inout sess: WebDomSession, h: DomHandle) -> bool {
     next_meta.edited_by_user = false;
     next_meta.generation = next_meta.generation +% 1;
     let _ = sess.slots.try_set(widen_u64(h.slot), next_meta);
-    if sess.active_focus.slot == h.slot && sess.active_focus.generation == h.generation {
-        sess.active_focus = DomHandle { slot: SLOT_NONE, generation: 0 };
+    if let Option::Some(focus) = sess.active_focus {
+        if focus.slot == h.slot && focus.generation == h.generation {
+            sess.active_focus = Option::None;
+        }
     }
     sess.free_slots.push(h.slot);
     true
@@ -556,7 +577,9 @@ fn release_children(inout sess: WebDomSession, parent: u32) {
         let Option::Some(meta) = sess.slots.try_get(widen_u64(parent)) else {
             return;
         };
-        let child = meta.first_child;
+        let Option::Some(child) = meta.first_child else {
+            return;
+        };
         let Option::Some(found) = sess.slots.try_get(widen_u64(child)) else {
             return;
         };
@@ -717,7 +740,7 @@ pub fn reconcile_keyed_children(
                         code: 0,
                         target_slot: ed.slot,
                         target_gen: slot_gen,
-                        aux_word: ed.anchor_slot,
+                        aux_word: ed.anchor_slot.unwrap_or(SLOT_NONE),
                     },
                 ) {
                     Result::Ok(_) => (),
@@ -1011,7 +1034,7 @@ fn place_child(
             code: 0,
             target_slot: child.slot,
             target_gen: child.generation,
-            aux_word: anchor,
+            aux_word: anchor.unwrap_or(SLOT_NONE),
         },
     ) {
         Result::Ok(_) => (),
@@ -1191,7 +1214,7 @@ pub fn project_aura_prepared(
                         Result::Ok(_) => (),
                         Result::Err(e) => return Result::Err(e),
                     }
-                    link_slot(inout sess.slots, ROOT_SLOT, root_child.slot, SLOT_NONE);
+                    link_slot(inout sess.slots, ROOT_SLOT, root_child.slot, Option::None);
                     emitted = emitted +% 1;
                 }
             }
@@ -1381,15 +1404,15 @@ test {
         true
     }
 
-    fn slot_with_tag(in sess: WebDomSession, tag_code: u16) -> u32 {
+    fn slot_with_tag(in sess: WebDomSession, tag_code: u16) -> Option[u32] {
         for i in 1..sess.slots.len() {
             if let Option::Some(meta) = sess.slots.try_get(i) {
                 if meta.live && meta.tag_code == tag_code {
-                    return wrapping_u32(i);
+                    return Option::Some(wrapping_u32(i));
                 }
             }
         }
-        SLOT_NONE
+        Option::None
     }
 
     @test
@@ -1400,7 +1423,9 @@ test {
         if !project_frame(inout rec, inout web, in two_column_page(false)) {
             return false;
         }
-        let button = slot_with_tag(in web, TAG_BUTTON);
+        let Option::Some(button) = slot_with_tag(in web, TAG_BUTTON) else {
+            return false;
+        };
         let Option::Some(before) = web.slots.try_get(widen_u64(button)) else {
             return false;
         };
@@ -1557,12 +1582,13 @@ test {
             return false;
         };
         let _ = place_child(inout sess, list, second, 0);
-        let moved = child_slot_at(in sess.slots.as_slice(), list.slot, 0) == second.slot
-            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == first.slot;
+        let moved = child_slot_at(in sess.slots.as_slice(), list.slot, 0)
+            == Option::Some(second.slot)
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == Option::Some(first.slot);
         let _ = place_child(inout sess, list, second, 1);
         moved
-            && child_slot_at(in sess.slots.as_slice(), list.slot, 0) == first.slot
-            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == second.slot
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 0) == Option::Some(first.slot)
+            && child_slot_at(in sess.slots.as_slice(), list.slot, 1) == Option::Some(second.slot)
     }
 
     @test
