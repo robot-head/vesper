@@ -35,6 +35,7 @@ use @vesper/check-diagnostics::{
     DeferredFields,
     InjectedModule,
     REASON_FRONTEND,
+    REASON_NURSERY_LOANS,
     REASON_PUSH_GENERATOR,
     REASON_SKIPPED,
     REASON_UNSCOPED_GENERIC,
@@ -336,12 +337,9 @@ pub struct HostSession {
     // The check of a source file or a package declined for the Stage 2 typer
     // to answer.
     typer_check: bool,
-    // The last check of a package with libraries gave up, which does not stop
-    // a build or run (issue 11892).
+    // The last check of a package with libraries gave up in a way the typer
+    // answers: a build or run goes on when it does not.
     gave_up: bool,
-    // The last check gave up, and the typer's acceptance passes it with a
-    // warning (issues 11892 and 11954).
-    unchecked: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
@@ -412,7 +410,6 @@ pub fn host_session_new() -> HostSession {
         refused: false,
         typer_check: false,
         gave_up: false,
-        unchecked: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
         root_public: ChunkSeq::new[u8](),
@@ -695,7 +692,11 @@ pub fn dh_checked_fields(inout s: HostSession) -> Option[(u64, ChunkSeq[u8])] {
 // retains its original bytes for rendering mapped semantic diagnostics.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
-        return check_package(inout s);
+        let found = check_package(inout s);
+        if found == PASS_DONE && s.count == 0 && nursery_typer_due(in s) {
+            return hand_to_typer(inout s);
+        }
+        return found;
     }
     if s.include_tests {
         return declined(inout s, WHY_CHECK_TESTS_INCLUDED);
@@ -731,10 +732,16 @@ fn check_frontend(inout s: HostSession) -> i64 {
             let objects = reason_is(in reason.as_slice(), in REASON_FRONTEND)
                 && session_has_generator(in s)
                 && dh_writes_objects(in s);
-            s.typer_check = objects || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.typer_check = objects || left_to_typer(in reason.as_slice());
             declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
         },
     }
+}
+
+// Whether the checker found nothing and the typer alone models what is left:
+// the borrow a push-style generator holds, or the loans of a Pulse child.
+fn left_to_typer(in reason: Slice[u8]) -> bool {
+    reason_is(in reason, in REASON_PUSH_GENERATOR) || reason_is(in reason, in REASON_NURSERY_LOANS)
 }
 
 fn reason_is(in reason: Slice[u8], in name: Str) -> bool {
@@ -757,17 +764,30 @@ fn typer_answers_instead(in a: Ast, in reason: Slice[u8]) -> bool {
         || (reason_is(in reason, in REASON_UNSCOPED_GENERIC) && has_row_generic_trait(in a))
 }
 
-const OWNERSHIP_REASONS: Str = "ownership-";
-
-// The ownership walk has not learned the rules of Pulse's scoped children and
-// of linear values held across a suspension (issue 11954). In a package that
-// depends on Pulse, at any depth, the typer's answer passes any ownership give-up
-// with a warning.
+// Only a package that has Pulse, at any depth, can spawn its children.
 const PULSE_PACKAGE: Str = "@vesper-std/pulse";
 
-fn pulse_ownership_gap(in graph: Slice[u8], in reason: Slice[u8]) -> bool {
-    starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes())
-        && graph_has_package(in graph, PULSE_PACKAGE)
+// Whether `check` owes a package its checker found clean the typer's answer
+// too: only the typer follows the loans of a Pulse child (§15.4), and `build`
+// asks it anyway. The typer loads the package by its `path` dependencies.
+fn nursery_typer_due(
+    in s.{as_published, command, exclusive, graph, include_tests, packaged}: HostSession,
+) -> bool {
+    s.command == cmd_check()
+        && s.packaged
+        && !s.as_published
+        && !s.include_tests
+        && !s.exclusive
+        && graph_has_package(in s.graph.as_slice(), PULSE_PACKAGE)
+}
+
+// Declines a clean check so that the command asks the typer.
+fn hand_to_typer(
+    inout s.{explain, text, retry_package_check, typer_check}: HostSession,
+) -> i64 {
+    s.retry_package_check = true;
+    s.typer_check = true;
+    declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in REASON_NURSERY_LOANS.as_bytes())
 }
 
 fn graph_has_package(in graph: Slice[u8], name: Str) -> bool {
@@ -2601,7 +2621,6 @@ impl HostSession {
         self.retry_package_check = false;
         self.typer_check = false;
         self.gave_up = false;
-        self.unchecked = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -3864,8 +3883,7 @@ fn check_package(
         include_tests,
         retry_package_check,
         sugar,
-        typer_check,
-        unchecked
+        typer_check
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -4067,8 +4085,7 @@ fn check_joined_package(
         merged,
         graph,
         retry_package_check,
-        typer_check,
-        unchecked
+        typer_check
     }: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
@@ -4095,10 +4112,7 @@ fn check_joined_package(
                 Option::Some(merged) => typer_answers_instead(in merged, in reason.as_slice()),
                 Option::None => false,
             };
-            s.unchecked = retry && pulse_ownership_gap(in s.graph.as_slice(), in reason.as_slice());
-            s.typer_check = excepted
-                || s.unchecked
-                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.typer_check = excepted || left_to_typer(in reason.as_slice());
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
@@ -4193,7 +4207,6 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
     kept.silent_success = s.silent_success;
     kept.vsys = s.vsys;
     kept.typer_check = s.typer_check;
-    kept.unchecked = s.unchecked;
     if !s.package_name.is_empty() {
         kept.package_name.extend(in s.package_name.as_slice());
     } else if s.vsys {
@@ -4228,12 +4241,6 @@ fn can_retry_package(in s: HostSession) -> bool {
 // decline the typer only says what it finds wrong, and the command still fails.
 pub fn dh_typer_accepts(in s: HostSession) -> bool {
     s.typer_check
-}
-
-// Whether a command that goes on warns that part of the package was not
-// checked.
-pub fn dh_unchecked(in s: HostSession) -> bool {
-    s.unchecked
 }
 
 // Whether the Stage 2 front is asked about a package the checker declined: only
@@ -4770,10 +4777,10 @@ fn library_lowering(in s: HostSession) -> Lowering {
 fn vsys_run(
     inout s.{
         refused,
+        as_published,
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         command,
@@ -4802,6 +4809,9 @@ fn vsys_run(
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
     let result = check_libraries(inout s, extract);
+    if result == PASS_DONE && !extract && nursery_typer_due(in s) {
+        return hand_to_typer(inout s);
+    }
     if result == PASS_DONE && !extract && !s.silent_success {
         report_checked_package(in name.as_slice(), s.json);
     }
@@ -4821,7 +4831,6 @@ fn check_libraries(
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         count,
@@ -4919,15 +4928,13 @@ fn check_libraries(
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
             let excepted = retry && typer_answers_instead(in lowered, in reason.as_slice());
-            // The checker's view of a foreign library has gaps of its own, so a
-            // give-up here does not stop a build or run, and any it does not
-            // know passes a check the typer accepts, saying so.
-            s.gave_up = true;
+            // The typer answers the give-ups known to be the checker's. Only
+            // for these does a build or run go on when the typer does not.
             let known = excepted
                 || ownership_unwalked(in reason.as_slice(), in s.graph.as_slice())
-                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
-            s.unchecked = retry && !known;
-            s.typer_check = known || s.unchecked;
+                || left_to_typer(in reason.as_slice());
+            s.typer_check = known;
+            s.gave_up = s.typer_check;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
     }
@@ -4992,7 +4999,6 @@ pub fn dh_check_libraries(
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         count,
