@@ -152,6 +152,7 @@ use @vesper/check-names-packages::{
 use @vesper/check-names-packages::load::{
     PACKAGE_PRIVATE_MODULE,
     module_owner,
+    module_package_index,
     simd_catalog_directory,
     simd_catalog_name,
 };
@@ -375,6 +376,17 @@ struct Ld {
     lint_includes: ChunkSeq[u64],
     lint_source_budget: u64,
     lint_source_too_large: bool,
+    // `read_source_graph`: the sources are read as written, contracts and
+    // all, and `authored` names the files the modules were read from.
+    documented: bool,
+    authored: ChunkSeq[AuthoredFile],
+}
+
+// The file module `module` was read from, below its package's directory with
+// `/` between the names.
+struct AuthoredFile {
+    module: u64,
+    path: ChunkSeq[u8],
 }
 
 // The manifest of package index `package`, and the package's shown path.
@@ -382,6 +394,9 @@ struct PackageManifest {
     package: u64,
     shown: ChunkSeq[u8],
     text: ChunkSeq[u8],
+    // The directory the package was read from.
+    dir: ChunkSeq[u8],
+    registry: bool,
 }
 
 // The tables' record widths and field offsets (see `Ld`). A field
@@ -2596,7 +2611,7 @@ const NO_STANDARD_PACKAGE: Str = ": no standard package of that name is installe
 const NO_SUITE_REGISTRY: Str = " has no `path`, and a lint suite reads no registry";
 
 // Where a dependency is read from.
-pub struct DependencySource {
+struct DependencySource {
     dir: ChunkSeq[u8],
     shown: ChunkSeq[u8],
     // How an error about it spells the directory.
@@ -2658,20 +2673,6 @@ fn path_source(
     )
 }
 
-// Documentation and package loading share resolution, including how a
-// published manifest's author's path is ignored. A single resolver keeps
-// the lock selection and standard package catalog stable across the graph.
-pub struct DependencyResolver {
-    loader: Ld,
-}
-
-pub fn dependency_resolver(in root: Slice[u8]) -> DependencyResolver {
-    let mut loader = new_ld(false, false, sink ChunkSeq::new[u8](), os() == os_windows());
-    record_root(inout loader, in root, in root);
-    loader.standard_anchor.extend(in root);
-    DependencyResolver { loader }
-}
-
 fn dependency_source(
     inout l: Ld,
     in dir: Slice[u8],
@@ -2686,27 +2687,6 @@ fn dependency_source(
     } else {
         registry_source(inout l, in name, in requirement)
     }
-}
-
-pub fn resolve_dependency(
-    inout resolver: DependencyResolver,
-    in dir: Slice[u8],
-    registry: bool,
-    in name: Slice[u8],
-    in requirement: Slice[u8],
-    has_path: bool,
-    in path: Slice[u8],
-) -> Result[DependencySource, ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    resolver.loader.in_registry = registry;
-    dependency_source(
-        inout resolver.loader,
-        in dir,
-        in dir,
-        in name,
-        in requirement,
-        has_path,
-        in path,
-    )
 }
 
 // Where a dependency the lock selects is: a standard package of a registry
@@ -2992,9 +2972,13 @@ fn package_with_buffers(
             package: index,
             shown: copy(in shown, 0, shown.len()),
             text: copy(in manifest_text.as_slice(), 0, manifest_text.len()),
+            dir: copy(in dir, 0, dir.len()),
+            registry: l.in_registry,
         },
     );
-    if index == ROOT_PACKAGE {
+    // A documented dependency is read below the project that selected it,
+    // which the reader has recorded already.
+    if index == ROOT_PACKAGE && l.standard_anchor.is_empty() {
         l.standard_anchor.extend(in dir);
     }
     let first_module = l.mods.len() / MODULE;
@@ -3184,7 +3168,13 @@ fn package_with_buffers(
             return Option::None;
         }
         why.clear();
-        match prepare_package_source(in text.as_slice(), in pins, inout why) {
+        // Documentation reads a contract as written.
+        let preparation = if l.documented {
+            Preparation::OrdinarySource
+        } else {
+            prepare_package_source(in text.as_slice(), in pins, inout why)
+        };
+        match preparation {
             Preparation::OrdinarySource => {},
             Preparation::CheckedExecutable(erased) => {
                 // Keep the very bytes the verifier accepted. Spans in the
@@ -3235,6 +3225,15 @@ fn package_with_buffers(
         l.files.push(ts);
         l.files.push(te);
         l.files.push(base);
+        if l.documented {
+            // The file as the package names it: its source directory, then
+            // its path below that.
+            let mut named = copy(in source_dir.as_slice(), 0, source_dir.len());
+            named.push(SLASH);
+            let below = slashed(in rel);
+            named.extend(in below.as_slice());
+            l.authored.push(sink AuthoredFile { module: l.mods.len() / MODULE, path: named });
+        }
         l.mods.push(index);
         l.mods.push(nf);
         l.mods.push(first_seg);
@@ -3597,7 +3596,7 @@ fn package_with_buffers(
     let (vs0, ve0) = keep(inout l, in lp[lm.version_start..lm.version_end]);
     l.pkgs.push(vs0);
     l.pkgs.push(ve0);
-    if index == 0 {
+    if index == 0 && l.root_dir.is_empty() {
         record_root(inout l, in dir, in nshown.as_slice());
     }
     let shown_text = display(in shown);
@@ -6439,6 +6438,8 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         lint_includes: ChunkSeq::new[u64](),
         lint_source_budget: 0,
         lint_source_too_large: false,
+        documented: false,
+        authored: ChunkSeq::new[AuthoredFile](),
     }
 }
 
@@ -6522,130 +6523,6 @@ pub fn closure_inputs(inout s: HostSession, in input: Slice[u8]) -> Option[Chunk
         }
     }
     Option::Some(o)
-}
-
-// A sugar a module of a package graph declares.
-pub struct SugarDeclaration {
-    // The text of the declaring module, expanded when it uses sugar.
-    pub module_text: ChunkSeq[u8],
-    pub name: ChunkSeq[u8],
-    pub public: u64,
-}
-
-// The regions an expansion wrote in one module, as the assembler reads them.
-pub struct SugarRegions {
-    // The module's expanded text.
-    pub module_text: ChunkSeq[u8],
-    // The block after its module number, and in it the offset of each
-    // region's author's module number, with that module's text.
-    pub body: ChunkSeq[u8],
-    pub author_at: ChunkSeq[u64],
-    pub author_texts: ChunkSeq[ChunkSeq[u8]],
-}
-
-// What a reader of a package graph's own sources needs about its sugar.
-pub struct SugarExpansions {
-    // Pairs of entries: a sugared module's text as written, then expanded.
-    pub pairs: ChunkSeq[ChunkSeq[u8]],
-    pub declarations: ChunkSeq[SugarDeclaration],
-    pub regions: ChunkSeq[SugarRegions],
-}
-
-pub fn no_sugar_expansions() -> SugarExpansions {
-    SugarExpansions {
-        pairs: ChunkSeq::new[ChunkSeq[u8]](),
-        declarations: ChunkSeq::new[SugarDeclaration](),
-        regions: ChunkSeq::new[SugarRegions](),
-    }
-}
-
-fn copied(in l: Ld, from: u64, to: u64) -> ChunkSeq[u8] {
-    let text = l.t.as_slice()[from..to];
-    copy(in text, 0, text.len())
-}
-
-// The text module `m` is checked with.
-fn checked_text(in l: Ld, m: u64) -> ChunkSeq[u8] {
-    let f = file_of(in l, m);
-    copied(in l, file_field(in l, f, FILE_TEXT), file_field(in l, f, FILE_TEXT_END))
-}
-
-// The regions of every expanded module that has any.
-fn collect_regions(inout found: ChunkSeq[SugarRegions], in l: Ld, in g: Sg) {
-    for r in 0..g.sm.len() / SM {
-        let count = sm_field(in g, r, SM_REGIONS);
-        if count == 0 {
-            continue;
-        }
-        let mut body = ChunkSeq::new[u8]();
-        let mut author_at = ChunkSeq::new[u64]();
-        put_region_block(inout body, in l, in g, r, inout author_at);
-        let mut author_texts = ChunkSeq::new[ChunkSeq[u8]]();
-        let first = sm_field(in g, r, SM_FIRST_REGION);
-        for k in first..(first +% count) {
-            author_texts.push(checked_text(in l, row_field(in g.regions, RG, k, RG_AUTHOR)));
-        }
-        found.push(SugarRegions {
-            module_text: checked_text(in l, sm_field(in g, r, 0)),
-            body,
-            author_at,
-            author_texts,
-        });
-    }
-}
-
-// The sugar of the package graph at `root`. Empty when the graph has none or
-// does not load.
-pub fn sugar_expansions(inout s: HostSession, in root: Slice[u8]) -> SugarExpansions
-    eff [Ffi[StdFs]] {
-    let mut result = no_sugar_expansions();
-    let os_bytes = match source_os(false, in "".as_bytes()) {
-        Option::Some(v) => v,
-        Option::None => return result,
-    };
-    let mut l = new_ld(false, false, sink os_bytes, false);
-    l.host = selected_vsys_target(l.host, os() == OS_WASM, false, in "".as_bytes());
-    s.set_vsys_target(l.host.unwrap_or(REFERENCE_VSYS_TARGET));
-    let shown = unix_zero(in root);
-    let _ = package(inout s, inout l, in root, in shown.as_slice());
-    if l.failed || l.manifest_errors != 0 {
-        return result;
-    }
-    let graph = assembly_input(in l);
-    let assembly = assembly_begin_tests_bytes(in graph.as_slice(), NO_TESTS_PACKAGE);
-    if assembly_parse_errors(in assembly) == 0 {
-        return result;
-    }
-    let failed = assembly_failed_modules(in assembly);
-    let mut sugars = sugar_graph(l.mods.len() / MODULE);
-    let Option::Some(_) = expand_graph_sugar(inout l, in failed, inout sugars) else {
-        return result;
-    };
-    for r in 0..sugars.sm.len() / SM {
-        result.pairs.push(copied(
-            in l,
-            sm_field(in sugars, r, SM_TEXT),
-            sm_field(in sugars, r, SM_TEXT_END),
-        ));
-        result.pairs.push(copied(
-            in l,
-            sm_field(in sugars, r, SM_EXPANDED),
-            sm_field(in sugars, r, SM_EXPANDED_END),
-        ));
-    }
-    collect_regions(inout result.regions, in l, in sugars);
-    for d in 0..sugars.decls.len() / DECL {
-        result.declarations.push(SugarDeclaration {
-            module_text: checked_text(in l, decl_field(in sugars, d, 0)),
-            name: copied(
-                in l,
-                decl_field(in sugars, d, DECL_NAME),
-                decl_field(in sugars, d, DECL_NAME_END),
-            ),
-            public: decl_field(in sugars, d, DECL_PUBLIC),
-        });
-    }
-    result
 }
 
 // The driver's read of a package graph.
@@ -6735,6 +6612,7 @@ pub fn read_graph_overlays(
 ) -> GraphRead eff [Ffi[StdFs]] {
     let none: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut lint: Option[LintSugarGraph] = Option::None;
+    let mut kept = undocumented();
     read_graph_internal(
         inout s,
         in input,
@@ -6748,6 +6626,7 @@ pub fn read_graph_overlays(
         in none.as_slice(),
         0,
         inout lint,
+        inout kept,
     )
 }
 
@@ -6761,6 +6640,7 @@ pub fn read_script_graph(
 ) -> GraphRead eff [Ffi[StdFs]] {
     let none = ChunkSeq::new[u8]();
     let mut lint: Option[LintSugarGraph] = Option::None;
+    let mut kept = undocumented();
     read_graph_internal(
         inout s,
         in root,
@@ -6774,6 +6654,7 @@ pub fn read_script_graph(
         in none.as_slice(),
         0,
         inout lint,
+        inout kept,
     )
 }
 
@@ -6789,6 +6670,7 @@ pub fn read_lint_test_graph(
     source_budget: u64,
 ) -> GraphRead eff [Ffi[StdFs]] {
     let mut lint: Option[LintSugarGraph] = Option::None;
+    let mut kept = undocumented();
     read_graph_internal(
         inout s,
         in root,
@@ -6802,6 +6684,7 @@ pub fn read_lint_test_graph(
         in "".as_bytes(),
         source_budget,
         inout lint,
+        inout kept,
     )
 }
 
@@ -6815,6 +6698,7 @@ pub fn read_lint_package_graph(
     source_budget: u64,
 ) -> GraphRead eff [Ffi[StdFs]] {
     let mut lint: Option[LintSugarGraph] = Option::None;
+    let mut kept = undocumented();
     read_graph_internal(
         inout s,
         in root,
@@ -6828,6 +6712,7 @@ pub fn read_lint_package_graph(
         in "".as_bytes(),
         source_budget,
         inout lint,
+        inout kept,
     )
 }
 
@@ -6881,6 +6766,7 @@ pub fn read_lint_graph_with(
             text: copy(in source, 0, source.len()),
         });
     }
+    let mut kept = undocumented();
     read_graph_internal(
         inout s,
         in root,
@@ -6894,7 +6780,235 @@ pub fn read_lint_graph_with(
         in source,
         source_budget,
         inout lint,
+        inout kept,
     )
+}
+
+// One package of a graph read for documentation.
+pub struct SourcePackage {
+    pub dir: ChunkSeq[u8],
+    pub manifest: ChunkSeq[u8],
+    // The package is a registry release.
+    pub registry: bool,
+    // The packages its manifest declares, in the loader's order. A standard
+    // package the loader adds without a declaration is not listed.
+    pub dependencies: ChunkSeq[u64],
+}
+
+// One module of a graph read for documentation.
+pub struct SourceModule {
+    pub package: u64,
+    // The file it was read from, below the package's directory with `/`
+    // between the names; empty for a module the loader wrote (a `sys`,
+    // `embed` or generated module).
+    pub file: ChunkSeq[u8],
+    // Where its text starts among the graph's spans.
+    pub base: u64,
+    pub text: ChunkSeq[u8],
+}
+
+// A package graph as `vesper check` assembles it, with what documentation
+// needs to know of each package and module.
+pub struct SourceGraph {
+    // The assembler's input.
+    pub input: ChunkSeq[u8],
+    pub packages: ChunkSeq[SourcePackage],
+    pub modules: ChunkSeq[SourceModule],
+}
+
+pub enum SourceRead {
+    SourceGraphRead(SourceGraph),
+    // The message the load ends with.
+    SourceGraphRefused(ChunkSeq[u8]),
+}
+
+// What `read_graph_internal` keeps for `read_source_graph`, when `wanted`.
+struct Documented {
+    wanted: bool,
+    lock_root: ChunkSeq[u8],
+    registry: bool,
+    packages: ChunkSeq[SourcePackage],
+    authored: ChunkSeq[AuthoredFile],
+}
+
+// Every other read of a graph keeps nothing.
+fn undocumented() -> Documented {
+    Documented {
+        wanted: false,
+        lock_root: ChunkSeq::new[u8](),
+        registry: false,
+        packages: ChunkSeq::new[SourcePackage](),
+        authored: ChunkSeq::new[AuthoredFile](),
+    }
+}
+
+const SOURCES_UNLOADABLE: Str = "cannot load the package's sources";
+
+// Reads the package graph at `root` for documentation, by the rules `vesper
+// check` loads it by. `lock_root` is the documented project, whose
+// `Loom.lock` selects registry releases; `registry` says that `root` is one.
+pub fn read_source_graph(
+    inout s: HostSession,
+    in root: Slice[u8],
+    in lock_root: Slice[u8],
+    registry: bool,
+) -> SourceRead eff [Ffi[StdFs]] {
+    let mut lint: Option[LintSugarGraph] = Option::None;
+    let mut documented = undocumented();
+    documented.wanted = true;
+    documented.lock_root.extend(in lock_root);
+    documented.registry = registry;
+    let read = read_graph_internal(
+        inout s,
+        in root,
+        false,
+        in "".as_bytes(),
+        os() == os_windows(),
+        false,
+        ChunkSeq::new[SourceOverlay](),
+        in "".as_bytes(),
+        in "".as_bytes(),
+        in "".as_bytes(),
+        0,
+        inout lint,
+        inout documented,
+    );
+    let refused = match read {
+        GraphRead::GraphReadDone(input, _, _, _) => {
+            return source_graph(sink input, sink documented);
+        },
+        GraphRead::GraphManifestErrors(_, _, lines) => lines,
+        GraphRead::GraphLoadFailed(message) => message,
+        GraphRead::GraphSugarError(_, _, file) => {
+            let mut message = file;
+            message.extend(in ": source parse failed".as_bytes());
+            message
+        },
+        GraphRead::GraphSourceLimit | GraphRead::GraphHandedBack => {
+            return refused_sources(in SOURCES_UNLOADABLE.as_bytes());
+        },
+    };
+    SourceRead::SourceGraphRefused(refused)
+}
+
+fn refused_sources(in message: Slice[u8]) -> SourceRead {
+    SourceRead::SourceGraphRefused(copy(in message, 0, message.len()))
+}
+
+// The modules of the assembler's input `input`, whose layout is
+// `assembly_envelope`'s: the texts there are the expanded ones.
+fn source_graph(sink input: ChunkSeq[u8], sink kept: Documented) -> SourceRead {
+    match source_modules(in input.as_slice(), in kept) {
+        Option::Some(modules) => {
+            let packages = kept.packages;
+            SourceRead::SourceGraphRead(SourceGraph { input, packages, modules })
+        },
+        Option::None => refused_sources(in SOURCES_UNLOADABLE.as_bytes()),
+    }
+}
+
+fn source_modules(in x: Slice[u8], in kept: Documented) -> Option[ChunkSeq[SourceModule]] {
+    let mut at: u64 = 0;
+    let np = rd(in x, inout at);
+    if np != kept.packages.len() {
+        return Option::None;
+    }
+    for p in 0..np {
+        let _ = rd_str(in x, inout at);
+        let declared = rd(in x, inout at);
+        for _ in 0..declared {
+            let _ = rd_str(in x, inout at);
+            let _ = rd(in x, inout at);
+        }
+        let optional = rd(in x, inout at);
+        for _ in 0..optional {
+            let _ = rd_str(in x, inout at);
+        }
+    }
+    let mut bases = ChunkSeq::new[u64]();
+    let nf = rd(in x, inout at);
+    for _ in 0..nf {
+        let _ = rd_str(in x, inout at);
+        bases.push(rd(in x, inout at));
+    }
+    let mut modules = ChunkSeq::new[SourceModule]();
+    let mut next_authored: u64 = 0;
+    let nm = rd(in x, inout at);
+    for m in 0..nm {
+        let package = module_package_index(rd(in x, inout at));
+        let segments = rd(in x, inout at);
+        for _ in 0..segments {
+            let _ = rd_str(in x, inout at);
+        }
+        let file = rd(in x, inout at);
+        let (ts, te) = rd_str(in x, inout at);
+        let mut path = ChunkSeq::new[u8]();
+        if let Option::Some(authored) = kept.authored.try_get(next_authored) {
+            if authored.module == m {
+                path.extend(in authored.path.as_slice());
+                next_authored = next_authored +% 1;
+            }
+        }
+        if package >= np || file >= bases.len() || te > x.len() {
+            return Option::None;
+        }
+        modules.push(
+            sink SourceModule {
+                package,
+                file: path,
+                base: w(in bases.as_slice(), file),
+                text: copy(in x, ts, te),
+            },
+        );
+    }
+    Option::Some(modules)
+}
+
+// The loader's packages, with the dependencies each manifest declares.
+fn source_packages(in l: Ld) -> ChunkSeq[SourcePackage] {
+    let mut packages = ChunkSeq::new[SourcePackage]();
+    for p in 0..(l.pkgs.len() / PKG) {
+        let mut dependencies = ChunkSeq::new[u64]();
+        if let Option::Some(edges) = l.dep_rows.try_get(p) {
+            for a in edges.as_slice() {
+                if !listed_row(in l.implicit_standard.as_slice(), a) {
+                    dependencies.push(w(in l.deps.as_slice(), a +% DEP_INDEX));
+                }
+            }
+        }
+        let mut dir = ChunkSeq::new[u8]();
+        let mut manifest = ChunkSeq::new[u8]();
+        let mut registry = false;
+        for found in l.manifests.as_slice() {
+            if found.package == p {
+                dir = copy(in found.dir.as_slice(), 0, found.dir.len());
+                manifest = copy(in found.text.as_slice(), 0, found.text.len());
+                registry = found.registry;
+            }
+        }
+        packages.push(sink SourcePackage { dir, manifest, registry, dependencies });
+    }
+    packages
+}
+
+// Whether the dependency at offset `a` is one of `rows`, which are row
+// numbers.
+fn listed_row(in rows: Slice[u64], a: u64) -> bool {
+    listed(in rows, a / DEP)
+}
+
+// A walked path: its NUL-terminated names with `/` between them.
+fn slashed(in rel: Slice[u8]) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    for i in 0..rel.len() {
+        let byte = b(in rel, i);
+        if byte != 0 {
+            path.push(byte);
+        } else if (i +% 1) < rel.len() {
+            path.push(SLASH);
+        }
+    }
+    path
 }
 
 // The package of module `m`.
@@ -7291,6 +7405,7 @@ fn read_graph_internal(
     in lint_source: Slice[u8],
     source_budget: u64,
     inout lint: Option[LintSugarGraph],
+    inout documented: Documented,
 ) -> GraphRead eff [Ffi[StdFs]] {
     lint = Option::None;
     let os_bytes = match source_os(has_target, in target) {
@@ -7309,6 +7424,16 @@ fn read_graph_internal(
     l.script_path = copy(in script_path, 0, script_path.len());
     l.lint_path = copy(in lint_path, 0, lint_path.len());
     l.lint_source_budget = source_budget;
+    if documented.wanted {
+        l.documented = true;
+        l.in_registry = documented.registry || l.in_registry;
+        record_root(
+            inout l,
+            in documented.lock_root.as_slice(),
+            in documented.lock_root.as_slice(),
+        );
+        l.standard_anchor.extend(in documented.lock_root.as_slice());
+    }
     // The root's shown path is the input as `Path::components` reads it.
     let shown = if l.windows {
         win_to_zero(in input)
@@ -7441,6 +7566,10 @@ fn read_graph_internal(
     }
     // The graph's own bytes go to the host with the assembly (`HostSession::assembled`).
     let arg = graph_arg(in l, in graph_bytes.as_slice());
+    if documented.wanted {
+        documented.packages = source_packages(in l);
+        documented.authored = l.authored;
+    }
     s.asm_sources = l.asm_sources;
     s.asm_imports = l.asm_imports;
     GraphRead::GraphReadDone(graph_bytes, assembly, origins, arg)
