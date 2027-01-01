@@ -25,8 +25,17 @@ are deduplicated. Module rest does not activate unqualified ADT variants,
 sugar rules, foreign authority aliases, or foreign bridge types. A value
 enum's head provides qualified member access without binding bare members.
 
-Public rest, enum-member rest, explicit sugar preludes, and their
-editor/documentation/sugar-scope consumers require separate support.
+Private enum-member imports use `use P::Color::Red;` or
+`use P::Color::{Red as R, Blue as _, ..};`. A final upper-case path
+component selects an actual ADT enum or value-enum head rather than a
+module. Direct members are value bindings, not whole-enum targets.
+Their aliases and exclusions resolve by the source member name; rest
+candidates use canonical member identity (including the ADT owner).
+Explicit members take precedence over rest members, and a value-enum
+constant remains a constant in expressions, patterns, and named sizes.
+
+Public rest and public direct member imports, explicit sugar preludes,
+and editor/documentation/sugar-scope consumers require separate support.
 
 A variant belongs to its enum, so enums may share variant names, while effect
 operation names are unique in the program. Later passes read a bare variant

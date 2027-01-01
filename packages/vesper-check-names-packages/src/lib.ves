@@ -107,6 +107,8 @@ use self::resolve::{
     absent_rest,
     ambiguous,
     collect_module_aliases,
+    enum_member_key,
+    enum_source,
     excluded_import,
     group,
     imported_module,
@@ -442,7 +444,7 @@ test {
     fn exclusion_graph(in root: Str) -> ChunkSeq[u8] {
         exclusion_graph_with_c(
             in root,
-            in "pub fn f() -> u64 { 42 } pub copy enum Other { A } pub enum D: _ { A = 9 }",
+            in "pub fn f() -> u64 { 42 } pub copy enum Other { A } pub enum D: _ { A = 9 } pub use self::b::Color as Shade;",
         )
     }
 
@@ -465,7 +467,7 @@ test {
             inout graph,
             1,
             in "b",
-            in "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 } fn hidden() {} pub enum E: _ { A = 1 } pub const N: u64 = 3; pub copy struct Point { x: u64 } pub copy enum Color { Red, Blue }",
+            in "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 } fn hidden() {} pub enum E: _ { A = 1, B = 2 } pub const N: u64 = 3; pub copy struct Point { x: u64 } pub copy enum Color { Red, Blue } copy enum Hidden { Secret }",
         );
         fixture_module(inout graph, 2, in "c", in c);
         fixture_word(inout graph, 0);
@@ -823,11 +825,85 @@ test {
     }
 
     fn test_private_rest_other_import_domains_fail_closed() -> bool {
-        let enum_rest = exclusion_graph(in "use self::b::Color::..;");
+        let enum_rest = exclusion_graph(in "use self::b::Color::Red::..;");
         let sugar_rest = exclusion_graph(in "use sugar self::b::..;");
         let a = assembly_begin_bytes(in enum_rest.as_slice());
         let b = assembly_begin_bytes(in sugar_rest.as_slice());
         assembly_parse_errors(in a) != 0 && assembly_parse_errors(in b) != 0
+    }
+
+    fn test_enum_rest_matches_explicit_adt_and_value_members() -> bool {
+        let explicit = rest_root_dump(
+            in "use self::b::Color::{Red, Blue}; fn f(x: self::b::Color) -> u64 { match x { Red => 1, Blue => 2 } } fn main() -> self::b::Color { Red }"
+        );
+        let rest = rest_root_dump(
+            in "use self::b::Color::..;          fn f(x: self::b::Color) -> u64 { match x { Red => 1, Blue => 2 } } fn main() -> self::b::Color { Red }"
+        );
+        let value_explicit = rest_root_dump(
+            in "use self::b::E::{A, B}; pub const WIDTH: u64 = A +% B; fn f(a: [u64; A]) -> u64 { match B { B => WIDTH, _ => 0 } }"
+        );
+        let value_rest = rest_root_dump(
+            in "use self::b::E::..;     pub const WIDTH: u64 = A +% B; fn f(a: [u64; A]) -> u64 { match B { B => WIDTH, _ => 0 } }"
+        );
+        !explicit.is_empty()
+            && explicit.as_slice().eq(in rest.as_slice())
+            && !value_explicit.is_empty()
+            && value_explicit.as_slice().eq(in value_rest.as_slice())
+    }
+
+    fn test_enum_rest_alias_and_exclusion_never_activate_owner() -> bool {
+        let graph = exclusion_graph(
+            in "use self::b::Color::..; use self::b::Color::{Red as R, Blue as _}; fn main() -> self::b::Color { R }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        let Option::Some(color) = assembly.loader.interner.lookup(in "Color") else {
+            return false;
+        };
+        let Option::Some(r) = assembly.loader.interner.lookup(in "R") else {
+            return false;
+        };
+        let Option::Some(bound) = assembly.loader.enum_names.get(r.id()) else {
+            return false;
+        };
+        assembly.loader.variant_member_owner.get(bound.definition)
+            == Option::Some(pair(1, color.id()))
+            && !assembly.loader.targets.contains_key(pair(1, color.id()))
+            && rest_candidate(inout assembly.loader, in "Red") == 0
+            && rest_candidate(inout assembly.loader, in "Blue") == 0
+    }
+
+    fn test_enum_rest_diamond_ambiguity_and_explicit_priority() -> bool {
+        rest_clean(
+            in "use self::b::Color::..; use self::c::Shade::..; fn main() -> self::b::Color { Red }"
+        )
+            && rest_clean(
+                in "use self::b::Color::Red; use self::c::Shade::Red; fn main() -> self::b::Color { Red }"
+            )
+            && rest_clean(in "use self::b::E::..; use self::c::Other::..; fn main() -> u64 { 42 }")
+            && exclusion_error(
+                in "use self::b::E::..; use self::c::Other::..; fn main() -> u64 { A }",
+                113,
+            )
+            && rest_clean(
+                in "use self::b::E::..; use self::c::Other::..; use self::b::E::A; fn main() -> u64 { A }"
+            )
+            && exclusion_error(in "use self::b::Color::Red as A; use self::c::Other::A;", 113)
+    }
+
+    fn test_enum_member_import_visibility_and_invalid_owner() -> bool {
+        exclusion_error(in "use self::b::Hidden::Secret;", 112)
+            && exclusion_error(in "use self::b::Hidden::..;", 112)
+            && exclusion_error(in "use self::b::Point::..;", 114)
+            && exclusion_error(in "use self::b::Missing::..;", 114)
+            && exclusion_error(in "use self::b::Color::{Missing as _, ..};", 111)
+            && exclusion_error(in "pub use self::b::Color::..;", 114)
+            && exclusion_error(in "pub use self::b::Color::Red;", 114)
     }
 
     fn test_graph_keys_compare_full_paths_and_preserve_first_row() -> bool {
@@ -1102,8 +1178,101 @@ fn bind_group_with_buffers(
 // The names `module` binds: its own items, then its imports (reported
 // when they do not resolve or clash). Returns the targets of its `pub use`
 // names in `exported`.
+fn bind_enum_members(
+    inout loader: St,
+    module: u32,
+    target: u32,
+    use_row: u64,
+    in display: String,
+    file: u32,
+) {
+    let start = at32(in loader.use_start, use_row);
+    let end = at32(in loader.use_end, use_row);
+    if at8(in loader.use_public, use_row) != 0 {
+        err(inout loader, invalid_rest(), start, end);
+        loader.err_msg
+            .push_str(in "public enum-member imports are not supported by this resolver yet");
+        binding_error(inout loader, file);
+        return;
+    }
+    let owner = at32(in loader.use_enum_owner, use_row);
+    let Option::Some(selected) = enum_source(
+        inout loader,
+        target,
+        owner,
+        target == module,
+        in display,
+        start,
+        end,
+    ) else {
+        binding_error(inout loader, file);
+        return;
+    };
+    let first = w(at32(in loader.use_names_first, use_row));
+    let count = w(at32(in loader.use_names_len, use_row));
+    for row in first..(first +% count) {
+        if rest_import(in loader, row) {
+            continue;
+        }
+        let start = at32(in loader.import_start, row);
+        let end = at32(in loader.import_end, row);
+        let member = at32(in loader.import_name, row);
+        let Option::Some(key) = enum_member_key(inout loader, selected, member) else {
+            err(inout loader, unknown_import(), start, end);
+            let mut msg = String::new();
+            msg.push_str(in "unknown enum member '");
+            push_sym(in loader, member, inout msg);
+            msg.push_str(in "'");
+            loader.err_msg.push_str(in msg);
+            binding_error(inout loader, file);
+            continue;
+        };
+        if excluded_import(in loader, row) {
+            continue;
+        }
+        let local = local_of(in loader, row);
+        if loader.constant_items.contains_key(pair(module, local))
+            || kind_has(loader.item_kind.get(pair(module, local)).unwrap_or(0), kind_value())
+        {
+            ambiguous_name(
+                inout loader,
+                local,
+                start,
+                end,
+                in "' is both declared in this module and imported",
+                file,
+            );
+            continue;
+        }
+        let ordinary_clash = match loader.names.get(local) {
+            Option::Some(binding) =>
+                kind_has(binding.kind, kind_value()) && binding.definition != key,
+            Option::None => false,
+        };
+        let member_clash = match loader.enum_names.get(local) {
+            Option::Some(binding) => binding.definition != key,
+            Option::None => false,
+        };
+        if ordinary_clash || member_clash {
+            ambiguous_name(
+                inout loader,
+                local,
+                start,
+                end,
+                in "' is imported twice from different items",
+                file,
+            );
+        } else {
+            let lowered = name_of(inout loader, key);
+            loader.enum_names
+                .insert(local, Binding { definition: key, lowered, kind: kind_value() });
+        }
+    }
+}
+
 pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     loader.names.clear();
+    loader.enum_names.clear();
     loader.targets.clear();
     loader.groups.clear();
     loader.group_pool.clear();
@@ -1130,6 +1299,10 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
         let target_module = use_module(inout loader, module, n32(use_row), inout module_shown);
         if target_module == none() {
             binding_error(inout loader, file);
+            continue;
+        }
+        if at32(in loader.use_enum_owner, use_row) != none() {
+            bind_enum_members(inout loader, module, target_module, use_row, in module_shown, file);
             continue;
         }
         let same = target_module == module;
@@ -1221,7 +1394,11 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                             && is_foreign(in loader, key)),
                 Option::None => false,
             };
-            if clash {
+            let member_clash = kind_has(kind, kind_value()) && match loader.enum_names.get(local) {
+                Option::Some(binding) => binding.definition != key,
+                Option::None => false,
+            };
+            if clash || member_clash {
                 err(inout loader, ambiguous(), start, end);
                 let mut msg = String::new();
                 msg.push_str(in "'");
@@ -1789,6 +1966,9 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
         let use_count = w(at32(in loader.mod_use_len, module));
         for use_index in 0..use_count {
             let use_row = use_first +% use_index;
+            if at32(in loader.use_enum_owner, use_row) != none() {
+                continue;
+            }
             let target = use_module(inout loader, n32(module), n32(use_row), inout shown);
             loader.err_code = 0;
             if target == none() {
