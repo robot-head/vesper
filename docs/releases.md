@@ -22,8 +22,8 @@ These releases are separate from the `bootstrap-vesper-N` prereleases, which
 ## How a release is made
 
 The [`Release` workflow](../.github/workflows/release.yml) runs on a push to
-`main` whose head commit is a wave merge, a commit titled `Wave N: ...`. It
-[needs no approval](ci-platforms.md#manual-approval).
+`main`, and releases when the head commit is a wave merge, a commit titled
+`Wave N: ...`. Such a run [needs no approval](ci-platforms.md#manual-approval).
 
 - Linux builds the shipped compiler and its tools with Bazel.
 - Linux builds the object of `packages/vesper-cli` for macOS and Windows. Each

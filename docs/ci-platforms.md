@@ -36,7 +36,7 @@ approval on every event, so the run of a push shows as waiting until someone
 approves the proofs, while the site is already published.
 
 A wave merge pushed to `main` is [released](releases.md) without an approval.
-The `Release` workflow's approval job is skipped on a push, and its other jobs
+The `Release` workflow's approval job is skipped on a push, and its build jobs
 run only when the head commit is a wave merge. A release started by hand, and
 the run of a pull request that changes the release, wait for approval.
 
