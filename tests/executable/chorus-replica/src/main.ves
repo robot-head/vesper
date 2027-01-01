@@ -549,6 +549,68 @@ fn script(seed: u64, inout seen: ChunkSeq[bool]) -> bool {
     good
 }
 
+// A delayed majority belongs to the campaign whose term and self-vote it
+// was formed under. A higher-term vote or append can make the candidate a
+// follower before the host delivers that majority.
+fn delayed_votes_do_not_elect() -> bool {
+    let mut first = fresh(0);
+    let mut next = fresh(1);
+    let mut peer = fresh(2);
+    let mut request = ChunkSeq::new[u8]();
+    if !replica_campaign(inout first, 1, inout request)
+        || !replica_vote_on(inout peer, in request.as_slice())
+        || !replica_last_flag(in peer)
+        || replica_last_term(in peer) != 1
+    {
+        return false;
+    }
+    // Peer 2 granted term 1, but its reply to node 0 was delayed.
+    if !replica_campaign(inout next, 2, inout request)
+        || !replica_vote_on(inout first, in request.as_slice())
+        || !replica_last_flag(in first)
+        || replica_term(in first) != 2
+        || replica_vote(in first) != Option::Some(1)
+    {
+        return false;
+    }
+    if replica_elect(inout first, 2, 0)
+        || replica_term(in first) != 2
+        || replica_vote(in first) != Option::Some(1)
+        || replica_log_len(in first) != 0
+        || !replica_elect(inout next, 2, 1)
+    {
+        return false;
+    }
+    // A term-2 append advances peer 2 even though it has not voted in
+    // term 2. That follower must not become a leader from a bare count.
+    replica_propose(inout next, 42);
+    let mut batch = ChunkSeq::new[u8]();
+    let mut reply = ChunkSeq::new[u8]();
+    if !replica_prepare(inout next, 2, inout batch)
+        || !replica_append(inout peer, in batch.as_slice(), inout reply)
+        || replica_term(in peer) != 2
+        || replica_vote(in peer) != Option::None
+        || replica_elect(inout peer, 2, 2)
+    {
+        return false;
+    }
+    let last = replica_last_index(in next);
+    if !replica_acknowledge(inout next, 2, last, 3, in reply.as_slice())
+        || replica_committed(in next) != 1
+        || replica_log_entry(in peer, 0) != (RaftEntry { term: 2, cmd: 42 })
+    {
+        return false;
+    }
+    // New campaign with fresh self-vote and a real majority still works.
+    !replica_elect(inout first, 1, 4)
+        && replica_campaign(inout peer, 3, inout request)
+        && !replica_elect(inout peer, 1, 5)
+        && replica_vote_on(inout next, in request.as_slice())
+        && replica_last_flag(in next)
+        && replica_elect(inout peer, 2, 6)
+}
+
+const EXIT_DELAYED_VOTES_ELECTED: u64 = 5;
 const EXIT_RECOVERY_FAILED: u64 = 1;
 const EXIT_MISATTRIBUTED_ACK: u64 = 2;
 const EXIT_SCRIPT_FAILED: u64 = 3;
@@ -564,6 +626,9 @@ fn main() -> u64 {
     }
     if !former_leader_counts_nothing() {
         return EXIT_FORMER_LEADER_COUNTED;
+    }
+    if !delayed_votes_do_not_elect() {
+        return EXIT_DELAYED_VOTES_ELECTED;
     }
     let mut seen = ChunkSeq::new[bool]();
     seen.resize(OUTCOMES, false);

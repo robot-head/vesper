@@ -1652,10 +1652,12 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "FAILURE_FAULT,", "FAULT_NO_FIBER,", "false);", "return;", "}", "let", "fiber", "=",
     "owner.fiber;", "let", "created", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_STATE)",
     "==", "STATE_CREATED;", "let", "op", "=", "fiber_word(in", "rt.fibers,", "fiber,", "WORD_OP);",
-    "let", "(reason,", "point)", "=", "resume_point(created,", "event.kind,", "op);", "if",
-    "reason", "!=", "FAULT_NONE", "{", "fault(inout", "rt,", "task,", "reason);", "return;", "}",
+    "let", "point", "=", "match", "resume_point(created,", "event.kind,", "op)", "{",
+    "Result::Ok(point)", "=>", "point,", "Result::Err(reason)", "=>", "{", "fault(inout", "rt,",
+    "task,", "reason);", "return;", "}", "};",
     "let", "cancel", "=", "takes_cancel(", "event.cancelled,", "owner.bound", "&&", "rt.cancelled,",
-    "owner.cancel", "!=", "CANCEL_NONE,", ");", "if", "cancel", "{", "owner.cancel", "=", "point;",
+    "owner.cancel.is_some(),", ");", "if", "cancel", "{", "owner.cancel", "=",
+    "Option::Some(point);",
     "set_task(inout", "rt,", "task,", "owner);", "}", "let", "kind", "=", "if", "cancel", "{",
     "fiber_cancel(inout", "rt.fibers,", "fiber)", "}", "else", "if", "created", "{",
     "fiber_begin(inout", "rt.fibers,", "fiber)", "}", "else", "if", "event.kind", "==",
@@ -1704,7 +1706,7 @@ def parseHandler (bodies : List (List String)) : Option Handler := do
     "fiber," :: "WORD_PARKS);" :: "if" :: "ended.bound" :: "{" :: "match" :: "take_held(inout" ::
     "rt," :: "task)" :: "{" :: "Option::Some(entry)" :: "=>" :: "escrow_finish(" :: "inout" ::
     "rt.pool," :: "sink" :: "entry.lease," :: "status" :: "==" :: "EXIT_COMPLETE," ::
-    "ended.cancel" :: "!=" :: "CANCEL_NONE," :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
+    "ended.cancel.is_some()," :: ")," :: "Option::None" :: "=>" :: "{}" :: "}" ::
     "rt.records.push(TaskRecord" :: "{" :: "fiber_id:" :: "ended.fiber_id," :: "status," ::
     "result," :: "cancelled:" :: "ended.cancel," :: "parks," :: "});" :: "}" :: "if" ::
     "exit_completes(status," :: "ended.typed_failures)" :: "{" :: normal :: "rt," :: "fiber," ::
