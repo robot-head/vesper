@@ -975,6 +975,7 @@ const STMT_LET: u8 = 1;
 const TYPE_INFER: u8 = 5;
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
+@allow(adhoc_sentinel_protocol, reason = "a count of zero regions")
 const NO_SUGAR_ORIGINS: u64 = 0;
 // A sugar region's rows: a hole's and a place's spans, the `emits` flag of
 // a region without a row, and its call and rule spans.
@@ -2448,6 +2449,7 @@ copy enum ObservationMode {
 
 // Optimization never makes a program unsupported: a run which declines the
 // rewritten module before evaluating it is repeated with the module as written.
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let answer = run_program_once(inout s, print, pure, observe);
@@ -2467,6 +2469,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: Obse
     written
 }
 
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
@@ -2602,6 +2605,7 @@ fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: Obse
 
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
     eff [Ffi[StdFs]] {
     if status == RUN_OK {
@@ -2793,7 +2797,9 @@ const DIGIT_ZERO: u64 = 48;
 const DECIMAL: u64 = 10;
 // The fields of one diagnostic in `push_diag_fields`' layout carry no
 // related labels and a help tag of 0 (absent) or 1.
+@allow(adhoc_sentinel_protocol, reason = "a count of zero related spans")
 const NO_RELATED: u64 = 0;
+@allow(adhoc_sentinel_protocol, reason = "the wire flag of a diagnostic without help")
 const HELP_ABSENT: u64 = 0;
 const ONE_DIAGNOSTIC: u64 = 1;
 // A row of `graph_text`'s file table: the display's start and end, the
@@ -2802,12 +2808,12 @@ const GRAPH_FILE_ROW: u64 = 5;
 // A `.vsys` library of the `Graph` argument: its package, display and text.
 const GRAPH_VSYS_TEXTS: u64 = 3;
 const GRAPH_NAME_RANGE: u64 = 2;
-// The words of one `GraphText::PackageRanges` file, and the package of a file
-// no module names.
+// The words of one `GraphText::PackageRanges` file.
 const PACKAGE_RANGE_WORDS: u64 = 3;
 const PACKAGE_RANGE_START_WORD: u64 = 1;
 const PACKAGE_RANGE_END_WORD: u64 = 2;
-const NO_PACKAGE: u64 = 18446744073709551615;
+// The package word `GraphText::PackageRanges` writes for a file no module names.
+const UNOWNED_FILE_WORD: u64 = 18446744073709551615;
 const GRAPH_PATH_SEPARATOR: u8 = 47;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
@@ -3395,34 +3401,39 @@ fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph:
         if let Option::Some(adt) = adts.at(widen_u64(id)) {
             start = widen_u64(adt.start);
         }
-        let mut home = NO_PACKAGE;
+        let mut home: Option[u64] = Option::None;
         let mut file: u64 = 0;
         while file +% PACKAGE_RANGE_WORDS <= words {
             if start >= word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)
                 && start < word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)
             {
-                home = word_at(in bytes.as_slice(), file);
+                home = file_owner(word_at(in bytes.as_slice(), file));
                 break;
             }
             file = file +% PACKAGE_RANGE_WORDS;
         }
-        if home == NO_PACKAGE {
+        if home.is_none() {
             for word in 0..OPEN_ENUM_WORDS {
                 sealed.push(open.try_get(k +% word).unwrap_or(0));
             }
         }
         file = 0;
-        while home != NO_PACKAGE && file +% PACKAGE_RANGE_WORDS <= words {
-            if word_at(in bytes.as_slice(), file) == home {
-                sealed.push(id);
-                sealed.push(
-                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)),
-                );
-                sealed.push(
-                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)),
-                );
+        if let Option::Some(owner) = home {
+            while file +% PACKAGE_RANGE_WORDS <= words {
+                if word_at(in bytes.as_slice(), file) == owner {
+                    sealed.push(id);
+                    sealed.push(
+                        wrapping_u32(word_at(
+                            in bytes.as_slice(),
+                            file +% PACKAGE_RANGE_START_WORD,
+                        )),
+                    );
+                    sealed.push(
+                        wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)),
+                    );
+                }
+                file = file +% PACKAGE_RANGE_WORDS;
             }
-            file = file +% PACKAGE_RANGE_WORDS;
         }
         k = k +% OPEN_ENUM_WORDS;
     }
@@ -3529,9 +3540,9 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
-    let mut file_package = ChunkSeq::new[u64]();
+    let mut file_package = ChunkSeq::new[Option[u64]]();
     if kind == GraphText::PackageRanges {
-        file_package.resize(files, NO_PACKAGE);
+        file_package.resize(files, Option::None);
     }
     let lists_roots = kind == GraphText::RootModules
         || kind == GraphText::RootCapped
@@ -3550,7 +3561,7 @@ fn graph_text_for(
         }
         let module_file = read_word(in input, inout at);
         if kind == GraphText::PackageRanges && module_file < files {
-            let _ = file_package.try_set(module_file, package);
+            let _ = file_package.try_set(module_file, Option::Some(package));
         }
         if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
@@ -3762,7 +3773,11 @@ fn graph_text_for(
             let start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
             let end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
             let next = offset +% (end -% start);
-            put_u64(inout result, file_package.try_get(f).unwrap_or(NO_PACKAGE));
+            let owner = match file_package.try_get(f) {
+                Option::Some(Option::Some(package)) => package,
+                _ => UNOWNED_FILE_WORD,
+            };
+            put_u64(inout result, owner);
             put_u64(inout result, offset);
             put_u64(inout result, next);
             offset = next +% 1;
@@ -4049,14 +4064,23 @@ fn region_range(inout r: WordReader, in bytes: Slice[u8]) -> ForgeRange {
     ForgeRange { start, end, pass: 0 }
 }
 
+// The package of a file's word in `GraphText::PackageRanges` bytes.
+@allow(adhoc_sentinel_protocol, reason = "the word is part of the graph's bytes")
+fn file_owner(word: u64) -> Option[u64] {
+    if word == UNOWNED_FILE_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
+
 // The files the graph's modules name, with their packages.
 fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
     let bytes = graph_text(in graph, GraphText::PackageRanges);
     let mut files = package_files();
     let mut file: u64 = 0;
     while file +% PACKAGE_RANGE_WORDS <= bytes.len() / WORD_BYTES {
-        let package = word_at(in bytes.as_slice(), file);
-        if package != NO_PACKAGE {
+        if let Option::Some(package) = file_owner(word_at(in bytes.as_slice(), file)) {
             files.push(
                 package,
                 word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD),
@@ -4119,6 +4143,7 @@ fn check_joined_package(
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "`stage2_heap_mark` answers 0 where there is no arena")
 const NO_HEAP_MARK: u64 = 0;
 
 pub fn dh_heap_mark() -> u64 { stage2_heap_mark() }
@@ -5676,9 +5701,7 @@ impl HostSession {
             return PASS_DONE;
         }
         let detail = io_error_text(failed -% IO_ERROR_WORD_BIAS);
-        self.text.clear();
-        self.text.extend(in detail.as_slice());
-        PASS_FAILED
+        failed_with(inout self.text, in detail.as_slice())
     }
 }
 
