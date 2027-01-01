@@ -1873,7 +1873,19 @@ fn declaration(inout p: P) -> bool {
     let mut packed = false;
     let mut derive_requests: u8 = 0;
     let mut public = false;
+    // `@view`: the function's body is a tree of elements, which the sugar
+    // pass expands. Only the surface profile reads it.
+    let mut view = false;
     loop {
+        if p.surface && at_view_attribute(in p) {
+            if view {
+                err(inout p, in "duplicate @view attribute");
+            }
+            bump(inout p);
+            bump(inout p);
+            view = true;
+            continue;
+        }
         if fip_attr(inout p) {
             fip = true;
             continue;
@@ -1938,6 +1950,9 @@ fn declaration(inout p: P) -> bool {
     }
     if fip && !at(in p, k_fn()) {
         err(inout p, in "@fip may only annotate a fn declaration");
+    }
+    if view && !at(in p, k_fn()) {
+        err(inout p, in "@view may only annotate a fn declaration");
     }
     if trusted && !at(in p, k_fn()) {
         err(inout p, in "@trusted may only annotate a fn declaration");
@@ -2177,7 +2192,11 @@ fn declaration(inout p: P) -> bool {
         if !public && !fip {
             p.item_start = cur_start(in p);
         }
-        function(inout p, false);
+        if view {
+            view_function(inout p);
+        } else {
+            function(inout p, false);
+        }
         true
     } else if k == k_impl() {
         bump(inout p);
@@ -2783,6 +2802,116 @@ fn function(inout p: P, op: bool) {
     }
     rows_restore(inout p, rows);
     vals_restore(inout p, vals);
+}
+
+fn at_view_attribute(in p: P) -> bool {
+    at(in p, k_at())
+        && at_lower(in p, 1, in "view")
+        && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0))
+}
+
+fn view_function(inout p: P) {
+    let rows = p.rows_trail.len();
+    let vals = p.vals_trail.len();
+    function_header(inout p, false);
+    if at(in p, k_l_brace()) {
+        view_body(inout p);
+    } else {
+        err(inout p, in "a @view function has a body of elements in braces");
+    }
+    rows_restore(inout p, rows);
+    vals_restore(inout p, vals);
+}
+
+fn view_body(inout p: P) {
+    if !enter(inout p) {
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    view_children(inout p);
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+// `{ element* }`, where an element is `Name`, its arguments and its children,
+// or an `if` over more elements.
+fn view_children(inout p: P) {
+    expect(inout p, k_l_brace());
+    loop {
+        if at(in p, k_r_brace()) || at(in p, k_eof()) {
+            break;
+        }
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else if at(in p, k_upper()) {
+            view_element(inout p);
+        } else {
+            err(inout p, in "expected an element or `if` in a @view body");
+            bump(inout p);
+        }
+    }
+    expect(inout p, k_r_brace());
+}
+
+fn view_element(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    if eat(inout p, k_l_paren()) {
+        loop {
+            if at(in p, k_r_paren()) || at(in p, k_eof()) {
+                break;
+            }
+            if at(in p, k_lower()) && nth(in p, 1) == k_colon() {
+                bump(inout p);
+                bump(inout p);
+            }
+            // A node of its own, which the expansion reads the argument from.
+            trivia(inout p);
+            start_node(inout p, NodeKind::Expr);
+            eat(inout p, k_in());
+            expr(inout p);
+            finish_node(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_paren());
+    }
+    if at(in p, k_l_brace()) {
+        view_children(inout p);
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+fn view_branch(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    trivia(inout p);
+    start_node(inout p, NodeKind::Expr);
+    let _ = restricted(inout p);
+    finish_node(inout p);
+    view_children(inout p);
+    if eat(inout p, k_else()) {
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else {
+            view_children(inout p);
+        }
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
 }
 
 // The first `HeaderNote`: the scope sets are the symbols whose counts are

@@ -30,6 +30,7 @@ use @vesper/front::kinds::{
     k_amp_eq,
     k_and,
     k_arrow,
+    k_at,
     k_caret,
     k_caret_eq,
     k_colon,
@@ -133,6 +134,7 @@ use self::template::{
     w32,
     w64,
 };
+use self::view::{ViewExpansion, expand_view, is_view_body};
 
 // The pass word of a `ForgeRange` that is not a place.
 const OUTSIDE_PLACES: u64 = 18446744073709551615;
@@ -180,6 +182,9 @@ const N_SUGAR_OPERATOR: u8 = 220;
 const N_PIPE_EXPR: u8 = 221;
 const N_DOTTED_EXPR: u8 = 222;
 const N_TAGGED_LITERAL: u8 = 223;
+// The row words of an edit's copies, and the fields of an edit that count them.
+const EDIT_COPY_FIRST: u64 = 16;
+const EDIT_COPY_COUNT: u64 = 17;
 
 // ---------------------------------------------------------------- bytes
 
@@ -272,7 +277,7 @@ fn ends_with_semi(in bytes: ChunkSeq[u8], start: u64, end: u64) -> bool {
 
 // A `Diagnostic`: code, message, span and related labels.
 pub struct Dg {
-    failed: bool,
+    pub failed: bool,
     pub code: ChunkSeq[u8],
     pub msg: ChunkSeq[u8],
     pub span_start: u64,
@@ -282,7 +287,7 @@ pub struct Dg {
     pub label_text: ChunkSeq[u8],
 }
 
-fn dg_ok() -> Dg {
+pub fn dg_ok() -> Dg {
     Dg {
         failed: false,
         code: ChunkSeq::new[u8](),
@@ -311,11 +316,11 @@ fn dg_str(in code: Str, in msg: Str, start: u64, end: u64) -> Dg {
 }
 
 // `diag(message, span)`: E0141.
-fn diag(in msg: Str, start: u64, end: u64) -> Dg {
+pub fn diag(in msg: Str, start: u64, end: u64) -> Dg {
     dg_str(in "E0141", in msg, start, end)
 }
 
-fn diag_seq(in msg: ChunkSeq[u8], start: u64, end: u64) -> Dg {
+pub fn diag_seq(in msg: ChunkSeq[u8], start: u64, end: u64) -> Dg {
     dg_new(in "E0141", in msg, start, end)
 }
 
@@ -433,7 +438,7 @@ fn tok_kind(in cst: Cst, tok: u64) -> u8 {
     b8(in cst.token_kinds, tok)
 }
 
-fn trivia(in cst: Cst, leaf: u64) -> bool {
+pub fn trivia(in cst: Cst, leaf: u64) -> bool {
     trivia_kind(tok_kind(in cst, leaf_tok(in cst, leaf)))
 }
 
@@ -776,6 +781,8 @@ pub struct SugarModuleSurface {
     pub shadows_bootstrap_prelude: bool,
     pub declarations: ChunkSeq[SugarDeclarationSpan],
     pub imports: ChunkSeq[SugarImportSpan],
+    // A `@view` function, which expands without a sugar definition.
+    pub has_view: bool,
 }
 
 // A cheap rejection test for graphs that use the word "sugar" in comments,
@@ -795,6 +802,7 @@ pub fn may_declare_sugar(in source: ChunkSeq[u8]) -> bool {
     }
     let mut keyword = false;
     let mut name = false;
+    let mut at_sign = false;
     for i in 0..tokens.kind.len() {
         let kind = b8(in tokens.kind, i);
         if trivia_kind(kind) {
@@ -807,6 +815,11 @@ pub fn may_declare_sugar(in source: ChunkSeq[u8]) -> bool {
         let start = w32(in tokens.start, i);
         let end = token_end(in tokens, i);
         keyword = kind == k_lower() && range_is(in source, start, end, in "sugar".as_bytes());
+        // A `@view` function expands like a sugar use.
+        if at_sign && kind == k_lower() && range_is(in source, start, end, in "view".as_bytes()) {
+            return true;
+        }
+        at_sign = kind == k_at();
     }
     false
 }
@@ -879,11 +892,25 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
     // The `use` being read and the start of its target.
     let mut first: Option[u64] = Option::None;
     let mut target: Option[u64] = Option::None;
+    let mut at_sign = false;
     for i in 0..tokens.kind.len() {
         let kind = b8(in tokens.kind, i);
         if trivia_kind(kind) {
             continue;
         }
+        // A `@view` function needs the body parser.
+        if at_sign
+            && kind == k_lower()
+            && range_is(
+                in source,
+                w32(in tokens.start, i),
+                token_end(in tokens, i),
+                in "view".as_bytes(),
+            )
+        {
+            return Option::None;
+        }
+        at_sign = kind == k_at();
         // Only module items can introduce imports or declarations here.
         // In particular a test block's private uses do not affect a production
         // build. Keep braces inside a grouped prefix import with the import.
@@ -950,6 +977,7 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
     Option::Some(SugarModuleSurface {
         has_sugar: false,
         has_calls: false,
+        has_view: false,
         shadows_bootstrap_prelude: false,
         declarations: ChunkSeq::new[SugarDeclarationSpan](),
         imports,
@@ -967,6 +995,7 @@ pub fn inspect_module_sugars(
     let mut surface = SugarModuleSurface {
         has_sugar: false,
         has_calls: false,
+        has_view: false,
         shadows_bootstrap_prelude: false,
         declarations: ChunkSeq::new[SugarDeclarationSpan](),
         imports: ChunkSeq::new[SugarImportSpan](),
@@ -974,8 +1003,11 @@ pub fn inspect_module_sugars(
     for node_index in 0..cst.nodes.len() {
         let node = node_at(in cst, node_index);
         let call = call_node(node.kind) || node.kind == NodeKind::SurfaceMacroCall;
-        if node.kind == NodeKind::SugarDecl || call {
+        if node.kind == NodeKind::SugarDecl || call || node.kind == NodeKind::ViewElement {
             surface.has_sugar = true;
+        }
+        if node.kind == NodeKind::ViewElement {
+            surface.has_view = true;
         }
         if call {
             surface.has_calls = true;
@@ -2312,6 +2344,10 @@ fn neds(in edits: Eds) -> u64 {
     edits.rows.len() / EW
 }
 
+fn set_edit(inout edits.{rows}: Eds, edit: u64, field: u64, value: u64) {
+    let _ = edits.rows.try_set(add(edit *% EW, field), value);
+}
+
 // A plain edit: no region, no copies.
 fn push_plain(
     inout edits.{rows, text, copies}: Eds,
@@ -3362,11 +3398,16 @@ pub fn expand_metered(
 
         let mut calls = take_vector[u64](inout state.scratch.words);
         let mut starts = take_vector[u64](inout state.scratch.words);
+        // The bodies of `@view` functions.
+        let mut views = ChunkSeq::new[u64]();
         let mut macro_syntax = false;
         for node_index in 0..parsed.cst.nodes.len() {
             let kind = node_at(in parsed.cst, node_index).kind;
             if kind == N_SUGAR_DECL {
                 decls.push(node_index);
+            }
+            if is_view_body(in parsed.cst, node_index) {
+                views.push(node_index);
             }
             macro_syntax = macro_syntax
                 || kind == NodeKind::SurfaceMacroCall
@@ -3378,7 +3419,7 @@ pub fn expand_metered(
         }
         let has_calls = !calls.is_empty();
         if !parsed.diags.is_empty() {
-            if !changed && decls.is_empty() && !has_calls {
+            if !changed && decls.is_empty() && !has_calls && views.is_empty() {
                 let mut r#out = ex_err(dg_ok(), sink state, sink registry);
                 r#out.changed = false;
                 return r#out;
@@ -3387,7 +3428,7 @@ pub fn expand_metered(
             return ex_err(sink failure, sink state, sink registry);
         }
         let cst = parsed.cst;
-        if !has_calls && decls.is_empty() {
+        if !has_calls && decls.is_empty() && views.is_empty() {
             if changed {
                 if macro_syntax {
                     let strict = parse(in state.src, include_tests);
@@ -3479,6 +3520,14 @@ pub fn expand_metered(
             }
         }
         return_vector[u64](inout state.scratch.words, sink decls);
+        // A view's expressions may use sugar, which expands first: a view
+        // expands in a round with no sugar use left.
+        if !has_calls {
+            let failure = expand_views(in state, in cst, in views, inout edits);
+            if failure.failed {
+                return ex_err(sink failure, sink state, sink registry);
+            }
+        }
         let mut skip_to: u64 = 0;
         // Pending calls as forest nodes; nested reparses join the forest.
         let mut pending = calls;
@@ -3556,6 +3605,34 @@ pub fn expand_metered(
         changed = true;
     }
     ex_err(limit(0, 0), sink state, sink registry)
+}
+
+// One edit for each `@view` function.
+fn expand_views(in state: St, in cst: Cst, in views: ChunkSeq[u64], inout edits: Eds) -> Dg {
+    for at in 0..views.len() {
+        let body = w64(in views, at);
+        // The builder's names are imported once, before the first function
+        // to expand.
+        let expansion = expand_view(in cst, in state.src, body, in state.mark, at == 0);
+        let ViewExpansion { failure, start, end, text, copies } = expansion;
+        if failure.failed {
+            let mut moved = failure;
+            let (orig_start, orig_end) = original_span(in state, moved.span_start, moved.span_end);
+            moved.span_start = orig_start;
+            moved.span_end = orig_end;
+            return moved;
+        }
+        let (orig_start, orig_end) = original_span(in state, start, end);
+        let row = neds(in edits);
+        push_plain(inout edits, start, end, in text, orig_start, orig_end);
+        let first_copy = edits.copies.len() >> 2;
+        for word in copies.as_slice() {
+            edits.copies.push(word);
+        }
+        set_edit(inout edits, row, EDIT_COPY_FIRST, first_copy);
+        set_edit(inout edits, row, EDIT_COPY_COUNT, copies.len() >> 2);
+    }
+    dg_ok()
 }
 
 struct Step {

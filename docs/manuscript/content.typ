@@ -11989,7 +11989,7 @@ linear enum Msg {
 }
 
 // 1. Declarative view over shared `in` projections—compiles to WinUI 3, GTK 4, and SwiftUI!
-@view // WASI wasm32-wasip2 Vesper Forge macro (emits_effects = [], <50us expansion)
+@view // expanded by the compiler; Section 40.7 gives the elements it accepts
 fn app_view(in app.{topics, selected_topic, filter_query, records}: InspectorApp)
     -> impl View[InspectorApp, Msg] eff [Theme]
 {
@@ -12139,6 +12139,45 @@ theorem close_never_drops_uncommitted_txn
 
 `@vesper/aura` (`packages/vesper-aura`) is Vesper-only, encoding widget trees into padding-free 16-byte `NodeOp` wire instructions (`kind_tag`, `child_count`, `prop_slot_base`, `event_action_id`, `layout_flags`) and tracking reactive property deltas in `AuraSlotTable` so `set_slot` queues native GTK 4, WinUI 3, SwiftUI `ObservationRegistrar`, or `SimAura` patches only when a slot value changes.
 
+
+=== 40.7 The `@view` Attribute
+<ch-37-7>
+`@view` turns a function whose body describes a window into ordinary code over `@vesper/aura::builder`. The compiler expands it, in a package that depends on `@vesper/aura`:
+
+```vesper
+enum Msg {
+    Named(String),
+    Add,
+}
+
+@view
+fn page(in m: Model) -> View[Msg] {
+    VStack("Guest list") {
+        TextField("Name", value: m.name.as_slice(), on_change: Msg::Named)
+        HStack("Actions") {
+            Button("Add", on_press: Msg::Add, enabled: !m.name.is_empty())
+        }
+        if m.count == 0 {
+            Text("No guests yet")
+        }
+    }
+}
+```
+
+The return type is `View[Msg]`, where `Msg` is the type of the messages the window sends. The body holds elements and `if` statements, with `else` and `else if`, over more elements.
+
+#table(
+    columns: 3,
+    [*Element*], [*Arguments*], [*Shows*],
+    [`VStack`, `HStack`], [an optional name; elements in braces], [its elements one above another, or side by side],
+    [`Text`], [a string], [a label],
+    [`Button`], [a label, `on_press:` a message], [a button],
+    [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
+)
+
+Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
+
+`@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. `packages/vesper-aura-gtk/examples/guest-list` is such an application on GTK 4.
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
 <ch-38>
