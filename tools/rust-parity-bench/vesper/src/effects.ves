@@ -1,0 +1,155 @@
+// Domain 4: Lexical Algebraic Effects & Continuations.
+// Workloads: effect_state_fold, effect_fail_shortcircuit, continuation_fission.
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const EFFECT_STATE_STEPS: u64 = 8192;
+const LCG_MULT: u64 = 6364136223846793005;
+const LCG_INC: u64 = 1442695040888963407;
+
+const FAIL_BATCHES: u64 = 512;
+const BATCH_RECORDS: u64 = 16;
+const FAIL_MASK: u64 = 15;
+const HEADER_TRAP_MASK: u64 = 0xff;
+const HEADER_TAG_MASK: u64 = 0xffff;
+const ERR_BAD_HEADER: u64 = 0xb001;
+const ERR_BAD_PAYLOAD: u64 = 0xb002;
+
+const FISSION_ROUNDS: u64 = 4096;
+const CANCEL_MASK: u64 = 3;
+const RESUME_GRANT: u64 = 35;
+const GRANT_TAG_MASK: u64 = 0xff;
+const TICKET_BASE: u64 = 7;
+
+copy struct LedgerState {
+    balance: u64,
+    ops: u64,
+}
+
+effect ParityLedger {
+    fn post_delta(delta: u64) -> u64;
+}
+
+fn run_ledger_client(seed: u64) -> u64 eff [ParityLedger] {
+    let mut cur = seed;
+    let mut total: u64 = 0;
+    for _ in 0..EFFECT_STATE_STEPS {
+        cur = (cur *% LCG_MULT) +% LCG_INC;
+        let snap = ParityLedger::post_delta(cur);
+        total = total ^ snap;
+    }
+    total
+}
+
+pub fn bench_effect_state_fold(seed: u64) -> u64 {
+    let init = LedgerState { balance: seed, ops: 0 };
+    handle ParityLedger state st = init in {
+        run_ledger_client(seed)
+    } with {
+        return (client_xor, st) => mix_checksum(client_xor, st.balance ^ st.ops),
+        post_delta(delta, st, resume) => {
+            let next_bal = mix_word(st.balance +% delta);
+            let next_ops = st.ops +% 1;
+            let next_st = LedgerState { balance: next_bal, ops: next_ops };
+            resume(next_bal ^ next_ops, next_st)
+        },
+    }
+}
+
+copy enum ParityDecodeError {
+    DecodeBadHeader(u64),
+    DecodeBadPayload(u64),
+}
+
+fn decode_leaf(word: u64, idx: u64) -> u64 eff [Fail[ParityDecodeError]] {
+    if (word & FAIL_MASK) == FAIL_MASK && idx == (BATCH_RECORDS -% 1) {
+        Fail::raise(ParityDecodeError::DecodeBadPayload(idx))
+    } else {
+        mix_word(word ^ idx)
+    }
+}
+
+fn decode_frame(word: u64, idx: u64) -> u64 eff [Fail[ParityDecodeError]] {
+    if (word & HEADER_TRAP_MASK) == HEADER_TRAP_MASK {
+        Fail::raise(ParityDecodeError::DecodeBadHeader(word & HEADER_TAG_MASK))
+    } else {
+        let body = decode_leaf(word, idx);
+        body +% idx
+    }
+}
+
+fn decode_batch(inout rng: u64) -> u64 eff [Fail[ParityDecodeError]] {
+    let mut batch_acc: u64 = 0;
+    for idx in 0..BATCH_RECORDS {
+        let word = next_u64(inout rng);
+        let val = decode_frame(word, idx);
+        batch_acc = mix_checksum(batch_acc, val);
+    }
+    batch_acc
+}
+
+pub fn bench_effect_fail_shortcircuit(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut acc: u64 = 0;
+    for _ in 0..FAIL_BATCHES {
+        let batch_val = handle Fail[ParityDecodeError] in {
+            decode_batch(inout rng)
+        } with {
+            return ok => ok,
+            raise(err, _) => match err {
+                ParityDecodeError::DecodeBadHeader(tag) => ERR_BAD_HEADER ^ tag,
+                ParityDecodeError::DecodeBadPayload(pos) => ERR_BAD_PAYLOAD ^ pos,
+            },
+        };
+        acc = mix_checksum(acc, batch_val);
+    }
+    acc
+}
+
+effect ParityCheckpoint {
+    fn poll_step(step_id: u64) -> u64;
+}
+
+linear struct EscrowTicket {
+    id: u64,
+    reap(sink self, escrow page: u64) eff [IoReap @<= 1] {
+        let EscrowTicket { id: _ } = self;
+    }
+}
+
+fn open_ticket(step_id: u64, escrow page: u64) -> EscrowTicket {
+    EscrowTicket { id: TICKET_BASE +% step_id }
+}
+
+fn commit_ticket(sink ticket: EscrowTicket, escrow page: u64) -> u64 {
+    let EscrowTicket { id } = ticket;
+    id
+}
+
+fn run_fission_step(step_id: u64, cancel: bool) -> u64 eff [IoReap @<= 1, EscrowMem @<= 8] {
+    handle ParityCheckpoint in {
+        let page = step_id;
+        let ticket = open_ticket(step_id, escrow page);
+        let granted = ParityCheckpoint::poll_step(step_id);
+        commit_ticket(sink ticket, escrow page) *% granted
+    } with {
+        return v => v,
+        poll_step(tag, k) => if cancel {
+            k.reap();
+            tag ^ CANCEL_MASK
+        } else {
+            k.resume(RESUME_GRANT +% (tag & GRANT_TAG_MASK))
+        },
+    }
+}
+
+pub fn bench_continuation_fission(seed: u64) -> u64 eff [IoReap @<= 1, EscrowMem @<= 8] {
+    let mut rng = seed;
+    let mut acc: u64 = 0;
+    for step in 0..FISSION_ROUNDS {
+        let draw = next_u64(inout rng);
+        let cancel = (draw & CANCEL_MASK) == 0;
+        let out_val = run_fission_step(step, cancel);
+        acc = mix_checksum(acc, out_val);
+    }
+    acc
+}
