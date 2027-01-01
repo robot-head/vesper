@@ -1,0 +1,257 @@
+name: Release
+# Publishes the compiler and tools of every merge wave as a GitHub release
+# (docs/releases.md). A wave merge pushed to main releases without an
+# approval. A run started by hand on main, and a pull request that changes
+# the release itself, wait for one; a pull request builds the archives and
+# publishes nothing.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .aspect/release.axl
+      - .aspect/release-test.axl
+      - scripts/windows/package-release.ps1
+      - tests/fixtures/release/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+# Each commit of main has a group of its own, so a later wave never replaces
+# the release of an earlier one that is still building.
+concurrency:
+  group: release-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  approval:
+    name: Approval
+    if: github.event_name != 'push'
+    uses: ./.github/workflows/ci-approval.yml
+
+  merge-gate:
+    name: Merge gate
+    needs: approval
+    if: github.event_name == 'pull_request'
+    permissions:
+      actions: write
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/merge-gate.yml
+
+  # Runs on every push to main, so that a push that releases nothing passes
+  # rather than being skipped, which would hold `CI gate` pending.
+  plan:
+    name: Plan the release
+    needs: [approval, merge-gate]
+    if: ${{ !cancelled() && ((github.event_name == 'push' && needs.approval.result == 'skipped') || (needs.approval.result == 'success' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.plan.outputs.release }}
+      tag: ${{ steps.plan.outputs.tag }}
+      wave: ${{ steps.plan.outputs.wave }}
+      windows_tools: ${{ steps.plan.outputs.windows_tools }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .aspect
+            .github/actions/aspect
+      - uses: ./.github/actions/aspect
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          EVENT: ${{ github.event_name }}
+        run: aspect ci release-plan
+
+  # Linux builds the shipped compiler with Bazel and the tools with it.
+  linux:
+    name: Linux x86-64
+    needs: [plan, merge-gate]
+    if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && needs.plan.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bazel
+        with:
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          cache-name: release-linux
+      - run: aspect ci prepare-runner
+      - run: aspect ci fetch-stage2-seed
+      - name: Build vesper and the tools
+        run: aspect ci release-tools -- x86_64-linux //:vesper_shipped_compiler target/linux-cli/toolchain
+        env:
+          # The runner profile of linux-checks.yml (4 vCPUs, 16 GB).
+          BAZEL_FLAGS: --config=ci --config=gha --config=ci_opt
+          VESPER_BUILD_UI: simple
+      - run: aspect ci release-archive -- target/linux-cli/toolchain x86_64-linux
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: release-x86_64-linux
+          path: target/release/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # The hosted macOS and Windows runners cannot build @vesper/cli, so Linux
+  # builds its object for each and the host links it.
+  objects:
+    name: Compiler object for ${{ matrix.name }}
+    needs: [plan, merge-gate]
+    if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && needs.plan.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS
+            target: aarch64-apple-darwin
+            directory: target/macos-cli
+            object: vesper.o
+            artifact: release-object-macos
+          - name: Windows
+            target: x86_64-pc-windows-msvc
+            directory: target/windows-cli
+            object: vesper.obj
+            artifact: release-object-windows
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # The Stage 2 seed is in Git LFS.
+          lfs: true
+          persist-credentials: false
+      - uses: ./.github/actions/bazel
+        with:
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          cache-name: release-object-${{ matrix.name }}
+      - uses: ./.github/actions/stage2-cli-object
+        with:
+          target: ${{ matrix.target }}
+          directory: ${{ matrix.directory }}
+          object: ${{ matrix.object }}
+          artifact: ${{ matrix.artifact }}
+
+  macos:
+    name: macOS arm64
+    needs: [plan, merge-gate, objects]
+    if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && needs.plan.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: macos-latest
+    timeout-minutes: 300
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bazel
+        with:
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          cache-name: release-macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-object-macos
+          path: target/macos-cli/in
+      - name: Link vesper
+        run: aspect ci link-stage2-cli -- target/macos-cli/in/inputs target/macos-cli/in/vesper.o target/macos-cli/in/vesper.plan target/macos-cli/vesper
+      - name: Build the tools with it
+        run: aspect ci release-tools -- aarch64-macos target/macos-cli/vesper target/macos-cli/toolchain
+        env:
+          VESPER_BUILD_UI: simple
+      - run: aspect ci release-archive -- target/macos-cli/toolchain aarch64-macos
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          VESPER_BUILD_UI: simple
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: release-aarch64-macos
+          path: target/release/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  windows:
+    name: Windows x86-64
+    needs: [plan, merge-gate, objects]
+    if: ${{ !cancelled() && needs.plan.outputs.release == 'true' && needs.plan.result == 'success' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: windows-latest
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/bazel
+        with:
+          buildbuddy-api-key: ${{ secrets.BUILDBUDDY_API_KEY }}
+          cache-name: release-windows
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: release-object-windows
+          path: target/windows-cli/in
+      - name: Link vesper.exe
+        run: ./scripts/windows/link-vesper-exe.ps1 -Object target/windows-cli/in/vesper.obj -Plan target/windows-cli/in/vesper.plan -Workspace target/windows-cli/in/inputs -Out target/windows-cli/vesper.exe
+      - name: Build the tools with it and package them
+        run: ./scripts/windows/package-release.ps1 -Vesper target/windows-cli/vesper.exe
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          RELEASE_TOOLS: ${{ needs.plan.outputs.windows_tools }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: release-x86_64-windows
+          path: target/release/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  # Publishes what built: the Linux archive is required, and a host that
+  # failed leaves its archive out while the run stays failed.
+  publish:
+    name: Publish the release
+    needs: [plan, merge-gate, linux, macos, windows]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.release == 'true' && github.event_name != 'pull_request' && (github.event_name != 'pull_request' || needs.merge-gate.result == 'success') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # One publisher at a time, so that two waves cannot both read the same
+    # latest release and leave the older one marked latest.
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+      queue: max
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .aspect
+            .github/actions/aspect
+      - uses: ./.github/actions/aspect
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: release-{x86_64-linux,aarch64-macos,x86_64-windows}
+          path: target/release
+          merge-multiple: true
+      - run: aspect ci publish-release -- target/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          WAVE: ${{ needs.plan.outputs.wave }}
