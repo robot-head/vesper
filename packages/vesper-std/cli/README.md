@@ -20,8 +20,8 @@ struct Args {
     label: Option[String],
 }
 
-fn main(in args: Args) -> i64 {
-    if args.verbose { widen_i64(args.copies) } else { 0 }
+fn main(in args: Args) -> u16 {
+    if args.verbose { args.copies } else { 0 }
 }
 ```
 
@@ -42,12 +42,14 @@ vesper copies.ves 3 -- -output
   `Option[T]` makes a value optional. An empty string still counts as a value.
 - `String` checks UTF-8. For native argument bytes, import
   `use @vesper-std/script::OsStr;` and use `OsStr` or `Option[OsStr]`.
-- Integers use decimal input. The parser checks the full range of the
-  declared type, including `i128` and `u128`. A refinement such as
-  `is -4..=12` includes both endpoints.
+- Integer arguments use decimal digits. Signed types also accept a leading
+  `+` or `-`. The parser checks the full range of the declared type,
+  including `i128` and `u128`. A refinement such as `is -4..=12` includes
+  both endpoints. In the declaration, bounds can use Vesper integer
+  prefixes and digit separators.
 - Positional arguments fill unassigned value fields in declaration order.
-  Negative decimal numbers count as values. For other values beginning
-  with a dash, use `--out-path=-output` or put them after `--`. With
+  A lone `-` and negative decimal numbers count as values. For other values
+  beginning with a dash, use `--out-path=-output` or put them after `--`. With
   `vesper run`, the first `--` after the script path separates launcher
   arguments from script arguments.
 - `--help` and `-h` write to stdout and exit with status 0. Missing
@@ -88,5 +90,11 @@ specifications and the two help spellings, and return `Arguments::CliHelp`,
 `Arguments::CliInvalid(message)` or `Arguments::CliValues(entries)`.
 
 Entries follow field order. Use `supplied` for presence and `field_bytes`
-for an owned copy of a value. The derived wrapper performs the required
-field checks, type conversions and bound checks after collection.
+for an owned copy of a value. A present switch has an empty byte buffer.
+For a missing field or an out-of-range index, `supplied` returns `false`
+and `field_bytes` returns `Option::None`.
+
+The derived wrapper checks required fields, converts values and applies
+bounds after collection. For manual conversions, `parse_i64`, `parse_u64`,
+`parse_i128` and `parse_u128` consume a full byte slice and report
+`ParseIntError` for empty input, invalid digits or overflow.
