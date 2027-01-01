@@ -1,0 +1,12 @@
+import Mutant18
+set_option maxRecDepth 20000
+set_option maxHeartbeats 0
+namespace Vesper.CanonicalProjection
+theorem changed_18 : Vesper.«observe$fuel» (m := Option) 2400 0 = some #[1,0,1,3,1,1,100,1,2,101,102,0,2,101,103,0,2,0,0,0,1,1,0,0,3,0,1,1] := by decide +kernel
+theorem rejects_original_18 : Vesper.«observe$fuel» (m := Option) 2400 0 ≠ some #[1,0,1,3,1,1,100,1,2,101,102,0,2,101,103,0,2,0,0,0,1,1,0,0,3,1,1,0] := by
+  rw [changed_18]
+  decide +kernel
+#print axioms changed_18
+#print axioms rejects_original_18
+end Vesper.CanonicalProjection
+
