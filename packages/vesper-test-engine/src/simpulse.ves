@@ -41,7 +41,8 @@ const DEFAULT_SIM_SCHEDULES: u64 = 16;
 const DEFAULT_SIM_FUEL: u64 = 100000;
 const CLOCK_SKEW_BASE_NS: u64 = 1000000;
 const CLOCK_SKEW_MOD_NS: u64 = 500000;
-const NEVER: u64 = 18446744073709551615;
+// The latest time the virtual clock can name.
+const LAST_NS: u64 = 18446744073709551615;
 const NS_PER_MILLISECOND: u64 = 1000000;
 const VIRTUAL_EFFECTS: Str = "Clock\0Scope\0Net\0Storage\0Disk\0vesper__aura__sim_1ui__UiThread";
 // `@vesper/aura::sim_ui::UiThread` and its operations.
@@ -159,7 +160,7 @@ enum ExecStep {
 
 struct Schedule {
     profile: u64,
-    position: u64,
+    position: Option[u64],
     observations: u64,
     now_ns: u64,
     skew_ns: u64,
@@ -229,7 +230,10 @@ fn next_order(inout order.{chosen, options, used}: Order) -> bool {
 }
 
 fn injected(inout s.{position, observations}: Schedule) -> bool {
-    let active = s.position <= s.observations;
+    let active = match s.position {
+        Option::Some(position) => position <= s.observations,
+        Option::None => false,
+    };
     s.observations = s.observations +% 1;
     active
 }
@@ -329,7 +333,7 @@ fn virtual_operation(
         let sleep = operation(in machine, in SLEEP);
         if argc == 1 && (sleep || operation(in machine, in CLOCK_SLEEP)) {
             let duration = argument(in machine, 0)?;
-            if duration > NEVER -% s.now_ns {
+            if duration > LAST_NS -% s.now_ns {
                 return Option::None;
             }
             s.now_ns = s.now_ns +% duration;
@@ -374,7 +378,7 @@ fn run_one_exec(
     in param_kinds: Slice[u8],
     seed: u64,
     profile: u64,
-    position: u64,
+    position: Option[u64],
     inout order: Order,
 ) -> ExecStep {
     if !sim_args_supported(in param_kinds) {
@@ -460,7 +464,8 @@ fn explore_dpor(
     inout order: Order,
     inout bounded: bool,
 ) -> ExecStep {
-    let mut position = NEVER;
+    // The observation the fault starts at; none in the first, faultless run.
+    let mut position: Option[u64] = Option::None;
     let mut completed: u64 = 0;
     loop {
         // Every delivery order under this fault position. The longest
@@ -489,11 +494,12 @@ fn explore_dpor(
                     push_str(inout failure, in profile_name(profile));
                     push_str(inout failure, in " (seed=");
                     push_decimal(inout failure, seed);
-                    if position == NEVER {
-                        push_str(inout failure, in ", injected=false");
-                    } else {
-                        push_str(inout failure, in ", injected=true, observation=");
-                        push_decimal(inout failure, position);
+                    match position {
+                        Option::Some(observation) => {
+                            push_str(inout failure, in ", injected=true, observation=");
+                            push_decimal(inout failure, observation);
+                        },
+                        Option::None => push_str(inout failure, in ", injected=false"),
                     }
                     put_order(inout failure, in order);
                     push_str(inout failure, in ")");
@@ -516,15 +522,11 @@ fn explore_dpor(
                 break;
             }
         }
-        let before = if position == NEVER {
-            observed
-        } else {
-            position
-        };
+        let before = position.unwrap_or(observed);
         if before == 0 {
             return ExecStep::SimExecOk(completed);
         }
-        position = before -% 1;
+        position = Option::Some(before -% 1);
     }
 }
 
