@@ -5,7 +5,7 @@
 
 use self::names::{Names, names_new, names_sized};
 use self::types::{EffNode, TyKind, Types, types_new};
-use self::util::{copy_seq, inc32, le_word_at, n32, return_vector, take_vector, u32_at};
+use self::util::{add, copy_seq, inc32, le_word_at, n32, return_vector, take_vector, u32_at};
 use self::world::{
     Adt,
     CARRIER_WORDS,
@@ -30,6 +30,10 @@ const NONE32: u32 = 4294967295;
 // it is read with.
 const NAMES_NEW_SLOTS: u64 = 4096;
 const SLOTS_PER_NAME: u64 = 4;
+const GIVEN_EXTRA_NAMES: u64 = 256;
+const GIVEN_BYTES_PER_NAME: u64 = 32;
+const GIVEN_EXTRA_BYTES: u64 = 8192;
+const WORLD_FIELDS_PER_ADT: u64 = 2;
 // The bytes of a word of the input.
 const WORD_BYTES: u64 = 8;
 // The type word of an integer literal past 64 bits: sign, low and high magnitude words.
@@ -175,6 +179,8 @@ fn read_types(
     if count == 0 {
         return;
     }
+    tmap.reserve(count);
+    types.reserve(count);
     // Function parameters stay live while the effect arguments are read.
     // The next type can reuse both vectors after interning the previous one.
     let mut args = take_vector[u32](inout types.work.ids);
@@ -268,6 +274,9 @@ fn read_world(
     let sentinels = (flags & WORLD_SENTINELS) != 0;
     let pairs = (flags & WORLD_PAIR_CARRIERS) != 0;
     let count = next_word(inout pos, in bytes);
+    world.adts.reserve(count);
+    world.variants.reserve(count);
+    world.fields.reserve(count *% WORLD_FIELDS_PER_ADT);
     for i in 0..count {
         let name = sym(in nmap, next_word(inout pos, in bytes));
         let mode = wrapping_u8(next_word(inout pos, in bytes));
@@ -335,6 +344,7 @@ fn read_world(
         world.index(name, id);
     }
     let effect_count = next_word(inout pos, in bytes);
+    world.effects.reserve(effect_count);
     for i in 0..effect_count {
         let name = sym(in nmap, next_word(inout pos, in bytes));
         let linear = next_word(inout pos, in bytes) != 0;
@@ -364,6 +374,7 @@ fn read_spans(
     typed: bool,
 ) {
     let n = next_word(inout pos, in bytes);
+    rows.reserve(n);
     for i in 0..n {
         let start = next_word(inout pos, in bytes);
         let end = next_word(inout pos, in bytes);
@@ -488,8 +499,17 @@ pub fn read_ctx_given(inout reader: Reader, in bytes: Slice[u8], in given: Given
         return read_ctx(inout reader, in bytes);
     }
     let _tag = reader.word(in bytes);
-    let mut names = given.names.deep_clone_in_heap();
-    let mut nmap: ChunkSeq[u32] = copy_seq[u32](in given.nmap);
+    let mut delta = peek_word(in reader, in bytes);
+    if delta > bytes.len() / WORD_BYTES {
+        delta = bytes.len() / WORD_BYTES;
+    }
+    let extra_names = add(delta, GIVEN_EXTRA_NAMES);
+    let extra_bytes = add(delta *% GIVEN_BYTES_PER_NAME, GIVEN_EXTRA_BYTES);
+    let mut names = given.names.worker_names(extra_names, extra_bytes);
+    let want_total = add(names.len(), extra_names);
+    names.reserve_slots(want_total);
+    let mut nmap: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](add(given.nmap.len(), delta));
+    nmap.extend(in given.nmap.as_slice());
     let mut pos = reader.pos;
     read_names(inout pos, in bytes, inout names, inout nmap);
     let ctx = read_ctx_after_names(inout pos, in bytes, sink names, sink nmap);
