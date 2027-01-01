@@ -55,6 +55,7 @@ use @vesper/ebpf::core::{
 };
 use @vesper/ebpf::insn::{BpfClass, PseudoCall, RawInsn};
 use @vesper/ebpf::prog::{KF_WORD_NAME_END, KF_WORD_NAME_START, KF_WORD_SLOT, Prog, word};
+use @vesper/ebpf::program::ProgramType;
 use @vesper/ebpf::table::{BtfTable, btf_error, btf_table, btf_table_split};
 use @vesper/ebpf::text::{byte_at, put, put_bytes, put_u64};
 
@@ -63,6 +64,8 @@ pub const PREPARED: u64 = 0;
 pub const PREPARE_INVALID: u64 = 1;
 
 const VMLINUX_PATH: Str = "/sys/kernel/btf/vmlinux";
+const LSM_HOOK_PREFIX: Str = "bpf_lsm_";
+const LSM_SECTION_PREFIX: Str = "lsm/";
 const HOST_BTF_DIR: Str = "/sys/kernel/btf";
 const VMLINUX_NAME: Str = "vmlinux";
 
@@ -117,6 +120,8 @@ pub struct Prepared {
     // What to say beside the kernel's refusal of a program that holds
     // instructions a relocation replaced.
     pub notes: ChunkSeq[u8],
+    // The id of the kernel function an LSM program attaches to, else 0.
+    pub attach_btf_id: u64,
 }
 
 struct HostRead {
@@ -566,7 +571,8 @@ fn with_imm(i: RawInsn, v: u64) -> RawInsn {
 }
 
 // `core::apply_with_modules` against vmlinux `t`.
-fn apply_core(in prog: Prog, in t: BtfTable, inout p: Prepared) eff [Ffi[StdFs]] {
+fn apply_core(in prog: Prog, in t: BtfTable, inout p.{insns, message, notes, status}: Prepared)
+    eff [Ffi[StdFs]] {
     let core = prog.core.as_slice();
     let strs = prog.core_strs.as_slice();
     let relos = core_relocations(in prog.core);
@@ -828,10 +834,11 @@ fn prepare_inner(in prog: Prog, apply_core_relos: bool) -> Prepared eff [Ffi[Std
         message: ChunkSeq::new[u8](),
         insns: ChunkSeq::with_capacity[RawInsn](prog.insns.len()),
         notes: ChunkSeq::new[u8](),
+        attach_btf_id: 0,
     };
     p.insns.extend(in prog.insns.as_slice());
     let needs_core = apply_core_relos && prog.core_count != 0;
-    if !needs_core && prog.kfunc_count() == 0 {
+    if !needs_core && prog.kfunc_count() == 0 && !is_lsm(in prog) {
         return p;
     }
     let read = read_host(in VMLINUX_PATH.as_bytes());
@@ -858,7 +865,48 @@ fn prepare_inner(in prog: Prog, apply_core_relos: bool) -> Prepared eff [Ffi[Std
         }
     }
     resolve_kfuncs(in prog, in t, inout p);
+    if p.status == PREPARED && is_lsm(in prog) {
+        p.attach_btf_id = lsm_hook_id(in prog, in t, inout p);
+    }
     p
+}
+
+fn is_lsm(in prog: Prog) -> bool {
+    match prog.ptype {
+        ProgramType::Lsm => true,
+        _ => false,
+    }
+}
+
+// Where the hook starts in an LSM program's `lsm/<hook>` section name.
+fn lsm_hook_start(in prog: Prog) -> u64 {
+    let start = LSM_SECTION_PREFIX.as_bytes().len();
+    if prog.section.len() < start { 0 } else { start }
+}
+
+// The kernel function each LSM hook calls, `bpf_lsm_<hook>`: its id in the
+// running kernel's BTF, or 0 with the refusal in `p`.
+fn lsm_hook_id(in prog: Prog, in t: BtfTable, inout p.{message, status}: Prepared) -> u64 {
+    let mut name: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    put(inout name, LSM_HOOK_PREFIX);
+    let start = lsm_hook_start(in prog);
+    name.extend(in prog.section.as_slice()[start..prog.section.len()]);
+    let ids = named(in t, in name.as_slice(), 1);
+    let mut id: u64 = 0;
+    for j in 0..ids.len() {
+        let c = word(in ids, j);
+        if id == 0 && tkind(in t.tab.as_slice(), in t.idx.as_slice(), c) == BtfKind::Func {
+            id = c;
+        }
+    }
+    if id == 0 {
+        let mut m: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        put(inout m, "BTF: LSM hook ");
+        put_bytes(inout m, in prog.section.as_slice()[start..prog.section.len()]);
+        put(inout m, " is not in the target BTF");
+        fail(inout p, sink m);
+    }
+    id
 }
 
 // `kernel::prepare`: apply CO-RE relocations and resolve kfunc ids against

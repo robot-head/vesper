@@ -9841,16 +9841,41 @@ fn pass_group_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
 }
 ```
 
+`@lsm_prog(hook = "...")` marks the function an LSM program runs. It takes no parameters and returns an enum `LsmAction` declared with the variants `Allow` and `Deny`, in that order: `Deny` refuses the operation with `-EPERM`. The object's section is `lsm/<hook>`, and the loader attaches it to the kernel function `bpf_lsm_<hook>` found in the running kernel's BTF, which needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in its list of active LSMs for the hook to call it. The program does not read the hook's arguments; it decides from maps and from the current task, as here, where a `file_open` program refuses every process that user space puts in the `denied` map. It uses `Task` and `Bpf` from the listing above and the map declarations of #link(<ch-25-2>)[Section 28.2]:
+
+```
+copy enum LsmAction { Allow, Deny }
+
+effect Denied {
+    fn lookup(key: u32) -> Option[u8];
+}
+
+fn denied_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::Hash, max_entries: 1024 }
+}
+
+@lsm_prog(hook = "file_open")
+fn deny_listed() -> LsmAction eff [Bpf, Denied] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => match Denied::lookup(task.tgid) {
+            Option::Some(_) => LsmAction::Deny,
+            Option::None => LsmAction::Allow,
+        },
+        Option::None => LsmAction::Allow,
+    }
+}
+```
+
 Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
 Stage 5 (`packages/vesper-ebpf`) runs a pre-flight abstract interpreter over emitted eBPF bytecode to track scalar intervals, `PTR_TO_PACKET` validated byte ranges, call-graph depth, and live reference IDs before ELF emission; user-space loading invokes `bpf()` directly through `.vsys`. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) maps `@xdp_prog` and `@lsm_prog` functions to `BitVec` specifications to check filter accuracy and absence of false-positive drops.
 
 === 28.2 Zero-Copy `wire struct` Packet Views and Linear `BpfRingSlot` Protocol
 <ch-25-2>
-Vesper eBPF models kernel map lookups, per-CPU counters, and lock-free ring-buffer reservations under `linear effect BpfMaps`, sharing padding-free `wire struct` network headers (#link(<ch-15-2>)[Section 16.2]) directly with XDP DMA descriptors:
+Each map is one effect, and padding-free `wire struct`s (#link(<ch-15-2>)[Section 16.2]) describe both the packet headers the program reads and the events it sends. These declarations serve the program of #link(<ch-25-3>)[Section 28.3]:
 
 ```
-// Exact 54-byte Ethernet + IPv4 (no options) + TCP wire header (0 implicit padding):
+// Ethernet, IPv4 without options and TCP: 54 bytes, no padding.
 wire struct EthIpv4TcpWire {
     dst_mac: ByteArray[6],
     src_mac: ByteArray[6],
@@ -9875,107 +9900,131 @@ wire struct EthIpv4TcpWire {
     urgent_ptr: u16be,
 }
 
-// Shared kernel -> user-space security telemetry event (16 bytes exact, 0 implicit padding):
+// The event the kernel sends to user space: 16 bytes, no padding.
 wire struct SynDropAlertWire {
     src_ipv4: u32be,
     dst_port: u16be,
     tcp_flags: u16be,
-    observed_pps: u64le,
+    observed_syns: u64le,
 }
 
 copy enum XdpAction {
-    Aborted = 0,
-    Drop = 1,
-    Pass = 2,
-    Tx = 3,
-    Redirect = 4,
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
 }
 
-// Mode::Linear kernel ringbuf reservation: MUST call submit or discard before returning XdpAction!
-linear struct BpfRingSlot[T] {
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+// A reserved ring buffer record.
+linear struct BpfRingSlot {
     ring_ptr_id: u64,
 }
 
-linear effect BpfMaps {
-    fn percpu_increment_u64(map_id: u32, key: u32be) -> u64;
-    fn reserve_ringbuf[T: WireFrame](ring_id: u32) -> Option[BpfRingSlot[T]];
-    fn submit_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T], in val: T) -> Unit;
-    fn discard_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T]) -> Unit;
+// SYN packets seen per source address, on each CPU.
+effect SynCounts {
+    fn add(key: u32, delta: u64) -> Unit;
+    fn lookup(key: u32) -> Option[u64];
+}
+
+fn syn_counts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::PerCpuHash, max_entries: 65536 }
+}
+
+linear effect SynAlerts {
+    fn reserve() -> Option[BpfRingSlot];
+    fn submit(sink slot: BpfRingSlot, in alert: SynDropAlertWire) -> Unit;
+    fn discard(sink slot: BpfRingSlot) -> Unit;
+}
+
+fn syn_alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 65536 }
 }
 ```
 
-`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
+`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, or a `wire struct` of 1 to 512 bytes whose fields are unsigned integers or `i64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. A `wire struct` record is built by a struct literal, each field written in its declared byte order, in the function that sends it: it is not a parameter or a result, and the kernel program does not read its fields back. A wire struct that is a record is not also viewed in a packet. Generic operations and map ids are not implemented: each ring buffer and each map has its own effect.
 
 === 28.3 Line-Rate XDP SYN-Flood Mitigator and Zero-Copy User-Space Consumer
 <ch-25-3>
-Keeping the kernel XDP filter and the user-space Vesper Pulse consumer in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
+Keeping the kernel XDP filter and the user-space reader of its events in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
 
 ```
 const ETH_P_IPV4: u16 = 0x0800;
-const IPV4_VER_IHL_NO_OPTS: u8 = 0x45; // IPv4 (version 4) with fixed 20-byte header (IHL = 5 words)
+// IPv4 (version 4) with the fixed 20-byte header (IHL = 5 words).
+const IPV4_VER_IHL_NO_OPTS: u8 = 0x45;
 const IPPROTO_TCP: u8 = 6;
 const TCP_FLAG_SYN: u16 = 0x0002;
 const TCP_FLAG_ACK: u16 = 0x0010;
-const DEFAULT_SYN_PPS_THRESHOLD: u64 = 50_000;
+const TCP_FLAG_MASK: u16 = 0x003F;
+const SYN_THRESHOLD: u64 = 50_000;
 
-// 1. Kernel XDP Program: single-context XDP ABI (`xdp_md*` in R1), <= 512B stack, zero heap:
+// 1. The kernel program: no heap, at most 512 bytes of stack.
 @xdp_prog(section = "xdp", stack_budget_bytes = 512)
-fn mitigate_syn_flood(
-    in pkt: XdpPacketCtx,
-) -> XdpAction eff [BpfMaps] {
-    // Emits canonical `data + 54 <= data_end` verifier guard:
-    let Some(in hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
+fn mitigate_syn_flood(in pkt: XdpPacketCtx) -> XdpAction eff [SynCounts, SynAlerts] {
+    // Emits the `data + 54 <= data_end` guard the verifier requires.
+    let Some(hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
         return XdpAction::Pass;
     };
-
-    // Match fixed 20-byte IPv4 header (`ver_ihl == 0x45`) so TCP flags lie at byte offset 46
-    // (IPv4 packets carrying options take the slow-path offset parser or pass to the host stack):
-    if hdr.ether_type.to_native() != ETH_P_IPV4
+    // A packet with IPv4 options has its TCP header elsewhere: pass it on.
+    if hdr.ether_type != ETH_P_IPV4
         || hdr.ver_ihl != IPV4_VER_IHL_NO_OPTS
         || hdr.proto != IPPROTO_TCP
     {
         return XdpAction::Pass;
     }
-
-    let flags = hdr.data_offset_flags.to_native() & 0x003F;
-    let is_syn_only = (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0;
-    if !is_syn_only {
+    let flags = hdr.data_offset_flags & TCP_FLAG_MASK;
+    if (flags & TCP_FLAG_SYN) == 0 || (flags & TCP_FLAG_ACK) != 0 {
         return XdpAction::Pass;
     }
-
-    let src_count = BpfMaps::percpu_increment_u64(0, hdr.src_ipv4);
-    if src_count <= DEFAULT_SYN_PPS_THRESHOLD {
+    let source = hdr.src_ipv4;
+    SynCounts::add(source, 1);
+    let seen = match SynCounts::lookup(source) {
+        Some(n) => n,
+        None => 0,
+    };
+    if seen <= SYN_THRESHOLD {
         return XdpAction::Pass;
     }
-
-    // Reserve linear ringbuf slot; compiler REJECTS returning XdpAction::Drop without submit/discard!
-    match BpfMaps::reserve_ringbuf[SynDropAlertWire](1) {
+    // `vesper check` refuses a path that neither submits nor discards the slot.
+    match SynAlerts::reserve() {
         Some(slot) => {
             let alert = SynDropAlertWire {
-                src_ipv4: hdr.src_ipv4,
+                src_ipv4: source,
                 dst_port: hdr.dst_port,
-                tcp_flags: flags.to_be(),
-                observed_pps: src_count.to_le(),
+                tcp_flags: flags,
+                observed_syns: seen,
             };
-            BpfMaps::submit_ringbuf(sink slot, in alert);
+            SynAlerts::submit(sink slot, in alert);
             XdpAction::Drop
-        }
+        },
         None => XdpAction::Drop,
     }
 }
 
-// 2. User-Space Vesper Pulse Consumer: polls mmap'd BPF ring buffer via io_uring epoll_ctl (`0` Alloc!):
-fn drain_syn_drop_alerts(
-    inout ring: UserBpfRingReader[SynDropAlertWire],
-    inout metrics: EdgeMetricsShard,
-) eff [Storage, Trace] {
-    while let Some(in alert) = ring.peek_next_wire() {
-        metrics.blocked_syn_packets += 1;
-        metrics.last_blocked_ipv4 = alert.src_ipv4.to_native();
-        ring.advance_consumer();
+// 2. User space reads each ring record through the same wire struct.
+fn alert_source(in record: Slice[u8]) -> Option[u32] {
+    match record.view_wire[SynDropAlertWire]() {
+        Result::Ok(alert) => Option::Some(alert.src_ipv4),
+        Result::Err(_) => Option::None,
     }
 }
 ```
+
+The counts are kept per CPU and never reset, so the threshold is a total for each CPU rather than a rate. In user space, `MappedRing` (`@vesper/ebpf-load`) maps the ring buffer and `RingBufReader` (`@vesper/ebpf-host`) yields each record's bytes for `alert_source`.
 
 === 28.4 Lean 4 Firewall Safety Proofs (`vesper verify`)
 <ch-25-4>
