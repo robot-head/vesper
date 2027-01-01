@@ -47,7 +47,12 @@ use @vesper/check-effects::kinds::{
 use @vesper/check-effects::prog::{CallRow, EffDecl, ExprNode, Fun, NONE32, ParamRow, PatNode, Prog};
 use @vesper/check-effects::walker::{syms_new, walk_new};
 use @vesper/check-names-packages::load::decode_bytes;
-use @vesper/front::parse::{STACK_LIMIT_ATTRIBUTE, stack_limit_bytes};
+use @vesper/front::parse::{
+    ISR_ATTRIBUTE,
+    STACK_LIMIT_ATTRIBUTE,
+    isr_stack_budget,
+    stack_limit_bytes,
+};
 use @vesper/check-names-packages::state::{put_sym, st_new};
 use @vesper/place-ir-lower::ast::{
     Ast,
@@ -532,34 +537,54 @@ fn mentions(in bytes: Slice[u8], in word: Slice[u8]) -> bool {
 // A scan of the snapshot reads only its text, but the snapshot needs a path to
 // name the program by.
 const SCAN_PATH: Str = "program";
+// Between the names of the handlers, as between the roots of a build.
+const NEWLINE: u8 = 10;
 
-// Whether some function of the program declares `@stack_limit`, which the
-// build verifies on its machine frames. A program whose source cannot be
-// read back counts as declaring one, so the verifier refuses it.
-pub fn declares_stack_limit(in lw: Lowered) -> bool {
+// The stack budgets a program declares: whether any function has one, which
+// the build verifies on its machine frames, and the `@isr` handlers, each on a
+// line of its own. Hardware calls a handler, so the build compiles it though no
+// code does.
+pub struct StackBudgets {
+    declared: bool,
+    handlers: ChunkSeq[u8],
+}
+
+// A program whose source cannot be read back counts as declaring a budget, so
+// the verifier refuses it.
+pub fn stack_budgets(in lw: Lowered) -> StackBudgets {
+    let mut budgets = StackBudgets { declared: false, handlers: ChunkSeq::new[u8]() };
     let graph = lw.verifier_graph.as_slice();
-    if !mentions(in graph, in STACK_LIMIT_ATTRIBUTE.as_bytes()) {
-        return false;
+    if !mentions(in graph, in STACK_LIMIT_ATTRIBUTE.as_bytes())
+        && !mentions(in graph, in ISR_ATTRIBUTE.as_bytes())
+    {
+        return budgets;
     }
     let mut file = ChunkSeq::new[u8]();
     let mut text = ChunkSeq::new[u8]();
     let mut modules = ChunkSeq::new[u64]();
     if !source_snapshot(in graph, in SCAN_PATH.as_bytes(), inout file, inout text, inout modules) {
-        return true;
+        budgets.declared = true;
+        return budgets;
     }
     for i in 0..lw.low.ast.fn_spans.len() {
         if let Option::Some(span) = lw.low.ast.fn_spans.try_get(i) {
             let start = span.start & SOURCE_OFFSET_MASK;
             let end = span.end & SOURCE_OFFSET_MASK;
-            if start <= end
-                && end <= text.len()
-                && stack_limit_bytes(in text[start..end]).is_some()
-            {
-                return true;
+            if start <= end && end <= text.len() {
+                if stack_limit_bytes(in text[start..end]).is_some() {
+                    budgets.declared = true;
+                }
+                if isr_stack_budget(in text[start..end]).is_some() {
+                    budgets.declared = true;
+                    if let Option::Some(f) = lw.low.ast.fns.try_get(i) {
+                        lw.low.ctx.names.write(f.name, inout budgets.handlers);
+                        budgets.handlers.push(NEWLINE);
+                    }
+                }
             }
         }
     }
-    false
+    budgets
 }
 
 pub fn verifier_source(

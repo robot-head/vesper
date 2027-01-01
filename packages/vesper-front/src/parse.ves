@@ -1505,6 +1505,10 @@ pub const REALTIME_PERIOD: Str = "period_us";
 pub const STACK_LIMIT_ATTRIBUTE: Str = "stack_limit";
 // Its one argument, a positive integer.
 pub const STACK_LIMIT_BYTES: Str = "bytes";
+// `@isr(irq = N, stack_budget_bytes = M)` (§27.3) marks an interrupt handler.
+// Its budget argument is named as `@realtime`'s is.
+pub const ISR_ATTRIBUTE: Str = "isr";
+pub const ISR_IRQ: Str = "irq";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
 // The attribute of a type alias whose `Option` packs into its value (§2.2).
@@ -1643,6 +1647,61 @@ fn stack_limit_attr(inout p: P, seen: bool) -> bool {
     true
 }
 
+fn at_isr(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in ISR_ATTRIBUTE)
+}
+
+// `@isr(irq = N, stack_budget_bytes = M)`, the arguments in either order.
+fn isr_attr(inout p: P, seen: bool) -> bool {
+    if !at_isr(in p, 0) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate @isr attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    let mut irq = false;
+    let mut budget = false;
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) {
+            break;
+        }
+        let number = realtime_argument(in p, in ISR_IRQ);
+        let bytes = realtime_argument(in p, in REALTIME_STACK_BUDGET);
+        if (!number && !bytes) || (number && irq) || (bytes && budget) {
+            err(inout p, in "@isr takes irq = N and stack_budget_bytes = M");
+        }
+        irq = irq || number;
+        budget = budget || bytes;
+        bump(inout p);
+        expect(inout p, k_eq());
+        let (parsed, value) = if at(in p, k_int()) {
+            int_value(in p, idx(in p, 0))
+        } else {
+            (false, 0)
+        };
+        if !parsed || (bytes && value == 0) {
+            err(inout p, in "@isr takes integers, and a positive stack_budget_bytes");
+        }
+        if !at(in p, k_r_paren()) && !at(in p, k_comma()) {
+            bump(inout p);
+        }
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !irq || !budget {
+        err(inout p, in "@isr takes irq = N and stack_budget_bytes = M");
+    }
+    expect(inout p, k_r_paren());
+    true
+}
+
 fn realtime_argument(in p: P, in name: Str) -> bool {
     kind(in p) == k_lower() && tok_is(in p, idx(in p, 0), in name)
 }
@@ -1699,10 +1758,26 @@ pub fn significant(in tokens: Tokens, i: u64) -> u64 {
     at
 }
 
+// The byte every attribute starts with.
+const ATTRIBUTE_MARK: u8 = 64;
+
+fn has_attribute_mark(in text: Slice[u8]) -> bool {
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(ATTRIBUTE_MARK) {
+            return true;
+        }
+    }
+    false
+}
+
 // The integer argument `name = N` of the function attribute `@attribute(..)`.
 // `declaration` is the function's source text from the first attribute on;
 // the parser has already accepted it.
 fn attribute_integer(in declaration: Slice[u8], in attribute: Str, in name: Str) -> Option[u64] {
+    // Most declarations have no attribute: skip lexing those.
+    if !has_attribute_mark(in declaration) {
+        return Option::None;
+    }
     let mut diags = diags_new();
     let tokens = lex(in declaration, inout diags);
     let count = token_count(in tokens);
@@ -1749,6 +1824,16 @@ pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
 // The bytes that the `@stack_limit` attribute of a function names.
 pub fn stack_limit_bytes(in declaration: Slice[u8]) -> Option[u64] {
     attribute_integer(in declaration, in STACK_LIMIT_ATTRIBUTE, in STACK_LIMIT_BYTES)
+}
+
+// The interrupt number that the `@isr` attribute of a function names.
+pub fn isr_irq(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in ISR_ATTRIBUTE, in ISR_IRQ)
+}
+
+// The bytes of stack that the `@isr` attribute of a function budgets.
+pub fn isr_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in ISR_ATTRIBUTE, in REALTIME_STACK_BUDGET)
 }
 
 pub fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
@@ -1955,6 +2040,7 @@ fn pub_item_follows(in p: P) -> bool {
         || at_stack_limit(in p, 1)
         || at_ebpf_attr(in p, 1, in XDP_ATTRIBUTE)
         || at_ebpf_attr(in p, 1, in BTF_ATTRIBUTE)
+        || at_isr(in p, 1)
         || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
         || (nth(in p, 1) == k_at()
@@ -2122,6 +2208,7 @@ fn declaration(inout p: P) -> bool {
     let mut trusted = false;
     let mut realtime = false;
     let mut stack_limit = false;
+    let mut isr = false;
     let mut bench = false;
     let mut has_test_attr = false;
     let mut exported = false;
@@ -2156,6 +2243,10 @@ fn declaration(inout p: P) -> bool {
         }
         if stack_limit_attr(inout p, stack_limit) {
             stack_limit = true;
+            continue;
+        }
+        if isr_attr(inout p, isr) {
+            isr = true;
             continue;
         }
         if at_bench(in p, 0) {
@@ -2239,6 +2330,9 @@ fn declaration(inout p: P) -> bool {
     }
     if stack_limit && !at(in p, k_fn()) {
         err(inout p, in "@stack_limit may only annotate a fn declaration");
+    }
+    if isr && !at(in p, k_fn()) {
+        err(inout p, in "@isr may only annotate a fn declaration");
     }
     if bench && !at(in p, k_fn()) {
         err(inout p, in "@bench may only annotate a fn declaration");
