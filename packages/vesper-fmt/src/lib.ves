@@ -98,6 +98,8 @@ const NODE_SUGAR_CONTINUATION: u64 = 216;
 const NODE_SUGAR_HOLE: u64 = 217;
 const NODE_SUGAR_PAT: u64 = 218;
 const NODE_SUGAR_OPERATOR: u64 = 220;
+// An element or `if` branch of a `@view` body, and the body itself.
+const NODE_VIEW_ELEMENT: u64 = 219;
 const NODE_TAGGED_LITERAL: u64 = 223;
 const NODE_SURFACE_MACRO_DECL: u64 = 224;
 const NODE_SURFACE_MACRO_CALL: u64 = 225;
@@ -2132,6 +2134,7 @@ const ATTRIBUTE_STACK_LIMIT: Str = "stack_limit";
 const ATTRIBUTE_XDP: Str = "xdp_prog";
 const ATTRIBUTE_BTF: Str = "btf_core";
 const ATTRIBUTE_WIRE_GRAMMAR: Str = "wire_grammar";
+const ATTRIBUTE_VIEW: Str = "view";
 
 fn declaration_attribute(in src: Slice[u8], s: u64, e: u64) -> bool {
     text_is(in src, s, e, in ATTRIBUTE_ALLOW.as_bytes())
@@ -2146,6 +2149,7 @@ fn declaration_attribute(in src: Slice[u8], s: u64, e: u64) -> bool {
         || text_is(in src, s, e, in ATTRIBUTE_XDP.as_bytes())
         || text_is(in src, s, e, in ATTRIBUTE_BTF.as_bytes())
         || text_is(in src, s, e, in ATTRIBUTE_WIRE_GRAMMAR.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_VIEW.as_bytes())
 }
 
 // `Tagged`: how a tagged sugar call lays out its braces. `TAG_NO`: not a
@@ -4289,8 +4293,7 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
             }
         } else if e >= EV_START_BASE {
             let kind = e -% EV_START_BASE;
-            let tracked = (kind >= NODE_SUGAR_ITEM && kind <= NODE_SUGAR_PAT)
-                || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG);
+            let tracked = kind >= NODE_SUGAR_ITEM && kind <= NODE_SURFACE_MACRO_ARG;
             if tracked {
                 open.push(Option::Some(r#out.len()));
                 r#out.push(kind);
@@ -4572,6 +4575,38 @@ fn node_word(in nodes: Slice[u64], i: u64) -> u64 {
     nodes.try_get(i).unwrap_or(0)
 }
 
+// Each element of a `@view` body starts a line, and each brace that closes
+// elements stands on its own. `start..end` are the atoms of one
+// `NODE_VIEW_ELEMENT`: a body, an element or an `if` branch.
+fn view_element(inout at: Atoms, in src: Slice[u8], start: u64, end: u64) {
+    // The body itself starts with its `{`, and `else if` stays on a line.
+    if akind(in at, start) != K_L_BRACE {
+        let before = previous_code(in at, start);
+        if !atom_is(in at, in src, before, in "else") {
+            set_gap(inout at, start, G_HARD, 0);
+        }
+    }
+    for i in (start +% 1)..end {
+        if akind(in at, i) != K_R_BRACE || akind(in at, i -% 1) == K_L_BRACE {
+            continue;
+        }
+        if i +% 1 == end || atom_is(in at, in src, Option::Some(i +% 1), in "else") {
+            set_gap(inout at, i, G_HARD, 0);
+        }
+    }
+}
+
+fn atom_is(in at: Atoms, in src: Slice[u8], atom: Option[u64], in word: Str) -> bool {
+    match atom {
+        Option::Some(i) => {
+            let s = w32(in at.start.as_slice(), i);
+            let e = w32(in at.end.as_slice(), i);
+            text_is(in src, s, e, in word.as_bytes())
+        },
+        Option::None => false,
+    }
+}
+
 // `sugar_layout::annotate`.
 fn annotate(
     inout w.{flags}: Work,
@@ -4612,6 +4647,8 @@ fn annotate(
             if follows(in at, pc, K_R_BRACE) {
                 set_gap(inout at, start, G_HARD, 0);
             }
+        } else if kind == NODE_VIEW_ELEMENT {
+            view_element(inout at, in src, start, end);
         } else if kind == NODE_SUGAR_HOLE {
             // In a typed hole the sort is the final token: `$name:sort`.
             if akind(in at, end -% 1) == K_LOWER && end >= 2 && akind(in at, end -% 2) == K_COLON {
@@ -7719,6 +7756,19 @@ pub fn recovery_formatted(in r: RecoveryFormat) -> u64 {
 }
 
 test {
+    fn test_view_elements_start_their_own_lines() -> bool {
+        let src = "@view fn page()->View[Msg]{VStack{Text(a) if b{Text(c)}else{}}}\n";
+        let expected = "@view\nfn page() -> View[Msg] {\n    VStack {\n        Text(a)\n        if b {\n            Text(c)\n        } else {}\n    }\n}\n";
+        handle Fail[FmtFail] in {
+            format(in src, 65536, 65536, 4096, 65536, 64, 1000000)
+                .as_slice()
+                .eq(in expected.as_bytes())
+        } with {
+            return same => same,
+            raise(_e, _) => false,
+        }
+    }
+
     fn test_proof_conservation_includes_the_extent_of_an_annotation() -> bool {
         let original = "// @verify requires n > 1\r\n// @verify     && n < 8\r\n";
         let aligned = "\t// @verify requires n > 1\r\n\t// @verify     && n < 8\r\n";
