@@ -84,7 +84,7 @@ use @vesper/check-data::types::{
 };
 use @vesper/check-data::util::{return_vector, take_vector, u32_at, u64_at, u8_at};
 use @vesper/check-data::world::{SpanRow, constructor, has_linear_region_payload, sort_span_rows};
-use self::ownership::lent_in_argument;
+use self::ownership::{lends_operands, lent_in_argument};
 
 // `world::constructor` packs the variant index in its low 32 bits.
 const CTOR_LOW_HALF: u64 = 4294967295;
@@ -154,6 +154,8 @@ const LIN_UNKNOWN: u8 = 2;
 const DROP_NO: u8 = 0;
 const DROP_YES: u8 = 1;
 const DROP_UNKNOWN: u8 = 2;
+// `Ck.drop_answers` for a type not asked about yet.
+const DROP_UNASKED: u8 = 3;
 const FOREIGN_DROP_PREFIX: Str = "$drop$";
 const RESULT_TYPE: Str = "Result";
 
@@ -296,6 +298,16 @@ pub const FINDING_PROJECTED_OVERLAP: u8 = 31;
 // A handler clause that moves a binding from outside its `handle`, though the
 // clause can run again or a clause that resumes uses the binding (E0312).
 pub const FINDING_CLAUSE_MOVE: u8 = 32;
+// A closure that owns its captures and names a borrowed parameter (E0310).
+pub const FINDING_BORROWED_CAPTURE: u8 = 37;
+// A view (`s[a..b]`, `s.as_slice()`, `t.as_str()`) that is neither lent nor
+// bound by a plain `let`, so it could outlive its source (E1521 for a slice,
+// E1531 for text). `name` is the type it views or has, and `use_start` its place.
+pub const FINDING_STORED_VIEW: u8 = 38;
+// A write or `inout` loan, inside a later argument, of a place that an
+// earlier argument or the receiver of the call lends `in` (E0301). `effect` is
+// the lent place and `use_start..use_end` where it is lent.
+pub const FINDING_ARGUMENT_LOAN: u8 = 39;
 // A handled body that replaces a binding which a clause of its handler names
 // (E0301).
 pub const FINDING_CLAUSE_REPLACED: u8 = 33;
@@ -309,9 +321,16 @@ pub const FINDING_CLAUSE_WRITE: u8 = 35;
 // a clause borrows across its continuation (E0301).
 pub const FINDING_HANDLED_WRITE: u8 = 36;
 // `use_start` of a `FINDING_VIEW_SOURCE` row: the access writes or lends the
-// place, or moves it.
+// place, moves it, or a `let` rebinds its name, to a view of it or to
+// something else. A rebinding row's `name` is the name itself.
 pub const VIEW_SOURCE_WRITTEN: u64 = 0;
 pub const VIEW_SOURCE_MOVED: u64 = 1;
+pub const VIEW_SOURCE_REBOUND: u64 = 2;
+pub const VIEW_SOURCE_REPLACED: u64 = 3;
+// `use_start` of a `FINDING_STORED_VIEW` row: the view is a `sink` argument,
+// or stands anywhere else.
+pub const STORED_VIEW_SUNK: u64 = 0;
+pub const STORED_VIEW_LOOSE: u64 = 1;
 
 // `moved_start` of a binding whose consumption has several causes (both
 // branches of an `if` consumed it): a later use cannot name them.
@@ -676,12 +695,12 @@ pub fn paths_overlap(in a: ChunkSeq[u32], in b: ChunkSeq[u32]) -> bool {
 }
 
 // The expression whose field `x` is `e` (an `E_FIELD`), if any.
-fn field_parent(in ck: Ck, e: u32) -> Option[u32] {
+pub fn field_parent(in ck: Ck, e: u32) -> Option[u32] {
     id_at(in ck.field_parents, widen_u64(e))
 }
 
 // Whether a call takes the expression `e` as its callee (a method call).
-fn is_callee(in ck: Ck, e: u32) -> bool {
+pub fn is_callee(in ck: Ck, e: u32) -> bool {
     id_at(in ck.callee_calls, widen_u64(e)).is_some()
 }
 
@@ -1031,10 +1050,20 @@ fn drop_of(inout ck: Ck, ty: u32) -> u8 {
     if ty == NONE32 {
         return DROP_UNKNOWN;
     }
+    let key = widen_u64(ty);
+    let known = ck.drop_answers.try_get(key).unwrap_or(DROP_UNASKED);
+    if known != DROP_UNASKED {
+        return known;
+    }
     let mut seen = take_vector[u32](inout ck.work.ids);
     let droppable = droppable_visit(inout ck, ty, inout seen);
     return_vector[u32](inout ck.work.ids, sink seen);
-    if droppable { DROP_YES } else { DROP_NO }
+    let answer = if droppable { DROP_YES } else { DROP_NO };
+    for _ in ck.drop_answers.len()..(key +% 1) {
+        ck.drop_answers.push(DROP_UNASKED);
+    }
+    let _ = ck.drop_answers.try_set(key, answer);
+    answer
 }
 
 // Whether `e` names the one field of a struct binding that owes a destructor,
@@ -4713,6 +4742,10 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     for _frame in 0..st.frame_start.len() {
         st.frame_floor.push(0);
     }
+    // None of them is outside an enclosing handler either, so moving one is
+    // no move of that handler's.
+    let frame_floors = replace(inout st.frame_floors, ChunkSeq::new[u64]());
+    st.frame_floors.resize(frame_floors.len(), 0);
     for i in 0..widen_u64(cl.pat_count) {
         let pat = u32_at(in ck.clause_pats, widen_u64(cl.pat_start) +% i);
         if c == 0 {
@@ -4748,6 +4781,7 @@ fn clause(inout ck: Ck, inout st: Proof, ex: Ex, c: u64) {
     exhaust_report(in ck, inout st, 0, clause_body.start, clause_body.end);
     st.binds = outer;
     st.frame_floor = frame_floor;
+    st.frame_floors = frame_floors;
 }
 
 // Whether `ty` is a `copy fn` type: a stateful handler clause may snapshot such
@@ -5017,11 +5051,16 @@ fn walk(inout ck: Ck, inout st: Proof, e: u32, own: bool) {
             st.ok = false;
         }
     } else if k == E_BINARY {
-        walk(inout ck, inout st, ex.x, true);
+        let lent = ex.y >= BINARY_EQ
+            && ex.y <= BINARY_GE
+            && lends_operands(in ck, ex)
+            && lin_of(in ck, st.scope, ex_type(in ck, ex.x)) == LIN_NO
+            && lin_of(in ck, st.scope, ex_type(in ck, ex.z)) == LIN_NO;
+        walk(inout ck, inout st, ex.x, !lent);
         if ex.y == BINARY_AND || ex.y == BINARY_OR {
             short_circuit_operand(inout ck, inout st, ex);
         } else {
-            walk(inout ck, inout st, ex.z, true);
+            walk(inout ck, inout st, ex.z, !lent);
         }
         // Comparing linear values is E0302 or E0200 (core typing); the
         // operands are moved as any operand is.
@@ -5287,6 +5326,8 @@ pub struct LinearFacts {
     // By parameter: the first and the last named function that declares it.
     first_owners: ChunkSeq[u32],
     last_owners: ChunkSeq[u32],
+    // The span of each row of `Ck.checked_functions`, with its index.
+    functions: ChunkSeq[SpanRow],
 }
 
 pub fn linear_facts(in ck: Ck, in user: ChunkSeq[u8]) -> LinearFacts {
@@ -5333,7 +5374,31 @@ pub fn linear_facts(in ck: Ck, in user: ChunkSeq[u8]) -> LinearFacts {
             let _ = last_owners.try_set(i, wrapping_u32(f));
         }
     }
-    LinearFacts { lets, params, first_owners, last_owners }
+    let mut functions = ChunkSeq::new[SpanRow]();
+    for i in 0..ck.checked_functions.len() {
+        if let Option::Some(f) = ck.checked_functions.try_get(i) {
+            functions.push(SpanRow { start: f.start, end: f.end, ty: wrapping_u32(i) });
+        }
+    }
+    sort_span_rows(inout functions);
+    LinearFacts { lets, params, first_owners, last_owners, functions }
+}
+
+// The index of the last checked function that spans `lo..hi`, or NONE32.
+fn function_with_span(in functions: Slice[SpanRow], lo: u64, hi: u64) -> u32 {
+    let mut last = NONE32;
+    for k in first_from(in functions, lo)..functions.len() {
+        let Option::Some(row) = functions.try_get(k) else {
+            break;
+        };
+        if row.start != lo {
+            break;
+        }
+        if row.end == hi && (last == NONE32 || row.ty > last) {
+            last = row.ty;
+        }
+    }
+    last
 }
 
 // The first of the sorted `rows` that starts at `start` or after it.
@@ -5469,13 +5534,13 @@ pub fn failing_operations(in ck: Ck) -> ChunkSeq[u64] {
 pub fn linear_proof(
     inout ck: Ck,
     in facts: LinearFacts,
-    in operations: ChunkSeq[u64],
+    inout operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind],
 ) -> bool {
     let mut moves = handler_moves_new();
-    proof_run(inout ck, in facts, in operations, lo, hi, inout unwinds, inout moves)
+    proof_run(inout ck, in facts, inout operations, lo, hi, inout unwinds, inout moves)
 }
 
 // Appends to `moves` what each handler in the function at `lo..hi` moves out
@@ -5484,7 +5549,7 @@ pub fn linear_proof(
 pub fn handler_moves_of(
     inout ck: Ck,
     in facts: LinearFacts,
-    in operations: ChunkSeq[u64],
+    inout operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout moves: HandlerMoves,
@@ -5492,7 +5557,7 @@ pub fn handler_moves_of(
     let mut unwinds = ChunkSeq::new[FailUnwind]();
     let mut found = handler_moves_new();
     let rows = ck.r#out.len();
-    if proof_run(inout ck, in facts, in operations, lo, hi, inout unwinds, inout found) {
+    if proof_run(inout ck, in facts, inout operations, lo, hi, inout unwinds, inout found) {
         append_moves(inout moves, in found);
     }
     ck.r#out.truncate(rows);
@@ -5540,7 +5605,7 @@ fn expr_before_inside(in ck: Ck, lo: u64, hi: u64, start: u64) -> bool {
 fn proof_run(
     inout ck: Ck,
     in facts: LinearFacts,
-    in operations: ChunkSeq[u64],
+    inout operations: ChunkSeq[u64],
     lo: u64,
     hi: u64,
     inout unwinds: ChunkSeq[FailUnwind],
@@ -5550,13 +5615,10 @@ fn proof_run(
     // expression read inside it.
     let mut body = NONE32;
     let mut signature = NONE32;
-    for i in 0..ck.checked_functions.len() {
-        if let Option::Some(f) = ck.checked_functions.try_get(i) {
-            if f.start == lo && f.end == hi {
-                body = f.body;
-                signature = f.signature;
-            }
-        }
+    let checked = function_with_span(in facts.functions.as_slice(), lo, hi);
+    if let Option::Some(f) = ck.checked_functions.try_get(widen_u64(checked)) {
+        body = f.body;
+        signature = f.signature;
     }
     if body == NONE32 {
         body = last_expr_inside(in ck, lo, hi);
@@ -5565,8 +5627,6 @@ fn proof_run(
         return true;
     }
     let root = ck.ex(body);
-    let mut ops = ChunkSeq::new[u64]();
-    ops.extend(in operations.as_slice());
     let mut st = Proof {
         split: ChunkSeq::new[u64](),
         scope: lo,
@@ -5589,7 +5649,7 @@ fn proof_run(
         loop_exited: false,
         loop_linear_result: false,
         branch_floor: 0,
-        ops,
+        ops: ChunkSeq::new[u64](),
         args: 0,
         no_jump: false,
         loop_args: 0,
@@ -5615,8 +5675,11 @@ fn proof_run(
     if expr_before_inside(in ck, lo, hi, root.start) {
         return false;
     }
+    // The walk looks each operation up among the module's, which it only borrows.
+    swap(inout st.ops, inout operations);
     walk(inout ck, inout st, body, true);
     exhaust_report(in ck, inout st, 0, root.start, root.end);
+    swap(inout st.ops, inout operations);
     if st.ok {
         unwinds.extend(in st.unwinds.as_slice());
         append_moves(inout moves, in st.done);

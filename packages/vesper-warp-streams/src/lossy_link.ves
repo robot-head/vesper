@@ -1,0 +1,537 @@
+// Two stream layers joined by a link that loses, repeats and reorders packets:
+// what one application writes is what the other reads.
+use self::{
+    STREAM_ID_INITIATOR_BIT,
+    STREAM_ID_UNI_BIT,
+    SetConfig,
+    StreamError,
+    StreamSet,
+    TransportError,
+    frames_new,
+    set_commit,
+    set_fill,
+    set_finish,
+    set_new,
+    set_on_frame,
+    set_on_packet_acked,
+    set_on_packet_lost,
+    set_open,
+    set_poll_event,
+    set_read,
+    set_requeue,
+    set_reset,
+    set_stop_sending,
+    set_write,
+};
+use @vesper/warp::{CfgErr, FrameErr, PeerParams, PktType, frame_parse_at};
+
+test {
+    // Small buffers and limits, so that a short run meets each of them.
+    const STREAMS: u64 = 1;
+    const STREAM_WINDOW: u64 = 24;
+    const SEND_BUFFER: u64 = 36;
+    const CONNECTION_WINDOW: u64 = 40;
+    const CRYPTO_BUFFER: u64 = 4096;
+    const TRACKED_FRAMES: u64 = 16;
+    const EVENTS: u64 = 4;
+    const LEAST_ROOM: u64 = 24;
+    const AMPLE_ROOM: u64 = 200;
+    // More rounds than any run needs to hand over what it wrote.
+    const SETTLING_ROUNDS: u64 = 200;
+    // What every stream carries at least, more than each window.
+    const LEAST_SAID: u64 = 60;
+    // How many streams of each kind a side opens in all, more than the limit.
+    const OPENED: u64 = 2;
+    const LOSSY_PACKETS: u64 = 12;
+    const LOSS_PATTERN: u64 = 8;
+    const ACTIONS: u8 = 12;
+    const RESET_CODE: u64 = 9;
+
+    @derive(Arbitrary)
+    copy struct Step {
+        // Which of the two sides acts.
+        server: bool,
+        action: u8,
+        // Which stream or packet the action takes.
+        which: u8,
+        amount: u8,
+    }
+
+    // One direction of a stream: `writer` is the side that writes.
+    copy struct Flow {
+        id: u64,
+        writer: bool,
+        written: u64,
+        finished: bool,
+        // The writer reset the stream or the reader asked it to stop.
+        cut: bool,
+        read: u64,
+        // The reader saw the end, or that the stream was reset.
+        ended: bool,
+        reset: bool,
+    }
+
+    struct Packet {
+        from: bool,
+        number: u64,
+        payload: ChunkSeq[u8],
+        arrived: bool,
+        // The sender holds it acknowledged or lost.
+        settled: bool,
+    }
+
+    struct Link {
+        client: StreamSet,
+        server: StreamSet,
+        packets: ChunkSeq[Packet],
+        flows: ChunkSeq[Flow],
+        sent: u64,
+    }
+
+    fn config() -> SetConfig {
+        SetConfig {
+            max_streams_bidi: STREAMS,
+            max_streams_uni: STREAMS,
+            stream_window: STREAM_WINDOW,
+            send_buffer: SEND_BUFFER,
+            conn_window: CONNECTION_WINDOW,
+            crypto_buffer: CRYPTO_BUFFER,
+            tracked_frames: TRACKED_FRAMES,
+            event_capacity: EVENTS,
+        }
+    }
+
+    fn peer() -> PeerParams {
+        PeerParams {
+            initial_max_data: CONNECTION_WINDOW,
+            initial_max_stream_data_bidi_local: STREAM_WINDOW,
+            initial_max_stream_data_bidi_remote: STREAM_WINDOW,
+            initial_max_stream_data_uni: STREAM_WINDOW,
+            initial_max_streams_bidi: STREAMS,
+            initial_max_streams_uni: STREAMS,
+        }
+    }
+
+    // The byte at `at` of what a side writes to stream `id`.
+    fn letter(id: u64, writer: bool, at: u64) -> u8 {
+        let side: u64 = if writer { 101 } else { 0 };
+        wrapping_u8(id *% 31 +% side +% at *% 7 +% (at >> 5))
+    }
+
+    fn drawn(which: u8, count: u64) -> Option[u64] {
+        if count == 0 {
+            Option::None
+        } else {
+            Option::Some(widen_u64(which) % count)
+        }
+    }
+
+    // The flow that `which` draws among those a side writes, or reads.
+    fn flow_of(in link: Link, side: bool, writes: bool, which: u8) -> Option[(u64, Flow)] {
+        let mut mine = ChunkSeq::new[(u64, Flow)]();
+        for i in 0..link.flows.len() {
+            if let Option::Some(flow) = link.flows.try_get(i) {
+                if (flow.writer == side) == writes {
+                    mine.push((i, flow));
+                }
+            }
+        }
+        let at = drawn(which, mine.len())?;
+        mine.try_get(at)
+    }
+
+    fn open(inout link: Link, side: bool, uni: bool) -> bool {
+        let opened = handle Fail[StreamError] in {
+            Option::Some(
+                if side {
+                    set_open(inout link.server, uni)
+                } else {
+                    set_open(inout link.client, uni)
+                }
+            )
+        } with {
+            return id => id,
+            raise(_, _) => Option::None,
+        };
+        let Option::Some(id) = opened else {
+            return false;
+        };
+        let quiet = Flow {
+            id,
+            writer: side,
+            written: 0,
+            finished: false,
+            cut: false,
+            read: 0,
+            ended: false,
+            reset: false,
+        };
+        link.flows.push(quiet);
+        if !uni {
+            link.flows.push(Flow { writer: !side, ..quiet });
+        }
+        true
+    }
+
+    // The writer of flow `i` writes up to `amount` bytes. The stream may be one
+    // that it has not seen yet, or has closed.
+    fn write(inout link: Link, i: u64, amount: u64) {
+        let Option::Some(held) = link.flows.try_get(i) else {
+            return;
+        };
+        let mut flow = held;
+        let side = flow.writer;
+        let mut data = ChunkSeq::new[u8]();
+        for at in 0..amount {
+            data.push(letter(flow.id, side, flow.written +% at));
+        }
+        let taken = handle Fail[StreamError] in {
+            if side {
+                set_write(inout link.server, flow.id, in data.as_slice())
+            } else {
+                set_write(inout link.client, flow.id, in data.as_slice())
+            }
+        } with {
+            return n => n,
+            raise(_, _) => 0,
+        };
+        flow.written = flow.written +% taken;
+        let _ = link.flows.try_set(i, flow);
+    }
+
+    fn finish(inout link: Link, i: u64) {
+        let Option::Some(held) = link.flows.try_get(i) else {
+            return;
+        };
+        let mut flow = held;
+        let side = flow.writer;
+        let done = handle Fail[StreamError] in {
+            if side {
+                set_finish(inout link.server, flow.id);
+            } else {
+                set_finish(inout link.client, flow.id);
+            }
+            true
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        flow.finished = flow.finished || done;
+        let _ = link.flows.try_set(i, flow);
+    }
+
+    // The writer resets the stream, or the reader asks it to stop.
+    fn cut(inout link: Link, side: bool, by_writer: bool, which: u8) {
+        let Option::Some((i, held)) = flow_of(in link, side, by_writer, which) else {
+            return;
+        };
+        let mut flow = held;
+        let done = handle Fail[StreamError] in {
+            match (side, by_writer) {
+                (true, true) => set_reset(inout link.server, flow.id, RESET_CODE),
+                (false, true) => set_reset(inout link.client, flow.id, RESET_CODE),
+                (true, false) => set_stop_sending(inout link.server, flow.id, RESET_CODE),
+                (false, false) => set_stop_sending(inout link.client, flow.id, RESET_CODE),
+            }
+            true
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        };
+        flow.cut = flow.cut || done;
+        let _ = link.flows.try_set(i, flow);
+    }
+
+    // Reads up to `amount` bytes of flow `i`: they are the next that its writer
+    // wrote, and the end comes after the last.
+    fn read(inout link: Link, i: u64, amount: u64) -> bool {
+        let Option::Some(held) = link.flows.try_get(i) else {
+            return true;
+        };
+        let mut flow = held;
+        let mut into = ChunkSeq::new[u8]();
+        into.resize(amount, 0);
+        let got = handle Fail[StreamError] in {
+            Result::Ok(
+                if flow.writer {
+                    set_read(inout link.client, flow.id, inout into.as_slice_mut())
+                } else {
+                    set_read(inout link.server, flow.id, inout into.as_slice_mut())
+                }
+            )
+        } with {
+            return outcome => outcome,
+            raise(why, _) => Result::Err(why),
+        };
+        let outcome = match got {
+            Result::Ok(outcome) => outcome,
+            Result::Err(StreamError::SeReset { error_code, .. }) => {
+                flow.reset = true;
+                let _ = link.flows.try_set(i, flow);
+                return flow.cut && error_code == RESET_CODE;
+            },
+            Result::Err(_) => return true,
+        };
+        if outcome.len > amount || flow.read +% outcome.len > flow.written {
+            return false;
+        }
+        for at in 0..outcome.len {
+            if into.try_get(at) != Option::Some(letter(flow.id, flow.writer, flow.read +% at)) {
+                return false;
+            }
+        }
+        flow.read = flow.read +% outcome.len;
+        if outcome.fin {
+            if !flow.finished || flow.read != flow.written {
+                return false;
+            }
+            flow.ended = true;
+        }
+        let _ = link.flows.try_set(i, flow);
+        true
+    }
+
+    fn fill(inout set: StreamSet, room: u64, number: u64, kept: bool) -> ChunkSeq[u8] {
+        let mut payload = ChunkSeq::new[u8]();
+        payload.resize(room, 0);
+        let mut frames = frames_new();
+        let length = set_fill(inout set, inout payload.as_slice_mut(), inout frames);
+        payload.truncate(length);
+        if kept {
+            set_commit(inout set, number, in frames);
+        } else {
+            set_requeue(inout set, in frames);
+            payload.clear();
+        }
+        payload
+    }
+
+    // A side sends one packet; whether it held anything.
+    fn send(inout link: Link, side: bool, room: u64, kept: bool) -> bool {
+        let number = link.sent;
+        let payload = if side {
+            fill(inout link.server, room, number, kept)
+        } else {
+            fill(inout link.client, room, number, kept)
+        };
+        if payload.is_empty() {
+            return false;
+        }
+        link.sent = number +% 1;
+        link.packets.push(Packet { from: side, number, payload, arrived: false, settled: false });
+        true
+    }
+
+    fn receive(inout set: StreamSet, in payload: Slice[u8]) -> bool {
+        handle Fail[TransportError] in {
+            handle Fail[FrameErr] in {
+                let mut at: u64 = 0;
+                while at < payload.len() {
+                    let frame = frame_parse_at(in payload, at, PktType::OneRtt);
+                    set_on_frame(inout set, frame.f, in payload);
+                    if frame.end <= at {
+                        return false;
+                    }
+                    at = frame.end;
+                }
+                true
+            } with {
+                return ok => ok,
+                raise(_, _) => false,
+            }
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+
+    // Packet `i` arrives, perhaps not for the first time: an honest peer never
+    // breaks the protocol.
+    fn arrive(inout link: Link, i: u64) -> bool {
+        let mut payload = ChunkSeq::new[u8]();
+        let mut from = false;
+        if let Option::Some(packet) = link.packets.try_get_mut(i) {
+            payload.extend(in packet.payload.as_slice());
+            packet.arrived = true;
+            from = packet.from;
+        }
+        if from {
+            receive(inout link.client, in payload.as_slice())
+        } else {
+            receive(inout link.server, in payload.as_slice())
+        }
+    }
+
+    // The sender hears that packet `i` arrived, or gives it up. It may give up a
+    // packet that arrives later, or hear of one that it gave up.
+    fn settle(inout link: Link, i: u64, lost: bool) {
+        let mut from = false;
+        let mut number: u64 = 0;
+        if let Option::Some(packet) = link.packets.try_get_mut(i) {
+            if !lost && !packet.arrived {
+                return;
+            }
+            packet.settled = true;
+            from = packet.from;
+            number = packet.number;
+        }
+        match (from, lost) {
+            (true, true) => set_on_packet_lost(inout link.server, number),
+            (true, false) => set_on_packet_acked(inout link.server, number),
+            (false, true) => set_on_packet_lost(inout link.client, number),
+            (false, false) => set_on_packet_acked(inout link.client, number),
+        }
+    }
+
+    fn act(inout link: Link, step: Step) -> bool {
+        let side = step.server;
+        match step.action % ACTIONS {
+            0 => {
+                let _ = open(inout link, side, step.which % 2 == 1);
+            },
+            1 | 2 => if let Option::Some((i, _)) = flow_of(in link, side, true, step.which) {
+                write(inout link, i, widen_u64(step.amount));
+            },
+            3 => if let Option::Some((i, _)) = flow_of(in link, side, true, step.which) {
+                finish(inout link, i);
+            },
+            4 | 5 => if let Option::Some((i, _)) = flow_of(in link, side, false, step.which) {
+                return read(inout link, i, widen_u64(step.amount));
+            },
+            6 | 7 => {
+                let room = LEAST_ROOM +% widen_u64(step.amount);
+                let _ = send(inout link, side, room, step.which != 0);
+            },
+            8 | 9 => if let Option::Some(i) = drawn(step.which, link.packets.len()) {
+                return arrive(inout link, i);
+            },
+            10 => if let Option::Some(i) = drawn(step.which, link.packets.len()) {
+                settle(inout link, i, step.amount % 2 == 0);
+            },
+            _ => if step.amount % 4 == 0 {
+                cut(inout link, side, step.amount % 8 == 0, step.which);
+            } else if side {
+                let _ = set_poll_event(inout link.server);
+            } else {
+                let _ = set_poll_event(inout link.client);
+            },
+        }
+        true
+    }
+
+    // Each side writes the rest of what it has to say on its streams, sends what
+    // it holds and reads all that comes. The bits of `lossy` say which of the first
+    // packets the link still loses.
+    fn settles(inout link: Link, lossy: u8) -> bool {
+        for i in 0..link.packets.len() {
+            settle(inout link, i, true);
+        }
+        let first = link.sent;
+        for _ in 0..SETTLING_ROUNDS {
+            let mut moved = say_the_rest(inout link);
+            for side in [false, true] {
+                if send(inout link, side, AMPLE_ROOM, true) {
+                    moved = true;
+                    let nth = link.sent -% first;
+                    let last = link.packets.len() -% 1;
+                    let bit = lossy >>% wrapping_u32(nth % LOSS_PATTERN);
+                    let lost = nth < LOSSY_PACKETS && bit & 1 == 1;
+                    if !lost && !arrive(inout link, last) {
+                        return false;
+                    }
+                    settle(inout link, last, lost);
+                }
+            }
+            for i in 0..link.flows.len() {
+                if !read(inout link, i, AMPLE_ROOM) {
+                    return false;
+                }
+            }
+            if !moved {
+                return delivered(in link);
+            }
+        }
+        false
+    }
+
+    // Whether a side still had something to write.
+    fn say_the_rest(inout link: Link) -> bool {
+        let mut wrote = false;
+        for side in [false, true] {
+            for uni in [false, true] {
+                if opened_by(in link, side, uni) < OPENED && open(inout link, side, uni) {
+                    wrote = true;
+                }
+            }
+        }
+        for i in 0..link.flows.len() {
+            if let Option::Some(flow) = link.flows.try_get(i) {
+                if !flow.finished && !flow.cut {
+                    if flow.written < LEAST_SAID {
+                        write(inout link, i, LEAST_SAID -% flow.written);
+                    } else {
+                        finish(inout link, i);
+                    }
+                    wrote = true;
+                }
+            }
+        }
+        wrote
+    }
+
+    fn opened_by(in link: Link, side: bool, uni: bool) -> u64 {
+        let mut count: u64 = 0;
+        for flow in link.flows.as_slice() {
+            let ours = (flow.id & STREAM_ID_INITIATOR_BIT != 0) == side;
+            if ours && flow.writer == side && (flow.id & STREAM_ID_UNI_BIT != 0) == uni {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    // Every flow that nobody cut came whole, with its end, and each reader knows of
+    // the others that they were reset. Closed streams made room for more.
+    fn delivered(in link: Link) -> bool {
+        for flow in link.flows.as_slice() {
+            let whole = flow.read == flow.written && flow.ended;
+            if !whole && !(flow.cut && flow.reset) {
+                return false;
+            }
+        }
+        for side in [false, true] {
+            for uni in [false, true] {
+                if opened_by(in link, side, uni) != OPENED {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn holds(in steps: Slice[Step], lossy: u8) -> bool eff [Fail[CfgErr]] {
+        let mut link = Link {
+            client: set_new(false, config(), peer()),
+            server: set_new(true, config(), peer()),
+            packets: ChunkSeq::new[Packet](),
+            flows: ChunkSeq::new[Flow](),
+            sent: 0,
+        };
+        for step in steps {
+            if !act(inout link, step) {
+                return false;
+            }
+        }
+        settles(inout link, lossy)
+    }
+
+    @fuzz_prop(cases = 100)
+    fn prop_a_lossy_link_delivers_what_was_written(in steps: ChunkSeq[Step], lossy: u8) -> bool {
+        handle Fail[CfgErr] in {
+            holds(in steps.as_slice(), lossy)
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

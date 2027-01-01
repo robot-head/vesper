@@ -47,14 +47,16 @@ const ROW_UNHANDLED: Str = "U ";
 // given no type arguments.
 const UNKNOWN_EFFECT: Str = "E0400 unknown effect '$n'";
 const EFFECT_ARITY: Str = "E0400 effect '$n' expects $d type arguments";
-// `Checker::require_effect`'s E0401 without and with a labeled request.
+// `Checker::require_effect`'s E0401 without and with a label the source spells.
 const UNHANDLED_PLAIN: Str = "E0401 unhandled effect '$n'; add it to the effect row or install a lexical handler";
-const UNHANDLED_LATENT: Str = "E0401 unhandled effect '$n' at '$n'; add it to the effect row or install a lexical handler";
+const UNHANDLED_LABELED: Str = "E0401 unhandled effect '$n' at '$n'; add it to the effect row or install a lexical handler";
 // The effect a requirement of a function argument names in its `U` row: the
 // requirement belongs to no effect of the program.
 const ARGUMENT_REQUIREMENT: Str = "argument";
 // `Names::lookup`'s answer for a name the table does not hold.
 const NO_NAME: u32 = 4294967295;
+// `Ck.effect_start` of a request that belongs to no operation or call.
+const NO_SPAN: u64 = 18446744073709551615;
 // Expression kinds (keep equal to exprs.ves).
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
@@ -222,11 +224,12 @@ pub fn unhandled_at(inout ck: Ck, request: Inst, start: u64, end: u64) {
         put_row(inout ck, request.name);
         return;
     }
-    // The label of a closure's latent effect is the checker's own.
-    if plain || is_latent_request(in ck, request.label) {
+    // A closure's or a callback's latent capability and a handler's have
+    // labels that no source spells.
+    if plain || !labeled_region(in ck, request) {
         fail(inout ck, UNHANDLED_PLAIN, w(request.name), 0, 0, start, end);
     } else {
-        fail(inout ck, UNHANDLED_LATENT, w(request.name), w(request.label -% 1), 0, start, end);
+        fail(inout ck, UNHANDLED_LABELED, w(request.name), w(request.label -% 1), 0, start, end);
     }
 }
 
@@ -263,11 +266,20 @@ pub fn unported_argument(inout ck.{r#out}: Ck) {
     ck.r#out.push(NEWLINE);
 }
 
-// A request the capability `cap_at(found)` resolves: Rust's E0400 when
-// their arguments may differ.
+// A request the capability `cap_at(found)` resolves: E0400 at the operation
+// or call that requires it (`Ck.effect_start`) when their arguments differ,
+// and a `U` row when they only may.
 pub fn resolved(inout ck: Ck, request: Inst, found: u64) {
     let cap = cap_at(in ck, found);
     if same_inst_args(in ck, cap, request) || supplies_marker(in ck, cap, request) {
+        return;
+    }
+    let known_place = ck.effect_start != NO_SPAN && !sig_is_open_row(in ck, ck.fsig(ck.current));
+    if known_place && arguments_differ(in ck, cap, request) {
+        if ck.dead == 0 {
+            let (start, end) = (ck.effect_start, ck.effect_end);
+            fail(inout ck, MISMATCH_PLAIN, w(request.name), 0, 0, start, end);
+        }
         return;
     }
     if ck.dead == 0 && request.label == 0 && no_capability_fits(in ck, request) {
@@ -584,21 +596,29 @@ pub fn cannot_infer_row(inout ck: Ck, tail: u32, start: u64, end: u64) {
 // `require_effect` reports E0400).
 fn labeled_mismatch(inout ck: Ck, request: Inst) -> bool {
     let sig = ck.fsig(ck.current);
-    let known = ck.ctx.world.k;
     for i in 0..w(sig.inst_count) {
         let d = ck.inst(add(w(sig.inst_start), i));
-        if d.name != request.name || function_capability(inout ck, sig.name, i) != request.label {
-            continue;
-        }
-        if d.arg_count != request.arg_count {
+        if d.name == request.name
+            && function_capability(inout ck, sig.name, i) == request.label
+            && arguments_differ(in ck, d, request)
+        {
             return true;
         }
-        for j in 0..w(d.arg_count) {
-            let have = u32_at(in ck.inst_args, add(w(d.arg_start), j));
-            let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
-            if !compatible(in ck.ctx.types, known, have, want) {
-                return true;
-            }
+    }
+    false
+}
+
+// Whether the arguments of the capability `cap` can't be those of `request`.
+fn arguments_differ(in ck: Ck, cap: Inst, request: Inst) -> bool {
+    if cap.arg_count != request.arg_count {
+        return true;
+    }
+    let known = ck.ctx.world.k;
+    for j in 0..w(cap.arg_count) {
+        let have = u32_at(in ck.inst_args, add(w(cap.arg_start), j));
+        let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
+        if !compatible(in ck.ctx.types, known, have, want) {
+            return true;
         }
     }
     false
@@ -678,18 +698,11 @@ fn row_outcome(in ck: Ck, request: Inst) -> u8 {
     if !found {
         return ROW_MISSING;
     }
-    if innermost.arg_count != request.arg_count {
-        return ROW_MISMATCH;
+    if arguments_differ(in ck, innermost, request) {
+        ROW_MISMATCH
+    } else {
+        ROW_PROVIDED
     }
-    let known = ck.ctx.world.k;
-    for j in 0..w(request.arg_count) {
-        let have = u32_at(in ck.inst_args, add(w(innermost.arg_start), j));
-        let want = u32_at(in ck.inst_args, add(w(request.arg_start), j));
-        if !compatible(in ck.ctx.types, known, have, want) {
-            return ROW_MISMATCH;
-        }
-    }
-    ROW_PROVIDED
 }
 
 // Whether the function's row declares `Fail[error]`.
@@ -716,10 +729,12 @@ pub fn declares_fail(in ck: Ck, in error: Str) -> bool {
     false
 }
 
-// The spans of the function's closures and handled bodies, where
-// `failure_effects` requires a failure: start and end pairs.
+// The spans of the closures and of the handled bodies, where
+// `failure_effects` requires a failure, and of the operations it required one
+// for: start and end pairs.
 fn followed_spans(in ck: Ck) -> ChunkSeq[u64] {
     let mut spans: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    spans.extend(in ck.followed_ops.as_slice());
     for i in w(ck.body_first)..ck.body_end {
         let ex = ck.ex(n32(i));
         let around = if ex.kind == E_CLOSURE {

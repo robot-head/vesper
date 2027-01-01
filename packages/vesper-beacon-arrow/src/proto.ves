@@ -658,3 +658,128 @@ pub fn scan_status(
         }
     }
 }
+
+test {
+    fn buffer(len: u64) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(len, 0);
+        bytes
+    }
+
+    @fuzz_prop
+    fn prop_a_varint_reads_back(value: u64, shift: u8) -> bool {
+        let sized = wrapping_shr_u64(value, widen_u32(shift));
+        let mut wire = buffer(VARINT_MAX_BYTES);
+        let mut end: u64 = 0;
+        put_varint(inout wire.as_slice_mut(), inout end, sized);
+        let mut pos: u64 = 0;
+        let mut back: u64 = 0;
+        let status = read_varint(in wire.as_slice(), end, inout pos, inout back);
+        let mut short: u64 = 0;
+        let mut unread: u64 = 0;
+        end == varint_len(sized)
+            && status == PB_OK
+            && pos == end
+            && back == sized
+            && read_varint(in wire.as_slice(), end -% 1, inout short, inout unread)
+                == PB_INVALID_VARINT
+    }
+
+    // A batch of one payload is its fields' lengths long and scans back.
+    @fuzz_prop
+    fn prop_a_batch_scans_back(
+        batch: i64,
+        kind: i32,
+        in record: ChunkSeq[u8],
+        in headers: ChunkSeq[u8],
+    ) -> bool {
+        let schema = "schema-é";
+        let payload = widen_i64(kind);
+        let id_len = batch_id_len(batch);
+        let entry_len = payload_entry_len(schema.len(), payload, record.len());
+        let headers_len = batch_headers_len(headers.len());
+        let mut wire = buffer(id_len +% entry_len +% headers_len);
+        let after_entry = id_len +% entry_len;
+        let wrote = batch_id_into(batch, inout wire.as_slice_mut()[0u64..id_len]);
+        let entry = payload_entry_into(
+            in schema.as_bytes(),
+            payload,
+            in record.as_slice(),
+            inout wire.as_slice_mut()[id_len..after_entry],
+        );
+        let tail = batch_headers_into(
+            in headers.as_slice(),
+            inout wire.as_slice_mut()[after_entry..wire.len()],
+        );
+        let mut id: u64 = 0;
+        let mut headers_start: u64 = 0;
+        let mut headers_end: u64 = 0;
+        let mut ranges = ChunkSeq::new[u64]();
+        ranges.resize(RANGE_WORDS, 0);
+        let mut payloads: u64 = 0;
+        let status = scan_batch(
+            in wire.as_slice(),
+            inout id,
+            inout headers_start,
+            inout headers_end,
+            inout ranges.as_slice_mut(),
+            inout payloads,
+        );
+        let start = ranges.try_get(0).unwrap_or(0);
+        let end = ranges.try_get(1).unwrap_or(0);
+        if wrote != id_len
+            || entry != entry_len
+            || tail != headers_len
+            || status != PB_OK
+            || id != wrapping_u64(batch)
+            || payloads != 1
+            || end > wire.len()
+            || wire.as_slice()[headers_start..headers_end] != headers.as_slice()
+        {
+            return false;
+        }
+        let mut schema_start: u64 = 0;
+        let mut schema_end: u64 = 0;
+        let mut seen: u64 = 0;
+        let mut record_start: u64 = 0;
+        let mut record_end: u64 = 0;
+        scan_payload(
+            in wire.as_slice()[start..end],
+            inout schema_start,
+            inout schema_end,
+            inout seen,
+            inout record_start,
+            inout record_end,
+        )
+            == PB_OK
+            && seen == wrapping_u64(payload)
+            && wire.as_slice()[start +% schema_start..start +% schema_end] == schema.as_bytes()
+            && wire.as_slice()[start +% record_start..start +% record_end] == record.as_slice()
+    }
+
+    // The checker of the wire agrees with the text type about what UTF-8 is.
+    @fuzz_prop
+    fn prop_utf8_agrees_with_string(in drawn: ChunkSeq[u8], pad: u8) -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        for _ in 0..widen_u64(pad) % (UTF8_WORD_BYTES *% RANGE_WORDS) {
+            bytes.push(UTF8_ASCII_END -% 1);
+        }
+        bytes.extend(in drawn.as_slice());
+        let text = match String::from_utf8(in bytes.as_slice()) {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        is_utf8(in bytes.as_slice(), 0, bytes.len()) == text
+    }
+
+    // Any bytes at all end in a status, and an accepted range lies inside them.
+    @fuzz_prop
+    fn prop_scanning_stays_inside_the_bytes(in wire: ChunkSeq[u8]) -> bool {
+        let mut id: u64 = 0;
+        let mut code: u64 = 0;
+        let mut start: u64 = 0;
+        let mut end: u64 = 0;
+        let status = scan_status(in wire.as_slice(), inout id, inout code, inout start, inout end);
+        status != PB_OK || (start <= end && end <= wire.len())
+    }
+}

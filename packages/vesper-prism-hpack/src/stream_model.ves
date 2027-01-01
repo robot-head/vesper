@@ -1,0 +1,351 @@
+// A model of an HPACK sender, for the decoder's tests: it writes the blocks of
+// one stream and keeps the dynamic table as RFC 7541 section 4 describes it, a
+// list of whole entries.
+// Run with `vesper test packages/vesper-prism-hpack --fuel 1000000000`.
+use @vesper/prism-h3::{Huff, huff_encode_int, huff_encode_string};
+use self::{
+    HpackError,
+    HpackHeaderBlock,
+    HpackLimits,
+    HpackZeroDecoder,
+    decode_hpack_stream,
+    hpack_zero_decoder,
+};
+use self::static_table::{HPACK_STATIC_COUNT, append_static_hpack_field};
+
+test {
+    const UNLIMITED: u64 = 65536;
+    const DEFAULT_CAPACITY: u64 = 4096;
+    // RFC 7541 section 4.1: what an entry costs beside its name and value.
+    const ENTRY_OVERHEAD: u64 = 32;
+    const MOST_FIELDS: u64 = 3;
+    const MOST_LETTERS: u64 = 6;
+    const INDEXED_FLAG: u8 = 0x80;
+    const INCREMENTAL_FLAG: u8 = 0x40;
+    const RESIZE_FLAG: u8 = 0x20;
+    const NEVER_FLAG: u8 = 0x10;
+    const STRING_BITS: u64 = 7;
+    const RESIZE_BITS: u64 = 5;
+
+    copy enum Form {
+        Whole,
+        Added,
+        Plain,
+        Never,
+    }
+
+    const FORMS: u8 = 8;
+
+    // Half of the fields join the dynamic table.
+    fn form_of(drawn: u8) -> Form {
+        match drawn % FORMS {
+            0 | 1 => Form::Whole,
+            2 => Form::Plain,
+            3 => Form::Never,
+            _ => Form::Added,
+        }
+    }
+
+    // A capacity near what the newest `entries` take.
+    @derive(Arbitrary)
+    copy struct Room {
+        entries: u8,
+        spare: u8,
+    }
+
+    @derive(Arbitrary)
+    copy struct Written {
+        form: u8,
+        // Which entry the field names, or a name of its own.
+        entry: Option[u8],
+        name: u8,
+        value: u8,
+        huffman: (bool, bool),
+    }
+
+    @derive(Arbitrary)
+    copy struct Block {
+        resized: Option[(Room, Option[Room])],
+        fields: (Written, Written, Written),
+        used: u8,
+        // Whether the block comes first with a field that fails.
+        spoiled: bool,
+    }
+
+    struct Entry {
+        name: ChunkSeq[u8],
+        value: ChunkSeq[u8],
+        never: bool,
+    }
+
+    // The oldest entry comes first.
+    struct Table {
+        entries: ChunkSeq[Entry],
+        capacity: u64,
+    }
+
+    fn copied(in entry: Entry, never: bool) -> Entry {
+        let mut name = ChunkSeq::new[u8]();
+        name.extend(in entry.name.as_slice());
+        let mut value = ChunkSeq::new[u8]();
+        value.extend(in entry.value.as_slice());
+        Entry { name, value, never }
+    }
+
+    // Up to `MOST_LETTERS` bytes of every size of Huffman code.
+    fn text(seed: u8) -> ChunkSeq[u8] {
+        let mut letters = ChunkSeq::new[u8]();
+        let mut next = seed;
+        for _ in 0..widen_u64(seed) % (MOST_LETTERS +% 1) {
+            letters.push(next);
+            next = next *% 5 +% 77;
+        }
+        letters
+    }
+
+    fn size(in table: Table) -> u64 {
+        let mut total: u64 = 0;
+        for i in 0..table.entries.len() {
+            match table.entries.try_get(i) {
+                Option::Some(entry) =>
+                    total = total +% ENTRY_OVERHEAD +% entry.name.len() +% entry.value.len(),
+                Option::None => (),
+            }
+        }
+        total
+    }
+
+    const MOST_KEPT: u64 = 4;
+    const MOST_SPARE: u64 = 3;
+
+    // `room` as a capacity from `low` to `high`.
+    fn capacity_of(in table: Table, room: Room, low: u64, high: u64) -> u64 {
+        let mut total = widen_u64(room.spare) % MOST_SPARE;
+        let count = table.entries.len();
+        for i in 0..widen_u64(room.entries) % MOST_KEPT {
+            match table.entries.try_get(count -% 1 -% i) {
+                Option::Some(entry) =>
+                    total = total +% ENTRY_OVERHEAD +% entry.name.len() +% entry.value.len(),
+                Option::None => (),
+            }
+        }
+        // One less than the entries take, when nothing is spare.
+        let near = if total == 0 { 0 } else { total -% 1 };
+        if near < low {
+            low
+        } else if near > high {
+            high
+        } else {
+            near
+        }
+    }
+
+    fn shrink(inout table: Table) {
+        let mut spare = size(in table);
+        let mut dropped: u64 = 0;
+        for i in 0..table.entries.len() {
+            if spare <= table.capacity {
+                break;
+            }
+            match table.entries.try_get(i) {
+                Option::Some(entry) =>
+                    spare = spare -% ENTRY_OVERHEAD -% entry.name.len() -% entry.value.len(),
+                Option::None => (),
+            }
+            dropped = dropped +% 1;
+        }
+        let mut kept = ChunkSeq::new[Entry]();
+        for i in dropped..table.entries.len() {
+            match table.entries.try_get(i) {
+                Option::Some(entry) => kept.push(copied(in entry, false)),
+                Option::None => (),
+            }
+        }
+        table.entries = kept;
+    }
+
+    // The entry of `index`, which starts at one with the static table.
+    fn entry_of(in table: Table, index: u64) -> Entry {
+        if index <= HPACK_STATIC_COUNT {
+            let mut name = ChunkSeq::new[u8]();
+            let start = match append_static_hpack_field(inout name, index, UNLIMITED, true) {
+                Result::Ok(at) => at,
+                Result::Err(_) => 0,
+            };
+            let mut value = ChunkSeq::new[u8]();
+            value.extend(in name[start..name.len()]);
+            name.truncate(start);
+            return Entry { name, value, never: false };
+        }
+        match table.entries.try_get(table.entries.len() +% HPACK_STATIC_COUNT -% index) {
+            Option::Some(entry) => copied(in entry, false),
+            Option::None =>
+                Entry { name: ChunkSeq::new[u8](), value: ChunkSeq::new[u8](), never: false },
+        }
+    }
+
+    fn write_text(in huff: Huff, inout wire: ChunkSeq[u8], in letters: Slice[u8], coded: bool) {
+        if coded {
+            huff_encode_string(in huff, inout wire, 0, STRING_BITS, in letters);
+        } else {
+            huff_encode_int(in huff, inout wire, 0, STRING_BITS, letters.len());
+            wire.extend(in letters);
+        }
+    }
+
+    // Writes one field, and returns what a reader must see.
+    fn write_field(
+        in huff: Huff,
+        inout table: Table,
+        inout wire: ChunkSeq[u8],
+        field: Written,
+    ) -> Entry {
+        let form = form_of(field.form);
+        let index = match field.entry {
+            Option::Some(drawn) => {
+                // Half of them name an entry that the stream added.
+                let at = widen_u64(drawn);
+                let added = table.entries.len();
+                if at % 2 == 0 || added == 0 {
+                    at / 2 % HPACK_STATIC_COUNT +% 1
+                } else {
+                    HPACK_STATIC_COUNT +% 1 +% at / 2 % added
+                }
+            },
+            Option::None => if form == Form::Whole { 1 } else { 0 },
+        };
+        if form == Form::Whole {
+            huff_encode_int(in huff, inout wire, INDEXED_FLAG, STRING_BITS, index);
+            return entry_of(in table, index);
+        }
+        let (flag, bits): (u8, u64) = match form {
+            Form::Added => (INCREMENTAL_FLAG, 6),
+            Form::Never => (NEVER_FLAG, 4),
+            _ => (0, 4),
+        };
+        huff_encode_int(in huff, inout wire, flag, bits, index);
+        let (name_coded, value_coded) = field.huffman;
+        let name = if index == 0 {
+            let own = text(field.name);
+            write_text(in huff, inout wire, in own.as_slice(), name_coded);
+            own
+        } else {
+            let Entry { name, value: _, never: _ } = entry_of(in table, index);
+            name
+        };
+        let value = text(field.value);
+        write_text(in huff, inout wire, in value.as_slice(), value_coded);
+        let seen = Entry { name, value, never: form == Form::Never };
+        if form == Form::Added {
+            table.entries.push(copied(in seen, false));
+            shrink(inout table);
+        }
+        seen
+    }
+
+    fn resize(in huff: Huff, inout table: Table, inout wire: ChunkSeq[u8], capacity: u64) {
+        huff_encode_int(in huff, inout wire, RESIZE_FLAG, RESIZE_BITS, capacity);
+        table.capacity = capacity;
+        shrink(inout table);
+    }
+
+    fn reads(in seen: ChunkSeq[Entry], in block: HpackHeaderBlock) -> bool {
+        if seen.len() != block.fields.len() {
+            return false;
+        }
+        for i in 0..seen.len() {
+            let same = match block.fields.try_get(i) {
+                Option::Some(field) => match seen.try_get(i) {
+                    Option::Some(entry) => {
+                        entry.never == field.never_indexed
+                            && entry.name.as_slice()
+                                == block.bytes[field.name_start..field.value_start]
+                            && entry.value.as_slice()
+                                == block.bytes[field.value_start..field.value_end]
+                    },
+                    Option::None => false,
+                },
+                Option::None => false,
+            };
+            if !same {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn limits() -> HpackLimits {
+        HpackLimits {
+            max_block_bytes: UNLIMITED,
+            max_fields: MOST_FIELDS +% 1,
+            max_header_list_bytes: UNLIMITED,
+        }
+    }
+
+    fn receives(
+        inout decoder: HpackZeroDecoder,
+        inout table: Table,
+        block: Block,
+        ceiling: u64,
+    ) -> bool {
+        let mut wire = ChunkSeq::new[u8]();
+        if let Option::Some((low, last)) = block.resized {
+            let first = capacity_of(in table, low, 0, ceiling);
+            resize(in decoder.huff, inout table, inout wire, first);
+            if let Option::Some(high) = last {
+                let second = capacity_of(in table, high, first, ceiling);
+                resize(in decoder.huff, inout table, inout wire, second);
+            }
+        }
+        let (a, b, c) = block.fields;
+        let used = widen_u64(block.used) % MOST_FIELDS +% 1;
+        let mut seen = ChunkSeq::new[Entry]();
+        seen.push(write_field(in decoder.huff, inout table, inout wire, a));
+        if used > 1 {
+            seen.push(write_field(in decoder.huff, inout table, inout wire, b));
+        }
+        if used > 2 {
+            seen.push(write_field(in decoder.huff, inout table, inout wire, c));
+        }
+        if block.spoiled {
+            let mut bad = ChunkSeq::new[u8]();
+            bad.extend(in wire.as_slice());
+            // The entry past the oldest one: the last the sender dropped, if any.
+            let gone = HPACK_STATIC_COUNT +% table.entries.len() +% 1;
+            huff_encode_int(in decoder.huff, inout bad, INDEXED_FLAG, STRING_BITS, gone);
+            match decode_hpack_stream(inout decoder, in bad.as_slice(), limits(), ceiling) {
+                Result::Err(HpackError::HpackDynamicIndex) => (),
+                _ => return false,
+            }
+        }
+        match decode_hpack_stream(inout decoder, in wire.as_slice(), limits(), ceiling) {
+            Result::Ok(got) => reads(in seen, in got),
+            Result::Err(_) => false,
+        }
+    }
+
+    // Every block of a stream reads as its sender wrote it, also after a block
+    // that fails.
+    @fuzz_prop(cases = 100)
+    fn prop_a_stream_reads_as_written(in blocks: ChunkSeq[Block], drawn: u8) -> bool {
+        let ceiling = widen_u64(drawn);
+        let mut decoder = hpack_zero_decoder();
+        let mut table = Table {
+            entries: ChunkSeq::new[Entry](),
+            capacity: if ceiling < DEFAULT_CAPACITY {
+                ceiling
+            } else {
+                DEFAULT_CAPACITY
+            },
+        };
+        for i in 0..blocks.len() {
+            match blocks.try_get(i) {
+                Option::Some(block) => if !receives(inout decoder, inout table, block, ceiling) {
+                    return false;
+                },
+                Option::None => (),
+            }
+        }
+        true
+    }
+}
