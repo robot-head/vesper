@@ -88,7 +88,7 @@ pub fn intern_batch_str(
     in text: Slice[u8],
 ) -> Result[u32, WebFault] {
     let tlen = text.len();
-    if w.utf8_pool.len() +% tlen > MAX_BATCH_UTF8_BYTES {
+    if tlen > MAX_BATCH_UTF8_BYTES || w.utf8_pool.len() > MAX_BATCH_UTF8_BYTES {
         return Result::Err(WebFault::BudgetExceeded);
     }
 
@@ -104,6 +104,10 @@ pub fn intern_batch_str(
         }
     }
 
+    // An existing descriptor needs no additional pool bytes, even at the limit.
+    if tlen > MAX_BATCH_UTF8_BYTES -% w.utf8_pool.len() {
+        return Result::Err(WebFault::BudgetExceeded);
+    }
     if w.str_descs.len() >= widen_u64(MAX_BATCH_COMMANDS) {
         return Result::Err(WebFault::BudgetExceeded);
     }
@@ -293,5 +297,56 @@ test {
         )
             == Result::Err(WebFault::UnsafeUri);
         bad_tag && bad_uri
+    }
+}
+
+test {
+    use self::codes::{ATTR_CLASS, OP_SET_ATTR};
+
+    fn test_dedup_at_full_utf8_budget() -> bool {
+        let mut w = batch_writer_new();
+        let mut text = ChunkSeq::new[u8]();
+        text.resize(MAX_BATCH_UTF8_BYTES, 97);
+        if intern_batch_str(inout w, in text.as_slice()) != Result::Ok(0)
+            || intern_batch_str(inout w, in text.as_slice()) != Result::Ok(0)
+            || push_checked_attr_cmd(inout w, OP_SET_ATTR, ATTR_CLASS, 1, 1, in text.as_slice())
+                != Result::Ok(())
+            || intern_batch_str(inout w, in "b".as_bytes()) != Result::Err(WebFault::BudgetExceeded)
+        {
+            return false;
+        }
+        let total = finalize_batch(inout w);
+        let expected = BATCH_HEADER_BYTES
+            +% PATCH_CMD_BYTES
+            +% STR_DESC_BYTES
+            +% MAX_BATCH_UTF8_BYTES;
+        total == expected
+            && w.commands.len() == 1
+            && w.str_descs.len() == 1
+            && w.utf8_pool.len() == MAX_BATCH_UTF8_BYTES
+            && w.str_descs.try_get(0)
+                == Option::Some(
+                    StrSpanDesc { rel_offset: 0, byte_len: wrapping_u32(MAX_BATCH_UTF8_BYTES) }
+                )
+            && w.wire_bytes[(BATCH_HEADER_BYTES +% PATCH_CMD_BYTES +% STR_DESC_BYTES)..total]
+                .eq(in text.as_slice())
+    }
+
+    fn test_dedup_one_byte_below_utf8_budget() -> bool {
+        let mut w = batch_writer_new();
+        let mut text = ChunkSeq::new[u8]();
+        text.resize(MAX_BATCH_UTF8_BYTES -% 1, 97);
+        if intern_batch_str(inout w, in text.as_slice()) != Result::Ok(0)
+            || intern_batch_str(inout w, in text.as_slice()) != Result::Ok(0)
+            || intern_batch_str(inout w, in "z".as_bytes()) != Result::Ok(1)
+            || intern_batch_str(inout w, in "z".as_bytes()) != Result::Ok(1)
+            || intern_batch_str(inout w, in "q".as_bytes()) != Result::Err(WebFault::BudgetExceeded)
+        {
+            return false;
+        }
+        w.str_descs.len() == 2
+            && w.utf8_pool.len() == MAX_BATCH_UTF8_BYTES
+            && w.utf8_pool[0..(MAX_BATCH_UTF8_BYTES -% 1)].eq(in text.as_slice())
+            && w.utf8_pool.try_get(MAX_BATCH_UTF8_BYTES -% 1) == Option::Some(122)
     }
 }
