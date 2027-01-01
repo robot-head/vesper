@@ -1,11 +1,13 @@
 // The reserved inout loan permits reading s for the argument. The extracted
 // Lean definition must read the old element before applying the update.
+// A write through a bound mutable slice has no place in the model, so that
+// program is refused.
 use @vesper-std/env::{with_host_env};
 use @vesper-std/bytes::views::{find, starts_with};
 use @vesper-std/fs::with_host_fs;
 use @vesper-std/io::{Env, Fs, Process, var};
 use @vesper-std/process::with_host_process;
-use @vesper-test/blackbox::{Completion, Limits, add_arg, discard, prepare, run};
+use @vesper-test/blackbox::{Captured, Completion, Limits, add_arg, discard, prepare, run};
 use @vesper-test/blackbox::scratch::{ScratchDir, close, open, path, write_file};
 
 const COMPILER_VARIABLE: Str = "VESPER";
@@ -17,6 +19,8 @@ const FORMAT: Str = "lean";
 const DEFINITION: Str = "def «inc»";
 const READ: Str = "getElem!";
 const UPDATE: Str = "setIfInBounds";
+const SLICE_SOURCE: Str = "slice.ves";
+const SLICE_REFUSAL: Str = "supports as_slice_mut only to bind a slice that is never written";
 const LINE_FEED: u8 = 10;
 const TIMEOUT_MS: u64 = 60000;
 const CAPTURE_BYTES: u64 = 65536;
@@ -40,20 +44,17 @@ fn reads_before_update(in output: Slice[u8]) -> bool {
     false
 }
 
-fn extract(in compiler: Str, in scratch: ScratchDir) -> bool eff [Fs, Process] {
-    let file = match write_file(
-        in scratch,
-        in SOURCE,
-        in include_str("data/inc.golden").as_bytes(),
-    ) {
+fn emit(in compiler: Str, in scratch: ScratchDir, in name: Str, in source: Str) -> Option[Captured]
+    eff [Fs, Process] {
+    let file = match write_file(in scratch, in name, in source.as_bytes()) {
         Result::Ok(file) => file,
-        Result::Err(_) => return false,
+        Result::Err(_) => return Option::None,
     };
     let directory = path(in scratch);
     let limits = Limits { timeout_ms: TIMEOUT_MS, capture_bytes_per_stream: CAPTURE_BYTES };
     let mut spec = match prepare(in compiler, in directory.as_str(), limits) {
         Result::Ok(spec) => spec,
-        Result::Err(_) => return false,
+        Result::Err(_) => return Option::None,
     };
     if add_arg(inout spec, in COMMAND) != Result::Ok(())
         || add_arg(inout spec, in file.as_str()) != Result::Ok(())
@@ -61,18 +62,42 @@ fn extract(in compiler: Str, in scratch: ScratchDir) -> bool eff [Fs, Process] {
         || add_arg(inout spec, in FORMAT) != Result::Ok(())
     {
         discard(sink spec);
-        return false;
+        return Option::None;
     }
     match run(sink spec) {
-        Result::Ok(output) => match output.completion {
-            Completion::Exited(status) =>
-                status.exited
-                    && status.code == 0
-                    && !output.truncated
-                    && reads_before_update(in output.stdout_bytes.as_slice()),
-            _ => false,
-        },
-        Result::Err(_) => false,
+        Result::Ok(output) => Option::Some(output),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn keeps_update(in output: Captured) -> bool {
+    match output.completion {
+        Completion::Exited(status) =>
+            status.exited
+                && status.code == 0
+                && !output.truncated
+                && reads_before_update(in output.stdout_bytes.as_slice()),
+        _ => false,
+    }
+}
+
+fn refuses_slice(in output: Captured) -> bool {
+    match output.completion {
+        Completion::Exited(status) =>
+            status.exited
+                && status.code != 0
+                && find(in output.stderr_bytes.as_slice(), in SLICE_REFUSAL.as_bytes()).is_some(),
+        _ => false,
+    }
+}
+
+fn extract(in compiler: Str, in scratch: ScratchDir) -> bool eff [Fs, Process] {
+    let update = emit(in compiler, in scratch, in SOURCE, in include_str("data/inc.golden"));
+    let slice = emit(in compiler, in scratch, in SLICE_SOURCE, in include_str("data/slice.golden"));
+    match (update, slice) {
+        (Option::Some(update), Option::Some(slice)) =>
+            keeps_update(in update) && refuses_slice(in slice),
+        _ => false,
     }
 }
 
