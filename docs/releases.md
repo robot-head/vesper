@@ -35,6 +35,8 @@ The [`Release` workflow](../.github/workflows/release.yml) runs on a push to
 - The release is published when the Linux archive exists. A host that fails
   leaves its archive out, a tool that does not build is left out of its
   archive and named in the release text, and either one fails the run.
+- Re-running the failed jobs of that run adds the archives the release lacks.
+  Published archives are not replaced.
 
 Start the workflow by hand on `main` to release a commit that has no release
 yet. A commit after the newest wave merge is released as `wave-N-<short sha>`.

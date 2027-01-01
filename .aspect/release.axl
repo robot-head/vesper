@@ -132,6 +132,11 @@ def release_notes(repo: str, sha: str, wave: int, missing: dict) -> str:
         lines += ["", "`%s` lacks %s, which failed to build." % (archive, ", ".join(["`%s`" % tool for tool in tools]))]
     return "\n".join(lines) + "\n"
 
+def checksum_lines(published: str, digests: dict) -> str:
+    """SHA256SUMS of a release: its `published` text and the archives added to it."""
+    lines = [line for line in published.splitlines() if line]
+    return "".join([line + "\n" for line in lines] + ["%s  %s\n" % (digests[file], file) for file in sorted(digests)])
+
 def _env(ctx, name: str) -> str:
     value = ctx.std.env.var(name)
     if not value:
@@ -145,10 +150,28 @@ def _output(ctx, values: dict):
 def _gh(ctx, root: str, argv: list) -> str:
     return capture(ctx, "gh", ["api"] + argv, root)
 
-def _tag_exists(ctx, root: str, repo: str, tag: str) -> bool:
+def _tag_commit(ctx, root: str, repo: str, tag: str) -> str | None:
     # GitHub matches refs by prefix: wave-20 also lists wave-203.
     refs = json.decode(_gh(ctx, root, ["repos/%s/git/matching-refs/tags/%s" % (repo, tag)]))
-    return any([ref["ref"] == "refs/tags/" + tag for ref in refs])
+    commits = [ref["object"]["sha"] for ref in refs if ref["ref"] == "refs/tags/" + tag]
+    return commits[0] if commits else None
+
+# A run that is re-run after a host failed publishes only what the release lacks,
+# so that no published archive is ever replaced.
+def _add_archives(ctx, root: str, repo: str, tag: str, assets: str, archives: list, notes: str):
+    release = json.decode(_gh(ctx, root, ["repos/%s/releases/tags/%s" % (repo, tag)]))
+    published = [asset["name"] for asset in release["assets"]]
+    added = [file for file in sorted(archives) if file not in published]
+    if not added:
+        ctx.std.io.stdout.write("publish-release: %s exists already\n" % tag)
+        return
+    work = scratch_dir(ctx, "vesper-release-checksums-")
+    check(ctx, "gh", ["release", "download", tag, "--repo", repo, "--pattern", _CHECKSUMS, "--dir", work], root)
+    digests = {file: _file_sha256(ctx, assets + "/" + file) for file in added}
+    checksums = assets + "/" + _CHECKSUMS
+    ctx.std.fs.write(checksums, checksum_lines(ctx.std.fs.read_to_string(work + "/" + _CHECKSUMS), digests))
+    check(ctx, "gh", ["release", "upload", tag] + [assets + "/" + file for file in added] + [checksums, "--clobber", "--repo", repo], root)
+    check(ctx, "gh", ["release", "edit", tag, "--repo", repo, "--notes-file", notes], root)
 
 def _history(ctx, root: str, repo: str, sha: str) -> list:
     rows = _gh(ctx, root, ["repos/%s/commits?sha=%s&per_page=%d" % (repo, sha, _HISTORY_PAGE), "--jq", ".[] | {sha, message: .commit.message} | @json"])
@@ -165,7 +188,7 @@ def _plan(ctx: TaskContext) -> int:
     release = True
     if event == _EVENT_PUSH and not name.is_wave_merge:
         release = False
-    elif event != _EVENT_PULL_REQUEST and _tag_exists(ctx, root, repo, name.tag):
+    elif event != _EVENT_PULL_REQUEST and _tag_commit(ctx, root, repo, name.tag):
         release = False
     _output(ctx, {
         "release": "true" if release else "false",
@@ -293,8 +316,9 @@ def _publish(ctx: TaskContext) -> int:
     sha = _env(ctx, "SHA")
     tag = _env(ctx, "TAG")
     wave = int(_env(ctx, "WAVE"))
-    if _tag_exists(ctx, root, repo, tag):
-        ctx.std.io.stdout.write("publish-release: %s exists already\n" % tag)
+    tagged = _tag_commit(ctx, root, repo, tag)
+    if tagged and tagged != sha:
+        ctx.std.io.stdout.write("publish-release: %s releases %s already\n" % (tag, tagged))
         return 0
     archives = []
     missing = {}
@@ -306,10 +330,14 @@ def _publish(ctx: TaskContext) -> int:
             archives.append(file)
     if _ARCHIVE_PREFIX + tag + "-" + HOST_LINUX + _ARCHIVE_SUFFIX not in archives:
         ctx.std.process.exit(1, "The Linux archive of %s is missing from %s" % (tag, assets))
-    checksums = assets + "/" + _CHECKSUMS
-    ctx.std.fs.write(checksums, "".join(["%s  %s\n" % (_file_sha256(ctx, assets + "/" + file), file) for file in sorted(archives)]))
     work = scratch_dir(ctx, "vesper-release-notes-")
     ctx.std.fs.write(work + "/notes.md", release_notes(repo, sha, wave, missing))
+    if tagged:
+        _add_archives(ctx, root, repo, tag, assets, archives, work + "/notes.md")
+        return 0
+    checksums = assets + "/" + _CHECKSUMS
+    digests = {file: _file_sha256(ctx, assets + "/" + file) for file in archives}
+    ctx.std.fs.write(checksums, checksum_lines("", digests))
     latest = command(ctx, "gh", ["api", "repos/%s/releases/latest" % repo, "--jq", ".tag_name"], root).stdout("piped").stderr("null").spawn().wait_with_output()
     latest_tag = latest.stdout.strip() if latest.status.success else None
     check(ctx, "gh", ["release", "create", tag] + [assets + "/" + file for file in sorted(archives)] + [
