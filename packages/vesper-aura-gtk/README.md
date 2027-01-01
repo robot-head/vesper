@@ -19,6 +19,7 @@ GLib, GObject, GIO and libc directly through `.vsys` bindings
 | `src/image.ves` | RGBA8 images, PNG encode and decode, and golden comparison under a `Tolerance` |
 | `goldens/` | Screenshot goldens |
 | `examples/guest-list/` | The guest list, one view function, in a GTK window |
+| `examples/record-table/` | A hundred thousand records in a `@view` `VirtualTable` |
 | `probe/` | The executable that runs every case against real widgets |
 | `anvil/` | The Anvil GTK activation and rendering suite |
 
@@ -82,6 +83,9 @@ rejects the whole sheet on any parse error. `set_virtual_list` puts a
 `GtkListView` over a string model in an empty container; row widgets exist
 only for the visible window and are recycled while scrolling, and row text is
 requested from the host at bind time (`next_row_request`, `supply_row`).
+`set_virtual_table` does the same for rows of cells in columns, each cell of
+a row's text ended by a NUL. `render_view` hosts the tables of a view, and the
+application fills their rows.
 
 `close` destroys the window and reports how many of the GTK objects it created
 are still alive.

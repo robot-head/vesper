@@ -12187,6 +12187,7 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
     [`Table`], [the items, optional `key:` and `label:`; `Column`s in braces], [a row of headings, then a row for each item],
     [`Column`], [a heading, `width:` in pixels, then an item template `|in item|` and one element], [one cell of each row],
     [`MonoText`, `HexText`], [a `u64`], [the number in decimal or hexadecimal, in a fixed-width font],
+    [`VirtualTable`], [the items and an optional `row_height:` in pixels; `Column`s in braces], [a row of headings, then a scrolling list of rows made as they come into view],
 )
 
 Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
@@ -12203,7 +12204,9 @@ Table(in m.records, key: record.offset) {
 }
 ```
 
-A table builds a row for every item it is given, so a view over a large collection passes the part of it to show. A `Table` cannot be inside a `List` or another `Table`.
+A table builds a row for every item it is given. A `VirtualTable` is for a large collection: `page(in m)` builds only its headings and the number of its rows, and a backend asks for a row when it shows one. The items are a sequence with `len` and `try_get`, such as a `ChunkSeq` of `copy` records, and a column's element is `Text`, `MonoText` or `HexText`. For a view with a virtual table, `@view` also defines `page_row(in m, key, row, inout cells)`, which appends the cells of row `row` of the table with key `key` and returns whether there is such a row. The application passes each row the backend asks for to `page_row` and gives the cells back, as the GTK 4 backend's `examples/record-table` does with `next_row_request` and `supply_row`. The GTK 4 backend shows up to 1,000,000 rows in a virtual table; the SwiftUI backend refuses a view that holds one.
+
+Neither kind of table can be inside a `List` or a `Table`.
 
 A `List` whose template is a `NavRow` can let its rows be chosen. `on_select:` is a function from an item's key to a message, and each row's title is then a button that sends it. `selected:` is the key of the chosen item, a `u64`, whose button the backend marks; it needs `on_select:`.
 

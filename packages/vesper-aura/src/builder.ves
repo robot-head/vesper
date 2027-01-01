@@ -10,6 +10,8 @@ const DECIMAL: u64 = 10;
 const HEXADECIMAL: u64 = 16;
 const HEX_DIGITS: Str = "0123456789abcdef";
 const HEX_PREFIX: Str = "0x";
+// Ends each cell in the text of a virtual table's row.
+pub const CELL_END: u8 = 0;
 
 pub copy enum Role {
     Window,
@@ -46,14 +48,41 @@ pub copy struct Node {
 pub struct View {
     pub nodes: ChunkSeq[Node],
     pub text: ChunkSeq[u8],
+    pub tables: ChunkSeq[VirtualRows],
+    // The columns of the tables, each table's together.
+    pub columns: ChunkSeq[VirtualColumn],
+}
+
+// A group that shows `rows` rows of cells, made only as they scroll into view.
+// A backend asks for a row's text when it shows it. Its columns are the
+// `columns` of the view's columns from `first` on; a `row_height` of 0 leaves
+// the height to the backend.
+pub copy struct VirtualRows {
+    pub key: u64,
+    pub rows: u64,
+    pub row_height: u64,
+    pub first: u64,
+    pub columns: u64,
+}
+
+// A column of virtual rows: its width in pixels, and whether its cells are set
+// in a fixed-width font.
+pub copy struct VirtualColumn {
+    pub width: u64,
+    pub monospace: bool,
 }
 
 pub fn view() -> View {
-    View { nodes: ChunkSeq::new[Node](), text: ChunkSeq::new[u8]() }
+    View {
+        nodes: ChunkSeq::new[Node](),
+        text: ChunkSeq::new[u8](),
+        tables: ChunkSeq::new[VirtualRows](),
+        columns: ChunkSeq::new[VirtualColumn](),
+    }
 }
 
 fn add_node(
-    inout v: View,
+    inout v.{nodes, text}: View,
     parent: u64,
     key: u64,
     role: Role,
@@ -86,13 +115,13 @@ fn add_node(
     );
 }
 
-pub fn group(inout v: View, parent: u64, key: u64, in name: Str) {
+pub fn group(inout v.{nodes, text}: View, parent: u64, key: u64, in name: Str) {
     let none: Option[u64] = Option::None;
     add_node(inout v, parent, key, Role::Group, in name.as_bytes(), in "".as_bytes(), none);
 }
 
 // A group whose children sit side by side.
-pub fn row(inout v: View, parent: u64, key: u64, in name: Str) {
+pub fn row(inout v.{nodes, text}: View, parent: u64, key: u64, in name: Str) {
     group(inout v, parent, key, in name);
     if let Option::Some(last) = v.nodes.pop() {
         let mut changed = last;
@@ -101,14 +130,13 @@ pub fn row(inout v: View, parent: u64, key: u64, in name: Str) {
     }
 }
 
-pub fn label(inout v: View, parent: u64, key: u64, in text: Str) {
+pub fn label(inout v.{nodes, text}: View, parent: u64, key: u64, in text: Str) {
     let none: Option[u64] = Option::None;
     add_node(inout v, parent, key, Role::Label, in text.as_bytes(), in "".as_bytes(), none);
 }
 
-// A label that shows `value` in decimal.
-pub fn number(inout v: View, parent: u64, key: u64, value: u64) {
-    let none: Option[u64] = Option::None;
+// Appends `value` in decimal to `text`.
+fn push_decimal_digits(inout text: ChunkSeq[u8], value: u64) {
     let mut reversed = ChunkSeq::new[u8]();
     let mut rest = value;
     loop {
@@ -118,19 +146,11 @@ pub fn number(inout v: View, parent: u64, key: u64, value: u64) {
             break;
         }
     }
-    let mut digits = ChunkSeq::new[u8]();
-    loop {
-        match reversed.pop() {
-            Option::Some(digit) => digits.push(digit),
-            Option::None => break,
-        }
-    }
-    add_node(inout v, parent, key, Role::Label, in digits.as_slice(), in "".as_bytes(), none);
+    push_reversed(inout text, sink reversed);
 }
 
-// A label that shows `value` in hexadecimal, as `0x1f`.
-pub fn hex(inout v: View, parent: u64, key: u64, value: u64) {
-    let none: Option[u64] = Option::None;
+// Appends `value` in hexadecimal, as `0x1f`, to `text`.
+fn push_hex_digits(inout text: ChunkSeq[u8], value: u64) {
     let digit_of = HEX_DIGITS.as_bytes();
     let mut reversed = ChunkSeq::new[u8]();
     let mut rest = value;
@@ -141,18 +161,73 @@ pub fn hex(inout v: View, parent: u64, key: u64, value: u64) {
             break;
         }
     }
-    let mut text = ChunkSeq::new[u8]();
     text.extend(in HEX_PREFIX.as_bytes());
+    push_reversed(inout text, sink reversed);
+}
+
+fn push_reversed(inout text: ChunkSeq[u8], sink reversed: ChunkSeq[u8]) {
+    let mut rest = reversed;
     loop {
-        match reversed.pop() {
-            Option::Some(digit) => text.push(digit),
+        match rest.pop() {
+            Option::Some(byte) => text.push(byte),
             Option::None => break,
         }
     }
+}
+
+// A label that shows `value` in decimal.
+pub fn number(inout v.{nodes, text}: View, parent: u64, key: u64, value: u64) {
+    let none: Option[u64] = Option::None;
+    let mut text = ChunkSeq::new[u8]();
+    push_decimal_digits(inout text, value);
     add_node(inout v, parent, key, Role::Label, in text.as_slice(), in "".as_bytes(), none);
 }
 
-pub fn button(inout v: View, parent: u64, key: u64, in name: Str, handler: u64) {
+// A label that shows `value` in hexadecimal, as `0x1f`.
+pub fn hex(inout v.{nodes, text}: View, parent: u64, key: u64, value: u64) {
+    let none: Option[u64] = Option::None;
+    let mut text = ChunkSeq::new[u8]();
+    push_hex_digits(inout text, value);
+    add_node(inout v, parent, key, Role::Label, in text.as_slice(), in "".as_bytes(), none);
+}
+
+// A group that shows `rows` rows of cells in a scrolling list. Its columns are
+// added by `virtual_column` before anything else is added to the view.
+pub fn virtual_rows(inout v: View, parent: u64, key: u64, rows: u64, row_height: u64) {
+    group(inout v, parent, key, in "");
+    let first = v.columns.len();
+    v.tables.push(VirtualRows { key, rows, row_height, first, columns: 0 });
+}
+
+// Adds a column `width` pixels wide to the virtual rows added last.
+pub fn virtual_column(inout v.{columns, tables}: View, width: u64, monospace: bool) {
+    if let Option::Some(last) = v.tables.pop() {
+        let mut changed = last;
+        changed.columns = inc(changed.columns);
+        v.tables.push(changed);
+        v.columns.push(VirtualColumn { width, monospace });
+    }
+}
+
+// Appends a cell holding `text` to a row's text.
+pub fn cell_text(inout cells: ChunkSeq[u8], in text: Str) {
+    cells.extend(in text.as_bytes());
+    cells.push(CELL_END);
+}
+
+// Appends a cell holding `value` in decimal.
+pub fn cell_number(inout cells: ChunkSeq[u8], value: u64) {
+    push_decimal_digits(inout cells, value);
+    cells.push(CELL_END);
+}
+
+// Appends a cell holding `value` in hexadecimal.
+pub fn cell_hex(inout cells: ChunkSeq[u8], value: u64) {
+    push_hex_digits(inout cells, value);
+    cells.push(CELL_END);
+}
+
+pub fn button(inout v.{nodes, text}: View, parent: u64, key: u64, in name: Str, handler: u64) {
     add_node(
         inout v,
         parent,
@@ -165,7 +240,7 @@ pub fn button(inout v: View, parent: u64, key: u64, in name: Str, handler: u64) 
 }
 
 pub fn text_input(
-    inout v: View,
+    inout v.{nodes, text}: View,
     parent: u64,
     key: u64,
     in name: Str,

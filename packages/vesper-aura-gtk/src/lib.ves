@@ -138,6 +138,7 @@ use self::sys::aura_gtk::{
     gtk_orientable_set_orientation,
     gtk_scrolled_window_new,
     gtk_scrolled_window_set_child,
+    gtk_scrolled_window_set_min_content_height,
     gtk_scrolled_window_set_policy,
     gtk_signal_list_item_factory_new,
     gtk_snapshot_free_to_node,
@@ -336,7 +337,7 @@ use @vesper/aura::backend_words::{
     value_of,
     word,
 };
-use @vesper/aura::builder::{Role, VIEW_ROOT, View, encode_view};
+use @vesper/aura::builder::{CELL_END, Role, VIEW_ROOT, View, VirtualColumn, encode_view};
 use @vesper/ffi::{CStr, c_str};
 
 const OP_MOVE_CHILD: u64 = 10;
@@ -379,9 +380,17 @@ const BITS_PER_WORD_HALF: u32 = 32;
 const BYTE_MASK: u64 = 255;
 // A list's handler data: two words, the queue GTK's handlers push onto and the
 // count of row widgets made.
-const LIST_BLOCK_WORDS: u64 = 2;
+// The words of a list's handler block before its columns: the queue, the
+// count of row widgets made, the number of columns (0 for a list of plain
+// rows) and the row height (0 for GTK's own).
+const LIST_BLOCK_WORDS: u64 = 4;
+// The words of one column, in the block and in `sp_widths`: its width and
+// whether its font is fixed-width.
+const COLUMN_WORDS: u64 = 2;
 const BLOCK_QUEUE: u64 = 0;
 const BLOCK_SETUPS: u64 = 8;
+const BLOCK_COLUMNS: u64 = 16;
+const BLOCK_ROW_HEIGHT: u64 = 24;
 // An unbind is queued as its list item plus this tag (items are 8-aligned); a
 // bind is the item, then its row plus one.
 const UNBIND_TAG: u64 = 1;
@@ -390,6 +399,9 @@ const POLICY_NEVER: i32 = 2;
 @allow(adhoc_sentinel_protocol, reason = "GTK's GTK_LIST_SCROLL_NONE")
 const LIST_SCROLL_NONE: u32 = 0;
 const LIST_WIDGET_NAME: Str = "aura-virtual-list";
+// The height in pixels a table's rows are given however small the window's
+// other widgets are.
+const TABLE_MIN_HEIGHT: i32 = 240;
 // A row label is start aligned.
 const START_XALIGN: f32 = 0.0;
 const DECIMAL_BASE: u64 = 10;
@@ -581,6 +593,13 @@ pub linear struct Gtk {
     sp_have: ChunkSeq[u64],
     sp_binds: ChunkSeq[u64],
     sp_max: ChunkSeq[u64],
+    // A table's columns: their count, where they start in `sp_widths`
+    // (`COLUMN_WORDS` each) and the row height. `sp_retired` is set while no view holds the table.
+    sp_columns: ChunkSeq[u64],
+    sp_first: ChunkSeq[u64],
+    sp_height: ChunkSeq[u64],
+    sp_widths: ChunkSeq[u64],
+    sp_retired: ChunkSeq[bool],
     // Weak cells of the scrolled windows and list views ever made, and the
     // blocks and queues of lists that went away (freed at close).
     isl_weak: ChunkSeq[u64],
@@ -702,6 +721,11 @@ pub fn open(session: u64, in limits: Slice[u64]) -> Result[Gtk, UiFault]
         sp_have: ChunkSeq::new[u64](),
         sp_binds: ChunkSeq::new[u64](),
         sp_max: ChunkSeq::new[u64](),
+        sp_columns: ChunkSeq::new[u64](),
+        sp_first: ChunkSeq::new[u64](),
+        sp_height: ChunkSeq::new[u64](),
+        sp_widths: ChunkSeq::new[u64](),
+        sp_retired: ChunkSeq::new[bool](),
         isl_weak: ChunkSeq::new[u64](),
         dead_block: ChunkSeq::new[u64](),
         dead_queue: ChunkSeq::new[u64](),
@@ -776,6 +800,11 @@ pub fn close(sink ui: Gtk) -> TeardownReport
         sp_have,
         sp_binds,
         sp_max,
+        sp_columns,
+        sp_first,
+        sp_height,
+        sp_widths,
+        sp_retired,
         isl_weak,
         dead_block,
         dead_queue,
@@ -1797,16 +1826,53 @@ fn drop_providers(window: u64, in providers: Slice[u64]) eff [Ffi[AuraGtk], Ffi[
 // requests, and the host answers each with `supply_row` (rows are fetched lazily,
 // as the Rust host's row callback is).
 
-// A row widget was made: a start-aligned label.
+// A row widget was made: a start-aligned label, or, for a table, a box with a
+// label as wide as each column.
 fn list_setup(factory: u64, item: u64, block: u64) eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
-    let label = gtk_label_new(NULL);
-    if label == NULL {
+    let columns = g_atomic_pointer_get(block +% BLOCK_COLUMNS);
+    let row = if columns == 0 {
+        let label = gtk_label_new(NULL);
+        if label != NULL {
+            gtk_label_set_xalign(label, START_XALIGN);
+        }
+        label
+    } else {
+        table_row(block, columns)
+    };
+    if row == NULL {
         return;
     }
-    gtk_label_set_xalign(label, START_XALIGN);
-    gtk_list_item_set_child(item, label);
+    gtk_list_item_set_child(item, row);
     let setups = block +% BLOCK_SETUPS;
     g_atomic_pointer_set(setups, (g_atomic_pointer_get(setups)) +% 1);
+}
+
+fn table_row(block: u64, columns: u64) -> u64 eff [Ffi[AuraGtk], Ffi[AuraGlib]] {
+    let row = gtk_box_new(ORIENTATION_HORIZONTAL, wrapping_i32(VIEW_SPACING));
+    if row == NULL {
+        return NULL;
+    }
+    let height = g_atomic_pointer_get(block +% BLOCK_ROW_HEIGHT);
+    let tall = if height == 0 {
+        UNSET_WIDTH_REQUEST
+    } else {
+        wrapping_i32(height)
+    };
+    let first = block +% (LIST_BLOCK_WORDS *% WORD_BYTES);
+    for i in 0..columns {
+        let label = gtk_label_new(NULL);
+        if label == NULL {
+            break;
+        }
+        let column = first +% ((i *% COLUMN_WORDS) *% WORD_BYTES);
+        let width = g_atomic_pointer_get(column);
+        gtk_widget_set_size_request(label, wrapping_i32(width), tall);
+        if g_atomic_pointer_get(column +% WORD_BYTES) != 0 {
+            let _ = set_style_class(label, in MONOSPACE_CLASS, true);
+        }
+        gtk_box_append(row, label);
+    }
+    row
 }
 
 // A row was bound to a widget: queue the item (kept alive) and its row plus one.
@@ -1827,6 +1893,18 @@ fn list_unbind(factory: u64, item: u64, block: u64) eff [Ffi[AuraGlib]] {
 
 // The spec of `key`.
 fn spec_of(in ui: Gtk, key: u64) -> Option[u64] {
+    match any_spec_of(in ui, key) {
+        Option::Some(s) => if ui.sp_retired.try_get(s).unwrap_or(false) {
+            Option::None
+        } else {
+            Option::Some(s)
+        },
+        Option::None => Option::None,
+    }
+}
+
+// As `spec_of`, retired tables included.
+fn any_spec_of(in ui: Gtk, key: u64) -> Option[u64] {
     let keys = ui.sp_key.as_slice();
     for s in 0..keys.len() {
         if word(in keys, s) == key {
@@ -1905,14 +1983,18 @@ fn attach_list(
         isl_weak,
         sp_binds,
         sp_block,
+        sp_columns,
+        sp_first,
         sp_have,
+        sp_height,
         sp_list,
         sp_max,
         sp_model,
         sp_queue,
         sp_scrolled,
         sp_serial,
-        sp_rows
+        sp_rows,
+        sp_widths
     }: Gtk,
     s: u64,
     serial: u64,
@@ -1922,8 +2004,16 @@ fn attach_list(
         return false;
     }
     let queue = g_async_queue_new();
-    let block = calloc(LIST_BLOCK_WORDS, WORD_BYTES);
+    let columns = word(in ui.sp_columns.as_slice(), s);
+    let block = calloc(LIST_BLOCK_WORDS +% (columns *% COLUMN_WORDS), WORD_BYTES);
     g_atomic_pointer_set(block +% BLOCK_QUEUE, queue);
+    g_atomic_pointer_set(block +% BLOCK_COLUMNS, columns);
+    g_atomic_pointer_set(block +% BLOCK_ROW_HEIGHT, word(in ui.sp_height.as_slice(), s));
+    let first = word(in ui.sp_first.as_slice(), s);
+    for i in 0..(columns *% COLUMN_WORDS) {
+        let at = block +% ((LIST_BLOCK_WORDS +% i) *% WORD_BYTES);
+        g_atomic_pointer_set(at, word(in ui.sp_widths.as_slice(), first +% i));
+    }
     let factory = gtk_signal_list_item_factory_new();
     let _ = connect_list(
         factory,
@@ -1962,6 +2052,9 @@ fn attach_list(
     gtk_widget_set_vexpand(scrolled, GBOOLEAN_TRUE);
     gtk_widget_set_hexpand(scrolled, GBOOLEAN_TRUE);
     gtk_scrolled_window_set_child(scrolled, list);
+    if columns != 0 {
+        gtk_scrolled_window_set_min_content_height(scrolled, TABLE_MIN_HEIGHT);
+    }
     gtk_box_append(box_widget, scrolled);
     watch(inout ui, scrolled);
     watch(inout ui, list);
@@ -2149,12 +2242,19 @@ fn sync_lists(
         sp_serial,
         core,
         kind,
+        sp_columns,
+        sp_first,
+        sp_height,
         sp_key,
+        sp_retired,
+        sp_widths,
         widget
     }: Gtk
 ) eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
     for s in 0..ui.sp_key.len() {
-        let serial = reconciler_widget(in ui.core, word(in ui.sp_key.as_slice(), s)).unwrap_or(0);
+        let retired = ui.sp_retired.try_get(s).unwrap_or(false);
+        let found = reconciler_widget(in ui.core, word(in ui.sp_key.as_slice(), s));
+        let serial = if retired { 0 } else { found.unwrap_or(0) };
         let had = word(in ui.sp_serial.as_slice(), s);
         if had != 0 && had != serial {
             detach_list(inout ui, s);
@@ -2179,6 +2279,9 @@ fn sync_lists(
 // Every listed key in the tree is an empty container.
 fn lists_fit(in ui: Gtk, in words: Slice[u64], in offsets: ChunkSeq[u64]) -> bool {
     for s in 0..ui.sp_key.len() {
+        if ui.sp_retired.try_get(s).unwrap_or(false) {
+            continue;
+        }
         let key = word(in ui.sp_key.as_slice(), s);
         for node in 0..offsets.len() {
             let at = word(in offsets.as_slice(), node);
@@ -2220,26 +2323,161 @@ pub fn set_virtual_list(inout ui: Gtk, key: u64, rows: u64) -> Result[Unit, UiFa
             put(inout ui.sp_rows, spec, rows);
             spec
         },
-        Option::None => {
-            let spec = ui.sp_key.len();
-            ui.sp_key.push(key);
-            ui.sp_rows.push(rows);
-            ui.sp_serial.push(0);
-            ui.sp_scrolled.push(NULL);
-            ui.sp_list.push(NULL);
-            ui.sp_model.push(NULL);
-            ui.sp_block.push(NULL);
-            ui.sp_queue.push(NULL);
-            ui.sp_have.push(0);
-            ui.sp_binds.push(0);
-            ui.sp_max.push(0);
-            spec
-        },
+        Option::None => add_spec(inout ui, key, rows),
     };
     sync_lists(inout ui);
     service_list(inout ui, s);
     refresh_list(inout ui, s);
     Result::Ok(())
+}
+
+// A new list of plain rows for `key`.
+fn add_spec(
+    inout ui.{
+        sp_binds,
+        sp_block,
+        sp_columns,
+        sp_first,
+        sp_have,
+        sp_height,
+        sp_key,
+        sp_list,
+        sp_max,
+        sp_model,
+        sp_queue,
+        sp_retired,
+        sp_rows,
+        sp_scrolled,
+        sp_serial
+    }: Gtk,
+    key: u64,
+    rows: u64,
+) -> u64 {
+    let spec = ui.sp_key.len();
+    ui.sp_key.push(key);
+    ui.sp_rows.push(rows);
+    ui.sp_serial.push(0);
+    ui.sp_scrolled.push(NULL);
+    ui.sp_list.push(NULL);
+    ui.sp_model.push(NULL);
+    ui.sp_block.push(NULL);
+    ui.sp_queue.push(NULL);
+    ui.sp_have.push(0);
+    ui.sp_binds.push(0);
+    ui.sp_max.push(0);
+    ui.sp_columns.push(0);
+    ui.sp_first.push(0);
+    ui.sp_height.push(0);
+    ui.sp_retired.push(false);
+    spec
+}
+
+// Whether spec `s` already has these columns and row height.
+fn same_columns(in ui: Gtk, s: u64, row_height: u64, in columns: Slice[VirtualColumn]) -> bool {
+    let first = word(in ui.sp_first.as_slice(), s);
+    if word(in ui.sp_columns.as_slice(), s) != columns.len()
+        || word(in ui.sp_height.as_slice(), s) != row_height
+    {
+        return false;
+    }
+    for i in 0..columns.len() {
+        let at = first +% (i *% COLUMN_WORDS);
+        let Option::Some(column) = columns.try_get(i) else {
+            return false;
+        };
+        if word(in ui.sp_widths.as_slice(), at) != column.width
+            || word(in ui.sp_widths.as_slice(), at +% 1) != monospace_word(column)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn monospace_word(column: VirtualColumn) -> u64 {
+    if column.monospace { 1 } else { 0 }
+}
+
+// As `set_virtual_list`, for rows of cells, one per column of `columns`, each
+// `row_height` pixels tall (0 for GTK's own height). `supply_row` takes a
+// row's cells, each ended by a NUL.
+pub fn set_virtual_table(
+    inout ui: Gtk,
+    key: u64,
+    rows: u64,
+    row_height: u64,
+    in columns: Slice[VirtualColumn],
+) -> Result[Unit, UiFault] eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    if columns.is_empty() {
+        return Result::Err(UiFault::Unsupported);
+    }
+    let s = match any_spec_of(in ui, key) {
+        Option::Some(spec) => spec,
+        Option::None => add_spec(inout ui, key, 0),
+    };
+    if !same_columns(in ui, s, row_height, in columns) {
+        // The row widgets are built for the columns, so they are rebuilt.
+        if word(in ui.sp_serial.as_slice(), s) != 0 {
+            detach_list(inout ui, s);
+        }
+        put(inout ui.sp_columns, s, columns.len());
+        put(inout ui.sp_first, s, ui.sp_widths.len());
+        put(inout ui.sp_height, s, row_height);
+        for i in 0..columns.len() {
+            if let Option::Some(column) = columns.try_get(i) {
+                ui.sp_widths.push(column.width);
+                ui.sp_widths.push(monospace_word(column));
+            }
+        }
+    }
+    let _ = ui.sp_retired.try_set(s, false);
+    set_virtual_list(inout ui, key, rows)
+}
+
+// Drop the lists of the tables that `v` does not hold, before its tree, which
+// may give their keys to other widgets, is checked.
+fn retire_tables(
+    inout ui.{
+        bnd_item,
+        bnd_row,
+        bnd_spec,
+        dead_block,
+        dead_queue,
+        req_row,
+        req_spec,
+        sp_binds,
+        sp_block,
+        sp_columns,
+        sp_have,
+        sp_key,
+        sp_list,
+        sp_max,
+        sp_model,
+        sp_queue,
+        sp_retired,
+        sp_scrolled,
+        sp_serial
+    }: Gtk,
+    in v: View,
+) eff [Ffi[AuraGlib], Ffi[AuraGobject]] {
+    for s in 0..ui.sp_key.len() {
+        if word(in ui.sp_columns.as_slice(), s) == 0 {
+            continue;
+        }
+        let key = word(in ui.sp_key.as_slice(), s);
+        let mut held = false;
+        for i in 0..v.tables.len() {
+            if let Option::Some(table) = v.tables.try_get(i) {
+                held = held || table.key == key;
+            }
+        }
+        if !held {
+            if word(in ui.sp_serial.as_slice(), s) != 0 {
+                detach_list(inout ui, s);
+            }
+            let _ = ui.sp_retired.try_set(s, true);
+        }
+    }
 }
 
 // The next row GTK shows that has no text yet: pass the answer to
@@ -2281,12 +2519,36 @@ pub fn supply_row(inout ui: Gtk, key: u64, row: u64, in text: Slice[u8]) -> bool
         if item != NULL
             && word(in ui.bnd_spec.as_slice(), b) == s
             && word(in ui.bnd_row.as_slice(), b) == row
-            && set_label(gtk_list_item_get_child(item), in text)
         {
-            shown = true;
+            let child = gtk_list_item_get_child(item);
+            let set = if word(in ui.sp_columns.as_slice(), s) == 0 {
+                set_label(child, in text)
+            } else {
+                set_cells(child, in text)
+            };
+            shown = shown || set;
         }
     }
     shown
+}
+
+// Give each label of the table row `row` the next NUL-ended cell of `text`,
+// and the labels past the last cell no text.
+fn set_cells(row: u64, in text: Slice[u8]) -> bool eff [Ffi[AuraGtk]] {
+    let mut label = gtk_widget_get_first_child(row);
+    let mut at: u64 = 0;
+    while label != NULL {
+        let mut end = at;
+        while end < text.len() && word_byte(in text, end) != CELL_END {
+            end = end +% 1;
+        }
+        if !set_label(label, in text[at..end]) {
+            return false;
+        }
+        at = if end < text.len() { end +% 1 } else { end };
+        label = gtk_widget_get_next_sibling(label);
+    }
+    true
 }
 
 // The recycling counters of the list at `key`, after servicing the pending bind and unbind events.
@@ -2841,6 +3103,7 @@ pub fn render_view(inout ui: Gtk, in v: View) -> Result[u64, UiFault]
             }
         }
     }
+    retire_tables(inout ui, in v);
     let tree = encode_view(in v);
     let revision = match render(inout ui, true, tree.words.as_slice(), tree.text.as_slice()) {
         Result::Ok(revision) => revision,
@@ -2858,6 +3121,12 @@ pub fn render_view(inout ui: Gtk, in v: View) -> Result[u64, UiFault]
             if node.role == Role::Group {
                 arrange(inout ui, node.key, node.across)?;
             }
+        }
+    }
+    for i in 0..v.tables.len() {
+        if let Option::Some(table) = v.tables.try_get(i) {
+            let columns = v.columns.as_slice()[table.first..table.first +% table.columns];
+            set_virtual_table(inout ui, table.key, table.rows, table.row_height, in columns)?;
         }
     }
     Result::Ok(revision)

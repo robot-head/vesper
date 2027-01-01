@@ -36,9 +36,11 @@ use self::template::push_decimal;
 
 // The message function of `@view fn page` is `page_msg`.
 const MESSAGE_SUFFIX: Str = "_msg";
+const ROW_SUFFIX: Str = "_row";
+const CELL_ELEMENTS: Str = "cannot be in a `VirtualTable`; its cells are `Text`, `MonoText` or `HexText`";
 
 // The builder names the expansion imports, each under the fresh prefix.
-const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hex hide label mark_selected number row set_monospace set_width text_input view";
+const BUILDER_NAMES: Str = "VIEW_ROOT View button cell_hex cell_number cell_text disable group hex hide label mark_selected number row set_monospace set_width text_input view virtual_column virtual_rows";
 const SPACE: u8 = 32;
 // In a piece of generated text, the place of the fresh prefix.
 const MARK: u8 = 126;
@@ -321,6 +323,7 @@ copy enum Widget {
     Column,
     MonoText,
     HexText,
+    VirtualTable,
 }
 
 fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
@@ -354,6 +357,8 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
         Option::Some(Widget::MonoText)
     } else if leaf_is(in cst, in src, leaf, in "HexText") {
         Option::Some(Widget::HexText)
+    } else if leaf_is(in cst, in src, leaf, in "VirtualTable") {
+        Option::Some(Widget::VirtualTable)
     } else {
         Option::None
     }
@@ -372,7 +377,8 @@ fn is_stack(widget: Widget) -> bool {
         | Widget::Table
         | Widget::Column
         | Widget::MonoText
-        | Widget::HexText => false,
+        | Widget::HexText
+        | Widget::VirtualTable => false,
     }
 }
 
@@ -410,6 +416,8 @@ copy struct Arguments {
     on_select: Option[Span],
     // A `Column`'s width in pixels.
     width: Option[Span],
+    // The height of a `VirtualTable`'s rows in pixels.
+    row_height: Option[Span],
 }
 
 // What makes the rows of a `List` with `on_select:` choose their items.
@@ -430,6 +438,8 @@ struct Emitter {
     mark: ChunkSeq[u8],
     body: Out,
     messages: Out,
+    // The clauses of the function that fills a virtual table's row.
+    rows: Out,
     // The place in the source of the last element.
     site: u64,
     // Inside a `List`'s item template.
@@ -495,6 +505,7 @@ fn read_arguments(
         selected: Option::None,
         on_select: Option::None,
         width: Option::None,
+        row_height: Option::None,
     };
     let leaves = leaves_of(in cst, n);
     let given = children(in cst, n, N_ARGUMENT);
@@ -546,6 +557,10 @@ fn read_arguments(
             Widget::List | Widget::Table => true,
             _ => false,
         };
+        let is_virtual = match widget {
+            Widget::VirtualTable => true,
+            _ => false,
+        };
         let is_column = match widget {
             Widget::Column => true,
             _ => false,
@@ -569,6 +584,10 @@ fn read_arguments(
         } else if is_column && leaf_is(in cst, in src, word, in "width") {
             if slot_free(inout failure, in src.as_slice(), r#out.width, label) {
                 r#out.width = Option::Some(span);
+            }
+        } else if is_virtual && leaf_is(in cst, in src, word, in "row_height") {
+            if slot_free(inout failure, in src.as_slice(), r#out.row_height, label) {
+                r#out.row_height = Option::Some(span);
             }
         } else if is_list && leaf_is(in cst, in src, word, in "selected") {
             if slot_free(inout failure, in src.as_slice(), r#out.selected, label) {
@@ -609,7 +628,7 @@ fn read_arguments(
     }
     let wanted = match widget {
         Widget::Text => "needs the text to show",
-        Widget::List | Widget::Table => "needs the items to show",
+        Widget::List | Widget::Table | Widget::VirtualTable => "needs the items to show",
         Widget::Column => "needs its heading",
         Widget::MonoText | Widget::HexText => "needs the number to show",
         Widget::AppShell | Widget::NavRow => "needs `title:`",
@@ -785,7 +804,8 @@ fn put_choice(
 // The builder function that adds `widget`.
 fn builder_of(widget: Widget) -> Str {
     match widget {
-        Widget::VStack | Widget::AppShell | Widget::Table | Widget::Column => "group",
+        Widget::VStack | Widget::AppShell | Widget::Table | Widget::Column | Widget::VirtualTable =>
+            "group",
         Widget::HStack | Widget::Toolbar | Widget::NavigationSplit | Widget::NavRow => "row",
         Widget::Text => "label",
         Widget::MonoText => "number",
@@ -1041,6 +1061,207 @@ fn put_cell(
     cell
 }
 
+// The `Column`s in the braces of the table in node `n`, which all name their
+// item alike.
+fn read_columns(
+    inout failure: Dg,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+    name: Span,
+    inout columns: ChunkSeq[TableColumn],
+) -> bool {
+    let inner = children(in cst, n, N_VIEW_ELEMENT);
+    for i in 0..inner.len() {
+        match read_column(inout failure, in cst, in src, inner.try_get(i).unwrap_or(0)) {
+            Option::Some(column) => columns.push(column),
+            Option::None => return false,
+        }
+    }
+    guard let Option::Some(first) = columns.try_get(0) else {
+        fail_named(inout failure, in src.as_slice(), name, in "needs `Column`s in braces");
+        return false;
+    };
+    for i in 1..columns.len() {
+        let column = columns.try_get(i).unwrap_or(first);
+        if !src.as_slice()[column.binding.start..column.binding.end]
+            .eq(
+                in src.as_slice()[first.binding.start..first.binding.end],
+            )
+        {
+            fail_named(
+                inout failure,
+                in src.as_slice(),
+                column.binding,
+                in "must be the name every `Column` of the table gives its item",
+            );
+            return false;
+        }
+    }
+    true
+}
+
+// The row of headings of a table whose group is `key`.
+fn put_headings(
+    inout body: Out,
+    inout site: u64,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    in columns: Slice[TableColumn],
+    key: Key,
+) {
+    site = site +% 1;
+    let headings = Key { site, in_item: false };
+    put_call(inout body, in mark, in "row", key, headings);
+    put_borrowed(inout body, in src, Option::None);
+    put(inout body, in ");\n");
+    for i in 0..columns.len() {
+        guard let Option::Some(column) = columns.try_get(i) else {
+            return;
+        };
+        let cell = put_cell(inout body, inout site, in mark, in src, column, headings);
+        site = site +% 1;
+        let heading = Key { site, in_item: false };
+        put_call(inout body, in mark, in "label", cell, heading);
+        put_borrowed(inout body, in src, column.given.content);
+        put(inout body, in ");\n");
+    }
+}
+
+// What a column of a virtual table shows: one of the text elements.
+copy struct CellText {
+    widget: Widget,
+    value: Span,
+}
+
+fn read_cell(
+    inout failure: Dg,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    column: TableColumn,
+) -> Option[CellText] {
+    let leaves = leaves_of(in cst, column.cell);
+    let first = at_leaf(in leaves.as_slice(), 0);
+    let name = Span { start: leaf_s(in cst, first), end: leaf_e(in cst, first) };
+    let widget = widget_of(in cst, in src, first);
+    let shows_text = match widget {
+        Option::Some(Widget::Text | Widget::MonoText | Widget::HexText) => true,
+        _ => false,
+    };
+    let Option::Some(found) = widget else {
+        fail_named(inout failure, in src.as_slice(), name, in CELL_ELEMENTS);
+        return Option::None;
+    };
+    if !shows_text {
+        fail_named(inout failure, in src.as_slice(), name, in CELL_ELEMENTS);
+        return Option::None;
+    }
+    let given = read_arguments(inout failure, in cst, in src, column.cell, found, name);
+    if given.enabled.is_some() || given.hidden.is_some() {
+        fail_named(inout failure, in src.as_slice(), name, in "takes no `enabled:` or `hidden:`");
+    }
+    match given.content {
+        Option::Some(value) if !failure.failed => Option::Some(CellText { widget: found, value }),
+        _ => Option::None,
+    }
+}
+
+// A `VirtualTable`: a row of headings, then a list whose rows the backend asks
+// for as it shows them.
+fn emit_virtual_table(
+    inout body: Out,
+    inout rows: Out,
+    inout failure: Dg,
+    inout site: u64,
+    in mark: ChunkSeq[u8],
+    in_item: bool,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+    given: Arguments,
+    name: Span,
+    parent: Key,
+) {
+    if in_item {
+        fail_named(
+            inout failure,
+            in src.as_slice(),
+            name,
+            in "cannot be inside a `List` or a `Table`",
+        );
+        return;
+    }
+    let mut columns = ChunkSeq::new[TableColumn]();
+    if !read_columns(inout failure, in cst, in src, n, name, inout columns) {
+        return;
+    }
+    guard let Option::Some(items) = given.content else {
+        return;
+    };
+    guard let Option::Some(first) = columns.try_get(0) else {
+        return;
+    };
+    site = site +% 1;
+    let key = Key { site, in_item: false };
+    put_call(inout body, in mark, in builder_of(Widget::VirtualTable), parent, key);
+    put_borrowed(inout body, in src.as_slice(), Option::None);
+    put(inout body, in ");\n");
+    put_flags(inout body, in mark, in src.as_slice(), given, key);
+    put_headings(inout body, inout site, in mark, in src.as_slice(), in columns.as_slice(), key);
+    site = site +% 1;
+    let list = Key { site, in_item: false };
+    put_call(inout body, in mark, in "virtual_rows", key, list);
+    put(inout body, in ", ");
+    put_copy(inout body, in src.as_slice(), items);
+    put(inout body, in ".len(), ");
+    match given.row_height {
+        Option::Some(height) => put_copy(inout body, in src.as_slice(), height),
+        Option::None => put(inout body, in "0"),
+    }
+    put(inout body, in ");\n");
+    put_marked(inout rows, in mark, in "    if ~key == ");
+    put_key(inout rows, in mark, list);
+    put(inout rows, in " {\n        if let Option::Some(");
+    put_copy(inout rows, in src.as_slice(), first.binding);
+    put(inout rows, in ") = ");
+    put_copy(inout rows, in src.as_slice(), items);
+    put_marked(inout rows, in mark, in ".try_get(~row) {\n");
+    for i in 0..columns.len() {
+        guard let Option::Some(column) = columns.try_get(i) else {
+            return;
+        };
+        guard let Option::Some(cell) = read_cell(inout failure, in cst, in src, column) else {
+            return;
+        };
+        let monospace = match cell.widget {
+            Widget::MonoText | Widget::HexText => true,
+            _ => false,
+        };
+        put_marked(inout body, in mark, in "    ~virtual_column(inout ~tree, ");
+        if let Option::Some(width) = column.given.width {
+            put_copy(inout body, in src.as_slice(), width);
+        }
+        put(
+            inout body,
+            in if monospace {
+                ", true);\n"
+            } else {
+                ", false);\n"
+            },
+        );
+        match cell.widget {
+            Widget::MonoText =>
+                put_marked(inout rows, in mark, in "            ~cell_number(inout ~cells, "),
+            Widget::HexText =>
+                put_marked(inout rows, in mark, in "            ~cell_hex(inout ~cells, "),
+            _ => put_marked(inout rows, in mark, in "            ~cell_text(inout ~cells, in "),
+        }
+        put_copy(inout rows, in src.as_slice(), cell.value);
+        put(inout rows, in ");\n");
+    }
+    put(inout rows, in "            return true;\n        }\n    }\n");
+}
+
 // A `Table`: a row of headings, then a row for each item with what each
 // column's template builds for it.
 fn emit_table(
@@ -1061,34 +1282,13 @@ fn emit_table(
         );
         return;
     }
-    let inner = children(in cst, n, N_VIEW_ELEMENT);
     let mut columns = ChunkSeq::new[TableColumn]();
-    for i in 0..inner.len() {
-        match read_column(inout e.failure, in cst, in src, inner.try_get(i).unwrap_or(0)) {
-            Option::Some(column) => columns.push(column),
-            Option::None => return,
-        }
+    if !read_columns(inout e.failure, in cst, in src, n, name, inout columns) {
+        return;
     }
     guard let Option::Some(first) = columns.try_get(0) else {
-        fail_named(inout e.failure, in src.as_slice(), name, in "needs `Column`s in braces");
         return;
     };
-    for i in 1..columns.len() {
-        let column = columns.try_get(i).unwrap_or(first);
-        if !src.as_slice()[column.binding.start..column.binding.end]
-            .eq(
-                in src.as_slice()[first.binding.start..first.binding.end],
-            )
-        {
-            fail_named(
-                inout e.failure,
-                in src.as_slice(),
-                column.binding,
-                in "must be the name every `Column` of the table gives its item",
-            );
-            return;
-        }
-    }
     e.site = e.site +% 1;
     let site = e.site;
     let key = Key { site, in_item: false };
@@ -1096,27 +1296,14 @@ fn emit_table(
     put_borrowed(inout e.body, in src.as_slice(), given.label);
     put(inout e.body, in ");\n");
     put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
-    e.site = e.site +% 1;
-    let headings = Key { site: e.site, in_item: false };
-    put_call(inout e.body, in e.mark, in "row", key, headings);
-    put_borrowed(inout e.body, in src.as_slice(), Option::None);
-    put(inout e.body, in ");\n");
-    for i in 0..columns.len() {
-        let column = columns.try_get(i).unwrap_or(first);
-        let cell = put_cell(
-            inout e.body,
-            inout e.site,
-            in e.mark,
-            in src.as_slice(),
-            column,
-            headings,
-        );
-        e.site = e.site +% 1;
-        let heading = Key { site: e.site, in_item: false };
-        put_call(inout e.body, in e.mark, in "label", cell, heading);
-        put_borrowed(inout e.body, in src.as_slice(), column.given.content);
-        put(inout e.body, in ");\n");
-    }
+    put_headings(
+        inout e.body,
+        inout e.site,
+        in e.mark,
+        in src.as_slice(),
+        in columns.as_slice(),
+        key,
+    );
     // The message function walks the items only for a template with events.
     let leaves = leaves_of(in cst, n);
     let events = find_word(in cst, in src, in leaves, 1, in "on_press") < leaves.len()
@@ -1154,7 +1341,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 inout e.failure,
                 in src.as_slice(),
                 name,
-                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField, List, AppShell, Toolbar, SearchField, NavigationSplit, NavRow, Table, MonoText and HexText",
+                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField, List, AppShell, Toolbar, SearchField, NavigationSplit, NavRow, Table, VirtualTable, MonoText and HexText",
             );
             return;
         },
@@ -1169,6 +1356,23 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     }
     when let Widget::Table = widget {
         emit_table(inout e, in cst, in src, n, given, name, parent);
+        return;
+    }
+    when let Widget::VirtualTable = widget {
+        emit_virtual_table(
+            inout e.body,
+            inout e.rows,
+            inout e.failure,
+            inout e.site,
+            in e.mark,
+            e.in_item,
+            in cst,
+            in src,
+            n,
+            given,
+            name,
+            parent,
+        );
         return;
     }
     when let Widget::Column = widget {
@@ -1415,6 +1619,7 @@ pub fn expand_view(
         mark: ChunkSeq::new[u8](),
         body: new_out(),
         messages: new_out(),
+        rows: new_out(),
         site: 0,
         in_item: false,
         chooser: Option::None,
@@ -1426,7 +1631,16 @@ pub fn expand_view(
         let window = Key { site: 0, in_item: false };
         emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), window);
     }
-    let Emitter { mark: _, body: calls, messages, site: _, in_item: _, chooser: _, failure } = e;
+    let Emitter {
+        mark: _,
+        body: calls,
+        messages,
+        rows,
+        site: _,
+        in_item: _,
+        chooser: _,
+        failure,
+    } = e;
     if failure.failed {
         return refused(sink failure);
     }
@@ -1455,6 +1669,25 @@ pub fn expand_view(
     put(inout r#out, in "{\n");
     append(inout r#out, in messages);
     put(inout r#out, in "    Option::None\n}");
+    if !rows.text.is_empty() {
+        put(inout r#out, in "\n\n");
+        put_copy(inout r#out, in src.as_slice(), h.prefix);
+        put(inout r#out, in "fn ");
+        put_copy(inout r#out, in src.as_slice(), h.name);
+        put(inout r#out, in ROW_SUFFIX);
+        put_copy(inout r#out, in src.as_slice(), h.open);
+        put_copy(inout r#out, in src.as_slice(), h.params);
+        put(inout r#out, in if h.comma { ", " } else { "" });
+        put_marked(
+            inout r#out,
+            in mark,
+            in "~key: u64, ~row: u64, inout ~cells: ChunkSeq[u8]) -> bool",
+        );
+        put_copy(inout r#out, in src.as_slice(), h.tail);
+        put(inout r#out, in "{\n");
+        append(inout r#out, in rows);
+        put(inout r#out, in "    false\n}");
+    }
     let Out { text, copies } = r#out;
     ViewExpansion { failure: dg_ok(), start: h.at, end: span.end, text, copies }
 }
@@ -1555,6 +1788,30 @@ test {
 
     fn test_a_column_outside_a_table_is_refused() -> bool {
         let source = "@view\nfn page(m: M) -> View[Msg] {\n    Column(\"A\", width: 1) |in a| MonoText(a)\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_a_virtual_table_fills_its_rows_on_demand() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    VirtualTable(in m.records, row_height: 28) {\n        Column(\"Offset\", width: 110) |in r| MonoText(r.offset)\n        Column(\"Key\", width: 90) |in r| Text(r.key.as_str())\n        Column(\"CRC\", width: 100) |in r| HexText(r.crc)\n    }\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in ", m.records.len(), 28);")
+                    && holds(in text, in ", 110, true);")
+                    && holds(in text, in ", 90, false);")
+                    && holds(in text, in "fn page_row(m: M, ")
+                    && holds(in text, in "if let Option::Some(r) = m.records.try_get(")
+                    && holds(in text, in ", r.offset);")
+                    && holds(in text, in ", in r.key.as_str());")
+                    && holds(in text, in ", r.crc);"),
+            Option::None => false,
+        }
+    }
+
+    fn test_a_virtual_table_cell_is_text() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    VirtualTable(in m.records) {\n        Column(\"A\", width: 1) |in r| Button(\"Open\", on_press: Msg::Open(r.id))\n    }\n}\n";
         match expanded(in source) {
             Option::Some(_) => false,
             Option::None => true,
