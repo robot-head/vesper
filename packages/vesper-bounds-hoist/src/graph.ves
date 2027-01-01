@@ -10,7 +10,6 @@ const T_JUMP: u8 = 1;
 const T_BRANCH: u8 = 2;
 const T_MATCH: u8 = 3;
 const DOM_TOUR_MIN_BLOCKS: u64 = 32;
-const NO_DOM: u32 = 4294967295;
 
 // The successors of block `b` (`successors`), in order; none when `cut`
 // marks it.
@@ -54,7 +53,8 @@ pub struct Graph {
     pred_start: ChunkSeq[u32],
     pred_count: ChunkSeq[u32],
     preds: ChunkSeq[u32],
-    // the immediate dominator; NO_DOM for the entry and unreached blocks
+    // the immediate dominator; the entry and unreached blocks, which have
+    // none, hold their own index
     idom: ChunkSeq[u32],
     // 1-based Euler-tour timestamps over the idom tree (0: unreachable)
     dom_in: ChunkSeq[u32],
@@ -76,7 +76,7 @@ impl Graph {
 
     pub fn idom_of(in self, b: u64) -> Option[u32] {
         match self.idom.try_get(b) {
-            Option::Some(d) => if d != NO_DOM {
+            Option::Some(d) => if widen_u64(d) != b {
                 Option::Some(d)
             } else {
                 Option::None
@@ -100,7 +100,7 @@ impl Graph {
         loop {
             match idom_s.try_get(w(cur)) {
                 Option::Some(p) => {
-                    if p == NO_DOM {
+                    if p == cur {
                         return false;
                     }
                     if p == a {
@@ -142,7 +142,7 @@ fn build_dom_tour_into(
             b = v;
         }
         if let Option::Some(p) = idom_s.try_get(widen_u64(b)) {
-            if p != NO_DOM {
+            if p != b {
                 let pw = widen_u64(p);
                 let prev = match child_count.try_get(pw) {
                     Option::Some(v) => v,
@@ -176,7 +176,7 @@ fn build_dom_tour_into(
             b = v;
         }
         if let Option::Some(p) = idom_s.try_get(widen_u64(b)) {
-            if p != NO_DOM {
+            if p != b {
                 let pw = widen_u64(p);
                 let pos = match fill.try_get(pw) {
                     Option::Some(v) => v,
@@ -557,11 +557,10 @@ fn intersect_raw(in idom: Slice[u32], in post_num: Slice[u32], a: u32, b: u32) -
             if px >= py {
                 break;
             }
-            let up = match idom.try_get(widen_u64(x)) {
+            x = match idom.try_get(widen_u64(x)) {
                 Option::Some(val) => val,
-                Option::None => NO_DOM
+                Option::None => 0
             };
-            x = if up != NO_DOM { up } else { 0 };
             px = match post_num.try_get(widen_u64(x)) {
                 Option::Some(val) => val,
                 Option::None => 0
@@ -571,11 +570,10 @@ fn intersect_raw(in idom: Slice[u32], in post_num: Slice[u32], a: u32, b: u32) -
             if py >= px {
                 break;
             }
-            let up = match idom.try_get(widen_u64(y)) {
+            y = match idom.try_get(widen_u64(y)) {
                 Option::Some(val) => val,
-                Option::None => NO_DOM
+                Option::None => 0
             };
-            y = if up != NO_DOM { up } else { 0 };
             py = match post_num.try_get(widen_u64(y)) {
                 Option::Some(val) => val,
                 Option::None => 0
@@ -615,9 +613,13 @@ fn idoms_from_post_into(
         }
     }
     let post_num_s = post_number.as_slice();
+    // A block is processed once it holds a block other than itself. The entry
+    // holds itself and always counts as processed.
     idom.clear();
-    idom.resize(n, NO_DOM);
-    let _ = idom.try_set(0, 0);
+    idom.reserve(n);
+    for b in 0..n {
+        idom.push(wrapping_u32(b));
+    }
     let mut changed = true;
     let mut first_pass = true;
     loop {
@@ -646,27 +648,17 @@ fn idoms_from_post_into(
                 Option::Some(val) => val,
                 Option::None => 0
             };
-            let mut new_dom = NO_DOM;
+            let mut new_dom: Option[u32] = Option::None;
             if pcount == 1 {
-                if !first_pass {
-                    let cur = match idom.try_get(bw) {
-                        Option::Some(val) => val,
-                        Option::None => NO_DOM
-                    };
-                    if cur != NO_DOM {
-                        continue;
-                    }
+                if !first_pass && processed(in idom.as_slice(), b) {
+                    continue;
                 }
                 let p = match preds_s.try_get(widen_u64(pstart)) {
                     Option::Some(val) => val,
                     Option::None => 0
                 };
-                let pd = match idom.try_get(widen_u64(p)) {
-                    Option::Some(val) => val,
-                    Option::None => NO_DOM
-                };
-                if pd != NO_DOM {
-                    new_dom = p;
+                if processed(in idom.as_slice(), p) {
+                    new_dom = Option::Some(p);
                 } else {
                     saw_unprocessed = true;
                 }
@@ -676,32 +668,31 @@ fn idoms_from_post_into(
                         Option::Some(val) => val,
                         Option::None => 0
                     };
-                    let pd = match idom.try_get(widen_u64(p)) {
-                        Option::Some(val) => val,
-                        Option::None => NO_DOM
-                    };
-                    if pd == NO_DOM {
+                    if !processed(in idom.as_slice(), p) {
                         saw_unprocessed = true;
                         continue;
                     }
-                    if new_dom == NO_DOM {
-                        new_dom = p;
-                    } else if p != new_dom {
-                        new_dom = intersect_raw(in idom.as_slice(), in post_num_s, p, new_dom);
-                    }
+                    new_dom = match new_dom {
+                        Option::None => Option::Some(p),
+                        Option::Some(d) => if p != d {
+                            Option::Some(intersect_raw(in idom.as_slice(), in post_num_s, p, d))
+                        } else {
+                            Option::Some(d)
+                        },
+                    };
                 }
             }
-            if new_dom != NO_DOM {
+            if let Option::Some(d) = new_dom {
                 if first_pass {
-                    let _ = idom.try_set(bw, new_dom);
+                    let _ = idom.try_set(bw, d);
                     changed = true;
                 } else {
                     let cur = match idom.try_get(bw) {
                         Option::Some(val) => val,
-                        Option::None => NO_DOM
+                        Option::None => b
                     };
-                    if cur != new_dom {
-                        let _ = idom.try_set(bw, new_dom);
+                    if cur != d {
+                        let _ = idom.try_set(bw, d);
                         changed = true;
                     }
                 }
@@ -712,7 +703,14 @@ fn idoms_from_post_into(
         }
         first_pass = false;
     }
-    let _ = idom.try_set(0, NO_DOM);
+}
+
+// Whether the dominator iteration has reached block `b`.
+fn processed(in idom: Slice[u32], b: u32) -> bool {
+    b == 0 || match idom.try_get(widen_u64(b)) {
+        Option::Some(d) => d != b,
+        Option::None => false,
+    }
 }
 
 const INIT_LOOP_BLOCKS: u64 = 16;
