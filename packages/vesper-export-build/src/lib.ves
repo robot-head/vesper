@@ -111,7 +111,6 @@ const NONE32: u32 = 4294967295;
 const NO_ADT: u32 = 4294967295;
 
 // Why the input was not built (`PlanInput.declined`).
-pub const DECLINE_NONE: u8 = 0;
 // The package graph or its root module did not load.
 pub const DECLINE_LOAD: u8 = 1;
 // A `.vsys` library of the graph does not read or scan.
@@ -200,10 +199,15 @@ const DUMP_INSTANCE: Str = "instance ";
 const DIRECTIVE_LINE_END: u8 = 10;
 const DUMP_NONE: Str = "-";
 
-// A `.vsys` link's handler (directives.ves `HANDLER_*`) and its names.
-const HANDLER_NONE: u8 = 0;
-const HANDLER_DIRECT: u8 = 1;
-const HANDLER_ISOLATED: u8 = 2;
+// A `.vsys` link's handler (directives.ves `HANDLER_*`): the one its line
+// names, if any.
+copy enum LinkHandler {
+    LinkUnnamed,
+    LinkDirect,
+    LinkIsolated,
+}
+
+// The handler names.
 const DIRECT_HANDLER: Str = "direct";
 const ISOLATED_HANDLER: Str = "isolated(mpk)";
 
@@ -252,7 +256,7 @@ const ABI_WIN64: Str = "win64";
 const ABI_LP64D: Str = "lp64d";
 
 pub struct PlanInput {
-    declined: u8,
+    declined: Option[u8],
     // the instance wrappers' source (Rust `instance_wrappers`), which the
     // root module's source ends with when the library is compiled
     wrappers: ChunkSeq[u8],
@@ -262,7 +266,7 @@ pub struct PlanInput {
 }
 
 pub struct ExportFiles {
-    declined: u8,
+    declined: Option[u8],
     // `--interface` JSON and `--rust-binding` text when not declined.
     interface: ChunkSeq[u8],
     binding: ChunkSeq[u8],
@@ -355,7 +359,7 @@ fn copy_export_declarations(in cp: CollectedProgram) -> ExportDeclarations {
 
 fn declined(why: u8) -> PlanInput {
     PlanInput {
-        declined: why,
+        declined: Option::Some(why),
         wrappers: ChunkSeq::new[u8](),
         bytes: ChunkSeq::new[u8](),
         discovery: Option::None,
@@ -373,7 +377,7 @@ struct Enc {
     words: ChunkSeq[u64],
     starts: ChunkSeq[u64],
     lens: ChunkSeq[u64],
-    declined: u8,
+    declined: Option[u8],
 }
 
 fn put_empty(inout r#out: ChunkSeq[u64]) {
@@ -640,7 +644,7 @@ fn line_end(in s: ChunkSeq[u8], at: u64) -> u64 {
 // A `// @export vsys <Library> ..` link: its handler and Rust path.
 struct Link {
     library: ChunkSeq[u8],
-    handler: u8,
+    handler: LinkHandler,
     rust: ChunkSeq[u8],
     has_rust: bool,
 }
@@ -682,15 +686,15 @@ fn find_space(in s: ChunkSeq[u8], a: u64, e: u64) -> u64 {
 }
 
 // A dumped handler word (`-` for none).
-fn handler_of(in word: ChunkSeq[u8]) -> Option[u8] {
+fn handler_of(in word: ChunkSeq[u8]) -> Option[LinkHandler] {
     if same_bytes(in word, DIRECT_HANDLER) {
-        return Option::Some(HANDLER_DIRECT);
+        return Option::Some(LinkHandler::LinkDirect);
     }
     if same_bytes(in word, ISOLATED_HANDLER) {
-        return Option::Some(HANDLER_ISOLATED);
+        return Option::Some(LinkHandler::LinkIsolated);
     }
     if same_bytes(in word, DUMP_NONE) {
-        return Option::Some(HANDLER_NONE);
+        return Option::Some(LinkHandler::LinkUnnamed);
     }
     Option::None
 }
@@ -1105,16 +1109,14 @@ fn target_of(in triple: Slice[u8]) -> Option[Target] {
 // One `.vsys` import of the planner's input: library, handler, symbols and
 // Rust path, as `Directives::add_packages` builds it.
 fn put_import(inout head: ChunkSeq[u64], in d: Descriptor, in links: Slice[Link]) {
-    let mut handler = HANDLER_DIRECT;
+    let mut handler = LinkHandler::LinkDirect;
     let mut rust = ChunkSeq::new[u8]();
     let mut has_rust = false;
     for i in 0..links.len() {
         match links.try_get(i) {
             Option::Some(l) => {
                 if same_seq(in l.library, in d.name) {
-                    if l.handler != HANDLER_NONE {
-                        handler = l.handler;
-                    }
+                    handler = named_handler(l.handler, handler);
                     if l.has_rust {
                         rust.clear();
                         rust.extend(in l.rust.as_slice());
@@ -1126,7 +1128,7 @@ fn put_import(inout head: ChunkSeq[u64], in d: Descriptor, in links: Slice[Link]
         }
     }
     put_text_words(inout head, in d.name.as_slice());
-    if handler == HANDLER_ISOLATED {
+    if handler == LinkHandler::LinkIsolated {
         put_text_words(inout head, in ISOLATED_HANDLER.as_bytes());
     } else {
         put_text_words(inout head, in DIRECT_HANDLER.as_bytes());
@@ -1622,14 +1624,22 @@ fn target_for(in os: Slice[u8], in triple: Slice[u8]) -> Option[Target] {
 const TIER_DIRECT: u64 = 0;
 const TIER_ISOLATED: u64 = 1;
 
+// `named`, or `current` when the link names no handler.
+fn named_handler(named: LinkHandler, current: LinkHandler) -> LinkHandler {
+    match named {
+        LinkHandler::LinkUnnamed => current,
+        _ => named,
+    }
+}
+
 // The handler a source link naming `library` sets, else `direct`.
-fn link_handler(in links: Slice[Link], in library: ChunkSeq[u8]) -> u8 {
-    let mut handler = HANDLER_DIRECT;
+fn link_handler(in links: Slice[Link], in library: ChunkSeq[u8]) -> LinkHandler {
+    let mut handler = LinkHandler::LinkDirect;
     for li in 0..links.len() {
         match links.try_get(li) {
             Option::Some(l) => {
-                if same_seq(in l.library, in library) && l.handler != HANDLER_NONE {
-                    handler = l.handler;
+                if same_seq(in l.library, in library) {
+                    handler = named_handler(l.handler, handler);
                 }
             },
             Option::None => {},
@@ -1651,7 +1661,7 @@ fn require_isolation(
             links.push(
                 Link {
                     library: d.name,
-                    handler: HANDLER_ISOLATED,
+                    handler: LinkHandler::LinkIsolated,
                     rust: ChunkSeq::new[u8](),
                     has_rust: false,
                 },
@@ -1660,8 +1670,8 @@ fn require_isolation(
     }
 }
 
-fn tier_of(handler: u8) -> u64 {
-    if handler == HANDLER_ISOLATED {
+fn tier_of(handler: LinkHandler) -> u64 {
+    if handler == LinkHandler::LinkIsolated {
         TIER_ISOLATED
     } else {
         TIER_DIRECT
@@ -2538,7 +2548,7 @@ pub fn export_plan_input(
         in discovery,
         inout reuse,
     );
-    if plan.declined == DECLINE_NONE {
+    if plan.declined == Option::None {
         plan.discovery = discovery;
     }
     plan
@@ -2920,7 +2930,7 @@ fn export_plan_input_discovered(
         words: ChunkSeq::new[u64](),
         starts: ChunkSeq::new[u64](),
         lens: ChunkSeq::new[u64](),
-        declined: DECLINE_NONE,
+        declined: Option::None,
     };
     let mut head = take_vector[u64](inout e.types.work.words);
     put_text_words(inout head, in library);
@@ -3027,8 +3037,8 @@ fn export_plan_input_discovered(
     }
     return_vector[u64](inout e.types.work.words, sink exported_consts);
     return_vector[u64](inout e.types.work.words, sink exported);
-    if e.declined != DECLINE_NONE {
-        return declined(e.declined);
+    if let Option::Some(why) = e.declined {
+        return declined(why);
     }
     let mut r#out = head;
     r#out.push(e.starts.len());
@@ -3053,7 +3063,7 @@ fn export_plan_input_discovered(
         reuse.front = Option::Some(sink front);
         reuse.retained = true;
     }
-    PlanInput { declined: DECLINE_NONE, wrappers, bytes, discovery: Option::None }
+    PlanInput { declined: Option::None, wrappers, bytes, discovery: Option::None }
 }
 
 // The planner's answer (plan.ves `write_plan`) for the package at
@@ -3062,7 +3072,7 @@ pub fn export_plan_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
-) -> (u8, ChunkSeq[u64]) eff [Ffi[StdFs]] {
+) -> (Option[u8], ChunkSeq[u64]) eff [Ffi[StdFs]] {
     let (why, answer, _wrappers, _discovery) = export_plan_wrappers_dir(
         in root_dir,
         in library,
@@ -3076,12 +3086,12 @@ fn export_plan_wrappers_dir(
     in root_dir: Slice[u8],
     in library: Slice[u8],
     in triple: Slice[u8],
-) -> (u8, ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Ffi[StdFs]] {
+) -> (Option[u8], ChunkSeq[u64], ChunkSeq[u8], Option[PackageGraph]) eff [Ffi[StdFs]] {
     let input = export_plan_input(in root_dir, in library, in triple);
-    if input.declined != DECLINE_NONE {
+    if input.declined != Option::None {
         return (input.declined, ChunkSeq::new[u64](), ChunkSeq::new[u8](), Option::None);
     }
-    (DECLINE_NONE, export_plan_bytes(in input.bytes.as_slice()), input.wrappers, input.discovery)
+    (Option::None, export_plan_bytes(in input.bytes.as_slice()), input.wrappers, input.discovery)
 }
 
 // `vesper build --lib`'s `--interface` and `--rust-binding` outputs for the
@@ -3157,7 +3167,7 @@ pub fn export_selected_files_dir_instances(
         in discovery,
         inout reuse,
     );
-    if files.declined == DECLINE_NONE {
+    if files.declined == Option::None {
         files.discovery = discovery;
     }
     files
@@ -3181,10 +3191,10 @@ pub fn export_selected_files_discovered(
         in discovery,
         inout reuse,
     );
-    if plan.declined != DECLINE_NONE {
-        let mut files = declined_files(plan.declined);
+    if let Option::Some(why) = plan.declined {
+        let mut files = declined_files(why);
         // The assembly's diagnostics are parked as a refusal's text is.
-        if plan.declined == DECLINE_DIAGNOSTICS {
+        if why == DECLINE_DIAGNOSTICS {
             files.refusal.extend(in plan.bytes.as_slice());
         }
         return files;
@@ -3206,7 +3216,7 @@ pub fn export_selected_files_discovered(
         render_export_files(in native.as_slice(), write_interface, write_binding)
     };
     ExportFiles {
-        declined: DECLINE_NONE,
+        declined: Option::None,
         interface,
         binding,
         native,
@@ -3218,7 +3228,7 @@ pub fn export_selected_files_discovered(
 
 fn declined_files(why: u8) -> ExportFiles {
     ExportFiles {
-        declined: why,
+        declined: Option::Some(why),
         interface: ChunkSeq::new[u8](),
         binding: ChunkSeq::new[u8](),
         native: ChunkSeq::new[u8](),
@@ -3265,7 +3275,7 @@ test {
             in "x86_64-unknown-linux-gnu".as_bytes(),
             in "sysv64".as_bytes(),
         );
-        foreign_source(tier_of(HANDLER_DIRECT), in filled)
+        foreign_source(tier_of(LinkHandler::LinkDirect), in filled)
     }
 
     fn test_jit_encodes_checked_libraries_in_name_order() -> bool {
