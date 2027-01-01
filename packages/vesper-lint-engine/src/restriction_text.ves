@@ -1,7 +1,7 @@
 // The checks of Clippy's `restriction` group that the source text decides:
 // literal spelling, punctuation and the tokens of a construct.
-use @vesper/ast::{Ast, none};
-use @vesper/check-lower-input::lint_fn_node;
+use @vesper/ast::{Ast, list_at, list_len, none};
+use @vesper/check-lower-input::{lint_fn_node, lint_name_bytes};
 use @vesper/front::Tokens;
 use @vesper/front::kinds::{
     k_at,
@@ -564,6 +564,44 @@ fn byte_order(
     found_at(in ast, in sorted, slot, start, token_end(in tokens, at), inout r#out);
 }
 
+// Private ordinary module rest declarations now lower the literal `..` as
+// an unaliased UseNameNode. Use that actual AST row and its original spelling,
+// not a text search that could match ranges, patterns, or sugar templates.
+// Public/member/syntax-prelude rest requires its own future resolver metadata.
+fn rest_import_findings(
+    in ast: Ast,
+    in sorted: Slice[u32],
+    in bytes: Slice[u8],
+    inout r#out: ChunkSeq[IdiomFinding],
+) {
+    for i in 0..ast.uses.len() {
+        let Option::Some(decl) = ast.uses.at(i) else {
+            continue;
+        };
+        if decl.public {
+            continue;
+        }
+        for j in 0..list_len(in ast, decl.names) {
+            let Option::Some(item) = ast.use_names
+                .at(widen_u64(list_at(in ast, decl.names, j))) else {
+                continue;
+            };
+            if item.alias != none() {
+                continue;
+            }
+            let name = lint_name_bytes(in ast, item.name);
+            if !name.as_slice().eq(in "..".as_bytes()) {
+                continue;
+            }
+            let start = widen_u64(item.start);
+            let end = widen_u64(item.end);
+            if start <= end && end <= bytes.len() && bytes[start..end].eq(in "..".as_bytes()) {
+                found_at(in ast, in sorted, GroupRestriction::RestImports, start, end, inout r#out);
+            }
+        }
+    }
+}
+
 /// One walk of the file's tokens.
 pub fn restriction_text(
     in ast: Ast,
@@ -572,6 +610,7 @@ pub fn restriction_text(
     in bytes: Slice[u8],
     inout r#out: ChunkSeq[IdiomFinding],
 ) {
+    rest_import_findings(in ast, in sorted, in bytes, inout r#out);
     // The last token of the `test` block being read.
     let mut inside: u64 = 0;
     let mut at: u64 = 0;
@@ -638,5 +677,53 @@ pub fn restriction_text(
             byte_order(in ast, in sorted, in tokens, in bytes, at, inout r#out);
         }
         at = at +% 1;
+    }
+}
+
+test {
+    use @vesper/ast::lower::lower_source;
+    use @vesper/lint::checks::check_id;
+
+    fn rest_findings(in text: Str, expected: u64) -> bool {
+        let bytes = text.as_bytes();
+        let parsed = lower_source(in text);
+        if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
+            return false;
+        }
+        let sorted = ChunkSeq::new[u32]();
+        let mut findings = ChunkSeq::new[IdiomFinding]();
+        rest_import_findings(in parsed.ast, in sorted.as_slice(), in bytes, inout findings);
+        if findings.len() != expected {
+            return false;
+        }
+        for i in 0..findings.len() {
+            let Option::Some(finding) = findings.try_get(i) else {
+                return false;
+            };
+            if finding.code != check_id(CheckedRule::Restriction, GroupRestriction::RestImports)
+                || finding.start > finding.end
+                || finding.end > bytes.len()
+                || !bytes[finding.start..finding.end].eq(in "..".as_bytes())
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_private_rest_import_findings_use_ast_marker_spans() -> bool {
+        rest_findings(
+            in "use self::b::..; use self::b::{f, ..,}; use @fixture/pkg::{..}; use super::x::{f as g, h as _, ..}; fn main() -> u64 { 42 }",
+            4,
+        )
+            && rest_findings(in "use self::b::{f, /* .. */ h as _}; fn main() -> u64 { 42 }", 0)
+    }
+
+    fn test_rest_imports_do_not_report_ranges_or_plain_imports() -> bool {
+        rest_findings(
+            in "use self::b::f; fn f() -> u64 { let mut n = 0; for i in 0..5 { n = n +% i; } n }",
+            0,
+        )
+            && rest_findings(in "fn f() -> u64 { 42 } // ..", 0)
     }
 }
