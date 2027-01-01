@@ -80,7 +80,7 @@ on that exact emission using `--trust=0`; the original 51 baseline statements
 and six selected mutation statements audited only standard
 `propext, Classical.choice, Quot.sound`, no sorry or admissions. The additive
 replay rechecked the 51 baseline statements and adds 26 kernel/audit
-statements, for 77 baseline statements at the second head; the complete enumeration extension added another 22 audited kernel statements (99 total). The declaration producer extension below adds 28 distinct kernel statements (127 total). See below.
+statements, for 77 baseline statements at the second head; the complete enumeration extension added another 22 audited kernel statements (99 total). The declaration producer extension adds 28 distinct kernel statements (127 total); the direct binding extension adds 33 distinct statements (160 total). See below.
 No hosted CI run claimed.
 
 - **28 concrete actual emitted observation equations** with independent
@@ -293,14 +293,16 @@ exact-source evidence. No hosted CI or compiler production change.
 
 ## Actual full declaration producer and validation linked to read_modes
 
-The next extension discharges the previous arbitrary declaration
+The declaration extension discharges the previous arbitrary declaration
 generation subcall premise. It adds five exact checked Lean modules
 (28 distinct kernel/audit statements) without changing the source
-or the normal Lean emission. The remaining direct-argument binding
-premise is explicit: for each visited AST argument with written
+or the normal Lean emission. At that head the remaining direct-argument binding
+premise was explicit: for each visited AST argument with written
 projections, the actual emitted `direct_argument$fuel` subcall must
-return the given direct row at sufficient fuel. It is not a proof
-of the arbitrary root/alias/name resolver.
+return the given direct row at sufficient fuel. The direct binding extension below derives that actual returned-row
+premise for the reduced canonical checker adapter. Neither extension
+proves the full lexical root/alias/name resolver or concrete IR slot
+identity.
 
 - **DeclGeneration (5):** actual `projections_of` blocks1–27, nested
   arbitrary parameter/path/component loops; actual zero-count skip,
@@ -423,6 +425,133 @@ Lean pairs refer to prior runs with the same source bytes; they were
 not re-executed in this final extension. No hosted CI or production
 compiler change. All nine production source blob locks rechecked
 against current main and unchanged.
+
+## Actual direct_argument and field_root binding producer
+
+The direct binding extension discharges the remaining previous actual
+direct_argument returned-row subcall premise for the reduced canonical
+checker adapter. Six additional modules (33 distinct audited kernel
+statements) use the exact same source/normal emission:
+
+- **FieldRoot (4):** actual `field_root$fuel` finite parent walk,
+  including index bounds, resolved unqualified E_NAME with present
+  site, E_FIELD parent continuation, other expression refusal, and
+  bounded cycle/exhaustion refusal. A successful root result has a
+  checked inductive chain of field-name words in leaf-to-root order,
+  ending at a present named root row of the supplied checker table.
+  This is not a proof the field words have their actual types or that
+  the corresponding lowered IR root slot is that root.
+- **DirectGate (2):** actual short-circuit guard chain: prior found
+  expression, explicit marker, pass mismatch, actual field_root result,
+  callee kind or qualification, and shadowed callee; then actual
+  resolved callee index, signature effect/arity and formal pass
+  refusal. All emitted branches and successful continuation are
+  represented, including the distinction between the returned argument
+  expression id and its resolved field root.
+- **DirectLoops (5):** actual complete nested expression/argument
+  traversal, candidate call containment and exact actual argument
+  span match, skip/accept/refuse, and final result at sufficient
+  computed fuel. It returns the actual (argument expression, call
+  expression, argument position), not a root slot.
+- **DirectComposition (5):** derive the actual direct_argument
+  subcall result for every projected AST argument from the verified
+  binding model, with conservative bounded subcall fuel readiness.
+  Theorems `projections_of_from_binding` and
+  `read_modes_from_direct_binding` compose the actual whole
+  declaration producer, direct binding, argument validation and
+  canonical mode publication. The previous real direct_argument
+  returned-row equality is now derived, not an external premise.
+- **DirectCandidate (8):** a successful non-sentinel binding has an
+  actual candidate call and argument from the supplied finite typed
+  checker rows, exact source spans, explicit/pass/formal guard success,
+  and the verified root field-chain witness.
+- **DirectUnique (9):** under the explicit checker expression-count
+  bound excluding the u32 absent sentinel, an accepted non-sentinel
+  actual direct_argument result has **exactly one** matching candidate
+  among an independent flattened list of enclosing call and matching
+  argument spans. The root field-chain and successful candidate hold
+  together with that uniqueness. No claim about malformed source
+  identity outside the admitted word/canonical-row domain.
+
+The final composed producer theorem `read_modes_from_direct_binding`
+requires admitted canonical AST/type/name/IR rows, finite fuel and
+word/offset bounds, but no externally supplied direct_argument return.
+The field_root model follows only supplied checker field rows and
+their already-resolved site; it does not prove `field_path` type
+resolution, source parser/interner/lexical binding, or actual lowerer
+slot/root/alias/version/physical representation correspondence. An
+implicit ordinary argument selected by read_modes does not necessarily
+go through the explicit direct_argument guard. The actual
+`projections_sound` type/overlap/shared-use/forwarding checker remains
+separate (case23 demonstrates why separate nonoverlap is needed).
+The packed wire, ownership proof model and full Chapter 1 criterion
+are not inferred from this producer.
+
+Final direct binding validation: fresh unchanged exact normal emitted
+Lean SHA, all 127 prior baseline statements and 33 new statements
+kernel-checked (160 distinct baseline statements). Every audit report
+verified standard subset of `propext, Classical.choice, Quot.sound`.
+No warning/error/sorry. Prior 13 namespace-copy statements also replayed
+but not counted twice. Exact unchanged original 28 state controls
+checker JSON[], evaluator42/native42; all nine current main source
+blob locks unchanged.
+
+A separate supplemental runtime probe (`CanonicalProjectionRootProbe.md`)
+does not modify the original fixture or its hash. It appends exact
+probe source to the original after renaming its main, resulting SHA256
+`b2d31c6900409ab9f3d6ba25b9358fc0cfd743d97a8cb3d69fa6f92a6683f524`.
+It checks nested field walk; absent-site, out-of-bounds parent, self-cycle,
+qualified name, nonfield, mutual-cycle and out-of-range refusal; then
+a nested direct argument where the selected expression is 0, while the
+root is 4, call is 2 and position is 0. The ten checks execute on the
+actual retained helper code (canonical checker adapter), not the
+abstract model. Actual checker JSON[], evaluator42/native42.
+
+Three new genuine single-hunk mutations applied separately to that
+supplemental source all check [], build and change evaluator/native
+observations, without changing the oracle:
+
+| Mutation | Evaluator and native exit |
+| --- | --- |
+| Remove actual field_root site guard | 102 |
+| Skip actual field_root nonfield rejection | 106 |
+| Return the resolved root instead of the actual argument expression | 110 |
+
+Old → new fragments:
+
+```vesper
+if ex.kind == E_NAME && ex.y == 0 && ex_site(in ck, at) != NONE64 {
+```
+→
+```vesper
+if ex.kind == E_NAME && ex.y == 0 {
+```
+
+```vesper
+if ex.kind != E_FIELD {
+            return NONE32;
+        }
+        at = ex.x;
+```
+→
+```vesper
+at = ex.x;
+```
+
+```vesper
+found = arg.expr;
+```
+→
+```vesper
+found = field_root(in ck, arg.expr);
+```
+
+Five original direct_argument source mutations 4/5/6/7/8 were also
+rechecked, rebuilt and rerun on the original unchanged oracle;
+both evaluator/native returned 111/106/108/107/109. Other prior
+source mutations and mutated kernel emission pairs are historical
+same-source evidence, not rerun in this extension. No CI or production
+code change.
 
 ## Independent complete fixture cases
 
@@ -773,10 +902,19 @@ done
 sed 's/Vesper\.CanonicalProjection/Vesper.CanonicalPermutation/g' \
   "$proofs/CanonicalProjectionPermutationProof.lean" >PermutationLinked.lean
 LEAN_PATH="$work" "$LEAN" --trust=0 -o PermutationLinked.olean PermutationLinked.lean
-for name in DeclGeneration DeclValidation DeclProducerComposition DeclEncoding DeclValidity; do
+for name in DeclGeneration DeclValidation DeclProducerComposition DeclEncoding DeclValidity FieldRoot DirectGate DirectLoops DirectComposition DirectCandidate DirectUnique; do
   cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
   LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
 done
+# Separate supplemental root fixture; leave original source unchanged.
+sed 's/^fn main() -> u64 {/fn original_main() -> u64 {/' replay_final.ves >root_probe.ves
+awk '/^```vesper$/{p=1;next}/^```$/{p=0}p' \
+  "$proofs/CanonicalProjectionRootProbe.md" >>root_probe.ves
+sha256sum root_probe.ves
+"$VESPER" check --json root_probe.ves
+"$VESPER" run root_probe.ves --fuel 100000000
+"$VESPER" build root_probe.ves -o root_probe
+./root_probe # expected exit42
 ```
 (The source SHA includes the final newline after the last blank line;
 the two segments' final blank lines intentionally preserve the original
