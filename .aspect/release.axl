@@ -1,0 +1,308 @@
+"""Build and publish the GitHub release of the compiler and tools for a merge wave.
+
+.github/workflows/release.yml runs these (docs/releases.md). `release-plan`
+names the release, `release-tools` builds the tools beside a linked compiler,
+`release-archive` packages one host's toolchain and checks that the unpacked
+archive builds a program, and `publish-release` creates the release.
+"""
+
+load("@std//hash.axl", "sha256")
+load("./lib/bazel_exec.axl", "executable")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
+load("./shipped-compiler.axl", "VESPER_TOOL_NAMES")
+
+HOST_LINUX = "x86_64-linux"
+HOST_MACOS = "aarch64-macos"
+HOST_WINDOWS = "x86_64-windows"
+
+_COMPILER = "vesper"
+_TOOL_PREFIX = "vesper-"
+_RECEIPT_CHECKER = "vesper-receipt-checker.wasm"
+_RECEIPT_CHECKER_SOURCE = "tools/receipt-component/" + _RECEIPT_CHECKER
+_RECEIPT_RUNTIME = "vesper-receipt-runtime"
+_WASMTIME = "@wasmtime//:wasmtime"
+
+# The tools whose packages do not build for Windows (`_NO_WINDOWS_TOOLS` in
+# BUILD.bazel).
+WINDOWS_EXCLUDED_TOOLS = ["anvil", "fetch", "registry"]
+
+# The tools whose package is not `packages/vesper-tool-<name>`.
+_TOOL_PACKAGES = {"anvil": "packages/vesper-anvil/runner"}
+
+# The native libraries a tool's package links (`_TOOL_LINK_LIBRARIES` in
+# BUILD.bazel).
+_CRYPTO = "//crates/vesper-crypto-sys:vesper-crypto-sys-static"
+_WARP_KEYS = "//:vesper_warp_keys"
+_WASMTIME_C_API = {
+    HOST_MACOS: "@wasmtime_c_api_macos_aarch64//:static",
+    HOST_WINDOWS: "@wasmtime_c_api_windows_x86_64//:static",
+}
+
+_TAG_PREFIX = "wave-"
+_WAVE_TITLES = ["Wave ", "Waves "]
+_SHORT_SHA = 7
+_HISTORY_PAGE = 100
+_ARCHIVE_PREFIX = "vesper-"
+_ARCHIVE_SUFFIX = ".tar.xz"
+_MISSING_SUFFIX = ".missing"
+_CHECKSUMS = "SHA256SUMS"
+_ASSETS = "target/release"
+_EXAMPLE = "examples/fibonacci.ves"
+_EXAMPLE_EXIT = 55
+_EVENT_PUSH = "push"
+_EVENT_PULL_REQUEST = "pull_request"
+
+def wave_number(message: str) -> int | None:
+    """The wave that a commit message's title lands, the last one if it names two."""
+    title = message.split("\n")[0]
+    for prefix in _WAVE_TITLES:
+        if title.startswith(prefix) and ":" in title:
+            last = title[len(prefix):].split(":")[0].split(" ")[-1]
+            if last.isdigit():
+                return int(last)
+    return None
+
+def release_name(commits: list) -> struct | None:
+    """The release of `commits[0]`; `commits` is its history, newest first.
+
+    A wave merge is released as `wave-N`. A later commit is released as
+    `wave-N-<short sha>` after the newest wave behind it.
+    """
+    for index, commit in enumerate(commits):
+        number = wave_number(commit["message"])
+        if number != None:
+            tag = _TAG_PREFIX + str(number)
+            if index:
+                tag += "-" + commits[0]["sha"][:_SHORT_SHA]
+            return struct(tag = tag, wave = number, is_wave_merge = index == 0)
+    return None
+
+def tool_specs(host: str) -> list:
+    """The tools that ship for `host`, each with its package and native libraries."""
+    specs = []
+    for name in VESPER_TOOL_NAMES:
+        if host == HOST_WINDOWS and name in WINDOWS_EXCLUDED_TOOLS:
+            continue
+        libraries = []
+        if name in ["attest", "publish"]:
+            libraries = [_CRYPTO]
+        elif name in ["fetch", "registry"]:
+            libraries = [_CRYPTO, _WARP_KEYS]
+        elif name == "script-sandbox" and host in _WASMTIME_C_API:
+            libraries = [_WASMTIME_C_API[host]]
+        specs.append({
+            "name": _TOOL_PREFIX + name,
+            "package": _TOOL_PACKAGES.get(name, "packages/vesper-tool-" + name),
+            "libraries": libraries,
+        })
+    return specs
+
+def is_latest(wave: int, latest_tag: str | None) -> bool:
+    """Whether a release of `wave` becomes the repository's latest release."""
+    if not latest_tag or not latest_tag.startswith(_TAG_PREFIX):
+        return True
+    number = latest_tag[len(_TAG_PREFIX):].split("-")[0]
+    return not number.isdigit() or wave >= int(number)
+
+def release_notes(repo: str, sha: str, wave: int, missing: dict) -> str:
+    """The release text. `missing` maps an archive name to the tools it lacks."""
+    lines = [
+        "The Vesper compiler and tools at wave %d, built from [`%s`](https://github.com/%s/commit/%s)." % (wave, sha[:_SHORT_SHA], repo, sha),
+        "",
+        "Unpack the archive for your host and run `vesper` from its folder. It finds the `vesper-<tool>` programs beside it.",
+        "",
+        "- `vesper build` needs the host C toolchain: GCC or Clang on Linux and macOS, the MSVC build tools on Windows.",
+        "- Linux x86-64 needs glibc 2.38 or later.",
+        "- macOS needs Apple silicon and macOS 26 or later.",
+        "- The Windows archive has no `%s`, which do not build there." % "`, `".join([_TOOL_PREFIX + name for name in WINDOWS_EXCLUDED_TOOLS]),
+        "- `%s` lists the SHA-256 of each archive." % _CHECKSUMS,
+    ]
+    for archive, tools in sorted(missing.items()):
+        lines += ["", "`%s` lacks %s, which failed to build." % (archive, ", ".join(["`%s`" % tool for tool in tools]))]
+    return "\n".join(lines) + "\n"
+
+def _env(ctx, name: str) -> str:
+    value = ctx.std.env.var(name)
+    if not value:
+        ctx.std.process.exit(2, name + " is not set")
+    return value
+
+def _output(ctx, values: dict):
+    path = _env(ctx, "GITHUB_OUTPUT")
+    ctx.std.fs.try_append(path, "".join(["%s=%s\n" % (key, value) for key, value in values.items()]))
+
+def _gh(ctx, root: str, argv: list) -> str:
+    return capture(ctx, "gh", ["api"] + argv, root)
+
+def _tag_exists(ctx, root: str, repo: str, tag: str) -> bool:
+    # GitHub matches refs by prefix: wave-20 also lists wave-203.
+    refs = json.decode(_gh(ctx, root, ["repos/%s/git/matching-refs/tags/%s" % (repo, tag)]))
+    return any([ref["ref"] == "refs/tags/" + tag for ref in refs])
+
+def _history(ctx, root: str, repo: str, sha: str) -> list:
+    rows = _gh(ctx, root, ["repos/%s/commits?sha=%s&per_page=%d" % (repo, sha, _HISTORY_PAGE), "--jq", ".[] | {sha, message: .commit.message} | @json"])
+    return [json.decode(row) for row in rows.splitlines() if row]
+
+def _plan(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    repo = _env(ctx, "REPO")
+    sha = _env(ctx, "SHA")
+    event = _env(ctx, "EVENT")
+    name = release_name(_history(ctx, root, repo, sha))
+    if not name:
+        ctx.std.process.exit(1, "No wave merge in the last %d commits of %s" % (_HISTORY_PAGE, sha))
+    release = True
+    if event == _EVENT_PUSH and not name.is_wave_merge:
+        release = False
+    elif event != _EVENT_PULL_REQUEST and _tag_exists(ctx, root, repo, name.tag):
+        release = False
+    _output(ctx, {
+        "release": "true" if release else "false",
+        "tag": name.tag,
+        "wave": name.wave,
+        "windows_tools": json.encode(tool_specs(HOST_WINDOWS)),
+    })
+    ctx.std.io.stdout.write("%s %s\n" % ("Releasing" if release else "Nothing to release for", name.tag))
+    return 0
+
+release_plan = task(
+    kind = "release-plan",
+    group = ["ci"],
+    summary = "Name the release of a commit and say whether to build it",
+    implementation = _plan,
+)
+
+def _build_tools(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if len(ctx.args.tool_args) != 2:
+        ctx.std.process.exit(2, "usage: aspect ci release-tools -- COMPILER DIRECTORY")
+    compiler, directory = [root_path(root, path) for path in ctx.args.tool_args]
+    fs = ctx.std.fs
+    fs.create_dir_all(directory)
+    fs.copy(compiler, directory + "/" + _COMPILER)
+    for spec in tool_specs(HOST_MACOS):
+        search = []
+        for label in spec["libraries"]:
+            search += ["--link-search", executable(ctx, root, label).rpartition("/")[0]]
+        arguments = ["build", spec["package"], "-o", directory + "/" + spec["name"]] + search
+        # A tool that fails leaves the others to build; release-archive
+        # reports it and fails the job.
+        if not command(ctx, compiler, arguments, root).status().success:
+            ctx.std.io.stderr.write("release-tools: %s did not build\n" % spec["name"])
+    fs.copy(root + "/" + _RECEIPT_CHECKER_SOURCE, directory + "/" + _RECEIPT_CHECKER)
+    fs.copy(executable(ctx, root, _WASMTIME), directory + "/" + _RECEIPT_RUNTIME)
+    return 0
+
+release_tools = task(
+    kind = "release-tools",
+    group = ["ci"],
+    summary = "Build the shipped tools with a linked compiler, beside a copy of it",
+    implementation = _build_tools,
+    args = {"tool_args": args.trailing_var_args(description = "COMPILER DIRECTORY.")},
+)
+
+def _smoke(ctx, root: str, archive: str, name: str):
+    """Unpack `archive` and build and run a program with the compiler in it."""
+    work = scratch_dir(ctx, "vesper-release-smoke-")
+    check(ctx, "tar", ["-xJf", archive, "-C", work], root)
+    compiler = work + "/" + name + "/" + _COMPILER
+    ctx.std.fs.copy(root + "/" + _EXAMPLE, work + "/example.ves")
+    check(ctx, compiler, ["--version"], work)
+    check(ctx, compiler, ["build", "example.ves", "-o", "example"], work)
+    code = exit_code(command(ctx, work + "/example", [], work).status())
+    if code != _EXAMPLE_EXIT:
+        ctx.std.process.exit(1, "%s built from %s exited %d, not %d" % (_EXAMPLE, archive, code, _EXAMPLE_EXIT))
+
+def _archive(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if len(ctx.args.tool_args) != 2 or ctx.args.tool_args[1] not in [HOST_LINUX, HOST_MACOS]:
+        ctx.std.process.exit(2, "usage: aspect ci release-archive -- DIRECTORY %s|%s" % (HOST_LINUX, HOST_MACOS))
+    source = root_path(root, ctx.args.tool_args[0])
+    host = ctx.args.tool_args[1]
+    name = _ARCHIVE_PREFIX + _env(ctx, "TAG") + "-" + host
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "vesper-release-")
+    stage = work + "/" + name
+    fs.create_dir_all(stage)
+    for file in [_COMPILER, _RECEIPT_CHECKER, _RECEIPT_RUNTIME]:
+        fs.copy(source + "/" + file, stage + "/" + file)
+    missing = []
+    for spec in tool_specs(host):
+        if fs.exists(source + "/" + spec["name"]):
+            fs.copy(source + "/" + spec["name"], stage + "/" + spec["name"])
+        else:
+            missing.append(spec["name"])
+    packed = work + "/" + name + _ARCHIVE_SUFFIX
+    check(ctx, "tar", ["-cJf", packed, "-C", work, name], root)
+    _smoke(ctx, root, packed, name)
+    assets = root + "/" + _ASSETS
+    fs.create_dir_all(assets)
+    fs.copy(packed, assets + "/" + name + _ARCHIVE_SUFFIX)
+    if missing:
+        fs.write(assets + "/" + name + _ARCHIVE_SUFFIX + _MISSING_SUFFIX, "\n".join(missing) + "\n")
+        ctx.std.process.exit(1, "%s lacks %s" % (name, ", ".join(missing)))
+    return 0
+
+release_archive = task(
+    kind = "release-archive",
+    group = ["ci"],
+    summary = "Package one host's compiler and tools and check the archive",
+    implementation = _archive,
+    args = {"tool_args": args.trailing_var_args(description = "DIRECTORY HOST.")},
+)
+
+def _file_sha256(ctx, path: str) -> str:
+    digest = sha256()
+    for chunk in ctx.std.fs.open(path):
+        digest.update(chunk)
+    return digest.hexdigest()
+
+def _publish(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if len(ctx.args.tool_args) != 1:
+        ctx.std.process.exit(2, "usage: aspect ci publish-release -- ASSETS_DIRECTORY")
+    assets = root_path(root, ctx.args.tool_args[0])
+    repo = _env(ctx, "REPO")
+    sha = _env(ctx, "SHA")
+    tag = _env(ctx, "TAG")
+    wave = int(_env(ctx, "WAVE"))
+    if _tag_exists(ctx, root, repo, tag):
+        ctx.std.io.stdout.write("publish-release: %s exists already\n" % tag)
+        return 0
+    archives = []
+    missing = {}
+    for entry in ctx.std.fs.read_dir(assets):
+        file = entry.path.rpartition("/")[2]
+        if file.endswith(_MISSING_SUFFIX):
+            missing[file.removesuffix(_MISSING_SUFFIX)] = ctx.std.fs.read_to_string(assets + "/" + file).split()
+        elif file.startswith(_ARCHIVE_PREFIX + tag + "-"):
+            archives.append(file)
+    if _ARCHIVE_PREFIX + tag + "-" + HOST_LINUX + _ARCHIVE_SUFFIX not in archives:
+        ctx.std.process.exit(1, "The Linux archive of %s is missing from %s" % (tag, assets))
+    checksums = assets + "/" + _CHECKSUMS
+    ctx.std.fs.write(checksums, "".join(["%s  %s\n" % (_file_sha256(ctx, assets + "/" + file), file) for file in sorted(archives)]))
+    work = scratch_dir(ctx, "vesper-release-notes-")
+    ctx.std.fs.write(work + "/notes.md", release_notes(repo, sha, wave, missing))
+    latest = command(ctx, "gh", ["api", "repos/%s/releases/latest" % repo, "--jq", ".tag_name"], root).stdout("piped").stderr("null").spawn().wait_with_output()
+    latest_tag = latest.stdout.strip() if latest.status.success else None
+    check(ctx, "gh", ["release", "create", tag] + [assets + "/" + file for file in sorted(archives)] + [
+        checksums,
+        "--repo",
+        repo,
+        "--target",
+        sha,
+        "--title",
+        "Vesper " + tag.replace("-", " ", 1),
+        "--notes-file",
+        work + "/notes.md",
+        "--latest=" + ("true" if is_latest(wave, latest_tag) else "false"),
+    ], root)
+    return 0
+
+publish_release = task(
+    kind = "publish-release",
+    group = ["ci"],
+    summary = "Publish the host archives of a wave as a GitHub release",
+    implementation = _publish,
+    args = {"tool_args": args.trailing_var_args(description = "ASSETS_DIRECTORY.")},
+)
