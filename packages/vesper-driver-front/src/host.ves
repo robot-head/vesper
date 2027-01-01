@@ -129,13 +129,14 @@ use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{
     BridgeError,
     BridgeLowered,
+    DECLINE_BUFFER_TYPES,
     bridge_declined,
     bridge_lower,
     decline_name,
     error_code,
     error_kind_name,
 };
-use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion, original_span_words};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
@@ -196,6 +197,7 @@ use @vesper/run-input::{
     run_checked_chrono,
     run_checked_observed,
 };
+use self::assemble::FileMap;
 use self::check::{CH_LF, report_text};
 use self::front::{
     expanded_source,
@@ -343,6 +345,8 @@ pub struct HostSession {
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
+    // The source maps of the package's files whose sugar was expanded.
+    file_maps: ChunkSeq[FileMap],
     // The names of the root package's public items, each NUL-terminated:
     // the package's own interface.
     root_public: ChunkSeq[u8],
@@ -412,6 +416,7 @@ pub fn host_session_new() -> HostSession {
         gave_up: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
+        file_maps: ChunkSeq::new[FileMap](),
         root_public: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
         words: ChunkSeq::new[u64](),
@@ -855,6 +860,7 @@ fn check_report(
         diagnostic_dawn,
         explain,
         fields,
+        file_maps,
         graph,
         json,
         pairs,
@@ -2766,7 +2772,7 @@ impl HostSession {
 // The layout version of the assembled stream (`assembled_format` of
 // assemble.ves), and the tag of a stream that holds the assembly (a graph
 // handed back has the other).
-const ASSEMBLED_FORMAT: u64 = 3;
+const ASSEMBLED_FORMAT: u64 = 4;
 const ASSEMBLED_HERE: u64 = 0;
 // `dh_print`'s stream for stderr.
 const STREAM_STDERR: u32 = 2;
@@ -3128,7 +3134,8 @@ pub fn dh_check_refusal(in s: HostSession, answer: i64) -> Option[CheckRefusal] 
 // The caller supplies the fields when it checked the Bridge-lowered AST.
 pub fn dh_localize_fields(in s: HostSession, in fields: Slice[u8]) -> ChunkSeq[u8] {
     let files = dh_graph_files(in s);
-    localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in fields)
+    let authored = authored_fields(in files.as_slice(), in s.file_maps.as_slice(), in fields);
+    localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in authored.as_slice())
 }
 
 // `text` with the names of the session's merged module spelled as their
@@ -4799,6 +4806,7 @@ fn vsys_ast_for(in s: HostSession) -> Option[Ast] {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
         BridgeLowered::BridgeRejected(_) => Option::None,
+        BridgeLowered::BridgeUntyped(_) => Option::None,
         BridgeLowered::BridgeDeclined(_) => Option::None,
     }
 }
@@ -4846,6 +4854,7 @@ fn vsys_run(
         diagnostic_dawn,
         exclusive,
         fields,
+        file_maps,
         graph,
         include_tests,
         json,
@@ -4894,6 +4903,7 @@ fn check_libraries(
         count,
         diagnostic_dawn,
         fields,
+        file_maps,
         graph,
         json,
         merged,
@@ -4944,8 +4954,13 @@ fn check_libraries(
         s.refused = true;
         return failed_with(inout s.text, in unproven.as_slice());
     }
+    let mut untyped = false;
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
+        BridgeLowered::BridgeUntyped(a) => {
+            untyped = true;
+            module_above_garbage(base, sink a)
+        },
         BridgeLowered::BridgeRefused(why) => {
             s.refused = true;
             return refused_buffer(inout s.text, in why.as_slice());
@@ -4995,6 +5010,10 @@ fn check_libraries(
             s.gave_up = s.typer_check;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
+    }
+    // The check found no error, but the rules on foreign memory have not run.
+    if untyped {
+        return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, DECLINE_BUFFER_TYPES);
     }
     if !has_drop_functions(in lowered) {
         return PASS_DONE;
@@ -5062,6 +5081,7 @@ pub fn dh_check_libraries(
         count,
         diagnostic_dawn,
         fields,
+        file_maps,
         graph,
         json,
         merged,
@@ -5121,7 +5141,18 @@ fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq
 // their files (`localize_diagnostics_stream`) and printed as
 // `package_diagnostics` prints them, as JSON or against each file's text.
 fn package_report(
-    inout s.{explain, text, count, diagnostic_dawn, fields, graph, json, pairs, quiet}: HostSession
+    inout s.{
+        explain,
+        file_maps,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        json,
+        pairs,
+        quiet
+    }: HostSession
 ) -> i64 eff [Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
@@ -5130,10 +5161,15 @@ fn package_report(
         return wrapping_i64(s.count);
     }
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let authored = authored_fields(
+        in files.as_slice(),
+        in s.file_maps.as_slice(),
+        in s.fields.as_slice(),
+    );
     let localized = localize_diagnostics_stream(
         in files.as_slice(),
         in s.pairs.as_slice(),
-        in s.fields.as_slice(),
+        in authored.as_slice(),
     );
     s.text.clear();
     if s.json {
@@ -5174,7 +5210,7 @@ fn package_report(
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
-        let text = match graph_text_of(in files.as_slice(), in display) {
+        let text = match authored_text_of(in files.as_slice(), in display) {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_REPORT_FILE_NOT_UTF8),
         };
@@ -5193,6 +5229,192 @@ fn package_report(
     }
     dh_print(STREAM_STDERR, in terminal.as_slice());
     wrapping_i64(s.count)
+}
+
+// The source maps at `r` (the `maps` section of `assembled_words`).
+fn assembled_file_maps(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[FileMap] {
+    let mut maps = ChunkSeq::new[FileMap]();
+    let count = r.word(in b);
+    for _ in 0..count {
+        let display = assembled_text(inout r, in b);
+        let len = r.word(in b);
+        let mut rows = ChunkSeq::with_capacity[u64](len);
+        for _ in 0..len {
+            rows.push(r.word(in b));
+        }
+        maps.push(FileMap { display, rows });
+    }
+    maps
+}
+
+// The map of the file shown as `display`, by its index in `maps`.
+fn file_map_index(in maps: Slice[FileMap], in display: Slice[u8]) -> Option[u64] {
+    for i in 0..maps.len() {
+        if let Option::Some(map) = maps.try_get(i) {
+            if display.eq(in map.display.as_slice()) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// A span of the file shown as `display`, as its author wrote it: a span of
+// an expansion is where the text came from.
+fn authored_span(
+    in maps: Slice[FileMap],
+    in display: Slice[u8],
+    start: u64,
+    end: u64,
+) -> (u64, u64) {
+    let Option::Some(i) = file_map_index(in maps, in display) else {
+        return (start, end);
+    };
+    match maps.try_get(i) {
+        Option::Some(map) => original_span_words(in map.rows, start, end),
+        Option::None => (start, end),
+    }
+}
+
+// An expanded file of the graph: its range in the joined source, its map's
+// index, and where the text its author wrote stands.
+copy struct ExpandedFile {
+    base: u64,
+    end: u64,
+    map: u64,
+    authored: Option[u64],
+}
+
+// The diagnostics `fields` of a check of the joined source, with the spans
+// in expansions moved to the text their authors wrote. That text follows
+// the expansion among `files`, under the same shown path.
+fn authored_fields(
+    in files: Slice[u8],
+    in maps: Slice[FileMap],
+    in fields: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut authored = ChunkSeq::new[u8]();
+    authored.extend(in fields);
+    if maps.is_empty() {
+        return authored;
+    }
+    let mut expanded = ChunkSeq::new[ExpandedFile]();
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    for _ in 0..count {
+        let base = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..at +% shown_len];
+        at = at +% shown_len;
+        let text_len = read_word(in files, inout at);
+        at = at +% text_len;
+        let Option::Some(map) = file_map_index(in maps, in shown) else {
+            continue;
+        };
+        let mut known = false;
+        for i in 0..expanded.len() {
+            if let Option::Some(file) = expanded.try_get(i) {
+                if file.map == map {
+                    let _ = expanded.try_set(
+                        i,
+                        ExpandedFile {
+                            base: file.base,
+                            end: file.end,
+                            map,
+                            authored: Option::Some(base),
+                        },
+                    );
+                    known = true;
+                }
+            }
+        }
+        if !known {
+            expanded.push(ExpandedFile {
+                base,
+                end: base +% text_len,
+                map,
+                authored: Option::None,
+            });
+        }
+    }
+    let mut pos: u64 = 0;
+    let diagnostics = read_word(in fields, inout pos);
+    for _ in 0..diagnostics {
+        // The code and the message.
+        skip_text(in fields, inout pos);
+        skip_text(in fields, inout pos);
+        move_span(inout authored, in expanded.as_slice(), in maps, in fields, inout pos);
+        let related = read_word(in fields, inout pos);
+        for _ in 0..related {
+            move_span(inout authored, in expanded.as_slice(), in maps, in fields, inout pos);
+            skip_text(in fields, inout pos);
+        }
+        if read_word(in fields, inout pos) == HELP_PRESENT {
+            skip_text(in fields, inout pos);
+        }
+    }
+    authored
+}
+
+fn skip_text(in fields: Slice[u8], inout pos: u64) {
+    let len = read_word(in fields, inout pos);
+    pos = pos +% len;
+}
+
+// Moves the span at `pos` of `fields` to its author's text in `authored`.
+fn move_span(
+    inout authored: ChunkSeq[u8],
+    in expanded: Slice[ExpandedFile],
+    in maps: Slice[FileMap],
+    in fields: Slice[u8],
+    inout pos: u64,
+) {
+    let start_at = pos;
+    let start = read_word(in fields, inout pos);
+    let end_at = pos;
+    let end = read_word(in fields, inout pos);
+    for i in 0..expanded.len() {
+        let Option::Some(file) = expanded.try_get(i) else {
+            continue;
+        };
+        if start < file.base || start > file.end || end < start || end > file.end {
+            continue;
+        }
+        let Option::Some(base) = file.authored else {
+            return;
+        };
+        if let Option::Some(map) = maps.try_get(file.map) {
+            let (first, last) = original_span_words(
+                in map.rows,
+                start -% file.base,
+                end -% file.base,
+            );
+            let _ = authored.try_write_u64_le(start_at, base +% first);
+            let _ = authored.try_write_u64_le(end_at, base +% last);
+        }
+        return;
+    }
+}
+
+// The text its author wrote of the file shown as `display`: the last text
+// under that path, which follows the file's expansion if it has one.
+fn authored_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    let mut found: Option[(u64, u64)] = Option::None;
+    for _ in 0..count {
+        let _ = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..at +% shown_len];
+        at = at +% shown_len;
+        let text_len = read_word(in files, inout at);
+        if shown.eq(in display) {
+            found = Option::Some((at, at +% text_len));
+        }
+        at = at +% text_len;
+    }
+    let (start, end) = found?;
+    String::from_utf8(in files[start..end])
 }
 
 // The text of the file shown as `display` in a files stream.
@@ -5307,6 +5529,7 @@ impl HostSession {
         inout self.{
             explain,
             fields,
+            file_maps,
             first,
             graph,
             merged,
@@ -5372,6 +5595,8 @@ impl HostSession {
             put_len_bytes(inout pairs, in internal.as_slice());
             put_len_bytes(inout pairs, in shown.as_slice());
         }
+        let maps_at = r.pos;
+        let maps = assembled_file_maps(inout r, in bytes);
         let count = r.word(in bytes);
         if count == 0 {
             self.vsys = graph_vsys_count(in graph) != 0;
@@ -5394,6 +5619,11 @@ impl HostSession {
             self.pairs = kept.pairs;
             self.root_public = kept.own;
             self.sugar.extend(in kept.sugar.as_slice());
+            // Read again, because `kept_assembled` rewound the heap that
+            // holds `maps`.
+            let kept_bytes = word_bytes(in words[(maps_at / WORD_BYTES)..words.len()]);
+            let mut kept_reader = word_reader();
+            self.file_maps = assembled_file_maps(inout kept_reader, in kept_bytes.as_slice());
             return PASS_DONE;
         }
         if regions != NO_SUGAR_ORIGINS {
@@ -5403,11 +5633,12 @@ impl HostSession {
         let mut stream: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_u64(inout stream, count);
         let mut terminal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let files = graph_text(in self.graph.as_slice(), GraphText::DiagnosticFiles);
         for _ in 0..count {
             let file = r.word(in bytes);
             let code = code_text(r.word(in bytes));
-            let start = r.word(in bytes);
-            let end = r.word(in bytes);
+            let joined_start = r.word(in bytes);
+            let joined_end = r.word(in bytes);
             let message = assembled_text(inout r, in bytes);
             let has_help = r.word(in bytes) == HELP_PRESENT;
             let help = if has_help {
@@ -5424,6 +5655,12 @@ impl HostSession {
             if !located.found {
                 return declined(inout self, WHY_ASSEMBLED_FILE_MISSING);
             }
+            let (start, end) = authored_span(
+                in maps.as_slice(),
+                in located.display.as_slice(),
+                joined_start,
+                joined_end,
+            );
             let fields = diagnostic_fields(
                 in code.as_slice(),
                 in message.as_slice(),
@@ -5445,7 +5682,8 @@ impl HostSession {
                     put_len_bytes(inout stream, in help.as_slice());
                 }
             } else {
-                let text = match String::from_utf8(in located.text.as_slice()) {
+                let shown = authored_text_of(in files.as_slice(), in located.display.as_slice());
+                let text = match shown {
                     Option::Some(t) => t,
                     Option::None => return declined(inout self, WHY_ASSEMBLED_TEXT_NOT_UTF8),
                 };

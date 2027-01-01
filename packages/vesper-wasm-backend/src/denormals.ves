@@ -1,0 +1,146 @@
+// The code whose float operations flush subnormals to zero
+// (`vesper.float.ieee754/1`): the bodies of `eff [ConstDenorm]` functions with
+// the closures and handlers in them.
+
+use @vesper/check-data::util::{add, inc, u64_at};
+use self::enc::OP_SELECT;
+use self::err::WErr;
+use self::lower::L;
+use self::plan::Cx;
+
+const CONST_DENORM: Str = "ConstDenorm";
+const SPAN_WORDS: u64 = 2;
+
+// An `f32` word holds its bits zero-extended.
+const F32_SIGN: u64 = 2147483648;
+const F32_EXPONENT: u64 = 2139095040;
+const F64_SIGN: u64 = 9223372036854775808;
+const F64_EXPONENT: u64 = 9218868437227405312;
+
+const OP_I64_EQZ: u8 = 80;
+const OP_I64_AND: u8 = 131;
+
+// The source spans, start then end, whose float operations flush.
+pub fn flushed_spans(in ctx: Cx) -> ChunkSeq[u64] {
+    let mut spans = ChunkSeq::new[u64]();
+    for i in 0..ctx.ir.fns.len() {
+        let sig = ctx.fn_sig(ctx.ir.info(i).name);
+        if sig == 0 {
+            continue;
+        }
+        let row = ctx.facts.sig(sig -% 1);
+        for j in 0..row.eff_count {
+            let name = ctx.facts.eff(add(row.eff_start, j)).name;
+            if ctx.names.spells(name, in CONST_DENORM.as_bytes()) {
+                push_span(in ctx, i, inout spans);
+            }
+        }
+    }
+    spans
+}
+
+// The span from the first to the last instruction of function `index`.
+fn push_span(in ctx: Cx, index: u64, inout spans: ChunkSeq[u64]) {
+    let row = ctx.ir.program.function(index);
+    let mut start: u64 = 0;
+    let mut end: u64 = 0;
+    for b in row.b0..add(row.b0, row.bc) {
+        let block = ctx.ir.program.block(b);
+        for at in block.i0..add(block.i0, block.ic) {
+            let inst = ctx.ir.program.inst(at);
+            if inst.s0 >= inst.s1 {
+                continue;
+            }
+            if end == 0 || inst.s0 < start {
+                start = inst.s0;
+            }
+            if inst.s1 > end {
+                end = inst.s1;
+            }
+        }
+    }
+    if start < end {
+        spans.push(start);
+        spans.push(end);
+    }
+}
+
+impl L {
+    // Whether the code at source span `start..end` flushes subnormals.
+    pub fn flushes_at(in self, start: u64, end: u64) -> bool {
+        if start >= end {
+            return false;
+        }
+        for i in 0..(self.flushed.len() / SPAN_WORDS) {
+            let at = i *% SPAN_WORDS;
+            if u64_at(in self.flushed, at) <= start && end <= u64_at(in self.flushed, inc(at)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // The float word in local `word`, a subnormal as the zero of its sign, in
+    // a local of its own.
+    pub fn flushed_word(
+        inout self.{cur_fn.code.bytes, cur_fn.code.count, cur_fn.locals, cur_fn.param_count},
+        word: u32,
+        f32: bool,
+    ) -> u32 {
+        let flushed = self.local();
+        self.cur_fn.code.get(word);
+        self.cur_fn.code.u64_const(if f32 { F32_SIGN } else { F64_SIGN });
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.get(word);
+        self.cur_fn.code.get(word);
+        self.cur_fn.code.u64_const(if f32 { F32_EXPONENT } else { F64_EXPONENT });
+        self.cur_fn.code.op(OP_I64_AND);
+        self.cur_fn.code.op(OP_I64_EQZ);
+        self.cur_fn.code.op(OP_SELECT);
+        self.cur_fn.code.set(flushed);
+        flushed
+    }
+
+    // `lhs op rhs` of two float words, whose operands and result flush where
+    // the instruction does.
+    pub fn float_binary(inout self, op_sym: u32, lhs: u32, rhs: u32, f32: bool) -> u32
+        eff [Fail[WErr]] {
+        let flushes = self.cur_fn.flushes;
+        let left = if flushes {
+            self.flushed_word(lhs, f32)
+        } else {
+            lhs
+        };
+        let right = if flushes {
+            self.flushed_word(rhs, f32)
+        } else {
+            rhs
+        };
+        let result = if f32 {
+            self.f32_binary(op_sym, left, right)
+        } else {
+            self.f64_binary(op_sym, left, right)
+        };
+        let arithmetic = self.is_op(op_sym, "+")
+            || self.is_op(op_sym, "-")
+            || self.is_op(op_sym, "*")
+            || self.is_op(op_sym, "/")
+            || self.is_op(op_sym, "min")
+            || self.is_op(op_sym, "max");
+        if flushes && (arithmetic || self.is_op(op_sym, "%")) {
+            self.flushed_word(result, f32)
+        } else {
+            result
+        }
+    }
+
+    // Whether the unary operator `op_sym` flushes here: a bit reinterpretation
+    // is exact.
+    pub fn flushing_operation(in self, op_sym: u32) -> bool {
+        self.cur_fn.flushes
+            && !self.is_op(op_sym, "to_bits_f32")
+            && !self.is_op(op_sym, "to_bits_f64")
+            && !self.is_op(op_sym, "from_bits_f32")
+            && !self.is_op(op_sym, "from_bits_f64")
+    }
+}

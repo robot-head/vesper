@@ -809,3 +809,292 @@ pub fn open_bundle(
     let mut detail: u64 = 0;
     open_bundle_detail(in bytes, in key, limits, inout detail)
 }
+
+test {
+    use super::redact::{FieldRule, add_pii_field, add_secret_value, new_policy};
+    use super::ring::{
+        RecorderConfig,
+        bytes_used,
+        capture_snapshot,
+        mint_obligation,
+        new_recorder,
+        record_effect,
+        record_effect_digest,
+        record_inout_write,
+        retained_len,
+    };
+
+    const MIN_PAYLOAD: u64 = 32;
+    const IMAGE_BYTES: u64 = 12;
+    const MAX_STEPS: u64 = 24;
+    // Payloads, images and secrets hold few different letters, so that a
+    // secret often occurs in them, and never in what the format itself writes.
+    const LETTERS: u8 = 3;
+    const KEY: Str = "0123456789abcdef0123456789abcdef";
+
+    @derive(Arbitrary)
+    struct Step {
+        kind: u8,
+        fiber: u8,
+        wait: u8,
+        effect: u8,
+        bytes: ChunkSeq[u8],
+    }
+
+    @derive(Arbitrary)
+    copy struct Shape {
+        records: u8,
+        payload: u8,
+        spare: u8,
+        images: u8,
+    }
+
+    @derive(Arbitrary)
+    struct Hidden {
+        effect: u8,
+        offset: u8,
+        len: u8,
+        value: ChunkSeq[u8],
+    }
+
+    // What the recorder was told, in the words of `FlightEvent`.
+    struct Told {
+        events: ChunkSeq[FlightEvent],
+        images: ChunkSeq[SnapshotImage],
+    }
+
+    fn letters(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+        let mut kept = ChunkSeq::new[u8]();
+        for byte in bytes {
+            kept.push(b'a' +% byte % LETTERS);
+        }
+        kept
+    }
+
+    fn config_of(shape: Shape) -> RecorderConfig {
+        let max_payload = MIN_PAYLOAD +% widen_u64(shape.payload % 16);
+        RecorderConfig {
+            ring_bytes: header_bytes() +% max_payload +% widen_u64(shape.spare),
+            max_records: widen_u64(shape.records % 8) +% 1,
+            max_payload,
+            snapshot_slots: widen_u64(shape.images % 4),
+            snapshot_image_bytes: IMAGE_BYTES,
+        }
+    }
+
+    fn accepted(result: Result[u64, u32]) -> bool {
+        match result {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        }
+    }
+
+    // Records `step` and tells `told` of it where the recorder accepted it.
+    fn follow(inout r: FlightRecorder, inout told: Told, in step: Step, time_ns: u64) {
+        let bytes = letters(in step.bytes);
+        let fiber_id = widen_u64(step.fiber);
+        let effect = widen_u16(step.effect % 4);
+        let mut event = FlightEvent {
+            lamport_seq: r.next_seq,
+            fiber_id,
+            time_ns,
+            effect_id: effect,
+            op_tag: 1,
+            digest: false,
+            payload: ChunkSeq::new[u8](),
+        };
+        let taken = match step.kind % 6 {
+            0 | 1 => {
+                event.payload.extend(in bytes);
+                accepted(record_effect(inout r, fiber_id, time_ns, effect, 1, in bytes.as_slice()))
+            },
+            2 => {
+                event.digest = true;
+                accepted(record_effect_digest(
+                    inout r,
+                    fiber_id,
+                    time_ns,
+                    effect,
+                    1,
+                    in bytes.as_slice(),
+                ))
+            },
+            3 => {
+                event.effect_id = effect_inout_write();
+                event.op_tag = 0;
+                accepted(record_inout_write(inout r, fiber_id, time_ns, fiber_id, 5))
+            },
+            4 => {
+                event.effect_id = effect_obligation();
+                event.op_tag = 0;
+                accepted(mint_obligation(inout r, fiber_id, time_ns, 5, false, 0))
+            },
+            _ => {
+                event.effect_id = effect_snapshot();
+                event.op_tag = 0;
+                event.fiber_id = 0;
+                match capture_snapshot(inout r, time_ns, in bytes.as_slice()) {
+                    Result::Ok(epoch_id) => {
+                        let start_lamport_seq = event.lamport_seq;
+                        told.images.push(SnapshotImage {
+                            epoch_id,
+                            start_lamport_seq,
+                            time_ns,
+                            image: bytes,
+                        });
+                        true
+                    },
+                    Result::Err(_) => false,
+                }
+            },
+        };
+        if taken {
+            told.events.push(sink event);
+        }
+    }
+
+    // The heads agree, and so do the payloads of plain effects; the others
+    // are the recorder's own.
+    fn same_event(in kept: FlightEvent, in told: FlightEvent) -> bool {
+        kept.lamport_seq == told.lamport_seq
+            && kept.fiber_id == told.fiber_id
+            && kept.time_ns == told.time_ns
+            && kept.effect_id == told.effect_id
+            && kept.op_tag == told.op_tag
+            && kept.digest == told.digest
+            && (kept.digest
+                || kept.effect_id >= reserved_effect_base()
+                || kept.payload == told.payload)
+    }
+
+    fn same_image(in kept: SnapshotImage, in told: SnapshotImage) -> bool {
+        kept.epoch_id == told.epoch_id
+            && kept.start_lamport_seq == told.start_lamport_seq
+            && kept.time_ns == told.time_ns
+            && kept.image == told.image
+    }
+
+    // The ring keeps the newest records whole and in order, and at least the
+    // last one.
+    fn kept_newest(in r: FlightRecorder, in told: Told) -> bool {
+        let kept = events(in r);
+        let total = told.events.len();
+        if kept.len() != retained_len(in r)
+            || kept.len() > r.config.max_records
+            || bytes_used(in r) > r.config.ring_bytes
+            || kept.len() > total
+            || (kept.is_empty() && total != 0)
+            || r.evicted_records != total -% kept.len()
+        {
+            return false;
+        }
+        let mut at = total -% kept.len();
+        for event in kept {
+            let same = match told.events.try_get(at) {
+                Option::Some(old) => same_event(in event, in old),
+                Option::None => false,
+            };
+            if !same {
+                return false;
+            }
+            at = at +% 1;
+        }
+        let images = snapshots(in r);
+        let shot = told.images.len();
+        let slots = r.config.snapshot_slots;
+        if images.len() != (if shot < slots { shot } else { slots }) {
+            return false;
+        }
+        let mut next = shot -% images.len();
+        for image in images {
+            let same = match told.images.try_get(next) {
+                Option::Some(old) => same_image(in image, in old),
+                Option::None => false,
+            };
+            if !same {
+                return false;
+            }
+            next = next +% 1;
+        }
+        true
+    }
+
+    @fuzz_prop(cases = 100)
+    fn prop_a_recording_seals_and_opens_without_its_secrets(
+        shape: Shape,
+        in steps: ChunkSeq[Step],
+        in hidden: ChunkSeq[Hidden],
+        flip: u16,
+    ) -> bool {
+        let Result::Ok(made) = new_recorder(config_of(shape)) else {
+            return false;
+        };
+        let mut r = made;
+        let mut told = Told {
+            events: ChunkSeq::new[FlightEvent](),
+            images: ChunkSeq::new[SnapshotImage](),
+        };
+        let mut time_ns: u64 = 0;
+        let mut room = MAX_STEPS;
+        for step in steps {
+            if room == 0 {
+                break;
+            }
+            room = room -% 1;
+            time_ns = time_ns +% widen_u64(step.wait);
+            follow(inout r, inout told, in step, time_ns);
+        }
+        if !kept_newest(in r, in told) {
+            return false;
+        }
+
+        let mut policy = new_policy();
+        for one in hidden {
+            let value = letters(in one.value);
+            let _ = add_secret_value(inout policy, in value.as_slice());
+            let _ = add_pii_field(
+                inout policy,
+                FieldRule {
+                    effect_id: widen_u16(one.effect % 8),
+                    op_tag: 1,
+                    offset: widen_u64(one.offset % 16),
+                    len: widen_u64(one.len % 8),
+                },
+            );
+        }
+        let sealed = match export_bundle(
+            in r,
+            in policy,
+            in "abcabbaccab".as_bytes(),
+            in KEY.as_bytes(),
+        ) {
+            Result::Ok(bytes) => bytes,
+            Result::Err(_) => return false,
+        };
+        let opened = match open_bundle(in sealed.as_slice(), in KEY.as_bytes(), default_limits()) {
+            Result::Ok(bundle) => bundle,
+            Result::Err(_) => return false,
+        };
+        let mut damaged = ChunkSeq::new[u8]();
+        damaged.extend(in sealed);
+        let size = sealed.len();
+        if size == 0 {
+            return false;
+        }
+        let place = widen_u64(flip) % size;
+        let old = byte_at(in sealed.as_slice(), place);
+        let _ = damaged.try_set(place, old ^ 1);
+        let refused = match open_bundle(
+            in damaged.as_slice(),
+            in KEY.as_bytes(),
+            default_limits(),
+        ) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        };
+        opened.records.len() == retained_len(in r)
+            && opened.next_seq == r.next_seq
+            && verify_absent(in policy, in sealed.as_slice()).is_none()
+            && refused
+    }
+}

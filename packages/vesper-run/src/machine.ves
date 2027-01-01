@@ -4410,6 +4410,23 @@ fn equal(in machine: M, lhs: Val, rhs: Val) -> bool {
         }
         return true;
     }
+    if (lhs.tag == T_SEQ || lhs.tag == T_SLICE) && lhs.tag == rhs.tag {
+        let lhs_view = held_view(in machine, lhs);
+        let rhs_view = held_view(in machine, rhs);
+        if lhs_view.len != rhs_view.len {
+            return false;
+        }
+        for i in 0..lhs_view.len {
+            if !equal(
+                in machine,
+                view_item(in machine, lhs_view, i),
+                view_item(in machine, rhs_view, i),
+            ) {
+                return false;
+            }
+        }
+        return true;
+    }
     false
 }
 
@@ -7164,6 +7181,7 @@ fn call_value(inout machine: M, callee: Val) {
             return;
         };
         push_held_evidence(inout machine, bound.ev_start, bound.ev_count);
+        push_named_evidence(inout machine, func_index);
         invoke(inout machine, func_index);
         return;
     }
@@ -7172,6 +7190,7 @@ fn call_value(inout machine: M, callee: Val) {
             fail_sym(inout machine, "unknown function '", n32(callee.payload), "'");
             return;
         };
+        push_named_evidence(inout machine, func_index);
         invoke(inout machine, func_index);
         return;
     }
@@ -8592,13 +8611,25 @@ pub fn seq_index(inout machine.{failed, message}: M, value: Val) -> u64 {
     0
 }
 
+// The interval that sequence or slice `value` covers.
+fn held_view(in machine: M, value: Val) -> Sl {
+    if value.tag == T_SEQ {
+        Sl { seq: value.payload, start: 0, len: sq_at(in machine, value.payload).len }
+    } else {
+        sl_at(in machine, value.payload)
+    }
+}
+
+// Element `i` of `view`.
+fn view_item(in machine: M, view: Sl, i: u64) -> Val {
+    let seq = sq_at(in machine, view.seq);
+    val_at(in machine.seq_items, add(add(seq.at, view.start), i))
+}
+
 // The sequence and interval of a sequence or slice value (`view`).
 pub fn seq_view(inout machine: M, value: Val) -> Sl {
-    if value.tag == T_SEQ {
-        return Sl { seq: value.payload, start: 0, len: sq_at(in machine, value.payload).len };
-    }
-    if value.tag == T_SLICE {
-        return sl_at(in machine, value.payload);
+    if value.tag == T_SEQ || value.tag == T_SLICE {
+        return held_view(in machine, value);
     }
     fail(inout machine, "expected a ChunkSeq or Slice value");
     Sl { seq: 0, start: 0, len: 0 }
@@ -9713,6 +9744,64 @@ fn find_static(inout machine: M, key: u32) -> Option[u64] {
     }
 }
 
+// The `effect` of the evidence entry for an instance of `effect` that row
+// `row_id` labels: the effect too answers to it, unless the row also holds the
+// effect without a label.
+fn labelled_entry_effect(in machine: M, row_id: u32, effect: u32) -> EvEffect {
+    let row = machine.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let other = machine.ctx.types.effect_at(add(w(row.a), i));
+        if other.name == effect && !written_label(in machine, other.label) {
+            return EvEffect::EvLabelOnly;
+        }
+    }
+    EvEffect::EvNamed(effect)
+}
+
+// Whether row `row_id` holds an instance of `effect` that a handler without a
+// label provides, so that an operation without a label is this one's.
+fn unlabelled_instance(inout machine: M, row_id: u32, effect: u32) -> bool {
+    let row = machine.ctx.types.row(row_id);
+    for i in 0..w(row.n) {
+        let other = machine.ctx.types.effect_at(add(w(row.a), i));
+        if other.name != effect {
+            continue;
+        }
+        if other.label == 0 {
+            return true;
+        }
+        if !bound_label(in machine, other.label -% 1) {
+            continue;
+        }
+        let key = static_key(in machine, other.label -% 1);
+        if key == NONE32 {
+            continue;
+        }
+        if let Option::Some(found) = find_static(inout machine, key) {
+            if handler_label(in machine, found) == 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// The `effect` of the evidence entry for the instance of `effect` in row
+// `row_id` that the handler at stack index `found` provides, as
+// `labelled_entry_effect` gives it for one with a written label.
+fn bound_entry_effect(inout machine: M, row_id: u32, effect: u32, found: u64) -> EvEffect {
+    if handler_label(in machine, found) != 0 && unlabelled_instance(inout machine, row_id, effect) {
+        EvEffect::EvLabelOnly
+    } else {
+        EvEffect::EvNamed(effect)
+    }
+}
+
+// The label + 1 that the handler at stack index `at` is installed with, or 0.
+fn handler_label(in machine: M, at: u64) -> u64 {
+    site_word(in machine, add(stack_at(in machine, at).func_index, HS_LABEL))
+}
+
 // Appends the evidence `bind_callable_evidence` gives a callable of
 // function type `ty`: per effect instance, its `$cap`/`$fncap:` handler,
 // and with `ambient` evidence (a call's parameter) the caller's handler
@@ -9731,7 +9820,7 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
             machine.evs.push(Ev {
                 serial: 0,
                 site: 0,
-                effect: EvEffect::EvNamed(effect_node.name),
+                effect: labelled_entry_effect(in machine, node.r2, effect_node.name),
                 alias: 0,
                 label_alias: w(effect_node.label),
                 at_call: true,
@@ -9755,10 +9844,15 @@ fn push_bound(inout machine: M, ty: u32, ambient: bool, cancel_at_call: bool) {
         }
         if let Option::Some(found) = found {
             let handler = stack_at(in machine, found);
+            let effect = if bound {
+                bound_entry_effect(inout machine, node.r2, effect_node.name, found)
+            } else {
+                EvEffect::EvNamed(effect_node.name)
+            };
             machine.evs.push(Ev {
                 serial: handler.serial,
                 site: handler.func_index,
-                effect: EvEffect::EvNamed(effect_node.name),
+                effect,
                 alias: 0,
                 label_alias: 0,
                 at_call: false,
@@ -9870,10 +9964,15 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
         let handler = stack_at(in machine, found);
         let alias = slot_alias(inout machine.ctx.names, info.name, i);
         let formal = formal_label(in machine, func_index, i);
+        let effect = if scoped {
+            bound_entry_effect(inout machine, node.r2, effect_node.name, found)
+        } else {
+            labelled_entry_effect(in machine, node.r2, effect_node.name)
+        };
         machine.evs.push(Ev {
             serial: handler.serial,
             site: handler.func_index,
-            effect: EvEffect::EvNamed(effect_node.name),
+            effect,
             alias,
             label_alias: w(effect_node.label),
             at_call: false,
@@ -9882,7 +9981,7 @@ fn push_callee_evidence(inout machine: M, func_index: u64) {
             machine.evs.push(Ev {
                 serial: handler.serial,
                 site: handler.func_index,
-                effect: EvEffect::EvNamed(effect_node.name),
+                effect,
                 alias: 0,
                 label_alias: formal,
                 at_call: false,
@@ -10046,7 +10145,11 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
         let mut replaced = false;
         for k in inc(j)..end {
             let later = ev_at(in machine, k);
-            if later.at_call && same_effect(later.effect, ev.effect) {
+            let label_only = match ev.effect {
+                EvEffect::EvLabelOnly => true,
+                _ => false,
+            };
+            if later.at_call && same_effect(later.effect, ev.effect) && !label_only {
                 replaced = true;
             }
         }
@@ -10067,6 +10170,47 @@ fn push_held_evidence(inout machine: M, start: u64, count: u64) {
     }
     let bound_count = machine.evs.len() -% first;
     push_evidence_frame(inout machine, first, bound_count);
+}
+
+// What a call through a function value binds for the labels the function's own
+// row names its instances by. A value of type `fn() eff [E]` can hold a function
+// written `eff [l: E]`: with no handler `l` installed, `l` is the instance the
+// type names, the nearest handler of `E` at the call and not one the body
+// installs later. An instance with type arguments keeps its own key.
+fn push_named_evidence(inout machine: M, func_index: u64) {
+    let info = func(in machine, func_index);
+    if info.effects == 0 {
+        return;
+    }
+    let node = machine.ctx.types.node(info.effects);
+    if node.kind != TyKind::Row {
+        return;
+    }
+    let row = machine.ctx.types.row(node.r2);
+    let start = machine.evs.len();
+    for i in 0..w(row.n) {
+        let effect_node = machine.ctx.types.effect_at(add(w(row.a), i));
+        if effect_node.n != 0
+            || !written_label(in machine, effect_node.label)
+            || find_labelled(inout machine, w(effect_node.label)).is_some()
+        {
+            continue;
+        }
+        guard let Option::Some(found) = find_handler(inout machine, 0, effect_node.name) else {
+            continue;
+        };
+        let handler = stack_at(in machine, found);
+        machine.evs.push(Ev {
+            serial: handler.serial,
+            site: handler.func_index,
+            effect: labelled_entry_effect(in machine, node.r2, effect_node.name),
+            alias: 0,
+            label_alias: w(effect_node.label),
+            at_call: false,
+        });
+    }
+    let count = machine.evs.len() -% start;
+    push_evidence_frame(inout machine, start, count);
 }
 
 // Pushes an evidence frame over `evs[start..start + count]` for a call.

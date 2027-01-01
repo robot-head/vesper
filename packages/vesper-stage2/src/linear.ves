@@ -29,6 +29,7 @@ use @vesper/ast::generators::{
     GENERATOR_YIELD,
     INLINE_GENERATOR_PREFIX,
 };
+use @vesper/ast::try_option::distinct_member;
 use @vesper/check-core-typing::fact_domain::{contains_name, note_written};
 use @vesper/check-data::drain::{
     FILL_EMPTY,
@@ -178,6 +179,7 @@ use self::typecheck::{
     REPLACE_OPERATION,
     effect_with_label,
     find_eop,
+    names_fields,
 };
 
 const NONE32: u32 = 4294967295;
@@ -225,6 +227,7 @@ const IS_EMPTY_OPERATION: Str = "is_empty";
 // The prefix of the binder a checked write gives its borrowed element.
 const CHECKED_WRITE_BINDER: Str = "$element";
 const TRY_GET_OPERATION: Str = "try_get";
+const FAIL_RAISE_NAME: Str = "Fail::raise";
 const TRY_GET_MUT_OPERATION: Str = "try_get_mut";
 const TRY_SET_OPERATION: Str = "try_set";
 // Capabilities the checker declares itself: rows may name them, but they have
@@ -1171,7 +1174,7 @@ fn consumes_linear_item_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64,
         let mut part = NONE64;
         for j in 0..p.n {
             let at = add(p.b, j *% PAIR_WORDS);
-            if (p.c != 0 && n32(a.px(at)) == field.name) || (p.c == 0 && i == j) {
+            if (names_fields(p) && n32(a.px(at)) == field.name) || (!names_fields(p) && i == j) {
                 part = a.px(inc(at));
                 break;
             }
@@ -1480,7 +1483,50 @@ fn resolved_index(in names: Names, in lc: Lc, in a: Ast, id: u64) -> LoanStep {
         let upper = bound_name(in lc, in a, a.ex(value.c));
         return index_link(in a.exs, true, lower, upper, id, NONE64);
     }
+    if value.kind == X_NAME {
+        let cut = group_cut(in names, n32(value.a));
+        if cut != NONE64 {
+            return LoanStep {
+                kind: LoanStepKind::NamedInterval,
+                start: NONE64,
+                end: NONE64,
+                start_name: cut,
+                end_name: cut,
+            };
+        }
+    }
     index_link(in a.exs, false, NONE64, NONE64, id, NONE64)
+}
+
+// The bound identity of a distinct index (`@vesper/ast::try_option`), tagged
+// above every binding index and every constant.
+const GROUP_CUT: u64 = 1 << 62;
+const GROUP_SHIFT: u64 = 16;
+// The byte that starts every name a rewrite makes and no source can spell.
+const GENERATED_NAME: u8 = 36;
+
+fn group_cut(in names: Names, name: u32) -> u64 {
+    if names.size(name) == 0 || names.byte(name, 0) != GENERATED_NAME {
+        return NONE64;
+    }
+    let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..names.size(name) {
+        text.push(names.byte(name, i));
+    }
+    match distinct_member(in text.as_slice()) {
+        Option::Some((group, member)) => add(GROUP_CUT, add(group << GROUP_SHIFT, member)),
+        Option::None => NONE64,
+    }
+}
+
+// Whether the cuts are two indices of one distinct group, which the call that
+// binds them checked to differ.
+fn distinct_cuts(left: u64, right: u64) -> bool {
+    left != right && left >> GROUP_SHIFT == right >> GROUP_SHIFT
+}
+
+fn is_group_cut(cut: u64) -> bool {
+    cut != NONE64 && cut >= GROUP_CUT
 }
 
 fn loan_index(in names: Names, inout lc: Lc, in a: Ast, id: u64) -> LoanStep {
@@ -1764,6 +1810,11 @@ fn paths_overlap(
         let mut order = LoanOrder { forward: false, backward: false };
         if let Some(left) = path.try_get(i) {
             if let Some(right) = steps.try_get(slot) {
+                if is_group_cut(left.start_name) && is_group_cut(right.start_name) {
+                    order.forward = distinct_cuts(left.start_name, right.start_name);
+                    orders.push(order);
+                    continue;
+                }
                 order.forward = ordered_cuts(
                     in lc.cut_order.as_slice(),
                     slots,
@@ -3765,7 +3816,7 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         pop_to(inout lc, mark);
     } else if k == X_CALL {
         walk_call(inout c, inout lc, in a, e, false);
-        if c.world.expr_type(e.s0, e.s1) == lc.never_ty {
+        if call_diverges(inout c, in lc, in a, e) {
             check_resume_abort(inout lc, e);
             if generator_resource_live(in lc) {
                 report_stream_abort(inout lc, e);
@@ -4950,12 +5001,11 @@ fn walk_handled_body(
     let mut finished = false;
     if !lc.dead {
         let clause = a.clause(handler.return_clause);
-        let value = handled_expression(in a, handler.body);
-        let owned = is_linear(in c, in lc, c.world.expr_type(value.s0, value.s1));
         let mark = lc.env.len();
         for i in 0..clause.pattern_count {
+            // The handled body moves its value into the first pattern.
             let pattern = a.x(add(clause.pattern_start, i));
-            bind_pattern(inout c, inout lc, in a, pattern, owned && i == 0);
+            bind_pattern(inout c, inout lc, in a, pattern, i == 0);
         }
         walk(inout c, inout lc, in a, clause.body, consumes);
         pop_to(inout lc, mark);
@@ -5923,6 +5973,31 @@ fn check_element_paths(in c: Ctx, inout lc: Lc, in a: Ast, e: Ex, callee: Ex) {
     }
     lc.loans.truncate(first);
     lc.loan_steps.truncate(steps);
+}
+
+// Whether the call `e` never returns. Where a branch with a value ends in it
+// (`else { Fail::raise(e) }`), the span has the branch's type, so the result
+// that the callee declares decides.
+fn call_diverges(inout c.{names, world}: Ctx, in lc: Lc, in a: Ast, e: Ex) -> bool {
+    if c.world.expr_type(e.s0, e.s1) == lc.never_ty {
+        return true;
+    }
+    let callee = a.ex(e.a);
+    if callee.kind != X_NAME {
+        return false;
+    }
+    let name = n32(callee.a);
+    if find(in lc, name) != NONE64 {
+        return false;
+    }
+    let function = a.fn_index(name);
+    if function != NONE64 {
+        return a.function(function).result == lc.never_ty;
+    }
+    if let Option::Some((_, op)) = find_eop(in a, inout c.names, name) {
+        return op.result == lc.never_ty;
+    }
+    c.names.spells(name, in FAIL_RAISE_NAME.as_bytes())
 }
 
 // A named callee need not carry a separate expression type. In particular,

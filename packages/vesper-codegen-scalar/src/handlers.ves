@@ -20,7 +20,14 @@ use @vesper/check-data::names::{
     function_region_lookup,
     region_identity_lookup,
 };
-use @vesper/check-data::types::{EffNode, STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
+use @vesper/check-data::types::{
+    EffNode,
+    RowNode,
+    STATE_CELL_PREFIX,
+    TYPE_ID_PREFIX,
+    TyKind,
+    default_type,
+};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
@@ -49,6 +56,7 @@ use super::body::{
     CALL_ARG_WORDS,
     DATA_HEADER_WORDS,
     DATA_PAIR_WORDS,
+    DROP_SLOT,
     FIELDS_SLOT,
     Header,
     JUMP_ARGUMENTS,
@@ -1266,7 +1274,8 @@ impl Gen {
     // with that label while the row's function is expanded: an operation
     // that names no label goes to it, from that function and the ones it
     // calls, unless a handler installed since is nearer. A row that names an
-    // effect with two labels binds the first.
+    // effect with two labels binds the first, and one that also names it
+    // without a label leaves such an operation to the nearest handler.
     pub fn bind_labels(inout self, effects: u32) {
         let row = self.ctx.types.row(effects);
         let mut k = widen_u64(row.n);
@@ -1274,7 +1283,7 @@ impl Gen {
         while k != 0 {
             k = k -% 1;
             let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-            if eff.label == 0 {
+            if eff.label == 0 || self.names_unlabelled(row, eff.name) {
                 continue;
             }
             let target = self.labelled_handler(eff.name, widen_u64(eff.label));
@@ -1287,6 +1296,17 @@ impl Gen {
         }
     }
 
+    // Whether `row` names `effect` without a label.
+    fn names_unlabelled(in self, row: RowNode, effect: u32) -> bool {
+        for k in 0..widen_u64(row.n) {
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.name == effect && eff.label == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     // Binds the labelled entries of the row `effects` of a function being
     // expanded, as `bind_labels` does. A row argument names the handler in
     // scope where it is written (manuscript §5.6), and gives the entry a
@@ -1294,7 +1314,9 @@ impl Gen {
     // `$fncap:<function>:<i>` for a capability the function it is written in
     // holds itself. A handler installed since does not take its place, so
     // each such entry takes the handler it names, and the handlers above it
-    // that a labelled operation would find first are masked. `saved` is left
+    // that a labelled operation would find first are masked. As in
+    // `bind_labels`, an effect the row also names without a label leaves an
+    // operation that names none to the nearest handler. `saved` is left
     // empty, or holds the handler stack to give `unmask`. False when the
     // handler a label names is not to be told, or handlers of more than one
     // instance of its effect stand, which the masking does not tell apart.
@@ -1326,7 +1348,7 @@ impl Gen {
                 taken.push(k);
                 taken.push(target);
             }
-            if target != NONE64 {
+            if target != NONE64 && !self.names_unlabelled(row, eff.name) {
                 let base = self.hstack.len();
                 self.bindings.push(base);
                 self.bindings.push(widen_u64(eff.name));
@@ -1933,6 +1955,9 @@ impl Gen {
                 self.emit_fields_tree(t, self.body_is_param(in h, name), inout o);
             } else {
                 o.push(kind | regs | drop);
+            }
+            if (drop & DROP_SLOT) != 0 {
+                self.body_bound_blocks(f, name, self.body_is_param(in h, name), inout o);
             }
         }
         self.recycle_words(sink homed);

@@ -1449,4 +1449,125 @@ test {
             raise(_error, _continuation) => false,
         }
     }
+
+    // A budget no generated array reaches.
+    fn open_budget() -> JsonBudget {
+        JsonBudget {
+            max_input_bytes: 1048576,
+            max_depth: 8,
+            max_tokens: 65536,
+            max_string_bytes: 1048576,
+            max_total_string_bytes: 1048576,
+            max_work: 16777216,
+            max_index_bytes: 16777216,
+        }
+    }
+
+    // The characters of generated strings: one to four bytes long, with the
+    // ones that JSON escapes.
+    fn letter(n: u8) -> Str {
+        match n % 12 {
+            0 => "a",
+            1 => "\"",
+            2 => "\\",
+            3 => "\n",
+            4 => "\0",
+            5 => "\u{1f}",
+            6 => "\u{7f}",
+            7 => "/",
+            8 => "é",
+            9 => "\u{2028}",
+            10 => "🦀",
+            _ => " ",
+        }
+    }
+
+    // Whether a budget of the encoding's own size is enough and one byte less
+    // is not.
+    fn sized(in exact: Option[ChunkSeq[u8]], in short: Option[ChunkSeq[u8]]) -> bool {
+        let enough = match exact {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
+        match short {
+            Option::Some(_) => false,
+            Option::None => enough,
+        }
+    }
+
+    @fuzz_prop(cases = 200)
+    fn prop_an_integer_array_returns(in values: ChunkSeq[i64], extra: i64) -> bool {
+        let bounds = ArrayBounds { minimum: values.len(), maximum: values.len() };
+        let mut low = extra;
+        let mut high = extra;
+        for value in values {
+            low = if value < low { value } else { low };
+            high = if value > high { value } else { high };
+        }
+        let items = IntegerBounds { minimum: low, maximum: high };
+        let Option::Some(text) = encode_bounded_integer_array(
+            in values,
+            bounds,
+            items,
+            U64_MAX,
+        ) else {
+            return false;
+        };
+        let exact = encode_bounded_integer_array(in values, bounds, items, text.len());
+        let short = encode_bounded_integer_array(in values, bounds, items, text.len() -% 1);
+        let returned = decode_bounded_integer_array(in text, open_budget(), bounds, items);
+        match returned {
+            Option::Some(back) => back == values && sized(in exact, in short),
+            Option::None => false,
+        }
+    }
+
+    @fuzz_prop(cases = 100)
+    fn prop_a_string_array_returns(in picks: ChunkSeq[ChunkSeq[u8]]) -> bool {
+        let mut values = StringArray {
+            bytes: ChunkSeq::new[u8](),
+            items: ChunkSeq::new[SourceRange](),
+        };
+        let mut shortest = U64_MAX;
+        let mut longest: u64 = 0;
+        for pick in picks {
+            let start = values.bytes.len();
+            for n in pick {
+                let text = letter(n);
+                values.bytes.extend(in text.as_bytes());
+            }
+            values.items.push(SourceRange { start, end: values.bytes.len() });
+            shortest = if pick.len() < shortest {
+                pick.len()
+            } else {
+                shortest
+            };
+            longest = if pick.len() > longest {
+                pick.len()
+            } else {
+                longest
+            };
+        }
+        if picks.is_empty() {
+            shortest = 0;
+        }
+        let bounds = ArrayBounds { minimum: picks.len(), maximum: picks.len() };
+        let lengths = StringLengthBounds { minimum: shortest, maximum: longest };
+        let Option::Some(text) = encode_string_array(in values, bounds, lengths, U64_MAX) else {
+            return false;
+        };
+        let exact = encode_string_array(in values, bounds, lengths, text.len());
+        let short = encode_string_array(in values, bounds, lengths, text.len() -% 1);
+        let Option::Some(returned) = decode_string_array(
+            in text,
+            open_budget(),
+            bounds,
+            lengths,
+        ) else {
+            return false;
+        };
+        returned.bytes == values.bytes
+            && returned.items == values.items
+            && sized(in exact, in short)
+    }
 }

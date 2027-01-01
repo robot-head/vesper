@@ -417,4 +417,123 @@ test {
         };
         within && refused
     }
+
+    // How an operation of a random history ended.
+    @derive(Arbitrary)
+    copy enum Ended {
+        Answered,
+        Refused,
+        Lost,
+    }
+
+    // A register operation: 0 reads, another number writes it.
+    @derive(Arbitrary)
+    copy struct Call {
+        start: u8,
+        length: u8,
+        write: u8,
+        answer: u8,
+        ended: Ended,
+    }
+
+    const MOMENTS: u8 = 8;
+    const REGISTER_VALUES: u8 = 3;
+    const MOST_CALLS: u64 = 5;
+
+    fn history(in calls: ChunkSeq[Call]) -> ChunkSeq[Operation[u64, u64]] {
+        let mut ops = ChunkSeq::new[Operation[u64, u64]]();
+        for call in calls {
+            if ops.len() == MOST_CALLS {
+                break;
+            }
+            let invoke_ns = widen_u64(call.start % MOMENTS);
+            let end = invoke_ns +% widen_u64(call.length % MOMENTS);
+            let op = widen_u64(call.write % REGISTER_VALUES);
+            let answer = if op == 0 {
+                widen_u64(call.answer % REGISTER_VALUES)
+            } else {
+                0
+            };
+            let completion = match call.ended {
+                Ended::Answered => Completion::Ok(end, answer),
+                Ended::Refused => Completion::Rejected(end),
+                Ended::Lost => Completion::Open,
+            };
+            ops.push(Operation { invoke_ns, op, completion });
+        }
+        ops
+    }
+
+    // Whether `order` runs the operations one by one, with no answer given
+    // before an earlier one was invoked, and gives every answer.
+    fn explains(in ops: ChunkSeq[Operation[u64, u64]], in order: ChunkSeq[u64]) -> bool {
+        let mut state: u64 = 0;
+        let mut latest_start: u64 = 0;
+        for index in order {
+            let Option::Some(operation) = ops.try_get(index) else {
+                return false;
+            };
+            latest_start = if operation.invoke_ns > latest_start {
+                operation.invoke_ns
+            } else {
+                latest_start
+            };
+            let (next, actual) = register_step(state, operation.op);
+            state = next;
+            if let Completion::Ok(end, expected) = operation.completion {
+                if end < latest_start || actual != expected {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn exchange(inout order: ChunkSeq[u64], a: u64, b: u64) {
+        if let (Option::Some(x), Option::Some(y)) = (order.try_get(a), order.try_get(b)) {
+            order.try_set(a, y);
+            order.try_set(b, x);
+        }
+    }
+
+    // Whether any order of the operations that weren't rejected explains the
+    // history. A lost one that never took effect can go last.
+    fn any_order_explains(
+        in ops: ChunkSeq[Operation[u64, u64]],
+        inout order: ChunkSeq[u64],
+        from: u64,
+    ) -> bool {
+        if from == order.len() {
+            return explains(in ops, in order);
+        }
+        for i in from..order.len() {
+            exchange(inout order, from, i);
+            let found = any_order_explains(in ops, inout order, from +% 1);
+            exchange(inout order, from, i);
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    @fuzz_prop(cases = 200)
+    fn prop_a_verdict_matches_every_order(in calls: ChunkSeq[Call]) -> bool {
+        let ops = history(in calls);
+        let mut order = ChunkSeq::new[u64]();
+        for i in 0..ops.len() {
+            if let Option::Some(operation) = ops.try_get(i) {
+                match operation.completion {
+                    Completion::Rejected(_) => {},
+                    _ => order.push(i),
+                }
+            }
+        }
+        let expected = any_order_explains(in ops, inout order, 0);
+        match check(in ops.as_slice(), 0, register_step, DEFAULT_WGL_STEP_BUDGET) {
+            LinearVerdict::Linearizable => expected,
+            LinearVerdict::NotLinearizable(_) => !expected,
+            _ => false,
+        }
+    }
 }
