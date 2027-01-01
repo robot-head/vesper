@@ -21,6 +21,7 @@
 // A failed write or sync leaves the files in a state this process does not
 // know, so every later change is refused until the log is opened again.
 use self::disk::{
+    faulty_disk,
     Disk,
     append_file,
     new_disk,
@@ -32,11 +33,12 @@ use self::disk::{
     sync_file,
 };
 use self::error::{StorageError, corrupt_text, invalid, push_number};
+use self::faulty::NightmareDisk;
 use self::sim::SimDisk;
 
 const META: Str = "meta";
 const SNAPSHOT: Str = "snapshot";
-const LOG: Str = "log";
+pub const LOG_FILE: Str = "log";
 const META_TMP: Str = "meta.tmp";
 const SNAPSHOT_TMP: Str = "snapshot.tmp";
 const LOG_TMP: Str = "log.tmp";
@@ -386,7 +388,7 @@ fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
         });
     }
     if !has_magic(in b, in MAGIC_LOG) || crc32c(in b[0..LOG_CRC_AT]) != be32(in b, LOG_CRC_AT) {
-        return Result::Err(corrupt_text(in LOG, in "bad header"));
+        return Result::Err(corrupt_text(in LOG_FILE, in "bad header"));
     }
     let base = be64(in b, LOG_BASE_AT);
     let mut at = LOG_HEADER_LEN;
@@ -405,7 +407,7 @@ fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
                         Option::Some(p) => {
                             if be64(in b, p) > expect {
                                 let mut error = corrupt_text(
-                                    in LOG,
+                                    in LOG_FILE,
                                     in "damaged record for index ",
                                 );
                                 push_number(inout error.text, expect);
@@ -421,7 +423,7 @@ fn parse_log(in b: Slice[u8]) -> Result[ParsedLog, StorageError] {
             Option::Some(p) => {
                 let index = be64(in b, p);
                 if index != expect {
-                    let mut error = corrupt_text(in LOG, in "record index ");
+                    let mut error = corrupt_text(in LOG_FILE, in "record index ");
                     push_number(inout error.text, index);
                     error.text.extend(in ", expected ".as_bytes());
                     push_number(inout error.text, expect);
@@ -477,6 +479,12 @@ pub fn open_sim(sink sim: SimDisk) -> Result[Opened, StorageError] eff [Ffi[dura
     opened(sink sim_disk(sink sim))
 }
 
+// Recovers the state on the Nightmare model `nightmare`.
+pub fn open_nightmare(sink nightmare: NightmareDisk) -> Result[Opened, StorageError]
+    eff [Ffi[durable_os]] {
+    opened(sink faulty_disk(sink nightmare))
+}
+
 // Recovers a simulated log's state from its disk again, as a restart does.
 pub fn sim_reopen(inout log: DurableLog) -> Result[Recovery, StorageError] eff [Ffi[durable_os]] {
     log.persisted = empty_state();
@@ -513,7 +521,7 @@ fn load(
     remove_file(inout log.disk, in LOG_TMP)?;
     let meta_bytes = read_file(in log.disk, in META)?;
     let snap_bytes = read_file(in log.disk, in SNAPSHOT)?;
-    let log_bytes = read_file(in log.disk, in LOG)?;
+    let log_bytes = read_file(in log.disk, in LOG_FILE)?;
     rec.fresh = !is_some(in meta_bytes) && !is_some(in snap_bytes) && !is_some(in log_bytes);
     let mut term: u64 = 0;
     let mut voted_for: Option[u32] = Option::None;
@@ -553,7 +561,7 @@ fn load(
                 rec.torn_bytes = b.len() -% parsed.valid;
                 if parsed.base > snapshot_index {
                     return Result::Err(corrupt_text(
-                        in LOG,
+                        in LOG_FILE,
                         in "log starts after the snapshot point",
                     ));
                 }
@@ -601,7 +609,7 @@ fn load(
     } else {
         // What was read may be only in the page cache: a killed process leaves
         // writes and renames it never synced.
-        sync_file(inout log.disk, in LOG)?;
+        sync_file(inout log.disk, in LOG_FILE)?;
         sync_dir(inout log.disk)?;
     }
     Result::Ok(rec)
@@ -681,7 +689,7 @@ fn rewrite_log(
         encode_record(log.persisted.snapshot_index +% k +% 1, e, inout b);
         k = k +% 1;
     }
-    let written = replace(inout log.disk, in LOG, in LOG_TMP, in b.as_slice());
+    let written = replace(inout log.disk, in LOG_FILE, in LOG_TMP, in b.as_slice());
     noted(inout log.failed, sink written)?;
     log.offsets = offsets;
     log.log_len = b.len();
@@ -731,7 +739,7 @@ pub fn append(inout log: DurableLog, in entries: Slice[Entry]) -> Result[bool, S
         index = index +% 1;
         encode_record(index, e, inout b);
     }
-    let written = append_file(inout log.disk, in LOG, in b.as_slice());
+    let written = append_file(inout log.disk, in LOG_FILE, in b.as_slice());
     noted(inout log.failed, sink written)?;
     for i in 0..entries.len() {
         log.offsets.push(log.log_len +% i *% RECORD_LEN);
@@ -766,7 +774,7 @@ pub fn sync(inout log.{dirty, failed, stats.syncs, disk}: DurableLog) -> Result[
     eff [Ffi[durable_os]] {
     usable(log.failed)?;
     if log.dirty {
-        let written = sync_file(inout log.disk, in LOG);
+        let written = sync_file(inout log.disk, in LOG_FILE);
         noted(inout log.failed, sink written)?;
         log.dirty = false;
         log.stats.syncs = log.stats.syncs +% 1;

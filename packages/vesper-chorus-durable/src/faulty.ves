@@ -1,0 +1,201 @@
+// The durable log's files on the Nightmare fault model. The harness arms the
+// failed sync or power cut that the next operation meets.
+use @vesper/nightmare::{FsyncEioPolicy, NightmareFs, PowerCut, StorageError as Fault, new};
+use self::error::{StorageError, sim_io, sim_no_entry, sim_power_failed};
+
+// The errno of a failed sync and of a full disk, as Linux numbers them.
+const EIO: u32 = 5;
+const ENOSPC: u32 = 28;
+const NO_ERRNO: u32 = 0;
+// FNV-1a, which gives each file name its number in the model.
+const FNV_OFFSET: u64 = 14695981039346656037;
+const FNV_PRIME: u64 = 1099511628211;
+
+pub struct NightmareDisk {
+    pub fs: NightmareFs,
+    fail_sync: Option[u64],
+    fail_dir_sync: bool,
+    cut_append: Option[(u64, PowerCut)],
+    failed_power: bool,
+}
+
+pub fn nightmare_disk_of(sink fs: NightmareFs) -> NightmareDisk {
+    NightmareDisk {
+        fs,
+        fail_sync: Option::None,
+        fail_dir_sync: false,
+        cut_append: Option::None,
+        failed_power: false,
+    }
+}
+
+// A disk with no files, for a `Disk` that uses another backend.
+pub fn idle_nightmare() -> NightmareDisk {
+    let fs = new(0, 0, FsyncEioPolicy::KeepClean);
+    nightmare_disk_of(sink fs)
+}
+
+fn number_of(in name: Str) -> u64 {
+    let mut hash = FNV_OFFSET;
+    for byte in name.as_bytes() {
+        hash = (hash ^ widen_u64(byte)) *% FNV_PRIME;
+    }
+    hash
+}
+
+fn refused(failure: Fault) -> StorageError {
+    match failure {
+        Fault::Eio => sim_io(in "input/output error", EIO),
+        Fault::Enospc => sim_io(in "no space left on device", ENOSPC),
+        Fault::Enoent => sim_no_entry(),
+        Fault::Eexist => sim_io(in "file exists", NO_ERRNO),
+        Fault::InvalidPage => sim_io(in "invalid page", NO_ERRNO),
+        Fault::PowerLost => sim_power_failed(),
+    }
+}
+
+// The next sync of the file `name` that has something to write fails.
+pub fn nightmare_disk_fail_sync(inout disk.{fail_sync}: NightmareDisk, in name: Str) {
+    disk.fail_sync = Option::Some(number_of(in name));
+}
+
+// The next directory sync that has something to write fails.
+pub fn nightmare_disk_fail_dir_sync(inout disk.{fail_dir_sync}: NightmareDisk) {
+    disk.fail_dir_sync = true;
+}
+
+// The next append to the file `name` meets `cut`.
+pub fn nightmare_disk_cut_append(
+    inout disk.{cut_append}: NightmareDisk,
+    in name: Str,
+    cut: PowerCut,
+) {
+    disk.cut_append = Option::Some((number_of(in name), cut));
+}
+
+// Memory pressure and then a power cut. The armed faults are spent.
+pub fn nightmare_disk_power_cut(inout disk: NightmareDisk) {
+    disk.fs.evict_clean_pages();
+    disk.fs.power_cut();
+    disk.fail_sync = Option::None;
+    disk.fail_dir_sync = false;
+    disk.cut_append = Option::None;
+    disk.failed_power = false;
+}
+
+pub fn nightmare_read_file(
+    in disk: NightmareDisk,
+    in name: Str,
+) -> Result[Option[ChunkSeq[u8]], StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    Result::Ok(disk.fs.contents(number_of(in name)))
+}
+
+pub fn nightmare_append_file(
+    inout disk.{cut_append, failed_power, fs}: NightmareDisk,
+    in name: Str,
+    in bytes: Slice[u8],
+) -> Result[bool, StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    let number = number_of(in name);
+    let mut cut = PowerCut::NoCut;
+    if let Option::Some((armed, at)) = disk.cut_append {
+        if armed == number {
+            cut = at;
+            disk.cut_append = Option::None;
+        }
+    }
+    let fd = match disk.fs.create_or_open(number) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => return Result::Err(refused(e)),
+    };
+    let end = disk.fs.len(fd).unwrap_or(0);
+    let written = disk.fs.pwrite(fd, end, in bytes, cut);
+    let _ = disk.fs.close(fd);
+    match written {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            if e == Fault::PowerLost {
+                disk.failed_power = true;
+            }
+            Result::Err(refused(e))
+        },
+    }
+}
+
+pub fn nightmare_sync_file(
+    inout disk.{fail_sync, failed_power, fs}: NightmareDisk,
+    in name: Str,
+) -> Result[bool, StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    let number = number_of(in name);
+    let inject = disk.fail_sync == Option::Some(number);
+    let fd = match disk.fs.open(number) {
+        Result::Ok(fd) => fd,
+        Result::Err(e) => return Result::Err(refused(e)),
+    };
+    let synced = disk.fs.fsync(fd, inject);
+    let _ = disk.fs.close(fd);
+    if inject && synced != Result::Ok(()) {
+        disk.fail_sync = Option::None;
+    }
+    match synced {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(refused(e)),
+    }
+}
+
+pub fn nightmare_rename_file(
+    inout disk.{failed_power, fs}: NightmareDisk,
+    in from: Str,
+    in to: Str,
+) -> Result[bool, StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    match disk.fs.rename(number_of(in from), number_of(in to)) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(refused(e)),
+    }
+}
+
+// Removing a file that does not exist succeeds.
+pub fn nightmare_remove_file(
+    inout disk.{failed_power, fs}: NightmareDisk,
+    in name: Str,
+) -> Result[bool, StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    match disk.fs.unlink(number_of(in name)) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            if e == Fault::Enoent {
+                return Result::Ok(true);
+            }
+            Result::Err(refused(e))
+        },
+    }
+}
+
+pub fn nightmare_sync_dir(
+    inout disk.{fail_dir_sync, failed_power, fs}: NightmareDisk
+) -> Result[bool, StorageError] {
+    if disk.failed_power {
+        return Result::Err(sim_power_failed());
+    }
+    let inject = disk.fail_dir_sync;
+    match disk.fs.fsync_dir(inject) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            disk.fail_dir_sync = false;
+            Result::Err(refused(e))
+        },
+    }
+}
