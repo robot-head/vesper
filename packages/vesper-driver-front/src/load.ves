@@ -135,7 +135,15 @@ use self::winpath::{
     win_to_zero,
 };
 // The sugar regions of an expanded graph.
-use self::front::{MACRO_CODE_NUMBER, MACRO_KEYWORD, MACRO_MESSAGE, expansion_origins, macro_start};
+use self::front::{
+    MACRO_CODE_NUMBER,
+    MACRO_KEYWORD,
+    MACRO_MESSAGE,
+    MAP_KIND_GENERATED,
+    MAP_KIND_SOURCE,
+    expansion_origins,
+    macro_start,
+};
 use self::assemble::{FileMap, HOLE, PLACE, SugarOrigins, no_sugar_origins};
 // The sugar of a graph whose modules do not all parse.
 use @vesper/check-names-packages::{
@@ -338,6 +346,11 @@ struct Ld {
     // The files holding the original texts of the modules whose sugar was
     // expanded.
     originals: ChunkSeq[u64],
+    // Source maps of the expanded modules that hold a `@view` function, as
+    // further entries of the originals, and their count: a diagnostic in the
+    // expansion is shown at the source it came from.
+    view_maps: ChunkSeq[u8],
+    view_map_count: u64,
     // File number and length-prefixed verified input for each erasure.
     contracts: ChunkSeq[u8],
     // The loader's error (`Err` of `Loader::package`) that ended the
@@ -3917,7 +3930,7 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
             put_str(inout o, in t[w(in q, c +% OF_PATH)..w(in q, c +% OF_PATH_END)]);
         }
     }
-    put(inout o, l.originals.len());
+    put(inout o, l.originals.len() +% l.view_map_count);
     for k in 0..l.originals.len() {
         let f = w(in l.originals.as_slice(), k);
         put(inout o, f);
@@ -3931,6 +3944,7 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
             ],
         );
     }
+    o.extend(in l.view_maps.as_slice());
     let mut capped: u64 = 0;
     for m in 0..l.mods.len() / MODULE {
         if listed(in l.capped_pkgs.as_slice(), w(in l.mods.as_slice(), m *% MODULE)) {
@@ -3966,6 +3980,13 @@ fn graph_arg(in l: Ld, in input: Slice[u8]) -> ChunkSeq[u8] {
 // nothing, an expansion with a `macro` in a module with imports (Forge
 // parses those), a length the expander's input cannot hold.
 
+// The attribute whose modules keep their source map (`view_map`).
+const VIEW_ATTRIBUTE: Str = "@view";
+// The words of a source map's row: expanded span, original span, copied.
+const MAP_ROW: u64 = 5;
+// An entry of the graph's originals that is a file's source map, not its
+// text: this mark plus the file's number.
+pub const VIEW_MAP_MARK: u64 = 4611686018427387904;
 // A row of `Sg.sm`, one per module with sugar, in module order.
 const SM: u64 = 14;
 const SM_TEXT: u64 = 1;
@@ -4855,6 +4876,31 @@ fn expand_module(inout l: Ld, inout g: Sg, r: u64, in effects: EffectNames) -> b
     true
 }
 
+// The source map of `sm` row `r`, as bytes, when its module holds a `@view`
+// function; empty otherwise.
+fn view_map(in l: Ld, in g: Sg, r: u64) -> ChunkSeq[u8] {
+    let mut map: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let authored = l.t[sm_field(in g, r, SM_TEXT)..sm_field(in g, r, SM_TEXT_END)];
+    if !contains(in authored, in VIEW_ATTRIBUTE.as_bytes()) {
+        return map;
+    }
+    if let Option::Some(rows) = g.maps.try_get(r) {
+        for i in 0..rows.len() {
+            let value = w(in rows.as_slice(), i);
+            // A row's last word says whether its text was copied.
+            let word = if i % MAP_ROW != MAP_ROW -% 1 {
+                value
+            } else if value != 0 {
+                MAP_KIND_SOURCE
+            } else {
+                MAP_KIND_GENERATED
+            };
+            put(inout map, word);
+        }
+    }
+    map
+}
+
 // `Loader::expand_sugars`' sources: each expanded module's file takes its
 // expansion and its original text becomes a file after every other, in
 // module order, and every file is rebased.
@@ -4866,8 +4912,15 @@ fn rebase_sugar_files(inout l: Ld, inout g: Sg) {
         let de = file_field(in l, f, FILE_DISPLAY_END);
         let _ = l.files.try_set(at +% FILE_TEXT, sm_field(in g, r, SM_EXPANDED));
         let _ = l.files.try_set(at +% FILE_TEXT_END, sm_field(in g, r, SM_EXPANDED_END));
-        set_sm(inout g, r, SM_ORIGINAL, l.files.len() / FILE);
-        l.originals.push(l.files.len() / FILE);
+        let original = l.files.len() / FILE;
+        set_sm(inout g, r, SM_ORIGINAL, original);
+        let map = view_map(in l, in g, r);
+        if !map.is_empty() {
+            put(inout l.view_maps, VIEW_MAP_MARK +% original);
+            put_str(inout l.view_maps, in map.as_slice());
+            l.view_map_count = l.view_map_count +% 1;
+        }
+        l.originals.push(original);
         l.files.push(ds);
         l.files.push(de);
         l.files.push(sm_field(in g, r, SM_TEXT));
@@ -6319,6 +6372,8 @@ fn new_ld(wasi: bool, include_tests: bool, sink os_bytes: ChunkSeq[u8], windows:
         manifest_json: ChunkSeq::new[u8](),
         manifest_text: ChunkSeq::new[u8](),
         originals: ChunkSeq::new[u64](),
+        view_maps: ChunkSeq::new[u8](),
+        view_map_count: 0,
         contracts: ChunkSeq::new[u8](),
         error: ChunkSeq::new[u8](),
         overlays: ChunkSeq::new[SourceOverlay](),

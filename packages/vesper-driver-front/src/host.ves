@@ -125,7 +125,7 @@ use @vesper/vsys::{mounted_descriptor, mounted_domains};
 use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
-use self::load::{standalone_vsys_target, target_triple};
+use self::load::{VIEW_MAP_MARK, standalone_vsys_target, target_triple};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/arena::Arena;
 use @vesper-std/intern::symbol_from_id;
@@ -166,6 +166,7 @@ use @vesper/driver::{
     format_unlocated_error,
     localize_diagnostics_stream,
     package_diagnostics_json,
+    remap_diagnostics_stream,
 };
 use @vesper/forge-engine::policy::{checked_regions, package_policy, timer_declaration};
 use @vesper/optimize::optimize_checked;
@@ -2965,7 +2966,7 @@ pub fn dh_expanded_files(in s: HostSession) -> ChunkSeq[u8] {
 // parses on its own. `None` when the graph holds no such file.
 pub fn dh_file_text(in s: HostSession, in display: Slice[u8]) -> Option[String] {
     let files = dh_graph_files(in s);
-    graph_text_of(in files.as_slice(), in display)
+    graph_text_of(in files.as_slice(), in display, false)
 }
 
 pub fn dh_root_files(in s: HostSession) -> ChunkSeq[u8] {
@@ -3206,6 +3207,9 @@ copy enum GraphText {
     // Per file of `JoinedSource`: its package index and its range, as three
     // words.
     PackageRanges,
+    // Per expanded file that has a source map: its display path and the map,
+    // each length-prefixed.
+    ViewMaps,
 }
 
 // Stage 2 compiler input has no driver envelope. Keep module indices for
@@ -3548,9 +3552,23 @@ fn graph_text_for(
     if kind == GraphText::ExpandedFiles {
         expanded.resize(originals, 0);
     }
+    let mut view_maps = ChunkSeq::new[u8]();
     for _ in 0..originals {
         let original = read_word(in graph, inout tail);
         let (start, end) = read_range(in graph, inout tail);
+        if original >= VIEW_MAP_MARK {
+            let file = original -% VIEW_MAP_MARK;
+            if kind == GraphText::ViewMaps && file < files {
+                let row = file *% GRAPH_FILE_ROW;
+                let lo = table.try_get(row).unwrap_or(0);
+                let hi = table.try_get(row +% 1).unwrap_or(0);
+                put_u64(inout view_maps, hi -% lo);
+                view_maps.extend(in graph[lo..hi]);
+                put_u64(inout view_maps, end -% start);
+                view_maps.extend(in graph[start..end]);
+            }
+            continue;
+        }
         let row = original *% GRAPH_FILE_ROW;
         if original < files {
             if inspect_root {
@@ -3581,6 +3599,9 @@ fn graph_text_for(
             let _ = table.try_set(row +% GRAPH_TEXT_START, start);
             let _ = table.try_set(row +% GRAPH_TEXT_END, end);
         }
+    }
+    if kind == GraphText::ViewMaps {
+        return view_maps;
     }
     let mut result = ChunkSeq::new[u8]();
     if inspect_root {
@@ -4318,7 +4339,7 @@ pub fn dh_lint_expansion_matches(
             if expected.is_empty() {
                 return true;
             }
-            return match graph_text_of(in files.as_slice(), in display) {
+            return match graph_text_of(in files.as_slice(), in display, false) {
                 Option::Some(expanded) => graph_expansions_equivalent(
                     in expected,
                     in expanded.as_bytes(),
@@ -4879,11 +4900,17 @@ fn package_report(
         return wrapping_i64(s.count);
     }
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
-    let localized = localize_diagnostics_stream(
+    let mut localized = localize_diagnostics_stream(
         in files.as_slice(),
         in s.pairs.as_slice(),
         in s.fields.as_slice(),
     );
+    let maps = graph_text(in s.graph.as_slice(), GraphText::ViewMaps);
+    if !maps.is_empty() {
+        let (shown, count) = at_authored_source(in localized.as_slice(), in maps.as_slice());
+        localized = shown;
+        s.count = count;
+    }
     s.text.clear();
     if s.json {
         let mut json = package_diagnostics_json(in localized.as_slice());
@@ -4923,7 +4950,9 @@ fn package_report(
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
-        let text = match graph_text_of(in files.as_slice(), in display) {
+        // A mapped file's spans are in its authored text, its last entry.
+        let authored = view_map_of(in maps.as_slice(), in display).is_some();
+        let text = match graph_text_of(in files.as_slice(), in display, authored) {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_REPORT_FILE_NOT_UTF8),
         };
@@ -4944,10 +4973,109 @@ fn package_report(
     wrapping_i64(s.count)
 }
 
-// The text of the file shown as `display` in a files stream.
-fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
+// The source map of the file shown as `display`, in a `ViewMaps` stream.
+fn view_map_of(in maps: Slice[u8], in display: Slice[u8]) -> Option[ChunkSeq[u64]] {
+    let mut at: u64 = 0;
+    while at < maps.len() {
+        let shown_len = read_word(in maps, inout at);
+        let shown = maps[at..at +% shown_len];
+        at = at +% shown_len;
+        let map_len = read_word(in maps, inout at);
+        let end = at +% map_len;
+        if shown.eq(in display) {
+            let mut words = ChunkSeq::new[u64]();
+            while at < end {
+                words.push(read_word(in maps, inout at));
+            }
+            return Option::Some(words);
+        }
+        at = end;
+    }
+    Option::None
+}
+
+// A localized stream with the spans in mapped files moved to the authored
+// source, and its count. One fault of an expression the expansion copied
+// twice is reported once.
+fn at_authored_source(in localized: Slice[u8], in maps: Slice[u8]) -> (ChunkSeq[u8], u64) {
+    let mut at: u64 = 0;
+    let count = read_word(in localized, inout at);
+    let mut kept = ChunkSeq::new[u8]();
+    let mut starts = ChunkSeq::new[u64]();
+    for _ in 0..count {
+        let first = at;
+        let display_len = read_word(in localized, inout at);
+        let display = localized[at..at +% display_len];
+        at = at +% display_len;
+        let fields_start = at;
+        skip_diagnostic(in localized, inout at);
+        let mut one = ChunkSeq::new[u8]();
+        match view_map_of(in maps, in display) {
+            Option::Some(map) => {
+                let mut single = ChunkSeq::new[u8]();
+                put_u64(inout single, ONE_DIAGNOSTIC);
+                single.extend(in localized[fields_start..at]);
+                let mapped = remap_diagnostics_stream(in map.as_slice(), in single.as_slice());
+                put_u64(inout one, display_len);
+                one.extend(in display);
+                // Past the stream's count.
+                let mut body: u64 = 0;
+                let _ = read_word(in mapped.as_slice(), inout body);
+                one.extend(in mapped.as_slice()[body..mapped.len()]);
+                if repeats(in kept.as_slice(), in starts.as_slice(), in one.as_slice()) {
+                    continue;
+                }
+            },
+            Option::None => one.extend(in localized[first..at]),
+        }
+        starts.push(kept.len());
+        kept.extend(in one.as_slice());
+    }
+    let mut r#out = ChunkSeq::new[u8]();
+    put_u64(inout r#out, starts.len());
+    r#out.extend(in kept.as_slice());
+    (r#out, starts.len())
+}
+
+// Move `at` past one diagnostic's fields.
+fn skip_diagnostic(in stream: Slice[u8], inout at: u64) {
+    let code_len = read_word(in stream, inout at);
+    at = at +% code_len;
+    let message_len = read_word(in stream, inout at);
+    at = at +% message_len;
+    let _ = read_word(in stream, inout at);
+    let _ = read_word(in stream, inout at);
+    let related = read_word(in stream, inout at);
+    for _ in 0..related {
+        let _ = read_word(in stream, inout at);
+        let _ = read_word(in stream, inout at);
+        let label_len = read_word(in stream, inout at);
+        at = at +% label_len;
+    }
+    if read_word(in stream, inout at) == HELP_PRESENT {
+        let help_len = read_word(in stream, inout at);
+        at = at +% help_len;
+    }
+}
+
+// Whether `one` is among the diagnostics of `kept`, which begin at `starts`.
+fn repeats(in kept: Slice[u8], in starts: Slice[u64], in one: Slice[u8]) -> bool {
+    for i in 0..starts.len() {
+        let from = starts.try_get(i).unwrap_or(0);
+        let to = starts.try_get(i +% 1).unwrap_or(kept.len());
+        if kept[from..to].eq(in one) {
+            return true;
+        }
+    }
+    false
+}
+
+// The text of the file shown as `display` in a files stream: its first entry,
+// or its last when `authored`.
+fn graph_text_of(in files: Slice[u8], in display: Slice[u8], authored: bool) -> Option[String] {
     let mut at: u64 = 0;
     let count = read_word(in files, inout at);
+    let mut found: Option[String] = Option::None;
     for _ in 0..count {
         let _ = read_word(in files, inout at);
         let shown_len = read_word(in files, inout at);
@@ -4959,10 +5087,13 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
         // The localizer copied the display into its own stream. Compare the
         // path bytes, since the two slices have different backing storage.
         if shown.eq(in display) {
-            return String::from_utf8(in text);
+            found = String::from_utf8(in text);
+            if !authored {
+                break;
+            }
         }
     }
-    Option::None
+    found
 }
 
 test {
@@ -5033,12 +5164,12 @@ test {
         put_len_bytes(inout files, in "second".as_bytes());
         let mut localized = ChunkSeq::new[u8]();
         localized.extend(in "src/b.ves".as_bytes());
-        let found = match graph_text_of(in files.as_slice(), in localized.as_slice()) {
+        let found = match graph_text_of(in files.as_slice(), in localized.as_slice(), false) {
             Option::Some(text) => text.as_bytes().eq(in "second".as_bytes()),
             Option::None => false,
         };
         localized.push(0);
-        found && match graph_text_of(in files.as_slice(), in localized.as_slice()) {
+        found && match graph_text_of(in files.as_slice(), in localized.as_slice(), false) {
             Option::Some(_) => false,
             Option::None => true,
         }
