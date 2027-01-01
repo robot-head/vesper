@@ -5,7 +5,7 @@ use @vesper/front::kinds::{k_and, k_comma, k_l_brace, k_l_paren, k_lower, k_r_br
 use @vesper/front::lex::token_sym;
 use @vesper/place-ir::{InstRow, Tag};
 use @vesper/place-ir-lower::lower::L;
-use @vesper/sundance::word_proof::{conjunction, opposite};
+use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
 use self::boolean_contract::{Parser, advance, kind, take, take_word};
 use self::place_word::matches_word;
 use self::word_contract::{RESULT_NAME, WordGraph, comparison};
@@ -66,16 +66,57 @@ pub fn constructor(in l: L, inst: InstRow, width: u64, signed: bool) -> Option[b
     Option::None
 }
 
-pub fn postcondition(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
-    if !take(inout p, @vesper/front::kinds::k_match())
-        || !take_word(inout p, in src, in RESULT_NAME)
-        || !take(inout p, k_l_brace())
-    {
+// The number of Option parameters marked in `parameters`.
+pub fn count(parameters: u64) -> u64 {
+    let mut rest = parameters;
+    let mut marked = 0u64;
+    while rest != 0 {
+        rest = rest & (rest -% 1);
+        marked = marked +% 1;
+    }
+    marked
+}
+
+// The tag and payload a `match` in a contract reads: those of the returned
+// value, or of an Option parameter.
+fn scrutinee(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
+    w.payload_bits.truncate(0);
+    if take_word(inout p, in src, in RESULT_NAME) {
+        if !w.allow_result || !p.option_result {
+            return Option::None;
+        }
+        let tag = w.result_bits.try_get(w.width)?;
+        w.payload_bits.extend(in w.result_bits.as_slice());
+        w.payload_bits.truncate(w.width);
+        return Option::Some(tag);
+    }
+    if kind(in p) != k_lower() {
         return Option::None;
     }
-    let Option::Some(tag) = w.result_bits.try_get(w.width) else {
+    let symbol = token_sym(in p.tokens, p.pos);
+    for index in 0..p.params.len() {
+        let position = wrapping_shl_u64(1, wrapping_u32(index));
+        if p.params.try_get(index) == Option::Some(symbol) && (p.option_params & position) != 0 {
+            advance(inout p);
+            for bit in 0..w.width {
+                w.payload_bits.push(input_bit((index *% w.width) +% bit));
+            }
+            let before = count(p.option_params & (position -% 1));
+            return Option::Some(input_bit((p.params.len() *% w.width) +% before));
+        }
+    }
+    Option::None
+}
+
+// `match value { Option::Some(y) => ..., Option::None => ... }` in a contract.
+pub fn match_clause(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
+    if !take(inout p, @vesper/front::kinds::k_match()) {
         return Option::None;
-    };
+    }
+    let tag = scrutinee(inout p, in src, inout w)?;
+    if !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
     let returning = w.bound_guard;
     let mut some = false;
     let mut none = false;

@@ -114,7 +114,7 @@ theorem suffixed_literal_matches_checker (w : IntWidth) (negated : Bool) (hi lo 
 
 The reference calculation uses unbounded positional arithmetic. The proof
 connects it to the checked operations and the recursive fuel companion of
-the word loop, including both overflow returns. The final section obtains
+the word loop, including the digit and overflow returns. The final section obtains
 the bounds and alphabet for plain integer results of the number scanner. -/
 
 namespace Literal
@@ -185,22 +185,23 @@ variable {M : Type → Type} [Monad M] [VesperDiverge M]
 
 private noncomputable abbrev loop (fuel : Nat) (i last : UInt64) (seen : Bool)
     (base acc : UInt64) (src : Array UInt8) : M (Bool × UInt64) :=
-  «$block_integer_word_1$fuel» fuel i last seen base acc src
+  «$block_integer_word_8$fuel» fuel i last base acc seen src
 
 private theorem at_end (fuel : Nat) (i : UInt64) (seen : Bool)
     (base acc : UInt64) (src : Array UInt8) :
     loop (M := M) (fuel + 2) i i seen base acc src = pure (seen, acc) := by
   unfold loop
-  rw [«$block_integer_word_1$fuel»]
+  rw [«$block_integer_word_8$fuel»]
   simp only [show ¬i < i by rw [UInt64.lt_iff_toNat_lt]; omega, decide_false, Bool.false_eq_true, ↓reduceIte]
   rfl
 
--- A digit visits blocks 1, 2, 4, 8, 7, 12, 11, 6 and 15. A separator
--- visits 1, 2, 5, 6 and 15, leaving four more steps for the suffix.
+-- A digit visits blocks 8, 9, 11, 15, 16, 19, 18, 23, 22, 13 and 26. A
+-- separator visits 8, 9, 12, 13 and 26, leaving six more steps for the suffix.
 private theorem step (f : Nat) (i last : UInt64) (seen : Bool)
     (base acc : UInt64) (src : Array UInt8) (before : i < last) :
-    loop (M := M) (f + 9) i last seen base acc src =
-      if byte src i = separator then loop (f + 4) (i + 1) last seen base acc src
+    loop (M := M) (f + 11) i last seen base acc src =
+      if byte src i = separator then loop (f + 6) (i + 1) last seen base acc src
+      else if base ≤ hex_value (byte src i) then pure (false, 0)
       else
         match checked_mul_u64 acc base with
         | none => pure (false, 0)
@@ -209,21 +210,28 @@ private theorem step (f : Nat) (i last : UInt64) (seen : Bool)
           | none => pure (false, 0)
           | some next => loop f (i + 1) last true base next src := by
   unfold loop
-  rw [«$block_integer_word_1$fuel»]
+  rw [«$block_integer_word_8$fuel»]
   simp only [before, decide_true, ↓reduceIte]
-  rw [«$block_integer_word_2$fuel»]
+  rw [«$block_integer_word_9$fuel»]
   simp only [bne_iff_ne, show (95 : UInt8) = separator by rfl]
   by_cases sep : byte src i = separator
   · simp only [sep, ne_eq, not_true_eq_false, ↓reduceIte]
     rfl
   · simp only [sep, ne_eq, not_false_eq_true, ↓reduceIte]
-    rw [«$block_integer_word_4$fuel»]
+    rw [«$block_integer_word_11$fuel»]
     dsimp only
-    cases h : checked_mul_u64 acc base with
-    | none => rfl
-    | some p =>
-      simp only [«$block_integer_word_8$fuel», «$block_integer_word_7$fuel»]
-      cases h' : checked_add_u64 p (hex_value (byte src i)) <;> rfl
+    by_cases large : base ≤ hex_value (byte src i)
+    · simp only [ge_iff_le, large, decide_true, ↓reduceIte]
+      rfl
+    · simp only [ge_iff_le, large, decide_false, Bool.false_eq_true, ↓reduceIte]
+      rw [«$block_integer_word_15$fuel»]
+      rw [«$block_integer_word_16$fuel»]
+      dsimp only
+      cases h : checked_mul_u64 acc base with
+      | none => rfl
+      | some p =>
+        simp only [«$block_integer_word_19$fuel», «$block_integer_word_18$fuel»]
+        cases h' : checked_add_u64 p (hex_value (byte src i)) <;> rfl
 
 /-- A byte interval from an integer token, excluding any prefix and suffix.
 The lexer is responsible for the digit alphabet and separator placement. -/
@@ -232,8 +240,12 @@ def value (base : Nat) : Nat → List UInt8 → Nat
   | v, c :: rest =>
     value base (if c = separator then v else v * base + digit c) rest
 
+/-- A token byte is a separator or a digit below the base. -/
+def allowed (base : Nat) (c : UInt8) : Bool :=
+  c == separator || decide (digit c < base)
+
 def result (seen : Bool) (base v : Nat) (bytes : List UInt8) : Bool × UInt64 :=
-  if value base v bytes < 2 ^ 64 then
+  if bytes.all (allowed base) = true ∧ value base v bytes < 2 ^ 64 then
     (seen || bytes.any (· != separator), UInt64.ofNat (value base v bytes))
   else (false, 0)
 
@@ -250,13 +262,24 @@ private theorem monotone {base : Nat} (pos : 0 < base) (v : Nat) (bytes : List U
 
 private theorem overflow {base v : Nat} (pos : 0 < base) (large : 2 ^ 64 ≤ v)
     (bytes : List UInt8) : result true base v bytes = (false, 0) := by
-  exact ite_eq_right (Nat.not_lt.mpr (Nat.le_trans large (monotone pos _ _)))
+  exact ite_eq_right fun fit =>
+    Nat.not_lt.mpr (Nat.le_trans large (monotone pos _ _)) fit.2
 
-private theorem consumed {c : UInt8} (next : c ≠ separator) (seen : Bool) (base v : Nat)
-    (rest : List UInt8) :
+private theorem consumed {c : UInt8} (next : c ≠ separator) (base : Nat) (small : digit c < base)
+    (seen : Bool) (v : Nat) (rest : List UInt8) :
     result seen base v (c :: rest) = result true base (v * base + digit c) rest := by
   have digitSeen := bne_iff_ne.mpr next
-  simp only [result, value, ite_eq_right next, List.any_cons, digitSeen, Bool.true_or, Bool.or_true]
+  have fit : allowed base c = true := by simp [allowed, small]
+  simp only [result, value, ite_eq_right next, List.any_cons, List.all_cons, fit, digitSeen,
+    Bool.true_and, Bool.true_or, Bool.or_true]
+
+private theorem rejected {c : UInt8} (next : c ≠ separator) (base : Nat) (large : base ≤ digit c)
+    (seen : Bool) (v : Nat) (rest : List UInt8) :
+    result seen base v (c :: rest) = (false, 0) := by
+  have bad : allowed base c = false := by
+    simp only [allowed, beq_eq_false_iff_ne.mpr next, Bool.false_or]
+    exact decide_eq_false (Nat.not_lt.mpr large)
+  simp [result, bad]
 
 private theorem byte_at (src : Array UInt8) (i : UInt64) (hi : i.toNat < src.toList.length) :
     src.toList.drop i.toNat = byte src i :: src.toList.drop (i.toNat + 1) := by
@@ -273,7 +296,7 @@ private theorem next_index {i last : UInt64} (before : i < last) :
 -- In addition to the digit blocks, the loop needs its test and exit.
 private theorem scan (n fuel : Nat) (src : Array UInt8) (i last base acc : UInt64)
     (seen : Bool) (pos : 0 < base.toNat) (bounded : last.toNat ≤ src.size)
-    (span : i.toNat + n = last.toNat) (enough : 9 * n + 2 ≤ fuel) :
+    (span : i.toNat + n = last.toNat) (enough : 11 * n + 2 ≤ fuel) :
     loop (M := M) fuel i last seen base acc src =
       pure (result seen base.toNat acc.toNat ((src.toList.drop i.toNat).take n)) := by
   induction n generalizing i fuel seen acc with
@@ -287,12 +310,19 @@ private theorem scan (n fuel : Nat) (src : Array UInt8) (i last base acc : UInt6
     have before : i < last := UInt64.lt_iff_toNat_lt.mpr (by omega)
     have post := next_index before
     have ix : i.toNat < src.toList.length := by rw [Array.length_toList]; omega
-    obtain ⟨f, rfl⟩ := Nat.exists_eq_add_of_le (show 9 ≤ fuel by omega)
-    rw [Nat.add_comm 9, step _ _ _ _ _ _ _ before, byte_at src i ix, List.take_succ_cons]
+    obtain ⟨f, rfl⟩ := Nat.exists_eq_add_of_le (show 11 ≤ fuel by omega)
+    rw [Nat.add_comm 11, step _ _ _ _ _ _ _ before, byte_at src i ix, List.take_succ_cons]
     by_cases sep : byte src i = separator
-    · rw [ite_eq_left sep, ih (f + 4) (i + 1) acc seen (by omega) (by omega), post]
-      simp [result, value, sep]
-    rw [ite_eq_right sep, consumed sep, mul_checked]
+    · rw [ite_eq_left sep, ih (f + 6) (i + 1) acc seen (by omega) (by omega), post]
+      simp [result, value, allowed, sep]
+    rw [ite_eq_right sep]
+    by_cases large : base ≤ hex_value (byte src i)
+    · rw [ite_eq_left large, rejected sep]
+      rwa [UInt64.le_iff_toNat_le, hex_value_exact] at large
+    have small : digit (byte src i) < base.toNat := by
+      rw [UInt64.le_iff_toNat_le, hex_value_exact] at large
+      omega
+    rw [ite_eq_right large, consumed sep _ small, mul_checked]
     by_cases mulFits : acc.toNat * base.toNat < 2 ^ 64
     · simp only [ite_eq_left mulFits, add_checked, UInt64.toNat_ofNat_of_lt' mulFits,
         hex_value_exact]
@@ -348,23 +378,32 @@ private theorem bounds (src : Array UInt8) (s e : Nat) (ordered : s ≤ e) :
   · simp [first, baseOf, pair, ordered]
 
 /-- The fuel companion of the production word decoder reads an ordered
-interval in bounds. Two entry blocks and two terminal blocks suffice in
-addition to at most nine blocks per source byte, in any target monad. -/
+interval in bounds. Six entry blocks and two terminal blocks suffice in
+addition to at most eleven blocks per source byte, in any target monad. -/
 theorem word_exact (src : Array UInt8) (s e : UInt64) (fuel : Nat)
-    (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
-    (enough : 9 * (e.toNat - s.toNat) + 4 ≤ fuel) :
+    (fits : src.size < 2^64) (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
+    (enough : 11 * (e.toNat - s.toNat) + 8 ≤ fuel) :
     «integer_word$fuel» (m := M) fuel src s e =
       pure (result false (baseOf src s.toNat e.toNat) 0 (body src s.toNat e.toNat)) := by
   have h := prefix_exact src s e ordered
   obtain ⟨lower, upper, pos⟩ := bounds src _ _ ordered
-  obtain ⟨f, rfl⟩ := Nat.exists_eq_add_of_le (show 2 ≤ fuel by omega)
+  obtain ⟨f, rfl⟩ := Nat.exists_eq_add_of_le (show 6 ≤ fuel by omega)
+  have forward : ¬ s > e := by rw [gt_iff_lt, UInt64.lt_iff_toNat_lt]; omega
+  have inside : ¬ e > Nat.toUInt64 src.size := by
+    rw [gt_iff_lt, UInt64.lt_iff_toNat_lt,
+      show (Nat.toUInt64 src.size).toNat = src.size from Nat.mod_eq_of_lt fits]
+    omega
   cases entry : integer_start src s e with
   | mk i base =>
     rw [entry] at h
     obtain ⟨hi, hb⟩ := h
     dsimp only at hi hb
-    rw [Nat.add_comm 2]
-    simp only [«integer_word$fuel», «$block_integer_word_0$fuel», entry]
+    rw [Nat.add_comm 6]
+    simp only [«integer_word$fuel», «$block_integer_word_0$fuel», forward, decide_false,
+      Bool.false_eq_true, ↓reduceIte]
+    simp only [«$block_integer_word_2$fuel», inside, decide_false]
+    simp only [«$block_integer_word_3$fuel», Bool.false_eq_true, ↓reduceIte]
+    simp only [«$block_integer_word_5$fuel», «$block_integer_word_6$fuel», entry]
     have valid : 0 < base.toNat := by rwa [hb]
     have size : i.toNat + (e.toNat - i.toNat) = e.toNat := by omega
     change loop (M := M) f i e false base 0 src = _
@@ -377,27 +416,33 @@ def number (src : Array UInt8) (s e : Nat) : Nat :=
 /-- The fast path succeeds precisely when at least one nonseparator
 contributes and the unbounded positional value equals the returned word. -/
 theorem word_success_iff (src : Array UInt8) (s e v : UInt64) (fuel : Nat)
-    (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
-    (enough : 9 * (e.toNat - s.toNat) + 4 ≤ fuel) :
+    (fits : src.size < 2^64) (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
+    (enough : 11 * (e.toNat - s.toNat) + 8 ≤ fuel) :
     «integer_word$fuel» (m := Option) fuel src s e = some (true, v) ↔
       (body src s.toNat e.toNat).any (· != separator) = true ∧
+      (body src s.toNat e.toNat).all (allowed (baseOf src s.toNat e.toNat)) = true ∧
       number src s.toNat e.toNat = v.toNat := by
-  rw [word_exact _ _ _ _ ordered bounded enough]
+  rw [word_exact _ _ _ _ fits ordered bounded enough]
   unfold result number
   generalize body src s.toNat e.toNat = bytes
+  generalize baseOf src s.toNat e.toNat = base
   simp only [pure, Option.some.injEq, Bool.false_or]
   split
-  · rename_i small
-    simp only [Prod.mk.injEq, ← UInt64.toNat_inj, UInt64.toNat_ofNat_of_lt' small]
-  · have bound := v.toNat_lt
-    simp
-    omega
+  · rename_i fit
+    obtain ⟨digits, small⟩ := fit
+    simp only [Prod.mk.injEq, ← UInt64.toNat_inj, UInt64.toNat_ofNat_of_lt' small, digits,
+      true_and]
+  · rename_i unfit
+    have bound := v.toNat_lt
+    simp only [Prod.mk.injEq, Bool.false_eq_true, false_and, false_iff]
+    rintro ⟨_, digits, eq⟩
+    exact unfit ⟨digits, by omega⟩
 
 /-- On a successful word decode, the same natural magnitude underlies the
 suffix test and the type check. Negating zero is harmless in both. -/
 theorem decoded_width (src : Array UInt8) (s e v : UInt64) (fuel : Nat)
-    (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
-    (enough : 9 * (e.toNat - s.toNat) + 4 ≤ fuel)
+    (fits : src.size < 2^64) (ordered : s.toNat ≤ e.toNat) (bounded : e.toNat ≤ src.size)
+    (enough : 11 * (e.toNat - s.toNat) + 8 ≤ fuel)
     (read : «integer_word$fuel» (m := Option) fuel src s e = some (true, v))
     (w : IntWidth) (negated : Bool) :
     let n : Int := number src s.toNat e.toNat
@@ -405,7 +450,7 @@ theorem decoded_width (src : Array UInt8) (s e v : UInt64) (fuel : Nat)
     (suffixed_magnitude_fits (UInt64.ofNat w.bits) w.isSigned negated 0 v = true ↔ fits) ∧
     (fits_width (UInt32.ofNat w.bits) (!w.isSigned)
       ⟨negated && !(v == 0), v, 0⟩ = true ↔ fits) := by
-  have val := ((word_success_iff _ _ _ _ _ ordered bounded enough).mp read).2
+  have val := ((word_success_iff _ _ _ _ _ fits ordered bounded enough).mp read).2.2
   have same := suffixed_literal_matches_checker w negated 0 v
   simp only [BEq.rfl, Bool.true_and] at same
   dsimp only
@@ -623,9 +668,6 @@ private abbrev hexMask : UInt64 := 543313363070
 private def lowMask (r : UInt64) : UInt64 :=
   shl (shl 1 (narrow r) - 1) (UInt32.ofInt (Int.ofNat leadingZero.toNat))
 
-def allowed (base : Nat) (c : UInt8) : Bool :=
-  c == separator || decide (digit c < base)
-
 /-- All byte values, including non-ASCII bytes, classified against the
 decimal, hexadecimal, binary and octal masks that the scanner passes. -/
 theorem mask_exact (c : UInt8) :
@@ -796,18 +838,30 @@ theorem number_span (src : Array UInt8) (s e : UInt64) (f : Nat)
   simp only [first, base, nondecimal, ↓reduceIte]
   exact ⟨by omega, more, run⟩
 
+private theorem body_allowed (src : Array UInt8) (s e : Nat)
+    (run : FirstOutside src (first src s e) e (allowed (baseOf src s e))) :
+    (body src s e).all (allowed (baseOf src s e)) = true := by
+  rw [List.all_eq_true]
+  intro c member
+  obtain ⟨j, hj, rfl⟩ := List.mem_iff_getElem.mp member
+  simp only [body, List.length_take, List.length_drop, Array.length_toList] at hj
+  have inside := run.2.2.2 (first src s e + j) (by omega) (by omega)
+  have lt : first src s e + j < src.size := by omega
+  simpa [body, nextByte, Array.getElem?_eq_getElem lt] using inside
+
 /-- Exact fast-path success from the lexer's return. This also covers
 separator-only bodies and magnitudes for which the parser tries a wide word. -/
 theorem token_word_iff (src : Array UInt8) (s e v : UInt64) (f fuel : Nat)
     (fits : src.size < 2^64) (start : s.toNat < src.size)
     (dispatch : is_digit (byte src s) = true)
     (token : «number$fuel» (m := Option) (f + 1) src s = some (k_int, e))
-    (enough : 9 * (e.toNat - s.toNat) + 4 ≤ fuel) :
+    (enough : 11 * (e.toNat - s.toNat) + 8 ≤ fuel) :
     «integer_word$fuel» (m := Option) fuel src s e = some (true, v) ↔
       (body src s.toNat e.toNat).any (· != separator) = true ∧
       number src s.toNat e.toNat = v.toNat := by
-  obtain ⟨lower, _, _, upper, _⟩ := number_span _ _ _ _ fits start dispatch token
-  exact word_success_iff _ _ _ _ _ (Nat.le_of_lt lower) upper enough
+  obtain ⟨lower, _, run⟩ := number_span _ _ _ _ fits start dispatch token
+  rw [word_success_iff _ _ _ _ _ fits (Nat.le_of_lt lower) run.2.1 enough]
+  simp only [body_allowed _ _ _ run, true_and]
 
 open Vesper.GrammarNonMalleability.Classification (IntWidth inRange)
 
@@ -817,17 +871,17 @@ theorem token_width (src : Array UInt8) (s e v : UInt64) (f fuel : Nat)
     (fits : src.size < 2^64) (start : s.toNat < src.size)
     (dispatch : is_digit (byte src s) = true)
     (token : «number$fuel» (m := Option) (f + 1) src s = some (k_int, e))
-    (enough : 9 * (e.toNat - s.toNat) + 4 ≤ fuel)
+    (enough : 11 * (e.toNat - s.toNat) + 8 ≤ fuel)
     (read : «integer_word$fuel» (m := Option) fuel src s e = some (true, v))
     (w : IntWidth) (negated : Bool) :
     let n : Int := number src s.toNat e.toNat
     fits_width (UInt32.ofNat w.bits) (!w.isSigned) ⟨negated && !(v == 0), v, 0⟩ = true ↔
       inRange w (if negated then -n else n) := by
   obtain ⟨lower, _, _, upper, _⟩ := number_span _ _ _ _ fits start dispatch token
-  exact (decoded_width _ _ _ _ _ (Nat.le_of_lt lower) upper enough read w negated).2
+  exact (decoded_width _ _ _ _ _ fits (Nat.le_of_lt lower) upper enough read w negated).2
 
 -- These short inputs give the suffix lookahead and word decoder the same
--- budget. The general word bound above needs at most 49 steps here.
+-- budget. The general word bound above needs at most 63 steps here.
 private abbrev exampleFuel : Nat := 64
 
 /-- The hexadecimal scan permits separators before the first digit.

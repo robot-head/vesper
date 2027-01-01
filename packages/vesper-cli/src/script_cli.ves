@@ -23,8 +23,8 @@ use @vesper/ast::{
     variant_at,
 };
 use @vesper/ast::lower::lower_surface_source_limits;
-use @vesper/front::Tokens;
-use @vesper/front::diag::diags_new;
+use @vesper/front::{Diags, Tokens};
+use @vesper/front::diag::{diagnostic_number, diags_new};
 use @vesper/front::kinds::{
     k_affine,
     k_at,
@@ -59,6 +59,10 @@ use self::script_cmd::CmdLowering;
 const ANNOTATION_CLI: Str = "@cli";
 const RANGE_WORD: Str = "is";
 const INVALID_CLI: Str = "E0117";
+// The parser's codes are one digit: E0001, E0002 and E0003.
+const PARSE_CODE_PREFIX: Str = "E";
+// The place of the first digit of a code, which has four.
+const PARSE_CODE_TOP_PLACE: u64 = 1000;
 const HELP_NAME: Str = "help";
 const HELP_SHORT_STR: Str = "h";
 const HELP_SHORT_BYTE: u8 = 104;
@@ -250,6 +254,43 @@ fn invalid_cli(start: u64, end: u64, in message: Str) -> CmdLowering {
     put_word(inout fields, end);
     put_word(inout fields, 0);
     put_word(inout fields, 0);
+    CmdLowering::CmdInvalid(fields)
+}
+
+// `number` as the four digits of a diagnostic code.
+fn push_code_number(inout r#out: ChunkSeq[u8], number: u64) {
+    let mut place = PARSE_CODE_TOP_PLACE;
+    while place > 1 && number < place {
+        push_str(inout r#out, in "0");
+        place = place / DECIMAL_BASE;
+    }
+    push_decimal(inout r#out, number);
+}
+
+// The parser's own diagnostics of a script whose text outside `@cli` does not
+// parse, at their places in the script.
+fn parse_failure(in d: Diags) -> CmdLowering {
+    let count = d.code.len();
+    let mut fields = ChunkSeq::new[u8]();
+    put_word(inout fields, count);
+    for i in 0..count {
+        let mut code = ChunkSeq::new[u8]();
+        push_str(inout code, in PARSE_CODE_PREFIX);
+        push_code_number(inout code, diagnostic_number(d.code.try_get(i).unwrap_or(0)));
+        put_word(inout fields, code.len());
+        fields.extend(in code.as_slice());
+        let from = widen_u64(d.at.try_get(i).unwrap_or(0));
+        let to = match d.at.try_get(i +% 1) {
+            Option::Some(next) => widen_u64(next),
+            Option::None => d.text.len(),
+        };
+        put_word(inout fields, to -% from);
+        fields.extend(in d.text.as_slice()[from..to]);
+        put_word(inout fields, widen_u64(d.start.try_get(i).unwrap_or(0)));
+        put_word(inout fields, widen_u64(d.end.try_get(i).unwrap_or(0)));
+        put_word(inout fields, 0);
+        put_word(inout fields, 0);
+    }
     CmdLowering::CmdInvalid(fields)
 }
 
@@ -1396,12 +1437,10 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         max_tokens(),
         false,
     );
-    if !surface.p.d.code.is_empty()
-        || surface.p.halted
-        || surface.p.t.rejected
-        || surface.p.t.limited
-        || surface.desync != 0
-    {
+    if !surface.p.d.code.is_empty() {
+        return parse_failure(in surface.p.d);
+    }
+    if surface.p.halted || surface.p.t.rejected || surface.p.t.limited || surface.desync != 0 {
         return CmdLowering::CmdDecline;
     }
     let a = surface.ast;

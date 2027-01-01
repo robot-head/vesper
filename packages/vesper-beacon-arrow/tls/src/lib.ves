@@ -1,10 +1,10 @@
 // A sans-I/O TLS 1.3 server for TCP, with optional client certificates. It
 // speaks TLS_AES_128_GCM_SHA256 with x25519, on the wire formats and key
 // schedule of `@vesper/warp-tls` and the record layer of `@vesper/flux-tls`.
-// There is no resumption and no HelloRetryRequest: a client has to send an
-// x25519 share in its first hello.
+// A client that can use x25519 but sent no share for it is asked once to retry.
+// There is no resumption.
 pub use self::identity::{ServerIdentity, no_identity, server_identity, server_require_clients};
-use @vesper/crypto::{CryptoError, random, wipe, zeros};
+use @vesper/crypto::{CryptoError, HashAlg, hash, random, wipe, zeros};
 use @vesper/flux-tls::TlsError;
 use @vesper/flux-tls::record::{
     ALERT,
@@ -49,9 +49,12 @@ use @vesper/warp-tls::wire::{
     parse_chain_spans,
     parse_finished,
 };
-use self::hello::{Offer, offer_new, read_offer, server_hello, server_protocol};
+use self::hello::{Offer, hello_retry, offer_new, read_offer, server_hello, server_protocol};
 
 const CLIENT_HELLO: u64 = 1;
+// The message that stands for the first hello of a retried handshake
+// (RFC 8446 section 4.4.1).
+const MESSAGE_HASH: u8 = 254;
 const ACTIVE: u64 = 256;
 const CLOSED: u64 = 257;
 const MESSAGE_HEADER: u64 = 4;
@@ -100,6 +103,15 @@ pub struct TlsServer {
     client_key: ChunkSeq[u8],
     // Where each certificate the client sent lies.
     client_spans: ChunkSeq[u64],
+    // The protocol taken from a client that does not list the one `feed` is
+    // given, or empty.
+    fallback: ChunkSeq[u8],
+    // Whether the client has been asked to send its hello again.
+    retried: bool,
+    // Whether the client's goodbye leaves this side sending, and whether one
+    // has come.
+    half_close: bool,
+    peer_done: bool,
     pending: ChunkSeq[u8],
     incoming: ChunkSeq[u8],
     outgoing: ChunkSeq[u8],
@@ -124,10 +136,34 @@ pub fn tls_server(now_secs: u64) -> TlsServer {
         server_end: 0,
         client_key: ChunkSeq::new[u8](),
         client_spans: ChunkSeq::new[u64](),
+        fallback: ChunkSeq::new[u8](),
+        retried: false,
+        half_close: false,
+        peer_done: false,
         pending: ChunkSeq::new[u8](),
         incoming: ChunkSeq::new[u8](),
         outgoing: ChunkSeq::new[u8](),
     }
+}
+
+// Also take `protocol` from a client whose list does not hold the one that
+// `tls_server_feed` is given, which is preferred. Call it before the first feed.
+pub fn tls_server_fallback(inout server.{fallback}: TlsServer, in protocol: Slice[u8]) {
+    server.fallback.clear();
+    server.fallback.extend(in protocol);
+}
+
+// Keep sending after the client's `close_notify`, which ends its side only
+// (RFC 8446 section 6.1): what it sends after is ignored, and
+// `tls_server_close` still ends this side. Without this the goodbye is answered
+// at once. Call it before the first feed.
+pub fn tls_server_half_close(inout server.{half_close}: TlsServer) {
+    server.half_close = true;
+}
+
+// Whether the client said goodbye on a connection that is still sending.
+pub fn tls_server_peer_closed(in server: TlsServer) -> bool {
+    server.peer_done && server.phase != CLOSED
 }
 
 pub fn tls_server_connected(in server: TlsServer) -> bool {
@@ -136,6 +172,11 @@ pub fn tls_server_connected(in server: TlsServer) -> bool {
 
 pub fn tls_server_closed(in server: TlsServer) -> bool {
     server.phase == CLOSED
+}
+
+// Whether a record, or a handshake message, has arrived in part.
+pub fn tls_server_mid_message(in server: TlsServer) -> bool {
+    !server.incoming.is_empty() || !server.pending.is_empty()
 }
 
 // The bytes waiting to leave.
@@ -201,10 +242,12 @@ fn answer(
     inout server.{
         alert,
         encrypted,
+        fallback,
         hs,
         outgoing,
         phase,
         recv,
+        retried,
         send,
         server_end,
         transcript
@@ -218,14 +261,34 @@ fn answer(
         Fail::raise(TlsError::BadHandshake)
     };
     let mut offer = offer_new();
-    if !read_offer(in msg, in protocol, scheme, inout offer) {
+    let other = copy_bytes(in server.fallback.as_slice());
+    if !read_offer(in msg, in protocol, in other.as_slice(), scheme, inout offer) {
         refuse(inout server, DECODE_ERROR, TlsError::BadHandshake);
     }
-    if !offer.tls13 || !offer.cipher || !offer.scheme || offer.share.len() != SHARE_BYTES {
+    let shared = offer.share.len() == SHARE_BYTES;
+    if !offer.tls13
+        || !offer.cipher
+        || !offer.scheme
+        || (!shared && (!offer.group || server.retried))
+    {
         refuse(inout server, HANDSHAKE_FAILURE, TlsError::BadHandshake);
     }
-    if offer.alpn_offered && !offer.alpn_matched {
+    if offer.alpn_offered && !offer.alpn_matched && !offer.alpn_fallback {
         refuse(inout server, NO_APPLICATION_PROTOCOL, TlsError::BadHandshake);
+    }
+    if !shared {
+        // The transcript keeps the first hello's hash in its place.
+        let digest = hash(HashAlg::Sha256, in msg);
+        server.transcript.push(MESSAGE_HASH);
+        server.transcript.push(0);
+        server.transcript.push(0);
+        server.transcript.push(wrapping_u8(digest.len()));
+        server.transcript.extend(in digest.as_slice());
+        let retry = hello_retry(in offer.session_id.as_slice());
+        server.transcript.extend(in retry.as_slice());
+        hello_record(inout server.outgoing, in retry.as_slice());
+        server.retried = true;
+        return;
     }
     let mut scalar = zeros(SHARE_BYTES);
     let mut nonce = zeros(RANDOM_BYTES);
@@ -250,7 +313,11 @@ fn answer(
     install(inout server.recv, in server.hs.client.as_slice());
     server.encrypted = true;
 
-    let extensions = server_protocol(in protocol, offer.alpn_matched);
+    let extensions = if offer.alpn_fallback && !offer.alpn_matched {
+        server_protocol(in other.as_slice(), true)
+    } else {
+        server_protocol(in protocol, offer.alpn_matched)
+    };
     append(inout server, in extensions.as_slice());
     if identity.client_auth {
         let request = certificate_request();
@@ -389,11 +456,13 @@ fn process_message(
         client_key,
         client_spans,
         encrypted,
+        fallback,
         hs,
         now_secs,
         outgoing,
         phase,
         recv,
+        retried,
         send,
         server_end,
         transcript
@@ -543,7 +612,12 @@ fn process_record(
         {
             Fail::raise(TlsError::PeerAlert);
         }
-        tls_server_close(inout server);
+        if server.half_close && server.phase == ACTIVE {
+            server.peer_done = true;
+            server.incoming.clear();
+        } else {
+            tls_server_close(inout server);
+        }
         return;
     }
     if kind != APPLICATION || server.phase != ACTIVE {
@@ -574,7 +648,7 @@ fn consume(
 ) -> ChunkSeq[u8] eff [Ffi[Crypto], Fail[TlsError]] {
     let mut at: u64 = 0;
     let mut plain = ChunkSeq::new[u8]();
-    while at < bytes.len() && server.phase != CLOSED {
+    while at < bytes.len() && server.phase != CLOSED && !server.peer_done {
         let mut goal = HEADER;
         if server.incoming.len() >= HEADER {
             goal = record_length(in server);

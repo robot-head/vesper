@@ -67,7 +67,9 @@ const HEX_KEY_BYTES: u64 = 64;
 // ASCII `a` and `0`; `a` is the hex digit ten, so a hex letter minus
 // HEX_LETTER_BASE is its value.
 const LOWER_A: u8 = 97;
+const LOWER_F: u8 = 102;
 const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
 const HEX_LETTER_BASE: u8 = 87;
 // Hex digits per byte and the radix of a digit.
 const HEX_DIGITS_PER_BYTE: u64 = 2;
@@ -79,6 +81,9 @@ const WORD_BYTES: u64 = 8;
 const RECORD: u8 = 30;
 const UNIT: u8 = 31;
 const MODEL_OK: u8 = 79;
+const MODEL_ERROR: u8 = 69;
+// The two separators between the successful model's renderings and digest.
+const MODEL_RENDERING_SEPARATORS: u64 = 2;
 const NEWLINE: u8 = 10;
 const ROW_TAG_LENSES: u8 = 76;
 const TAB: u8 = 9;
@@ -87,11 +92,13 @@ const ERROR_OPEN: Str = "{\"error\":";
 const DEF_OPEN: Str = "def «";
 const DEF_CLOSE: Str = "» ";
 
-fn hex_value(b: u8) -> u8 {
-    if b >= LOWER_A {
-        b -% HEX_LETTER_BASE
+fn hex_value(b: u8) -> Option[u8] {
+    if b >= LOWER_A && b <= LOWER_F {
+        Option::Some(b -% HEX_LETTER_BASE)
+    } else if b >= DIGIT_ZERO && b <= DIGIT_NINE {
+        Option::Some(b -% DIGIT_ZERO)
     } else {
-        b -% DIGIT_ZERO
+        Option::None
     }
 }
 
@@ -218,7 +225,9 @@ pub struct Models {
     blob: ChunkSeq[u8],
 }
 
-pub fn read_models(in records: Slice[u8]) -> Models {
+// A malformed record cannot supply a checked proof-model key. Decline the
+// whole table rather than padding a digest or treating an unknown tag as E.
+pub fn read_models(in records: Slice[u8]) -> Option[Models] {
     let mut m = Models { rows: ChunkSeq::new[u8](), count: 0, blob: ChunkSeq::new[u8]() };
     let mut at: u64 = 0;
     loop {
@@ -237,8 +246,8 @@ pub fn read_models(in records: Slice[u8]) -> Models {
             }
             end = end +% 1;
         }
-        if unit == records.len() {
-            break;
+        if unit >= end || (end -% unit) < 2 {
+            return Option::None;
         }
         let name_len = unit -% at;
         let tag = records.try_get(unit +% 1).unwrap_or(0);
@@ -248,34 +257,47 @@ pub fn read_models(in records: Slice[u8]) -> Models {
         if tag == MODEL_OK {
             // The key is the hex after the record's last unit separator.
             let mut last = unit;
-            for i in unit..end {
+            let mut separators: u64 = 0;
+            for i in (unit +% 2)..end {
                 if records.try_get(i) == Option::Some(UNIT) {
                     last = i;
+                    separators = separators +% 1;
                 }
             }
             let key_at = last +% 1;
+            if separators < MODEL_RENDERING_SEPARATORS || end -% key_at != HEX_KEY_BYTES {
+                return Option::None;
+            }
             put_word(inout m.rows, 1);
             put_word(inout m.rows, 0);
             for k in 0..DIGEST_BYTES {
-                let hi = hex_value(
-                    records.try_get(key_at +% (k *% HEX_DIGITS_PER_BYTE)).unwrap_or(DIGIT_ZERO)
-                );
-                let lo = hex_value(
-                    records.try_get(key_at +% ((k *% HEX_DIGITS_PER_BYTE) +% 1))
-                        .unwrap_or(DIGIT_ZERO)
-                );
+                let Option::Some(hi) = hex_value(
+                    records.try_get(key_at +% (k *% HEX_DIGITS_PER_BYTE)).unwrap_or(0)
+                ) else {
+                    return Option::None;
+                };
+                let Option::Some(lo) = hex_value(
+                    records.try_get(key_at +% ((k *% HEX_DIGITS_PER_BYTE) +% 1)).unwrap_or(0)
+                ) else {
+                    return Option::None;
+                };
                 m.blob.push((hi *% HEX_RADIX) +% lo);
             }
-        } else {
+        } else if tag == MODEL_ERROR {
             let reason_at = unit +% 2;
             let reason_len = end -% reason_at;
             put_word(inout m.rows, 0);
             put_word(inout m.rows, reason_len);
             m.blob.extend(in records[reason_at..end]);
+        } else {
+            return Option::None;
+        }
+        if end < records.len() && (end +% 1) == records.len() {
+            return Option::None;
         }
         at = end +% 1;
     }
-    m
+    Option::Some(m)
 }
 
 // The input of `proof_lenses_bytes`: the code lenses of the document `uri`
@@ -417,7 +439,10 @@ fn proof_lenses(
         return Answer::AnsDeclined;
     }
     let records = proof_models_bytes(in proof.models.as_slice());
-    let models = read_models(in records.as_slice());
+    let models = match read_models(in records.as_slice()) {
+        Option::Some(m) => m,
+        Option::None => return Answer::AnsDeclined,
+    };
     let input = lenses_input(
         in uri,
         found.version,
@@ -439,7 +464,7 @@ fn proof_lenses(
 pub fn code_lens_result(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in docs: Slice[u8],
     in ledger: Slice[u8],
     in last_benchmark: Slice[u8],
@@ -493,4 +518,104 @@ pub fn code_lens_result(
     result.truncate(0);
     result.extend(in NO_LENSES.as_bytes());
     Answer::AnsResult
+}
+
+test {
+    const TEST_DIGEST: Str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const INVALID_DIGEST: Str = "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    fn model_record(inout records: ChunkSeq[u8], in key: Str) {
+        records.extend(in "f".as_bytes());
+        records.push(UNIT);
+        records.push(MODEL_OK);
+        records.extend(in "exact".as_bytes());
+        records.push(UNIT);
+        records.extend(in "bitvec".as_bytes());
+        records.push(UNIT);
+        records.extend(in key.as_bytes());
+    }
+
+    fn malformed(in records: ChunkSeq[u8]) -> bool {
+        match read_models(in records.as_slice()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_model_records_preserve_valid_fields() -> bool {
+        let empty = match read_models(in "".as_bytes()) {
+            Option::Some(m) => m.count == 0 && m.rows.is_empty() && m.blob.is_empty(),
+            Option::None => false,
+        };
+        let mut records = ChunkSeq::new[u8]();
+        model_record(inout records, in TEST_DIGEST);
+        records.push(RECORD);
+        records.extend(in "g".as_bytes());
+        records.push(UNIT);
+        records.push(MODEL_ERROR);
+        records.extend(in "unsupported".as_bytes());
+        // The writer includes the name length as supplied and can give an
+        // error with no reason. The final row therefore has both empty.
+        records.push(RECORD);
+        records.push(UNIT);
+        records.push(MODEL_ERROR);
+        let Option::Some(m) = read_models(in records.as_slice()) else {
+            return false;
+        };
+        empty
+            && m.count == 3
+            && m.rows.len() == 72
+            && m.rows.as_slice().try_read_u64_le(0) == Option::Some(1)
+            && m.rows.as_slice().try_read_u64_le(8) == Option::Some(1)
+            && m.rows.as_slice().try_read_u64_le(16) == Option::Some(0)
+            && m.rows.as_slice().try_read_u64_le(24) == Option::Some(1)
+            && m.rows.as_slice().try_read_u64_le(32) == Option::Some(0)
+            && m.rows.as_slice().try_read_u64_le(40) == Option::Some(11)
+            && m.rows.as_slice().try_read_u64_le(48) == Option::Some(0)
+            && m.rows.as_slice().try_read_u64_le(56) == Option::Some(0)
+            && m.rows.as_slice().try_read_u64_le(64) == Option::Some(0)
+            && m.blob.len() == 45
+            && m.blob.try_get(0) == Option::Some(102)
+            && m.blob.try_get(1) == Option::Some(1)
+            && m.blob.try_get(6) == Option::Some(171)
+            && m.blob.try_get(32) == Option::Some(239)
+            && m.blob.as_slice()[33..45].eq(in "gunsupported".as_bytes())
+    }
+
+    fn test_model_records_reject_invalid_digest() -> bool {
+        let mut records = ChunkSeq::new[u8]();
+        model_record(inout records, in "01");
+        records.push(RECORD);
+        model_record(inout records, in TEST_DIGEST);
+        let short = malformed(in records);
+        records.clear();
+        model_record(inout records, in INVALID_DIGEST);
+        let nonhex = malformed(in records);
+        records.clear();
+        model_record(inout records, in TEST_DIGEST);
+        records.push(48);
+        let long = malformed(in records);
+        short && nonhex && long
+    }
+
+    fn test_model_records_reject_invalid_structure() -> bool {
+        let mut records = ChunkSeq::new[u8]();
+        records.extend(in "f".as_bytes());
+        let no_unit = malformed(in records);
+        records.push(UNIT);
+        let no_tag = malformed(in records);
+        records.push(63);
+        let unknown = malformed(in records);
+        records.clear();
+        records.extend(in "f".as_bytes());
+        records.push(UNIT);
+        records.push(MODEL_OK);
+        records.push(UNIT);
+        records.extend(in TEST_DIGEST.as_bytes());
+        let missing_rendering_separator = malformed(in records);
+        records.clear();
+        model_record(inout records, in TEST_DIGEST);
+        records.push(RECORD);
+        no_unit && no_tag && unknown && missing_rendering_separator && malformed(in records)
+    }
 }
