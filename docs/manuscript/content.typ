@@ -10006,6 +10006,8 @@ linear effect AetherVm {
 
 === 29.3 Sub-Millisecond Unikernel Snapshot Quiesce and Clone-Safe Fork Resume (0 Alloc)
 <ch-26-3>
+The worker loop in this section is a design that does not run today: an image has no handler for `AetherVm` or `XdpNic` and no Vault sealer (#link("https://github.com/robot-head/vesper/issues/12301")[issue 12301]). An image serves `Stdio`, `Clock`, `Storage` and the UDP operations of `Net`, through `@vesper-std/board`.
+
 Clone safety requires more than reseeding a local PRNG: if a live `TiledSeq[QuicConnTile]` survived across `quiesce_and_fork_snapshot`, sibling clones would wake with identical negotiated peer traffic keys and packet-number counters. Aether therefore forbids carrying live transport tables across a fork point: `quiesce_and_fork_snapshot` requires a `DrainedTransportProof` minted only after closing active sessions and draining VirtIO TX/RX queues, and each resumed clone allocates a fresh connection table inside its post-fork `Region` alongside its VMGENID-reseeded `AeadSealer` (whose 96-bit nonces partition by `u32be(fork_epoch_id) || u64be(seq)`, matching #link(<ch-27-3>)[Section 30.3]):
 
 ```vesper
