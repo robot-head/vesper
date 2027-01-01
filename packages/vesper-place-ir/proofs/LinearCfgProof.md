@@ -11,25 +11,26 @@ The source fixture copies the complete selected production enums/record, `word_a
 
 Interpretation as a valid CFG requires supplied correctly derived semantic tokens and complete nonwrapping block/edge/operation spans; slot IDs lie in the declared finite slot universe, and packed word counts/products and queue bounds fit. The actual verifier fixes each incoming live state on first discovery, clears the used set at each block, checks returning live equality before successor scanning and compares incoming **live** state on repeated edges. Borrow requires live without consuming; use requires live and not-used, marks used, and kill requires both live and used before clearing both. An observation replaces the prior observation with the current live words; the last completed observation is preserved on later failure. Duplicate entry/exit IDs describe one set element. This does not strengthen the actual implementation into cross-block used-state propagation, check all unreachable blocks, establish eventual consumption on nonreturning paths, or prove unbounded graph termination. Malformed raw missing/out-of-range rows and rounded storage boundary cases are observed, not asserted language-valid.
 
-The 91 finite kernel equations cover direct complete state and diagnostic outputs for individual operations, multiword slots, loops, equal/inconsistent joins, FIFO first-fault ordering, branch/return precedence, unreachable blocks, raw table boundaries and generated bounded graphs. These are concrete kernel replays of the actual emitted verifier; no general symbolic dataflow theorem is claimed.
+The 93 finite kernel equations cover direct complete state and diagnostic outputs for individual operations, multiword slots, loops, equal/inconsistent joins, FIFO first-fault ordering, branch/return precedence, unreachable blocks, raw table boundaries and generated bounded graphs. These are concrete kernel replays of the actual emitted verifier. The separate symbolic proof abbreviates the actual emitted operation-dispatch and continuation argument lists; its 15 theorems cover word/bit read-write equations and every bind/borrow/use/kill/observe dispatch branch, preserving exact diagnostics and observation state or passing the exact updated live/used arrays to the unchanged emitted continuation. The arbitrary dispatcher state is supplied; no full dataflow or CFG invariant theorem is claimed.
 
 ## Replay
 
 Use official bootstrap-vesper-4 source `8d49ce537fdc83b0f9ee1f9140ad4e4e300a0026` and Lean 4.37.1. Save the complete fixture below as scratch `Main.ves`. Expected check JSON no diagnostics; evaluator, JIT and native return 42. A failed independent observation returns its case index plus 100.
 
-For compact replay retain all definitions before the first `// case 0:`, its complete case_0 function and `fn main()->u64 {if case_0(){42}else{100}}` in scratch `Compact.ves`. With scratch on the Lean module search path:
+For compact replay retain all definitions before the first `// case 0:`, the complete case_91 and case_92 functions and `fn main()->u64 {if !case_91(){return 191;} if !case_92(){return 192;} 42}` in scratch `Compact.ves`. Full and compact normal emitted noncase/nonentry definitions must be identical. With scratch on the Lean module search path:
 
 ```
 vesper emit Compact.ves --emit lean -o Extract.lean
 lean -o Extract.olean Extract.lean
 lean LinearCfgDirectProof.lean
+lean LinearCfgDispatchProof.lean
 ```
 
 Every direct state equation must kernel-check; the named replay fuel is a finite fixture allowance. The axiom audit may list only standard Lean logical axioms, not `sorryAx`.
 
 ## Source mutation controls
 
-Apply one exact substitution to its named production function, leave all independent expected observations unchanged and run the full native fixture. The rejecting case is indexed below; its compact mutation also admits normal Lean emission. This does not claim a kernel proof of the altered source. The missing-successor default substitution is **not distinguished by this fixture**: the missing-edge case occurs with unchanged live state at the entry. A future boundary control should provide a missing edge from a later block with different live state, distinguishing out-of-range skipping from a fabricated edge to entry. This missing mutant is not counted as a rejection.
+Apply one exact substitution to its named production function, leave all independent expected observations unchanged and run the full native fixture. The rejecting case is indexed below; its compact mutation also admits normal Lean emission. The missing-successor default substitution is distinguished by two bounded raw table-boundary controls: an entry block forwards empty live state to block 1, which binds a slot (1 or 128), observes and has a missing successor. The original skips an absent successor; the mutation fabricates a back edge to entry and reports branch-join imbalance at block 0, retaining the observation. The first returning case is 91; an isolated case_92 entry independently rejects at 192. For that single mutation, emit its compact source as `MutantExtract.lean`, compile that module, and kernel-check `LinearCfgMissingSuccessorMutantProof.lean` to prove both full changed arrays and rejection of each original array. The other source mutations are native/normal-emission controls, not independent kernel proofs.
 
 | Production function | Original | Substitute | Rejecting case |
 | --- | --- | --- | --- |
@@ -61,7 +62,7 @@ Apply one exact substitution to its named production function, leave all indepen
 | `check_and_observe` | `let _ = incoming.try_set(add(succ *% words, k), word_at(in live.as_slice(), k));` | `let _ = incoming.try_set(k, word_at(in live.as_slice(), k));` | 23 |
 | `check_and_observe` | `u64_at(in incoming, add(succ *% words, k))                         != word_at(in live.as_slice(), k)` | `u64_at(in incoming, add(succ *% words, k))                         == word_at(in live.as_slice(), k)` | 26 |
 | `check_and_observe` | `return LinearIrCheck::LinIrBranchJoinImbalance(succ);` | `return LinearIrCheck::LinIrBranchJoinImbalance(bi);` | 27 |
-| `check_and_observe` | `let succ = succs.try_get(add(blk.succ_start, s)).unwrap_or(n);` | `let succ = succs.try_get(add(blk.succ_start, s)).unwrap_or(0);` | not distinguished |
+| `check_and_observe` | `let succ = succs.try_get(add(blk.succ_start, s)).unwrap_or(n);` | `let succ = succs.try_get(add(blk.succ_start, s)).unwrap_or(0);` | 91 (also 92 isolated) |
 | `check_and_observe` | `for s in 0..blk.succ_count` | `for s in 0..0u64` | 23 |
 | `check_and_observe` | `for k in 0..blk.op_count` | `for k in 0..0u64` | 2 |
 | `check_and_observe` | `let op = match ops.try_get(add(blk.op_start, k))` | `let op = match ops.try_get(k)` | 23 |
@@ -1100,6 +1101,22 @@ fn case_90()->bool {
     same_words(in actual,in expected)
 }
 
+// case 91: missing successor from changed later block slot 1
+fn case_91()->bool {
+    let words=words_from_hex("02000000000000000200000000000000010000000000000002000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000200000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000000100000000000000040000000000000000000000000000000903000000000000");
+    let actual=observe(in words);
+    let expected=words_from_hex("00000000000000000000000000000000000000000000000001000000000000000200000000000000000000000000000000000000000000000000000000000000");
+    same_words(in actual,in expected)
+}
+
+// case 92: missing successor from changed later block slot 128
+fn case_92()->bool {
+    let words=words_from_hex("81000000000000000200000000000000010000000000000002000000000000000000000000000000000000000000000002000000000000000000000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000200000000000000010000000000000001000000000000000000000000000000010000000000000000000000000000008000000000000000040000000000000000000000000000002b02000000000000bc01000000000000");
+    let actual=observe(in words);
+    let expected=words_from_hex("0000000000000000000000000000000000000000000000000300000000000000000000000000000000000000000000000100000000000000000000000000000000000000000000000000000000000000");
+    same_words(in actual,in expected)
+}
+
 fn main()->u64 {
 if !case_0(){return 100;}
 if !case_1(){return 101;}
@@ -1192,6 +1209,8 @@ if !case_87(){return 187;}
 if !case_88(){return 188;}
 if !case_89(){return 189;}
 if !case_90(){return 190;}
+if !case_91(){return 191;}
+if !case_92(){return 192;}
 42
 }
 
