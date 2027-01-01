@@ -1,0 +1,231 @@
+"""Standalone replay of wide bitwise reference guest arithmetic policies."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_USAGE = "aspect proofs ddc-wide-bitwise -- VESPER LEAN"
+_GUEST = "tools/ddc-path-b/guest/src/"
+_PROOF = "tools/ddc-path-b/guest/proofs/DdcWideBitwiseProof.lean"
+_LEAN = "WideBitwiseExtract"
+_LEAF = "full.ves"
+_PROOF_FILE = "DdcWideBitwiseProof.lean"
+_LEAN_VERSION = "4.37.1"
+_LEAN_NAMESPACE = "Vesper.DdcWideBitwiseProof."
+_THEOREMS = ["rank_mod","rank_div","rank_bound","and_rank","or_rank","xor_rank","and_dispatch","and_policy","or_dispatch","or_policy","xor_dispatch","xor_policy"]
+_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_AXIOM_MARK = " depends on axioms: ["
+_NO_AXIOMS = " does not depend on any axioms"
+_CONSTANTS = ["pub const V_OVERFLOW:","pub const V_RUNTIME:","pub const V_WRAP:","pub const V_SATURATE:","pub const V_CHECK:","pub const V_ADD:","pub const V_SUB:","pub const V_MUL:","pub const V_DIV:","pub const V_REM:","pub const V_SHL:","pub const V_SHR:","pub const V_AND:","pub const V_OR:","pub const V_XOR:","pub const WORD_BITS:","pub const WORD_MASK:","pub const SIGN_BIT:"]
+_EXPECTED_RESULT = 42
+_FUEL = "300000000"
+_MUTANTS = {
+    "wrong-and-high": [
+        "return pair(a.lo & b.lo, a.hi & b.hi);",
+        "return pair(a.lo & b.lo, a.hi | b.hi);",
+        "example : (wide 7 0 false 5 8 3 4 7).1.lo = 1 ∧ (wide 7 0 false 5 8 3 4 7).1.hi = 0 ∧ (wide 7 0 false 5 8 3 4 7).2 = 7 := by decide"
+    ],
+    "wrong-or-low": [
+        "return pair(a.lo | b.lo, a.hi | b.hi);",
+        "return pair(a.lo ^ b.lo, a.hi | b.hi);",
+        "example : (wide 8 1 true 5 8 3 4 7).1.lo = 7 ∧ (wide 8 1 true 5 8 3 4 7).1.hi = 12 ∧ (wide 8 1 true 5 8 3 4 7).2 = 7 := by decide"
+    ],
+    "missing-xor-high": [
+        "return pair(a.lo ^ b.lo, a.hi ^ b.hi);",
+        "return pair(a.lo ^ b.lo, a.hi);",
+        "example : (wide 9 2 true 5 8 3 4 7).1.lo = 6 ∧ (wide 9 2 true 5 8 3 4 7).1.hi = 12 ∧ (wide 9 2 true 5 8 3 4 7).2 = 7 := by decide"
+    ],
+    "overwritten-fault": [
+        "if op == V_AND {\n        return",
+        "if op == V_AND {\n        fault = V_RUNTIME;\n        return",
+        "example : (wide 7 0 false 5 8 3 4 7).1.lo = 1 ∧ (wide 7 0 false 5 8 3 4 7).1.hi = 0 ∧ (wide 7 0 false 5 8 3 4 7).2 = 7 := by decide"
+    ]
+}
+_CONSUMER = """const SENTINEL: u32 = 0xdeadbeef;
+const OPERAND_PAIRS: u64 = 4096;
+
+fn packed(lo: u64, hi: u64) -> u128 {
+    (widen_u128(hi) << 64) | widen_u128(lo)
+}
+
+fn check_op(op: u32, mode: u32, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64,
+    expected_u: u128, expected_i: i128) -> bool {
+    let mut fault = SENTINEL;
+    let u = wide(op, mode, false, a_lo, a_hi, b_lo, b_hi, inout fault);
+    if fault != SENTINEL || packed(u.lo, u.hi) != expected_u {
+        return false;
+    }
+    fault = SENTINEL;
+    let i = wide(op, mode, true, a_lo, a_hi, b_lo, b_hi, inout fault);
+    fault == SENTINEL && wrapping_i128(packed(i.lo, i.hi)) == expected_i
+}
+
+fn check_mode(mode: u32, a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64,
+    a: u128, b: u128, ai: i128, bi: i128) -> bool {
+    check_op(V_AND, mode, a_lo, a_hi, b_lo, b_hi, a & b, ai & bi)
+        && check_op(V_OR, mode, a_lo, a_hi, b_lo, b_hi, a | b, ai | bi)
+        && check_op(V_XOR, mode, a_lo, a_hi, b_lo, b_hi, a ^ b, ai ^ bi)
+}
+
+fn check_pair(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    let a = packed(a_lo, a_hi);
+    let b = packed(b_lo, b_hi);
+    let ai = wrapping_i128(a);
+    let bi = wrapping_i128(b);
+    check_mode(V_WRAP, a_lo, a_hi, b_lo, b_hi, a, b, ai, bi)
+        && check_mode(V_CHECK, a_lo, a_hi, b_lo, b_hi, a, b, ai, bi)
+        && check_mode(V_SATURATE, a_lo, a_hi, b_lo, b_hi, a, b, ai, bi)
+}
+
+pub fn main() -> i64 {
+    let mut limbs = ChunkSeq::new[u64]();
+    limbs.push(0);
+    limbs.push(1);
+    limbs.push(4294967295);
+    limbs.push(4294967296);
+    limbs.push(9223372036854775807);
+    limbs.push(9223372036854775808);
+    limbs.push(18446744073709551614);
+    limbs.push(18446744073709551615);
+    let mut count: u64 = 0;
+    for a_hi in limbs.as_slice() {
+        for a_lo in limbs.as_slice() {
+            for b_hi in limbs.as_slice() {
+                for b_lo in limbs.as_slice() {
+                    if !check_pair(a_lo, a_hi, b_lo, b_hi) {
+                        return 1;
+                    }
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    if count == OPERAND_PAIRS { 42 } else { 2 }
+}
+"""
+
+def _require(value, message):
+    if not value:
+        fail(message)
+
+# Read the exact top-level declarations, with their original constants.
+def _piece(text, head):
+    pieces = ("\n" + text).split("\n" + head)
+    _require(len(pieces) == 2, "Expected one declaration " + head)
+    line, _, rest = pieces[1].partition("\n")
+    first = head + line
+    if not first.endswith("{"):
+        return first
+    body, close, _ = rest.partition("\n}\n")
+    _require(close, "Unterminated declaration " + head)
+    return first + "\n" + body + "\n}"
+
+
+def _constants(ctx, root):
+    text = ctx.std.fs.read_to_string(root + "/" + _GUEST + "lib.ves")
+    return "\n".join([_piece(text, head) for head in _CONSTANTS])
+
+def _source(ctx, root):
+    source = ctx.std.fs.read_to_string(root + "/" + _GUEST + "wide.ves")
+    _, found, rest = source.partition("const WIDE_BITS:")
+    _require(found, "Missing wide-module constants")
+    return _constants(ctx, root) + "\n\n" + found + rest
+
+def _change(source, old, new):
+    _require(source.count(old) == 1, "Expected one source mutation: " + old)
+    return source.replace(old, new)
+
+def _checked(ctx, vesper, work, input):
+    diagnostics = capture(ctx, vesper, ["check", input, "--json"], work).strip()
+    _require(diagnostics == "[]", "Expected clean diagnostics for " + input + ": " + diagnostics)
+
+def _axioms(report):
+    lines = report.splitlines()
+    for theorem in _THEOREMS:
+        name = "'" + _LEAN_NAMESPACE + theorem + "'"
+        matches = [line for line in lines if line.startswith(name)]
+        _require(len(matches) == 1, "Expected one axiom report for " + theorem)
+        tail = matches[0][len(name):]
+        if tail == _NO_AXIOMS:
+            continue
+        _require(tail.startswith(_AXIOM_MARK) and tail.endswith("]"), "Unexpected axiom report: " + matches[0])
+        axioms = [item.strip() for item in tail[len(_AXIOM_MARK):-1].split(",")]
+        _require(all([item in _AXIOMS for item in axioms]), "Unexpected axioms: " + matches[0])
+
+def _emit_and_kernel(ctx, root, vesper, lean, work, source, compare_opt):
+    ctx.std.fs.create_dir_all(work)
+    ctx.std.fs.write(work + "/" + _LEAF, source)
+    ctx.std.fs.copy(root + "/" + _PROOF, work + "/" + _PROOF_FILE)
+    _checked(ctx, vesper, work, _LEAF)
+    generated = capture(ctx, vesper, ["emit", _LEAF, "--emit", "lean"], work)
+    _require(generated, "Empty extraction")
+    if compare_opt:
+        unoptimized = capture(ctx, vesper, ["emit", _LEAF, "--emit", "lean", "--no-opt"], work)
+        _require(generated == unoptimized, "Optimized and unoptimized extraction differ")
+    ctx.std.fs.write(work + "/" + _LEAN + ".lean", generated)
+    env = {"LEAN_PATH": work}
+    check(ctx, lean, ["-o", _LEAN + ".olean", _LEAN + ".lean"], work, env)
+
+
+def _failed_kernel(ctx, lean, work, file):
+    result = command(ctx, lean, [file], work, {"LEAN_PATH": work}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    output = result.stdout + result.stderr
+    _require(not result.status.success and file + ":" in output and "error:" in output and "PANIC" not in output,
+             "Expected kernel rejection for " + file + ": " + output)
+    if file == "MutationControl.lean":
+        _require("decide" in output, "Expected changed-output decision failure: " + output)
+
+def _proof_controls(ctx, root, vesper, lean, work):
+    source = _source(ctx, root)
+    unit = work + "/proof"
+    _emit_and_kernel(ctx, root, vesper, lean, unit, source, True)
+    _axioms(capture(ctx, lean, [_PROOF_FILE], unit, {"LEAN_PATH": unit}))
+    for name, (old, new, control) in _MUTANTS.items():
+        mutant = work + "/" + name
+        _emit_and_kernel(ctx, root, vesper, lean, mutant, _change(source, old, new), False)
+        _failed_kernel(ctx, lean, mutant, _PROOF_FILE)
+        control_file = "MutationControl.lean"
+        control_source = "import " + _LEAN + "\nopen Vesper\n" + control + "\n"
+        ctx.std.fs.write(unit + "/" + control_file, control_source)
+        check(ctx, lean, [control_file], unit, {"LEAN_PATH": unit})
+        ctx.std.fs.write(mutant + "/" + control_file, control_source)
+        _failed_kernel(ctx, lean, mutant, control_file)
+
+def _primary(ctx, root, vesper, work):
+    consumer = work + "/consumer"
+    ctx.std.fs.create_dir_all(consumer + "/src")
+    ctx.std.fs.copy(root + "/" + _GUEST + "wide.ves", consumer + "/src/wide.ves")
+    manifest = """[package]
+name = "@proof/ddc-wide-bitwise"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Fail", "Alloc"]
+"""
+    ctx.std.fs.write(consumer + "/Loom.toml", manifest)
+    ctx.std.fs.write(consumer + "/src/main.ves", "use self::wide::wide;\n" + _constants(ctx, root) + "\n" + _CONSUMER)
+    _checked(ctx, vesper, work, consumer)
+    output = capture(ctx, vesper, ["run", consumer, "--fuel", _FUEL], work).strip()
+    _require(output == str(_EXPECTED_RESULT), "Primary differential evaluator failed: " + output)
+    binary = work + "/bitwise-probe.exe"
+    check(ctx, vesper, ["build", consumer, "-o", binary], work)
+    status = command(ctx, binary, [], work).status()
+    _require(status.code == _EXPECTED_RESULT, "Primary differential native returned " + str(status.code))
+
+def _replay(ctx):
+    args = ctx.args.tool_args
+    _require(len(args) == 2, _USAGE)
+    vesper, lean = [root_path(ctx.std.env.current_dir(), arg) for arg in args]
+    root = ctx.std.env.aspect_root_dir()
+    version = capture(ctx, lean, ["--version"], root)
+    _require("version " + _LEAN_VERSION + "," in version, "Expected Lean " + _LEAN_VERSION)
+    work = scratch_dir(ctx, "vesper-ddc-wide-bitwise-")
+    _proof_controls(ctx, root, vesper, lean, work)
+    _primary(ctx, root, vesper, work)
+    ctx.std.io.stdout.write("Wide bitwise proof and primary differential passed\n")
+    return 0
+
+ddc_wide_bitwise = task(
+    kind = "ddc-wide-bitwise",
+    group = ["proofs"],
+    summary = "Replay wide bitwise reference guest operations proof",
+    implementation = _replay,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
