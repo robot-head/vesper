@@ -81,6 +81,24 @@ fn main() -> u64 eff [Ffi[VesperBoard]] {
 A bare-metal build links no library. The `vesper-board` link of this package is
 the exception: it names routines that the image itself defines.
 
+### Block device
+
+`with_disk` handles `Storage` with the board's virtio block device, over
+virtio-mmio: the file `/dev/vda`, of the device's size. Opening any other path
+finds nothing, and what would change a directory or the size is unsupported.
+`sync_all` and `sync_data` flush the device's write cache. The driver keeps one
+request outstanding and polls for its completion.
+
+```sh
+qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 128M -nographic -semihosting \
+    -global virtio-mmio.force-legacy=false \
+    -drive file=disk.img,format=raw,if=none,id=disk \
+    -device virtio-blk-device,drive=disk -kernel service.elf
+```
+
+The same options attach the disk to `qemu-system-riscv64 -machine virt` and to
+`qemu-system-x86_64 -machine microvm`.
+
 ## Modules
 
 | File | Contents |
