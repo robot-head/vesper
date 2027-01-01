@@ -37,6 +37,9 @@ enum HostStatus: Int32 {
 let NO_EVENT: UInt64 = 0
 let WINDOW_WIDTH: CGFloat = 320
 let WINDOW_HEIGHT: CGFloat = 240
+let CONTENT_PADDING: CGFloat = 12
+let CONTENT_SPACING: CGFloat = 8
+let APPLICATION_NAME = "Vesper Aura"
 let RUN_LOOP_SLICE: TimeInterval = 0.01
 let EVENT_WAIT_SLICE: TimeInterval = 0.05
 
@@ -122,9 +125,13 @@ struct PendingEvent {
     let view = NSHostingView(rootView: RootView(host: self, root: root))
     let window = NSWindow(
       contentRect: NSRect(x: 0, y: 0, width: WINDOW_WIDTH, height: WINDOW_HEIGHT),
-      styleMask: [.titled, .closable], backing: .buffered, defer: true)
-    window.title = "Vesper Aura"
+      styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered,
+      defer: true)
+    window.title = APPLICATION_NAME
     window.isReleasedWhenClosed = false
+    // The window keeps its size: by default the hosting view shrinks it to fit
+    // its first, still empty, content.
+    view.sizingOptions = []
     window.contentView = view
     self.window = window
     self.hosting = view
@@ -135,12 +142,48 @@ struct PendingEvent {
     present()
     if !launched {
       NSApp.setActivationPolicy(.regular)
+      NSApp.mainMenu = mainMenu()
       NSApp.finishLaunching()
       launched = true
     }
     window?.center()
     window?.makeKeyAndOrderFront(nil)
     NSApp.activate(ignoringOtherApps: true)
+  }
+
+  /// The application, Edit and Window menus with their usual shortcuts.
+  /// Quit closes the window, so that `wait` returns and the program ends.
+  func mainMenu() -> NSMenu {
+    let bar = NSMenu()
+    let application = submenu(bar, APPLICATION_NAME)
+    application.addItem(
+      withTitle: "Quit " + APPLICATION_NAME, action: #selector(NSWindow.close),
+      keyEquivalent: "q"
+    ).target = window
+    let edit = submenu(bar, "Edit")
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(
+      withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    let windows = submenu(bar, "Window")
+    windows.addItem(
+      withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)),
+      keyEquivalent: "m")
+    windows.addItem(
+      withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+    return bar
+  }
+
+  func submenu(_ bar: NSMenu, _ title: String) -> NSMenu {
+    let item = NSMenuItem()
+    let menu = NSMenu(title: title)
+    item.submenu = menu
+    bar.addItem(item)
+    return menu
   }
 
   /// Handle AppKit events until a gesture is queued. False once the window
@@ -170,8 +213,12 @@ struct RootView: View {
   let host: Host
   let root: Root
   var body: some View {
-    if let widget = root.widget {
-      NodeView(host: host, widget: widget)
+    ScrollView {
+      if let widget = root.widget {
+        NodeView(host: host, widget: widget)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .padding(CONTENT_PADDING)
+      }
     }
   }
 }
@@ -202,7 +249,7 @@ struct NodeView: View {
       if widget.across {
         HStack { children }
       } else {
-        VStack(alignment: .leading, spacing: 0) { children }
+        VStack(alignment: .leading, spacing: CONTENT_SPACING) { children }
       }
     case .text:
       Text(widget.text(.text))

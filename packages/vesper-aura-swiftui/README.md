@@ -23,7 +23,9 @@ the views that read it; no `AnyView` tree is rebuilt.
 `render_view` mounts a view built with `@vesper/aura::builder`, such as a
 `@view` function's, and sets its `HStack` groups side by side. `show` puts the
 window on screen, and `wait` runs the application until the next event,
-returning false once the window is closed. `examples/guest-list` is a program
+returning false once the window is closed. The window can be resized and
+scrolls its content, and the application has the usual Edit and Window menus,
+with Quit closing the window. `examples/guest-list` is a program
 written that way. Build it on macOS with the host library:
 
 ```sh
