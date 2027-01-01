@@ -23,11 +23,9 @@ _CONSTANTS = [
     "pub const EXIT_FAILED: u64 = 1;",
     "pub const EXIT_CANCELLED: u64 = 2;",
     "pub const EXIT_ABI_VIOLATION: u64 = 3;",
-    "pub const CANCEL_NONE: u64 = 0;",
     "pub const CANCEL_BEFORE_START: u64 = 1;",
     "pub const CANCEL_AFTER_YIELD: u64 = 2;",
     "pub const CANCEL_DURING_IO: u64 = 3;",
-    "const FAULT_NONE: u64 = 0;",
     "pub const FAULT_BEFORE_START: u64 = 1;",
     "pub const FAULT_STARTED_TWICE: u64 = 2;",
     "pub const FAULT_YIELD_TO_READ: u64 = 3;",
@@ -41,18 +39,20 @@ _CALLS = [
     """let fiber = owner.fiber;
     let created = fiber_word(in rt.fibers, fiber, WORD_STATE) == STATE_CREATED;
     let op = fiber_word(in rt.fibers, fiber, WORD_OP);
-    let (reason, point) = resume_point(created, event.kind, op);
-    if reason != FAULT_NONE {
-        fault(inout rt, task, reason);
-        return;
-    }""",
+    let point = match resume_point(created, event.kind, op) {
+        Result::Ok(point) => point,
+        Result::Err(reason) => {
+            fault(inout rt, task, reason);
+            return;
+        }
+    };""",
     """let cancel = takes_cancel(
         event.cancelled,
         owner.bound && rt.cancelled,
-        owner.cancel != CANCEL_NONE,
+        owner.cancel.is_some(),
     );
     if cancel {
-        owner.cancel = point;
+        owner.cancel = Option::Some(point);
         set_task(inout rt, task, owner);
     }
     let kind = if cancel {
@@ -70,7 +70,6 @@ _MODULE = "RuntimeDecisionsExtracted"
 _THEOREMS = [
     "resume_cases",
     "known_io_point",
-    "fault_has_no_point",
     "cancel_exact",
     "cancel_never_retaken",
     "completion_exact",
@@ -81,10 +80,10 @@ _AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
 # Each source mutation has a kernel-checked concrete changed result as well
 # as rejection of the universal proof.
 _MUTATIONS = [
-    ("created_start", "if kind != EVENT_START", "if kind == EVENT_START", "resume_point true 0 2 = (1, 0)"),
-    ("duplicate_start", "if kind == EVENT_START", "if kind != EVENT_START", "resume_point false 0 3 = (0, 3)"),
-    ("yield_operation", "if op != OP_YIELD", "if op != OP_READ", "resume_point false 1 2 = (3, 0)"),
-    ("read_operation", "if op != OP_READ", "if op != OP_YIELD", "resume_point false 2 3 = (4, 0)"),
+    ("created_start", "if kind != EVENT_START", "if kind == EVENT_START", "resume_point true 0 2 = Except.error 1"),
+    ("duplicate_start", "if kind == EVENT_START", "if kind != EVENT_START", "resume_point false 0 3 = Except.ok 3"),
+    ("yield_operation", "if op != OP_YIELD", "if op != OP_READ", "resume_point false 1 2 = Except.error 3"),
+    ("read_operation", "if op != OP_READ", "if op != OP_YIELD", "resume_point false 2 3 = Except.error 4"),
     ("retaken_cancel", "(requested || scoped) && !taken", "requested || scoped", "takes_cancel true false true = true"),
     ("cancelled_exit", "status == EXIT_CANCELLED ||", "status == EXIT_ABI_VIOLATION ||", "exit_completes 2 false = false"),
     ("untyped_failure", "status == EXIT_FAILED && typed_failures", "status == EXIT_FAILED", "exit_completes 1 false = true"),
@@ -161,7 +160,7 @@ def _check(ctx: TaskContext) -> int:
         if len(source.split(old)) != 2:
             fail("Changed mutation site: " + name)
         _extract(ctx, vesper, lean, work, source.replace(old, new))
-        witness = "import " + _MODULE + "\nexample : Vesper." + expression + " := by decide +kernel\n"
+        witness = "import " + _MODULE + "\nexample : Vesper." + expression + " := by rfl\n"
         ctx.std.fs.write(work + "/Witness.lean", witness)
         capture(ctx, lean, ["Witness.lean"], work, {"LEAN_PATH": work})
         rejected = _proof_result(ctx, lean, work)

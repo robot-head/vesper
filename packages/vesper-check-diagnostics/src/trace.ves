@@ -19,7 +19,7 @@ use @vesper-std/arena::idx_from_raw;
 use @vesper/ast::{AdtNode, Ast, ItemNode, none};
 use @vesper/check-collect::{name_text, word32};
 use @vesper/check-collect::codes::I_ADT;
-use @vesper/check-core-typing::exprs::{Ck, Ex};
+use @vesper/check-core-typing::exprs::{Ck, E_FIELD, Ex};
 use @vesper/check-core-typing::opfacts::children;
 use @vesper/check-data::diag::{DiagRow, Diags, RelRow, diags_new};
 use @vesper/check-data::types::{TyKind, display};
@@ -40,6 +40,8 @@ const E_MATCH: u8 = 14;
 const E_HANDLE: u8 = 22;
 const E_CLOSURE: u8 = 24;
 const E_ARRAY_WRITE: u8 = 25;
+// `base[index]`, typed by methods.ves.
+const E_INDEX: u8 = 40;
 
 // Pattern kinds (`P_*` of check-core-typing's patterns.ves).
 const P_WILD: u8 = 0;
@@ -542,6 +544,54 @@ fn trace_handler(in ck: Ck, inout w: Walk, handle: Ex, nested: bool) {
     }
 }
 
+// Whether a write to `place` can change a span: what is written holds one,
+// or the place goes through a span's field. No type stores a span (E0750), so
+// a path through other fields stays outside every span.
+fn writes_span(in ck: Ck, place: u32, span: u32) -> bool {
+    let ty = ex_type(in ck, place);
+    ty == NONE32 || mentions(in ck, ty, span, 0) || through_span(in ck, place, span, 0)
+}
+
+// Whether a step of `place` names a field of the span type, or has a shape the
+// walk does not know. Only the whole place is typed, so steps go by name.
+fn through_span(in ck: Ck, place: u32, span: u32, depth: u64) -> bool {
+    if place == NONE32 || depth > MENTION_DEPTH {
+        return true;
+    }
+    let ex = ck.ex(place);
+    if ex.kind == E_NAME {
+        return false;
+    }
+    if ex.kind == E_INDEX {
+        return through_span(in ck, ex.x, span, depth +% 1);
+    }
+    if ex.kind != E_FIELD || span_field(in ck, span, ex.y) {
+        return true;
+    }
+    through_span(in ck, ex.x, span, depth +% 1)
+}
+
+// Whether `name` is a field of the span type, or that type is not declared.
+fn span_field(in ck: Ck, span: u32, name: u32) -> bool {
+    let mut declared = false;
+    for i in 0..ck.ctx.world.adts.len() {
+        let adt = ck.ctx.world.adt(wrapping_u32(i));
+        if adt.name != span {
+            continue;
+        }
+        declared = true;
+        for v in 0..widen_u64(adt.vn) {
+            let variant = ck.ctx.world.variant(widen_u64(adt.va) +% v);
+            for f in 0..widen_u64(variant.fc) {
+                if ck.ctx.world.field(widen_u64(variant.fa) +% f).name == name {
+                    return true;
+                }
+            }
+        }
+    }
+    !declared
+}
+
 // `Walker::expr`, with the scope's `trace` (`Trace` is available) and
 // `clause` (inside an operation clause of a `handle Trace`) flags.
 fn walk(in ck: Ck, inout w: Walk, e: u32, trace: bool, clause: bool) {
@@ -574,7 +624,8 @@ fn walk(in ck: Ck, inout w: Walk, e: u32, trace: bool, clause: bool) {
     if (ex.kind == E_ASSIGN || ex.kind == E_ARRAY_WRITE)
         && w.has_span
         && !clause
-        && (ck.ex(ex.x).kind != E_NAME || ex.kind == E_ARRAY_WRITE)
+        && (ex.kind == E_ARRAY_WRITE || ck.ex(ex.x).kind != E_NAME)
+        && writes_span(in ck, ex.x, w.b.span)
     {
         w.declined = true;
         return;

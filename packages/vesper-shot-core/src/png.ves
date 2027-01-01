@@ -256,15 +256,30 @@ fn reverse(value: u64, width: u64) -> u64 {
 
 // Canonical codes in symbol order. The low byte is the bit count.
 fn assign(inout table: ChunkSeq[u64], start: u64, end: u64) {
+    // Count each width once. In canonical order, the first code of
+    // width w is twice the first unused code of width w-1.
+    let mut starts: [u64; 13] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    for symbol in start..end {
+        let width = code_width(symbol);
+        if width != 0 && width <= MAX_CODE_BITS {
+            starts[width] = starts[width] +% 1;
+        }
+    }
     let mut next: u64 = 0;
     for width in 1..(MAX_CODE_BITS +% 1) {
         next = next << 1;
-        for symbol in start..end {
-            if code_width(symbol) == width {
-                let bits = reverse(next, width);
-                table.try_set(symbol, wrapping_shl_u64(bits, SHIFT_BYTE_1) | width);
-                next = next +% 1;
-            }
+        let count = starts[width];
+        starts[width] = next;
+        next = next +% count;
+    }
+    // A second symbol-order pass assigns within each width's run.
+    for symbol in start..end {
+        let width = code_width(symbol);
+        if width != 0 && width <= MAX_CODE_BITS {
+            let next = starts[width];
+            let bits = reverse(next, width);
+            table.try_set(symbol, wrapping_shl_u64(bits, SHIFT_BYTE_1) | width);
+            starts[width] = next +% 1;
         }
     }
 }
@@ -801,4 +816,41 @@ pub fn finish_blocks(sink data: Block, width: u64, height: u64) -> ChunkSeq[u8] 
     let empty = ChunkSeq::new[u8]();
     push_chunk(inout r#out, in table, in "IEND", in empty.as_slice());
     r#out
+}
+
+test {
+    fn test_assign_preserves_canonical_bit_order() -> bool {
+        let mut actual = ChunkSeq::new[u64]();
+        actual.resize(MATCH_CODES, 0);
+        assign(inout actual, LITERAL_CODES, DISTANCE_BASE);
+        assign(inout actual, DISTANCE_BASE, MATCH_CODES);
+        // Enumerate the canonical order independently: widths first,
+        // then symbols of that width, restarting at each tree.
+        for tree in 0..2 {
+            let start = if tree == 0 {
+                LITERAL_CODES
+            } else {
+                DISTANCE_BASE
+            };
+            let end = if tree == 0 {
+                DISTANCE_BASE
+            } else {
+                MATCH_CODES
+            };
+            let mut next: u64 = 0;
+            for width in 1..(MAX_CODE_BITS +% 1) {
+                next = next << 1;
+                for symbol in start..end {
+                    if code_width(symbol) == width {
+                        let expected = wrapping_shl_u64(reverse(next, width), SHIFT_BYTE_1) | width;
+                        if actual.try_get(symbol) != Option::Some(expected) {
+                            return false;
+                        }
+                        next = next +% 1;
+                    }
+                }
+            }
+        }
+        true
+    }
 }

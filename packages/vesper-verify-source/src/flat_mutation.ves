@@ -20,7 +20,7 @@ use @vesper/coma::contract::{INVALID, UNKNOWN, VERIFIED, check_with_receipts};
 use @vesper/coma::receipt_stream::{Receipts, bind_program};
 use @vesper/coma::recipe::{assertion, assume, atom, branch, formula_new};
 use @vesper/front::util::w32;
-use self::flat_index::{context, decode, dispatch};
+use self::flat_index::{context, decode, dispatch, insertion_dispatch};
 use self::replay::Capture;
 
 pub const INDEX_VALID: Str = "index_valid";
@@ -145,7 +145,24 @@ fn append(inout p: Parser, in src: Slice[u8]) -> bool {
             return false;
         }
     }
-    words(inout p, in src, in "self . place ( h , e ) ;")
+    placement(inout p, in src)
+}
+
+// Without a rebuild the entry takes the slot the lookup kept, spending a
+// tombstone if it was one. A rebuild moves every slot, so it places afresh.
+fn placement(inout p: Parser, in src: Slice[u8]) -> bool {
+    words(inout p, in src, in "if grown == KEEP_INDEX {")
+        && words(
+            inout p,
+            in src,
+            in "if self . slots . try_get ( reusable ) == Option :: Some ( none_id ( ) ) { self . tombs = wrapping_sub ( self . tombs , 1 ) ; }",
+        )
+        && words(
+            inout p,
+            in src,
+            in "self . slots . try_set ( reusable , wrapping_add ( e , 1 ) ) ; }",
+        )
+        && words(inout p, in src, in "else { self . place ( h , e ) ; }")
 }
 
 fn hole(inout p: Parser, in src: Slice[u8]) -> bool {
@@ -179,7 +196,15 @@ fn delete(inout p: Parser, in src: Slice[u8]) -> bool {
 }
 
 fn driver(inout p: Parser, in src: Slice[u8], inserting: bool) -> Option[Action] {
-    if !take_word(inout p, in src, in "{") || !dispatch(inout p, in src) {
+    if !take_word(inout p, in src, in "{") {
+        return Option::None;
+    }
+    let found = if inserting {
+        insertion_dispatch(inout p, in src)
+    } else {
+        dispatch(inout p, in src)
+    };
+    if !found {
         return Option::None;
     }
     let mut changes = false;
@@ -355,4 +380,35 @@ pub fn check(
         output.extend(in erased.as_slice());
     }
     Option::Some(unlocated(VERIFIED))
+}
+
+test {
+    fn placement_matches(in keeps: Str, in spend: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(in "if grown ");
+        source.push_str(in keeps);
+        source.push_str(in " KEEP_INDEX { ");
+        source.push_str(in "if self.slots.try_get(reusable) == Option::Some(none_id()) { ");
+        source.push_str(in spend);
+        source.push_str(in " } self.slots.try_set(reusable, e +% 1); } ");
+        source.push_str(in "else { self.place(h, e); }");
+        let mut p = match self::boolean_contract::spec_parser(in source.as_bytes(), false) {
+            Option::Some(v) => v,
+            Option::None => return false,
+        };
+        placement(inout p, in source.as_bytes())
+    }
+
+    fn test_placement_matches_the_written_body() -> bool {
+        placement_matches(in "==", in "self.tombs = self.tombs -% 1;")
+    }
+
+    // A rebuild moves every slot, so the kept one is stale after it.
+    fn test_placement_refuses_a_kept_slot_after_a_rebuild() -> bool {
+        !placement_matches(in "!=", in "self.tombs = self.tombs -% 1;")
+    }
+
+    fn test_placement_refuses_an_unspent_tombstone() -> bool {
+        !placement_matches(in "==", in "")
+    }
 }

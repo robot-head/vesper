@@ -1,0 +1,303 @@
+"""Replay the actual Vesper stack measurement against native ELF function bodies."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_SOURCE = "packages/vesper-prologue/src/lib.ves"
+_PROOF = "packages/vesper-lean-extract/proofs/PrologueMeasurementProof.lean"
+_RISCV_MARKER = "// riscv64 encodings"
+_USAGE = "aspect manuscript prologue-replay -- LEAN VESPER READELF"
+_TOOL_ARGS = ["LEAN", "VESPER", "READELF"]
+_SECTION_TYPE_OFFSET = 1
+_SECTION_SIZE_OFFSET = 4
+_SYMBOL_VALUE = 1
+_SYMBOL_SIZE = 2
+_SYMBOL_TYPE = 3
+_SYMBOL_SECTION = 6
+_SYMBOL_NAME = 7
+_EXPECTED_RETURN = 42
+_EXPECTED_AXIOM_REPORTS = 40
+_WORD_BYTES = 8
+_HEX_RADIX = 16
+_HEX_LOWER = "0123456789abcdef"
+_HEX_BYTE_DIGITS = 2
+_HEX_GROUP_BYTES = 4
+_HEX_LINE_BYTES = 16
+_HEX = "0123456789abcdefABCDEF"
+_TARGET_ARM = "aarch64-unknown-linux-gnu"
+_MACHINE = """pub fn stack_sample(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64, g: u64, h: u64) -> u64 {
+    let mut cells: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    cells.push(a); cells.push(b); cells.push(c); cells.push(d);
+    cells.push(e); cells.push(f); cells.push(g); cells.push(h);
+    let mut sum: u64 = 0;
+    for i in 0..cells.len() {
+        sum = sum +% cells.try_get(i).unwrap_or(0);
+    }
+    sum
+}
+pub fn main() -> u64 { stack_sample(1,2,3,4,5,6,7,14) }
+"""
+# name, architecture, byte sequence and expected (call, record, clobber, sub).
+_CASES = [
+    ("xelf_leaf", False, "4883ec2831c0", [8,0,0,40]),
+    ("xelf_main", False, "4883ec18b801000000", [8,0,0,24]),
+    ("xelf_stack", False, "4881ec6804000048899c24380400004c89a424400400004c89ac24480400004c89b424500400004c89bc2458040000488d442430", [8,0,0,1128]),
+    ("aelf_leaf", True, "ff8300d1020080d2", [0,0,0,32]),
+    ("aelf_main", True, "ff4302d1fe0300f9", [0,0,0,144]),
+    ("aelf_stack", True, "ff0313d1fe8b01f9", [0,0,0,1216]),
+    ("x_frame", False, "f30f1efa554889e548895c24084883ec20", [8,8,0,32]),
+    ("x_imm8_max", False, "4883ec7f", [8,0,0,127]),
+    ("x_imm8_negative", False, "4883ec80", [8,0,0,0]),
+    ("x_imm8_cut", False, "4883ec", [8,0,0,0]),
+    ("x_imm32", False, "4881ec00100000", [8,0,0,4096]),
+    ("x_imm32_negative", False, "4881ec00000080", [8,0,0,0]),
+    ("x_imm32_cut", False, "4881ec0010", [8,0,0,0]),
+    ("x_loop_probe", False, "4989e341ba090000004981eb001000004989034983ea0175f04883ec20", [8,0,0,32]),
+    ("x_probe_bad", False, "4989e341ba090000004981eb001000004989034983ea0175f14883ec20", [8,0,0,0]),
+    ("x_saturate", False, "4881ecffffff7f4881ecffffff7f4883ec7f", [8,0,0,4294967295]),
+    ("a_frame", True, "fd7bbfa9fd030091f353bfa9f30f1ff8ff0301d1", [0,16,32,64]),
+    ("a_shift", True, "ff0740d1", [0,0,0,4096]),
+    ("a_x16", True, "107182d2ff6330cb", [0,0,0,5000]),
+    ("a_x16_stale", True, "107182d2ff6330cbff6330cb", [0,0,0,5000]),
+    ("a_x16_unknown", True, "ff6330cb", [0,0,0,0]),
+    ("a_x16_movk_unknown", True, "1000a0f2ff6330cb", [0,0,0,0]),
+    ("a_x16_movk", True, "b07995d21000a0f2ff6330cb", [0,0,0,43981]),
+    ("a_truncated", True, "ff0740", [0,0,0,0]),
+    ("a_nonsp", True, "f353bfa8ff0301d1", [0,0,0,0]),
+]
+# Symbols and first prologue CFA offsets. Match raw prefix bytes against
+# the kernel's concrete controls, then measure the complete function body.
+_SYMBOLS = [
+    ("vesper_function_0_Option__unwrap_or___T___Named__u64_______", "xelf_leaf", "aelf_leaf"),
+    ("main", "xelf_main", "aelf_main"),
+    ("vesper_function_2_stack_sample", "xelf_stack", "aelf_stack"),
+]
+
+# One exact production substitution, one actual concrete observation and
+# the first native fixture case that must reject it.
+_MUTANTS = [
+    ("sign8", "if imm >= SIGN_BIT_8 {", "if imm > SIGN_BIT_8 {", "x_imm8_negative", [8,0,0,0], [8,0,0,128], 9),
+    ("sign32", "if imm >= SIGN_BIT_32 {", "if imm > SIGN_BIT_32 {", "x_imm32_negative", [8,0,0,0], [8,0,0,2147483648], 12),
+    ("probe", "[0x49, 0x89, 0xe3, 0x41, 0xba]", "[0x49, 0x89, 0xe4, 0x41, 0xba]", "x_loop_probe", [8,0,0,32], [8,0,0,0], 14),
+    ("stale", "            has_x16 = false;\n            if x16 > U32_MAX", "            has_x16 = true;\n            if x16 > U32_MAX", "a_x16_stale", [0,0,0,5000], [0,0,0,10000], 20),
+    ("clobber", "const IMM7_SCALE: u64 = 8;", "const IMM7_SCALE: u64 = 4;", "a_frame", [0,16,32,64], [0,16,24,64], 17),
+    ("movk", "x16 = (x16 & mask)", "x16 = (0 & mask)", "a_x16_movk", [0,0,0,43981], [0,0,0,0], 23),
+]
+_MUTANT_AXIOM_REPORTS = 2
+_MUTANT_MODULE_SUFFIX = "Extract"
+_MUTANT_DEFS_START = "def measuredWords"
+_MUTANT_DEFS_END = "def xelf_leafObs"
+
+def _require(ok, message):
+    if not ok:
+        fail(message)
+
+def _source(text):
+    before, marker, _ = text.partition(_RISCV_MARKER)
+    _require(marker and text.count(_RISCV_MARKER) == 1, "Missing or ambiguous architecture boundary")
+    return before
+
+def _hex_bytes(encoded):
+    _require(len(encoded) % _HEX_BYTE_DIGITS == 0 and all([c in _HEX for c in encoded.elems()]),
+             "Invalid hex bytes")
+    return [int(encoded[i:i + _HEX_BYTE_DIGITS], 16) for i in range(0, len(encoded), _HEX_BYTE_DIGITS)]
+
+def _section_info(text):
+    for line in text.splitlines():
+        fields = line.split()
+        if ".text" in fields:
+            i = fields.index(".text")
+            _require(fields[i + _SECTION_TYPE_OFFSET] == "PROGBITS", "Expected ELF code section")
+            return (fields[i - 1].strip("[]"), int(fields[i + _SECTION_SIZE_OFFSET], 16))
+    fail("Missing .text section")
+
+def _section_bytes(dump, size):
+    out = []
+    for line in dump.splitlines():
+        fields = line.split()
+        if not fields or not fields[0].startswith("0x"):
+            continue
+        _require(int(fields[0], 16) == len(out), "Noncontiguous ELF text dump")
+        count = min(_HEX_LINE_BYTES, size - len(out))
+        groups = (count + _HEX_GROUP_BYTES - 1) // _HEX_GROUP_BYTES
+        row = _hex_bytes("".join(fields[1:1 + groups]))
+        _require(len(row) == count, "Incomplete ELF hex line")
+        out.extend(row)
+    _require(len(out) == size, "Incomplete ELF .text")
+    return out
+
+def _symbol_table(text, section):
+    out = {}
+    for line in text.splitlines():
+        fields = line.split()
+        if len(fields) <= _SYMBOL_NAME or fields[_SYMBOL_TYPE] != "FUNC" or fields[_SYMBOL_SECTION] != section:
+            continue
+        out[fields[_SYMBOL_NAME]] = (int(fields[_SYMBOL_VALUE], 16), int(fields[_SYMBOL_SIZE]))
+    return out
+
+def _first_cfa_offsets(text):
+    out = {}
+    start = None
+    for line in text.splitlines():
+        if " FDE " in line and " pc=" in line:
+            pc = line.partition(" pc=")[2]
+            start = int(pc.partition("..")[0], 16)
+        marker = "DW_CFA_def_cfa_offset:"
+        if start != None and marker in line and start not in out:
+            out[start] = int(line.partition(marker)[2].strip())
+    return out
+
+def _word_pool(bs):
+    pool = []
+    for i in range(0, len(bs), _WORD_BYTES):
+        # Use unsigned hexadecimal spelling instead of a host signed word.
+        # Padding is implicit in the u64 literal.
+        digits = []
+        for b in reversed(bs[i:i + _WORD_BYTES]):
+            digits.append(_HEX_LOWER[b // _HEX_RADIX] + _HEX_LOWER[b % _HEX_RADIX])
+        pool.append("0x" + "".join(digits))
+    return pool
+
+def _full_symbols(ctx, readelf, filename, arm, cases, work, pool, rows):
+    sections = capture(ctx, readelf, ["-SW", filename], work)
+    dump = capture(ctx, readelf, ["-x", ".text", filename], work)
+    section, size = _section_info(sections)
+    bs = _section_bytes(dump, size)
+    symbols = _symbol_table(capture(ctx, readelf, ["-sW", filename], work), section)
+    cfa = _first_cfa_offsets(capture(ctx, readelf, ["--debug-dump=frames", filename], work))
+    for name, x, a in _SYMBOLS:
+        case = cases[a if arm else x]
+        _require(name in symbols, "Missing ELF function " + name)
+        start, size = symbols[name]
+        _require(size > 0 and start + size <= len(bs), "Invalid ELF function range")
+        body = bs[start:start + size]
+        prefix = _hex_bytes(case[2])
+        _require(body[:len(prefix)] == prefix, "ELF prefix differs from kernel control " + case[0])
+        total = 0
+        for component in case[3]:
+            total += component
+        _require(cfa.get(start) == total, "CFA offset disagrees with measured frame " + name)
+        at = len(pool)
+        pool.extend(_word_pool(body))
+        rows.append((at, size, arm, total))
+
+def _array(values):
+    return ", ".join([str(x) for x in values])
+
+def _full_harness(pool, rows):
+    lines = ["pub fn main() -> u64 {", "    let pool: [u64; %d] = [%s];" % (len(pool), _array(pool))]
+    for i, (at, size, arm, total) in enumerate(rows):
+        fn = "measure_aarch64" if arm else "measure_x86_64"
+        lines.append("    let m%d = %s(in pool[0..pool.len()], %d, %d);" % (i, fn, at, size))
+        lines.append("    if m%d.call_push +%% m%d.frame_record +%% m%d.clobber +%% m%d.sp_sub != %d { return %d; }" %
+                     (i, i, i, i, total, i + 1))
+    lines.extend(["    %d" % _EXPECTED_RETURN, "}"])
+    return "\n".join(lines) + "\n"
+
+def _concrete_harness():
+    lines = ["""fn expect(in bs: Slice[u8], arm: bool, call: u64, frame: u64, clobber: u64, sub: u64) -> bool {
+    let words = pack(in bs);
+    let m = if arm { measure_aarch64(in words.as_slice(), 0, bs.len()) }
+        else { measure_x86_64(in words.as_slice(), 0, bs.len()) };
+    m.call_push == call && m.frame_record == frame && m.clobber == clobber && m.sp_sub == sub
+}
+pub fn main() -> u64 {"""]
+    for i, (name, arm, encoded, expected) in enumerate(_CASES):
+        bs = _hex_bytes(encoded)
+        lines.append("    let %s: [u8; %d] = [%s];" % (name, len(bs), _array(bs)))
+        lines.append("    if !expect(in %s[0..%s.len()], %s, %s) { return %d; }" %
+                     (name, name, "true" if arm else "false", _array(expected), i + 1))
+    lines.extend(["    %d" % _EXPECTED_RETURN, "}"])
+    return "\n".join(lines) + "\n"
+
+def _execute(ctx, vesper, work, stem):
+    source = stem + ".ves"
+    artifact = stem + ".bin"
+    _require(capture(ctx, vesper, ["check", source, "--json"], work).strip() == "[]", "Unexpected diagnostics " + source)
+    for mode in ["run", "jit"]:
+        _require(capture(ctx, vesper, [mode, source], work).strip() == str(_EXPECTED_RETURN),
+                 "Unexpected evaluator result " + stem)
+    check(ctx, vesper, ["build", source, "-o", artifact], work)
+    status = command(ctx, work + "/" + artifact, [], work).status()
+    _require(status.code == _EXPECTED_RETURN, "Unexpected native result " + stem)
+
+def _check_axioms(audit, count):
+    reports = [line for line in audit.splitlines() if "depends on axioms:" in line]
+    _require(len(reports) == count, "Incomplete proof axiom audit")
+    for line in reports:
+        _require(line.endswith("[propext, Classical.choice, Quot.sound]"), "Nonstandard proof axiom: " + line)
+
+def _mutations(ctx, vesper, lean, work, source, proof, cases):
+    _, start, tail = proof.partition(_MUTANT_DEFS_START)
+    body, stop, _ = tail.partition(_MUTANT_DEFS_END)
+    _require(start and stop, "Missing standalone concrete observation definitions")
+    definitions = start + body
+    for name, old, new, case_name, expected, changed, native_exit in _MUTANTS:
+        _require(source.count(old) == 1, "Mutation is not one exact source occurrence " + name)
+        mutated = source.replace(old, new)
+        module = name + _MUTANT_MODULE_SUFFIX
+        input = name + ".ves"
+        ctx.std.fs.write(work + "/" + input, mutated)
+        _require(capture(ctx, vesper, ["check", input, "--json"], work).strip() == "[]", "Mutation cannot check " + name)
+        check(ctx, vesper, ["emit", input, "--emit", "lean", "-o", module + ".lean"], work)
+        check(ctx, lean, ["-o", module + ".olean", module + ".lean"], work)
+        case = cases[case_name]
+        _require(case[3] == expected, "Mutation baseline differs from concrete control " + name)
+        audit_text = """import %s
+open Vesper
+namespace Mutant
+
+%s
+def obs := observe %s #[%s]
+theorem rejected : obs ≠ some #[%s] := by decide +kernel
+theorem changed : obs = some #[%s] := by decide +kernel
+#print axioms rejected
+#print axioms changed
+end Mutant
+""" % (module, definitions, "true" if case[1] else "false", _array(_hex_bytes(case[2])),
+         _array(expected), _array(changed))
+        proof_name = name + "Proof.lean"
+        ctx.std.fs.write(work + "/" + proof_name, audit_text)
+        _check_axioms(capture(ctx, lean, [proof_name], work, {"LEAN_PATH": work}), _MUTANT_AXIOM_REPORTS)
+        native = name + "-native"
+        ctx.std.fs.write(work + "/" + native + ".ves", mutated + _concrete_harness())
+        check(ctx, vesper, ["build", native + ".ves", "-o", native + ".bin"], work)
+        status = command(ctx, work + "/" + native + ".bin", [], work).status()
+        _require(status.code == native_exit, "Native mutation control did not reject at intended fixture " + name)
+
+def _run(ctx):
+    raw = ctx.args.tool_args
+    _require(len(raw) == len(_TOOL_ARGS), _USAGE)
+    _require(ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64", "Expected Linux x86-64 for the native fixture")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    lean, vesper, readelf = [root_path(cwd, path) if "/" in path or "\\" in path else path for path in raw]
+    work = scratch_dir(ctx, "prologue-replay-")
+    source = _source(ctx.std.fs.read_to_string(root + "/" + _SOURCE))
+    ctx.std.fs.write(work + "/prologue.ves", source)
+    ctx.std.fs.copy(root + "/" + _PROOF, work + "/PrologueMeasurementProof.lean")
+    _require(capture(ctx, vesper, ["check", "prologue.ves", "--json"], work).strip() == "[]", "Unexpected projection diagnostics")
+    check(ctx, vesper, ["emit", "prologue.ves", "--emit", "lean", "-o", "PrologueExtract.lean"], work)
+    check(ctx, lean, ["-o", "PrologueExtract.olean", "PrologueExtract.lean"], work)
+    audit = capture(ctx, lean, ["PrologueMeasurementProof.lean"], work, {"LEAN_PATH": work})
+    _check_axioms(audit, _EXPECTED_AXIOM_REPORTS)
+    ctx.std.fs.write(work + "/machine.ves", _MACHINE)
+    check(ctx, vesper, ["build", "machine.ves", "--no-opt", "-o", "machine.bin"], work)
+    _require(command(ctx, work + "/machine.bin", [], work).status().code == _EXPECTED_RETURN, "Machine fixture failed")
+    check(ctx, vesper, ["emit", "machine.ves", "--emit", "object", "--no-opt", "-o", "machine.o"], work)
+    check(ctx, vesper, ["emit", "machine.ves", "--emit", "object", "--target", _TARGET_ARM, "--no-opt", "-o", "machine-arm.o"], work)
+    cases = {case[0]: case for case in _CASES}
+    pool, rows = [], []
+    _full_symbols(ctx, readelf, "machine.o", False, cases, work, pool, rows)
+    _full_symbols(ctx, readelf, "machine-arm.o", True, cases, work, pool, rows)
+    ctx.std.fs.write(work + "/full-symbols.ves", source + _full_harness(pool, rows))
+    ctx.std.fs.write(work + "/concrete.ves", source + _concrete_harness())
+    _execute(ctx, vesper, work, "full-symbols")
+    _execute(ctx, vesper, work, "concrete")
+    _mutations(ctx, vesper, lean, work, source, ctx.std.fs.read_to_string(root + "/" + _PROOF), cases)
+    return 0
+
+prologue_replay = task(
+    kind = "prologue-replay", group = ["manuscript"],
+    summary = "Kernel-check actual prologue measurement and compare complete emitted ELF symbols with CFA offsets",
+    implementation = _run, args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)

@@ -52,7 +52,6 @@ const CHRONO_OBLIGATION_KIND: Str = "ChronoObligation";
 const HOP_CHANNEL_HANDOFF: u8 = 2;
 
 // The `TraceEvent` variants.
-const EV_NONE: u64 = 0;
 const EV_SPAWN: u64 = 1;
 const EV_DISPATCH: u64 = 2;
 const EV_YIELD: u64 = 3;
@@ -69,15 +68,6 @@ const EV_FINISH: u64 = 10;
 const F_NUMBER: u64 = 0;
 const F_SCHEDULED: u64 = 1;
 const F_RESULT: u64 = 2;
-// The slots a decoded event keeps (the other fields are only checked).
-const SLOT_TASK: u64 = 0;
-const SLOT_AT: u64 = 1;
-const SLOT_FROM: u64 = 2;
-const SLOT_TO: u64 = 3;
-const SLOT_COUNT: u64 = 4;
-const SLOT_NONE: u64 = 4;
-const MAX_FIELDS: u64 = 4;
-
 const ANSWER_DEPTH: u64 = 128;
 const ANSWER_NODES: u64 = 67108864;
 const ANSWER_STRING: u64 = 1073741824;
@@ -230,29 +220,29 @@ fn field_ok(in doc: SeedDoc, i: Option[u64], ty: u64) -> bool {
 
 // The variants by name, and the fields of each: how many, and each one's
 // name and type, in declaration order.
-fn variant_of(in doc: SeedDoc, key: SNode) -> u64 {
+fn variant_of(in doc: SeedDoc, key: SNode) -> Option[u64] {
     if text_is(in doc, key, "Spawn") {
-        EV_SPAWN
+        Option::Some(EV_SPAWN)
     } else if text_is(in doc, key, "Dispatch") {
-        EV_DISPATCH
+        Option::Some(EV_DISPATCH)
     } else if text_is(in doc, key, "Yield") {
-        EV_YIELD
+        Option::Some(EV_YIELD)
     } else if text_is(in doc, key, "Sleep") {
-        EV_SLEEP
+        Option::Some(EV_SLEEP)
     } else if text_is(in doc, key, "SubmitIo") {
-        EV_SUBMIT_IO
+        Option::Some(EV_SUBMIT_IO)
     } else if text_is(in doc, key, "ClockAdvance") {
-        EV_CLOCK_ADVANCE
+        Option::Some(EV_CLOCK_ADVANCE)
     } else if text_is(in doc, key, "TimerElapsed") {
-        EV_TIMER_ELAPSED
+        Option::Some(EV_TIMER_ELAPSED)
     } else if text_is(in doc, key, "IoCompleted") {
-        EV_IO_COMPLETED
+        Option::Some(EV_IO_COMPLETED)
     } else if text_is(in doc, key, "CancelRequested") {
-        EV_CANCEL
+        Option::Some(EV_CANCEL)
     } else if text_is(in doc, key, "Finish") {
-        EV_FINISH
+        Option::Some(EV_FINISH)
     } else {
-        EV_NONE
+        Option::None
     }
 }
 
@@ -339,15 +329,16 @@ fn body_ok(in doc: SeedDoc, i: Option[u64], variant: u64) -> bool {
     let mut c = n.first;
     while let Option::Some(c_node) = c {
         let key = nd(in doc, c_node);
-        let mut found = MAX_FIELDS;
+        let mut named: Option[u64] = Option::None;
         for k in 0..count {
             if text_is(in doc, key, field_name(variant, k)) {
-                found = k;
+                named = Option::Some(k);
             }
         }
-        if found == MAX_FIELDS {
-            return false;
-        }
+        let found = match named {
+            Option::Some(k) => k,
+            Option::None => return false,
+        };
         match seen.try_get(found) {
             Option::Some(already) => {
                 if already {
@@ -386,34 +377,33 @@ fn number_of(in doc: SeedDoc, body: Option[u64], name: Str, k: u64) -> u64 {
     0
 }
 
-fn no_event() -> Event {
-    Event { kind: EV_NONE, task: 0, at_ns: 0, from_ns: 0 }
-}
-
 // `serde_json::from_slice::<TraceEvent>(payload)`: the event, or none.
-fn decode_event(in payload: Slice[u8]) -> Event {
+fn decode_event(in payload: Slice[u8]) -> Option[Event] {
     let doc = seed_parse(
         in payload,
         SeedLimits { max_depth: ANSWER_DEPTH, max_nodes: ANSWER_NODES, max_string: ANSWER_STRING },
     );
     if !doc.ok {
-        return no_event();
+        return Option::None;
     }
     let root = nd(in doc, 0);
     if root.kind != SKind::Object || child_count(in doc, root) != 1 {
-        return no_event();
+        return Option::None;
     }
     let key = seed_node(in doc, root.first);
     let body = key.next;
-    let variant = variant_of(in doc, key);
-    if variant == EV_NONE || !body_ok(in doc, body, variant) {
-        return no_event();
+    let variant = match variant_of(in doc, key) {
+        Option::Some(variant) => variant,
+        Option::None => return Option::None,
+    };
+    if !body_ok(in doc, body, variant) {
+        return Option::None;
     }
     let mut e = Event { kind: variant, task: 0, at_ns: 0, from_ns: 0 };
     if variant == EV_CLOCK_ADVANCE {
         e.from_ns = number_of(in doc, body, "from_ns", 0);
         e.at_ns = number_of(in doc, body, "to_ns", 1);
-        return e;
+        return Option::Some(e);
     }
     e.task = number_of(in doc, body, "task", 0);
     if variant == EV_SPAWN
@@ -426,7 +416,7 @@ fn decode_event(in payload: Slice[u8]) -> Event {
     } else if variant == EV_TIMER_ELAPSED || variant == EV_IO_COMPLETED {
         e.at_ns = number_of(in doc, body, "at_ns", 2);
     }
-    e
+    Option::Some(e)
 }
 
 // ---------------------------------------------------------------- snapshot
@@ -546,27 +536,26 @@ fn put_label(inout snap.{pool}: Snapshot, key: u64) {
 // The time the event at record `idx` happens, for a `Sleep` or `SubmitIo`:
 // `next_timeline_ns` of the Rust conversion, the first later scheduler event
 // that names a time.
-fn next_timeline(in events: Slice[Event], idx: u64, inout found: bool) -> u64 {
+fn next_timeline(in events: Slice[Option[Event]], idx: u64) -> Option[u64] {
     let mut j = idx +% 1;
-    loop {
-        if j >= events.len() {
-            found = false;
-            return 0;
-        }
-        let e = match events.try_get(j) {
-            Option::Some(v) => v,
-            Option::None => no_event(),
-        };
-        if e.kind == EV_CLOCK_ADVANCE {
-            found = true;
-            return e.from_ns;
-        }
-        if e.kind != EV_NONE && e.kind != EV_SLEEP && e.kind != EV_SUBMIT_IO {
-            found = true;
-            return e.at_ns;
+    while j < events.len() {
+        match events.try_get(j) {
+            Option::Some(decoded) => match decoded {
+                Option::Some(e) => {
+                    if e.kind == EV_CLOCK_ADVANCE {
+                        return Option::Some(e.from_ns);
+                    }
+                    if e.kind != EV_SLEEP && e.kind != EV_SUBMIT_IO {
+                        return Option::Some(e.at_ns);
+                    }
+                },
+                Option::None => {},
+            },
+            Option::None => {},
         }
         j = j +% 1;
     }
+    Option::None
 }
 
 fn sub_sat(a: u64, b: u64) -> u64 {
@@ -580,17 +569,17 @@ fn max_u64(a: u64, b: u64) -> u64 {
 // The snapshot of an opened bundle; `path` is the bundle's path.
 pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapshot {
     let records = session.bundle.records.as_slice();
-    let mut events: ChunkSeq[Event] = ChunkSeq::new[Event]();
+    let mut events: ChunkSeq[Option[Event]] = ChunkSeq::new[Option[Event]]();
     for i in 0..records.len() {
         match records.try_get(i) {
             Option::Some(rec) => {
                 if rec.effect_id == EFFECT_SCHEDULER {
                     events.push(decode_event(in rec.payload.as_slice()));
                 } else {
-                    events.push(no_event());
+                    events.push(Option::None);
                 }
             },
-            Option::None => events.push(no_event()),
+            Option::None => events.push(Option::None),
         }
     }
     let mut f = fibers_new();
@@ -601,15 +590,18 @@ pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapsho
             Option::Some(r) => (r.effect_id, r.fiber_id, r.time_ns),
             Option::None => continue,
         };
-        let ev = match events.try_get(idx) {
+        let decoded = match events.try_get(idx) {
             Option::Some(v) => v,
-            Option::None => no_event(),
+            Option::None => Option::None,
         };
-        if ev.kind == EV_NONE {
-            let p = entry_of(inout f, fiber_id);
-            add_effect(inout f, p, effect_id);
-            continue;
-        }
+        let ev = match decoded {
+            Option::Some(ev) => ev,
+            Option::None => {
+                let p = entry_of(inout f, fiber_id);
+                add_effect(inout f, p, effect_id);
+                continue;
+            },
+        };
         if ev.kind == EV_CLOCK_ADVANCE {
             have_now = true;
             now = ev.at_ns;
@@ -660,13 +652,14 @@ pub fn chrono_snapshot(in session: ReplaySession, in path: Slice[u8]) -> Snapsho
             set_at(inout f.state, p, STATE_RUNNABLE);
             set_at(inout f.since, p, ev.at_ns);
         } else if ev.kind == EV_SLEEP || ev.kind == EV_SUBMIT_IO {
-            let mut have_next = false;
-            let next_bound = next_timeline(in events.as_slice(), idx, inout have_next);
             let mut at_ns = time_ns;
-            if have_now && have_next && time_ns > next_bound {
-                at_ns = max_u64(now, next_bound);
-            } else if !have_now && have_next && time_ns > next_bound {
-                at_ns = next_bound;
+            match next_timeline(in events.as_slice(), idx) {
+                Option::Some(bound) => {
+                    if time_ns > bound {
+                        at_ns = if have_now { max_u64(now, bound) } else { bound };
+                    }
+                },
+                Option::None => {},
             }
             have_now = true;
             now = at_ns;

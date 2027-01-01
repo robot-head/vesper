@@ -1,0 +1,139 @@
+// Domain 8: SIMD Vectorization & Multi-Core Concurrency.
+// Workloads: simd_lanes_scan, parallel_pulse_reduce.
+use @vesper-std/collections::sek::sek_new;
+use @vesper-std/core::pulse::Pulse;
+use @vesper-std/simd::scan_record_delimiters;
+use @vesper-std/sugar::{Vec4, lanes, vec4_new, vec4_sum, vec_add, vec_mul, vec_sub};
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const SIMD_WORDS: u64 = 2048;
+const SIMD_PASSES: u64 = 8;
+const SIMD_BYTES: u64 = 16384;
+const SIMD_SCAN_PASSES: u64 = 16;
+const DELIM_NEWLINE: u8 = 10;
+const DELIM_COMMA: u8 = 44;
+const DELIM_PIPE: u8 = 124;
+const DELIM_INJECT_MASK: u64 = 15;
+const BYTE_MASK: u64 = 0xff;
+
+const PAR_ITEMS: u64 = 16384;
+const PAR_INNER_ROUNDS: u64 = 32;
+const PAR_QUAD_DIVISOR: u64 = 4;
+
+pub fn bench_simd_lanes_scan(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut words = ChunkSeq::with_capacity[u64](SIMD_WORDS);
+    for _ in 0..SIMD_WORDS {
+        words.push(next_u64(inout rng));
+    }
+
+    let mut acc: u64 = 0;
+    let word_slice = words.as_slice();
+    for pass in 0..SIMD_PASSES {
+        let gain = vec4_new(pass +% 3, pass +% 5, pass +% 7, pass +% 11);
+        let bias = vec4_new(seed, seed ^ 1, seed ^ 2, seed ^ 3);
+        let mut lane_acc = vec4_new(0, 0, 0, 0);
+        let mut tail_acc: u64 = 0;
+        lanes v in word_slice {
+            let scaled = (v .* gain) .- bias;
+            lane_acc = lane_acc .+ scaled;
+        } remainder(rem) {
+            tail_acc = tail_acc +% rem;
+        }
+        acc = mix_checksum(acc, vec4_sum(lane_acc) +% tail_acc);
+    }
+
+    let mut buffer = ChunkSeq::with_capacity[u8](SIMD_BYTES);
+    for idx in 0..SIMD_BYTES {
+        let b = wrapping_u8(next_u64(inout rng) & BYTE_MASK);
+        let injected = if (idx & DELIM_INJECT_MASK) == 0 {
+            DELIM_NEWLINE
+        } else if (idx & DELIM_INJECT_MASK) == 7 {
+            DELIM_COMMA
+        } else {
+            b
+        };
+        buffer.push(injected);
+    }
+
+    let bytes = buffer.as_slice();
+    for pass in 0..SIMD_SCAN_PASSES {
+        let delim = if (pass & 2) == 0 {
+            if (pass & 1) == 0 {
+                DELIM_NEWLINE
+            } else {
+                DELIM_COMMA
+            }
+        } else {
+            DELIM_PIPE
+        };
+        let (matches, xor_byte) = Isa::dispatch(scan_record_delimiters, in bytes, delim);
+        acc = mix_checksum(acc, (matches << 8) | widen_u64(xor_byte));
+    }
+    acc
+}
+
+fn heavy_element_kernel(x: u64, seed: u64) -> u64 {
+    let mut cur = x ^ seed;
+    for round in 0..PAR_INNER_ROUNDS {
+        cur = mix_word(cur +% round);
+    }
+    cur
+}
+
+fn reduce_slice_range(
+    in data: Slice[u64],
+    lo: u64,
+    hi: u64,
+    seed: u64,
+    in atomic_tally: Atomic[u64],
+) -> u64 {
+    let mut local_acc: u64 = 0;
+    let mut local_xor: u64 = 0;
+    for idx in lo..hi {
+        let v = heavy_element_kernel(data.try_get(idx).unwrap_or(0), seed);
+        local_acc = mix_checksum(local_acc, v);
+        local_xor = local_xor ^ v;
+    }
+    let _ = atomic_tally.fetch_add(local_xor, MemoryOrder::SeqCst);
+    local_acc
+}
+
+pub fn bench_parallel_pulse_reduce(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut items = ChunkSeq::with_capacity[u64](PAR_ITEMS);
+    let mut sek = sek_new[u64]();
+    for _ in 0..PAR_ITEMS {
+        let v = next_u64(inout rng);
+        items.push(v);
+        sek.push_back(v);
+    }
+
+    // 1. 4-way structured multi-thread fork-join via nested Pulse::scope + Atomic[u64].
+    let quarter = PAR_ITEMS / PAR_QUAD_DIVISOR;
+    let q1 = quarter;
+    let q2 = quarter *% 2;
+    let q3 = quarter *% 3;
+    let atomic_tally = Atomic::new(0u64);
+    let view = items.as_slice();
+    let ((r0, r1), (r2, r3)) = Pulse::scope(
+        || Pulse::scope(
+            || reduce_slice_range(in view, 0, q1, seed, in atomic_tally),
+            || reduce_slice_range(in view, q1, q2, seed, in atomic_tally),
+        ),
+        || Pulse::scope(
+            || reduce_slice_range(in view, q2, q3, seed, in atomic_tally),
+            || reduce_slice_range(in view, q3, PAR_ITEMS, seed, in atomic_tally),
+        ),
+    );
+    let scoped_out = mix_checksum(mix_checksum(r0, r1), mix_checksum(r2, r3));
+    let tally_out = atomic_tally.load(MemoryOrder::SeqCst);
+
+    // 2. Persistent SeqSnap::par_reduce (8-way parallel associative reduction).
+    let snap = sek.freeze();
+    let par_sum = snap.par_reduce(0u64, |a: u64, b: u64| -> u64 {
+        a +% b
+    });
+
+    mix_checksum(mix_checksum(scoped_out, tally_out), par_sum)
+}

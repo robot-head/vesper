@@ -214,6 +214,9 @@ struct State {
     body_offset: u64,
     projected_body: u64,
     visits: u64,
+    // The instruction where the next block visit starts, when each return path
+    // of a call continues the block on its own.
+    resume: Option[u64],
 }
 
 fn source_position(in state: State, offset: u64) -> u64 {
@@ -757,6 +760,14 @@ pub struct ReturnPath {
     pub inductive: bool,
 }
 
+// The body of another function run in place of a call: its symbol, the words
+// it takes and the path condition of the call.
+pub struct Inlined {
+    callee: u32,
+    arguments: ChunkSeq[ChunkSeq[u64]],
+    reached: u64,
+}
+
 pub fn return_paths(
     in l: L,
     in name: Str,
@@ -773,16 +784,18 @@ pub fn return_paths(
     inout memory: self::word_memory::Memory,
     in sequences: ChunkSeq[bool],
     chunk_parameters: u64,
+    option_parameters: u64,
     inout slice_joins: SliceJoins,
     sink mutable_bindings: ChunkSeq[u64],
     sink loops: ChunkSeq[self::word_loop::Spec],
     grade: Grade,
     inout safety: ChunkSeq[Goal],
-    sink inline_argument: Option[(u32, ChunkSeq[u64])],
+    sink inlined: Option[Inlined],
 ) -> Option[ChunkSeq[ReturnPath]] {
-    let (callee, supplied) = match inline_argument {
-        Option::Some((symbol, bits)) => (Option::Some(symbol), bits),
-        Option::None => (Option::None, ChunkSeq::new[u64]()),
+    let (callee, supplied, reached) = match inlined {
+        Option::Some(Inlined { callee, arguments, reached }) =>
+            (Option::Some(callee), arguments, reached),
+        Option::None => (Option::None, ChunkSeq::new[ChunkSeq[u64]](), opposite(falsity)),
     };
     let mut entry: Option[FnRow] = Option::None;
     for at in 0..l.program.fn_count() {
@@ -810,7 +823,7 @@ pub fn return_paths(
     if let Option::Some(_) = callee {
         // An inline callee is a closed scalar leaf. Exclude calls, effects,
         // loops and memory operations before running the ordinary interpreter.
-        if arity != 1 || supplied.len() != width || !scalar_leaf(in l, f) {
+        if supplied.len() != arity || !scalar_leaf(in l, f) {
             return Option::None;
         }
     }
@@ -850,6 +863,10 @@ pub fn return_paths(
                 return Option::None;
             }
             sequence_roots.push(l.program.op(at));
+        } else if (option_parameters & wrapping_shl_u64(1, wrapping_u32(i))) != 0 {
+            if !self::word_option::typed_option(in l, wrapping_u32(ty), width, signed) {
+                return Option::None;
+            }
         } else if !matches_word(in l, ty, width, signed) {
             return Option::None;
         }
@@ -858,11 +875,20 @@ pub fn return_paths(
         for b in 0..width {
             argument.push(
                 if let Option::Some(_) = callee {
-                    supplied.try_get(b)?
+                    match supplied.try_get(i) {
+                        Option::Some(word) => word.try_get(b)?,
+                        Option::None => return Option::None,
+                    }
                 } else {
                     input_bit((i *% width) +% b)
                 }
             );
+        }
+        let position = wrapping_shl_u64(1, wrapping_u32(i));
+        if (option_parameters & position) != 0 {
+            // The tag follows the parameter words.
+            let before = self::word_option::count(option_parameters & (position -% 1));
+            argument.push(input_bit((arity *% width) +% before));
         }
         slots.push(sink argument);
     }
@@ -913,6 +939,7 @@ pub fn return_paths(
         body_offset,
         projected_body,
         visits: 0,
+        resume: Option::None,
     };
     if path(
         in l,
@@ -921,7 +948,7 @@ pub fn return_paths(
         inout memory,
         inout safety,
         0,
-        opposite(falsity),
+        reached,
         Option::None,
         Option::None,
     )
@@ -957,7 +984,8 @@ fn scalar_leaf(in l: L, f: FnRow) -> bool {
         if block.ic > MAX_BODY_INSTRUCTIONS
             || (block.term != Term::Return
                 && block.term != Term::Branch
-                && block.term != Term::Jump)
+                && block.term != Term::Jump
+                && block.term != Term::Match)
         {
             return false;
         }
@@ -968,6 +996,7 @@ fn scalar_leaf(in l: L, f: FnRow) -> bool {
                 && op != Op::Bind
                 && op != Op::Unary
                 && op != Op::Binary
+                && op != Op::Data
             {
                 return false;
             }
@@ -1014,13 +1043,211 @@ fn signed_leaf_returns(
         inout memory,
         in sequences,
         0,
+        0,
         inout joins,
         sink ChunkSeq::new[u64](),
         sink ChunkSeq::new[self::word_loop::Spec](),
         self::word_effects::no_grade(),
         inout safety,
-        Option::Some((callee, input)),
+        Option::Some(Inlined {
+            callee,
+            arguments: one_word(sink input),
+            reached: opposite(state.falsity),
+        }),
     )
+}
+
+fn one_word(sink word: ChunkSeq[u64]) -> ChunkSeq[ChunkSeq[u64]] {
+    let mut words = ChunkSeq::new[ChunkSeq[u64]]();
+    words.push(sink word);
+    words
+}
+
+// The helper a call names: its symbol, how many words it takes and whether it
+// returns an Option.
+copy struct HelperCall {
+    callee: u32,
+    arity: u64,
+    optional: bool,
+}
+
+// A call whose callee is another function of the projection that takes and
+// returns words or Options of this width.
+fn helper_call(in l: L, in state: State, inst: InstRow) -> Option[HelperCall] {
+    if inst.n < EMPTY_CALL_WORDS || l.program.tag(inst.a) != Tag::Name {
+        return Option::None;
+    }
+    let name = l.program.op(inst.a);
+    let mut found: Option[FnRow] = Option::None;
+    for i in 0..l.program.fn_count() {
+        let f = l.program.function(i);
+        if widen_u64(f.name) == name {
+            if let Option::Some(_) = found {
+                return Option::None;
+            }
+            found = Option::Some(f);
+        }
+    }
+    let f = found?;
+    if f.name == state.function.name || f.hn == 0 {
+        return Option::None;
+    }
+    let arity = l.program.op(f.ha);
+    let result = (f.ha +% 1) +% (arity *% PARAMETER_WORDS);
+    if arity == 0
+        || !plain_call(in l, inst, arity)
+        || result >= (f.ha +% f.hn)
+        || l.program.tag(result) != Tag::Type
+        || l.program.op(result) != widen_u64(inst.ty)
+    {
+        return Option::None;
+    }
+    let optional = self::word_option::typed_option(in l, inst.ty, state.width, state.signed);
+    if !optional && !matches_word(in l, widen_u64(inst.ty), state.width, state.signed) {
+        return Option::None;
+    }
+    // A callee with other parameter words is left to the leaf interpretation.
+    for i in 0..arity {
+        let ty = l.program.op((f.ha +% 1) +% (i *% PARAMETER_WORDS) +% PARAM_TYPE_OFFSET);
+        if !matches_word(in l, ty, state.width, state.signed) {
+            return Option::None;
+        }
+    }
+    Option::Some(HelperCall { callee: f.name, arity, optional })
+}
+
+// The return paths of a helper. Its body runs on the arguments from its own
+// entry, so its obligations and returns hold only where the call is reached,
+// and each obligation is reported at the call.
+fn helper_returns(
+    in l: L,
+    in state: State,
+    inout g: Builder,
+    inout safety: ChunkSeq[Goal],
+    call: InstRow,
+    helper: HelperCall,
+    enabled: u64,
+    inout joins: SliceJoins,
+) -> Option[ChunkSeq[ReturnPath]] {
+    let mut arguments = ChunkSeq::new[ChunkSeq[u64]]();
+    for i in 0..helper.arity {
+        arguments.push(scalar_call_word(in l, in state, call, i, true)?);
+    }
+    let start = source_position(in state, widen_u64(call.s0));
+    let end = source_position(in state, widen_u64(call.s1));
+    let raised = safety.len();
+    let mut memory = self::word_memory::empty(g.inputs, opposite(state.falsity));
+    let sequences = ChunkSeq::new[bool]();
+    let returns = return_paths(
+        in l,
+        in "",
+        helper.arity,
+        state.width,
+        state.width,
+        state.signed,
+        state.falsity,
+        inout g,
+        0,
+        0,
+        helper.optional,
+        0,
+        inout memory,
+        in sequences,
+        0,
+        0,
+        inout joins,
+        sink ChunkSeq::new[u64](),
+        sink ChunkSeq::new[self::word_loop::Spec](),
+        self::word_effects::no_grade(),
+        inout safety,
+        Option::Some(Inlined {
+            callee: helper.callee,
+            arguments,
+            reached: opposite(state.falsity),
+        }),
+    )?;
+    for i in raised..safety.len() {
+        let mut goal = safety.try_get(i)?;
+        goal.activation = conjunction(inout g, enabled, goal.activation)?;
+        let bad = conjunction(inout g, goal.activation, opposite(goal.unconditional_wire))?;
+        goal.wire = opposite(bad);
+        goal.start = start;
+        goal.end = end;
+        if !safety.try_set(i, goal) {
+            return Option::None;
+        }
+    }
+    let width = if helper.optional {
+        state.width +% OPTION_TAG_WORDS
+    } else {
+        state.width
+    };
+    let mut covered = state.falsity;
+    for returned in returns {
+        if returned.value.len() != width {
+            return Option::None;
+        }
+        covered = opposite(conjunction(inout g, opposite(covered), opposite(returned.guard))?);
+    }
+    if returns.is_empty()
+        || !obligation(inout g, inout safety, enabled, covered, start, end, UNKNOWN)
+    {
+        return Option::None;
+    }
+    Option::Some(returns)
+}
+
+// One word for all the return paths. They are disjoint, so each one selects
+// its own word over the ones after it.
+fn merged_return(
+    inout g: Builder,
+    sink returns: ChunkSeq[ReturnPath],
+    word: u64,
+) -> Option[ChunkSeq[u64]] {
+    let mut value = ChunkSeq::new[u64]();
+    let mut first = true;
+    while let Option::Some(returned) = returns.pop() {
+        if first {
+            value.extend(in returned.value.as_slice());
+            first = false;
+        } else {
+            let taken = returned.value.as_slice();
+            let selected = select_return(
+                inout g,
+                returned.guard,
+                in taken,
+                in value.as_slice(),
+                word,
+            )?;
+            value = selected;
+        }
+    }
+    Option::Some(value)
+}
+
+// A selection covers one machine word, so an Option's tag is selected apart
+// from its payload.
+fn select_return(
+    inout g: Builder,
+    condition: u64,
+    in yes: Slice[u64],
+    in no: Slice[u64],
+    word: u64,
+) -> Option[ChunkSeq[u64]] {
+    let mut chosen = ChunkSeq::new[u64]();
+    chosen.extend(in yes[0..word]);
+    let mut held = ChunkSeq::new[u64]();
+    held.extend(in no[0..word]);
+    let mut merged = checked_word_selection(inout g, condition, in chosen, in held)?;
+    if yes.len() != word {
+        let mut tag = ChunkSeq::new[u64]();
+        tag.extend(in yes[word..yes.len()]);
+        let mut prior = ChunkSeq::new[u64]();
+        prior.extend(in no[word..no.len()]);
+        let selected = checked_word_selection(inout g, condition, in tag, in prior)?;
+        merged.extend(in selected.as_slice());
+    }
+    Option::Some(merged)
 }
 
 enum LoopStep {
@@ -2669,6 +2896,59 @@ fn merge_diamond(
     Option::Some(true)
 }
 
+// What one path adds to the state, so that a sibling path starts from the
+// point where they part.
+struct PathMarks {
+    registers: u64,
+    locals: u64,
+    reads: u64,
+    regions: ChunkSeq[Scope],
+    region_bytes: u64,
+    region_loops: u64,
+    region_terms: ChunkSeq[NestedCharge],
+    inductive: bool,
+    revoked: u64,
+    checkpoints: u64,
+}
+
+fn path_marks(in state: State) -> PathMarks {
+    let mut regions = ChunkSeq::new[Scope]();
+    regions.extend(in state.regions.as_slice());
+    let mut region_terms = ChunkSeq::new[NestedCharge]();
+    region_terms.extend(in state.region_terms.as_slice());
+    PathMarks {
+        registers: state.keys.len(),
+        locals: state.roots.len(),
+        reads: state.read_values.len(),
+        regions,
+        region_bytes: state.region_bytes,
+        region_loops: state.region_loops.len(),
+        region_terms,
+        inductive: state.inductive,
+        revoked: state.revoked.len(),
+        checkpoints: state.checkpoints.len(),
+    }
+}
+
+fn rewind_path(inout state: State, in marks: PathMarks) {
+    state.read_values.truncate(marks.reads);
+    state.read_roots.truncate(marks.reads);
+    state.keys.truncate(marks.registers);
+    state.words.truncate(marks.registers);
+    state.roots.truncate(marks.locals);
+    state.writable.truncate(marks.locals);
+    state.slots.truncate(marks.locals);
+    state.regions.truncate(0);
+    state.regions.extend(in marks.regions.as_slice());
+    state.region_bytes = marks.region_bytes;
+    state.region_loops.truncate(marks.region_loops);
+    state.region_terms.truncate(0);
+    state.region_terms.extend(in marks.region_terms.as_slice());
+    state.inductive = marks.inductive;
+    state.revoked.truncate(marks.revoked);
+    state.checkpoints.truncate(marks.checkpoints);
+}
+
 fn path(
     in l: L,
     inout state: State,
@@ -2718,7 +2998,9 @@ fn path(
         return Option::None;
     }
     let mut at_header = false;
-    for i in block.i0..(block.i0 +% block.ic) {
+    let first_instruction = state.resume.unwrap_or(block.i0);
+    state.resume = Option::None;
+    for i in first_instruction..(block.i0 +% block.ic) {
         let inst = l.program.inst(i);
         let mixed = state.mixed_words;
         if mixed
@@ -2785,6 +3067,56 @@ fn path(
                 bits.resize(state.width, state.falsity);
                 state.keys.push(widen_u64(inst.dest));
                 state.words.push(sink bits);
+                continue;
+            }
+            if let Option::Some(helper) = helper_call(in l, in state, inst) {
+                let mut joins = state.slice_joins;
+                let mut returns = helper_returns(
+                    in l,
+                    in state,
+                    inout g,
+                    inout safety,
+                    inst,
+                    helper,
+                    enabled,
+                    inout joins,
+                )?;
+                let apart = state.slice_joins == SliceJoins::SeparateSlicePaths;
+                if returns.len() > 1 && apart && !at_header {
+                    // The retry takes each return as a path of its own, where
+                    // the helper's branch condition is a premise.
+                    let before = path_marks(in state);
+                    while let Option::Some(returned) = returns.pop() {
+                        let mut value = ChunkSeq::new[u64]();
+                        value.extend(in returned.value.as_slice());
+                        state.keys.push(widen_u64(inst.dest));
+                        state.words.push(sink value);
+                        state.resume = Option::Some(i +% 1);
+                        let reached = conjunction(inout g, enabled, returned.guard)?;
+                        let continued = path(
+                            in l,
+                            inout state,
+                            inout g,
+                            inout memory,
+                            inout safety,
+                            id,
+                            reached,
+                            loop_scope,
+                            stop,
+                        );
+                        if continued != Option::Some(true) {
+                            return Option::None;
+                        }
+                        rewind_path(inout state, in before);
+                    }
+                    return Option::Some(true);
+                }
+                if !apart && (returns.len() > 1 || joins == SliceJoins::UsedSliceJoin) {
+                    state.slice_joins = SliceJoins::UsedSliceJoin;
+                }
+                let value = merged_return(inout g, sink returns, state.width)?;
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink value);
                 continue;
             }
             if state.signed {
@@ -3954,37 +4286,13 @@ fn path(
             );
         }
     }
-    let registers = state.keys.len();
-    let locals = state.roots.len();
-    let reads = state.read_values.len();
-    let mut regions = ChunkSeq::new[Scope]();
-    regions.extend(in state.regions.as_slice());
-    let region_bytes = state.region_bytes;
-    let region_loops = state.region_loops.len();
-    let mut region_terms = ChunkSeq::new[NestedCharge]();
-    region_terms.extend(in state.region_terms.as_slice());
-    let inductive = state.inductive;
-    let revoked = state.revoked.len();
-    let checkpoints = state.checkpoints.len();
+    let before = path_marks(in state);
     if path(in l, inout state, inout g, inout memory, inout safety, yes, yes_path, loop_scope, stop)
         != Option::Some(true)
     {
         return Option::None;
     }
-    state.read_values.truncate(reads);
-    state.read_roots.truncate(reads);
-    state.keys.truncate(registers);
-    state.words.truncate(registers);
-    state.roots.truncate(locals);
-    state.writable.truncate(locals);
-    state.slots.truncate(locals);
-    state.regions = regions;
-    state.region_bytes = region_bytes;
-    state.region_loops.truncate(region_loops);
-    state.region_terms = region_terms;
-    state.inductive = inductive;
-    state.revoked.truncate(revoked);
-    state.checkpoints.truncate(checkpoints);
+    rewind_path(inout state, in before);
     path(in l, inout state, inout g, inout memory, inout safety, no, no_path, loop_scope, stop)
 }
 

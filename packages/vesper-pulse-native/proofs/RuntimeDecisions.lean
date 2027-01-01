@@ -14,16 +14,17 @@ I/O arm, so interpreting that arm as I/O requires the event-tag premise.
 
 namespace Vesper.RuntimeDecisions
 
-/-- The exact seven dispatch outcomes, including the catch-all I/O arm. -/
+/-- The exact seven dispatch outcomes, including the catch-all I/O arm. A
+point is `ok`, a fault `error`, so no outcome carries both. -/
 theorem resume_cases (created : Bool) (kind op : UInt64) :
     let out := Vesper.resume_point created kind op
-    (out = (0, 1) ↔ created = true ∧ kind = 0) ∧
-    (out = (0, 2) ↔ created = false ∧ kind = 1 ∧ op = 2) ∧
-    (out = (0, 3) ↔ created = false ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ op = 3) ∧
-    (out = (1, 0) ↔ created = true ∧ kind ≠ 0) ∧
-    (out = (2, 0) ↔ created = false ∧ kind = 0) ∧
-    (out = (3, 0) ↔ created = false ∧ kind = 1 ∧ op ≠ 2) ∧
-    (out = (4, 0) ↔ created = false ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ op ≠ 3) := by
+    (out = .ok 1 ↔ created = true ∧ kind = 0) ∧
+    (out = .ok 2 ↔ created = false ∧ kind = 1 ∧ op = 2) ∧
+    (out = .ok 3 ↔ created = false ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ op = 3) ∧
+    (out = .error 1 ↔ created = true ∧ kind ≠ 0) ∧
+    (out = .error 2 ↔ created = false ∧ kind = 0) ∧
+    (out = .error 3 ↔ created = false ∧ kind = 1 ∧ op ≠ 2) ∧
+    (out = .error 4 ↔ created = false ∧ kind ≠ 0 ∧ kind ≠ 1 ∧ op ≠ 3) := by
   cases created <;>
     by_cases hs : kind = 0 <;>
     by_cases hy : kind = 1 <;>
@@ -35,22 +36,11 @@ theorem resume_cases (created : Bool) (kind op : UInt64) :
 I/O event for a task parked on read, not a return or yield. -/
 theorem known_io_point (created : Bool) (kind op : UInt64)
     (known : kind = 0 ∨ kind = 1 ∨ kind = 2) :
-    Vesper.resume_point created kind op = (0, 3) ↔
+    Vesper.resume_point created kind op = .ok 3 ↔
       created = false ∧ kind = 2 ∧ op = 3 := by
   have h := (resume_cases created kind op).2.2.1
   rw [h]
   rcases known with h | h | h <;> subst kind <;> simp
-
-/-- A rejected resumption supplies no cancellation point. -/
-theorem fault_has_no_point (created : Bool) (kind op : UInt64) :
-    (Vesper.resume_point created kind op).1 ≠ 0 →
-    (Vesper.resume_point created kind op).2 = 0 := by
-  cases created <;>
-    by_cases hs : kind = 0 <;>
-    by_cases hy : kind = 1 <;>
-    by_cases oy : op = 2 <;>
-    by_cases oi : op = 3 <;>
-    simp_all [Vesper.resume_point, Id.run, pure]
 
 /-- Cancellation is admitted exactly when requested or scoped and not taken. -/
 theorem cancel_exact (requested scope taken : Bool) :
@@ -79,7 +69,6 @@ end Vesper.RuntimeDecisions
 
 #print axioms Vesper.RuntimeDecisions.resume_cases
 #print axioms Vesper.RuntimeDecisions.known_io_point
-#print axioms Vesper.RuntimeDecisions.fault_has_no_point
 #print axioms Vesper.RuntimeDecisions.cancel_exact
 #print axioms Vesper.RuntimeDecisions.cancel_never_retaken
 #print axioms Vesper.RuntimeDecisions.completion_exact
