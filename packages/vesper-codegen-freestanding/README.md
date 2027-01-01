@@ -8,7 +8,7 @@ that needs no code emission. `@vesper/native-backend` also uses its byte, ELF an
 
 `vesper build` for one of the triples (`packages/vesper-cli/src/freestanding.ves`)
 writes a bootable ELF image for the target's QEMU board (`virt`, or for x86_64
-`microvm`), with 128 MiB of RAM and a 16 KiB stack. `main` takes no parameters, handles all of its effects
+`microvm`), with 128 MiB of RAM and a 256 KiB stack. `main` takes no parameters, handles all of its effects
 and returns `i64`, `u64`, `u32`, `u8`, `bool` or Unit. The image prints
 `vesper: main() = <value>` on the board's serial port and exits the emulator
 with status 0. A trap prints `vesper: abort: <reason>` and exits with status 3,
