@@ -1483,7 +1483,12 @@ pub fn render_lint_rules(json: bool) -> ChunkSeq[u8] {
 
 pub struct CheckGuidance {
     pub ok: bool,
+    pub help: bool,
     pub output: ChunkSeq[u8],
+}
+
+fn check_guidance_help() -> CheckGuidance {
+    CheckGuidance { ok: true, help: true, output: ChunkSeq::new[u8]() }
 }
 
 const MIN_CHECK_GUIDANCE_ARGS: u64 = 2;
@@ -1504,8 +1509,9 @@ fn unknown_explain_message(in topic: Slice[u8]) -> ChunkSeq[u8] {
 
 // Intercepts `vesper check` guidance flags (`--features`, `--explain <TOPIC>`,
 // optional `--json`) without altering `vesper --help`, `record_format()`, or
-// `slot_count()`. Returns `Option::None` for normal `vesper check` runs and
-// when `--help` or `-h` is present.
+// `slot_count()`. Returns `Option::None` for normal `vesper check` runs.
+// If help follows a guidance flag, return a help outcome so the host can
+// print its usual help without passing guidance-only flags to the normal parser.
 pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
     let n = super::args_count(in args);
     if n < MIN_CHECK_GUIDANCE_ARGS {
@@ -1527,6 +1533,9 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         let e = super::arg_end(in args, i);
         let a = args.bytes[s..e];
         if super::eq(in a, in "--help") || super::eq(in a, in "-h") {
+            if want_features || want_explain {
+                return Option::Some(check_guidance_help());
+            }
             return Option::None;
         } else if super::eq(in a, in "--json") {
             json = true;
@@ -1539,7 +1548,11 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
                 let next = i +% 1;
                 let next_start = super::arg_start(in args, next);
                 let next_end = super::arg_end(in args, next);
-                if !super::eq(in args.bytes[next_start..next_end], in "--json") {
+                let next_arg = args.bytes[next_start..next_end];
+                if super::eq(in next_arg, in "--help") || super::eq(in next_arg, in "-h") {
+                    return Option::Some(check_guidance_help());
+                }
+                if !super::eq(in next_arg, in "--json") {
                     break;
                 }
                 json = true;
@@ -1559,11 +1572,12 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         return Option::None;
     }
     if want_features {
-        return Option::Some(CheckGuidance { ok: true, output: render_features(json) });
+        return Option::Some(CheckGuidance { ok: true, help: false, output: render_features(json) });
     }
     if !has_topic {
         return Option::Some(CheckGuidance {
             ok: false,
+            help: false,
             output: bytes_seq(
                 in "--explain requires a diagnostic code, lint rule, or feature slug"
             ),
@@ -1571,9 +1585,12 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
     }
     let topic = args.bytes[topic_start..topic_end];
     match explain_topic(in topic, json) {
-        Option::Some(text) => Option::Some(CheckGuidance { ok: true, output: text }),
-        Option::None =>
-            Option::Some(CheckGuidance { ok: false, output: unknown_explain_message(in topic) }),
+        Option::Some(text) => Option::Some(CheckGuidance { ok: true, help: false, output: text }),
+        Option::None => Option::Some(CheckGuidance {
+            ok: false,
+            help: false,
+            output: unknown_explain_message(in topic),
+        }),
     }
 }
 
@@ -1670,6 +1687,76 @@ test {
         checked_add && checked_loan
     }
 
+    fn explain_help_after_flag(in flag: Str, json: bool, topic: bool) -> bool {
+        let mut args = super::args_new();
+        super::args_push(inout args, in "check".as_bytes());
+        super::args_push(inout args, in "--explain".as_bytes());
+        if json {
+            super::args_push(inout args, in "--json".as_bytes());
+        }
+        if topic {
+            super::args_push(inout args, in "E0301".as_bytes());
+        }
+        super::args_push(inout args, in flag.as_bytes());
+        match check_guidance_response(in args) {
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
+        }
+    }
+
+    fn test_check_explain_help_is_not_consumed_as_topic() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--help".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        explain_help_after_flag(in "--help", false, false)
+            && explain_help_after_flag(in "-h", false, false)
+            && explain_help_after_flag(in "--help", true, false)
+            && explain_help_after_flag(in "-h", true, false)
+            && explain_help_after_flag(in "--help", false, true)
+            && match check_guidance_response(in first)
+        {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_check_explain_json_topic_order_and_missing_preserved() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        super::args_push(inout first, in "--json".as_bytes());
+        let missing = match check_guidance_response(in first) {
+            Option::Some(r) =>
+                !r.ok
+                    && !r.help
+                    && r.output.as_slice()
+                        .eq(
+                            in "--explain requires a diagnostic code, lint rule, or feature slug"
+                                .as_bytes()
+                        ),
+            Option::None => false,
+        };
+        super::args_push(inout first, in "E0301".as_bytes());
+        let Option::Some(expected) = explain_topic(in "E0301".as_bytes(), true) else {
+            return false;
+        };
+        let before = match check_guidance_response(in first) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        let mut after = super::args_new();
+        super::args_push(inout after, in "check".as_bytes());
+        super::args_push(inout after, in "--explain".as_bytes());
+        super::args_push(inout after, in "E0301".as_bytes());
+        super::args_push(inout after, in "--json".as_bytes());
+        let last = match check_guidance_response(in after) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        missing && before && last
+    }
+
     fn test_check_guidance_response() -> bool {
         let mut feat_args = super::args_new();
         super::args_push(inout feat_args, in "check".as_bytes());
@@ -1702,8 +1789,8 @@ test {
         super::args_push(inout help_args, in "--features".as_bytes());
         super::args_push(inout help_args, in "--help".as_bytes());
         let help_pass = match check_guidance_response(in help_args) {
-            Option::Some(_) => false,
-            Option::None => true,
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
         };
 
         let mut normal_args = super::args_new();
