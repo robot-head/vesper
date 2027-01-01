@@ -1,0 +1,157 @@
+// A mutable element view lends its element, and the CFG extractor can only
+// read one. A view is a read all the same when the element is copy and the
+// arms of its `match` never write the name they bind.
+
+use @vesper/check-data::types::TyPass;
+use @vesper/check-data::util::{add, n32, u64_at};
+use @vesper/check-data::world::is_copy_type;
+use @vesper/place-ir-lower::ast::{
+    Ast,
+    CALL_ARG_VALUE_OFFSET,
+    CALL_ARG_WORDS,
+    Ex,
+    MATCH_WRITABLE,
+    PATTERN_FIELD_VALUE_OFFSET,
+    X_ASSIGN,
+    X_CALL,
+    X_CLOSURE,
+    X_FIELD,
+    X_FOR,
+    X_HANDLE,
+    X_INDEX,
+    X_MATCH,
+    X_NAME,
+    call_arg_mode_pass,
+};
+use @vesper/place-ir-lower::lower::{L, expression_nodes};
+use @vesper/place-ir::codes::Pat;
+use self::ast::NONE32;
+use self::ast_lower::bounds_around;
+
+// `Option::Some` binds its one field.
+const SOME_FIELDS: u64 = 1;
+
+// The name the place `id` is or is part of, or None where it is not a place.
+fn place_root(in ast: Ast, id: u64) -> Option[u32] {
+    let mut at = id;
+    loop {
+        let place = ast.ex(at);
+        if place.kind == X_NAME {
+            return Option::Some(n32(place.a));
+        }
+        if place.kind != X_FIELD && place.kind != X_INDEX {
+            return Option::None;
+        }
+        at = place.a;
+    }
+}
+
+fn rooted_at(in ast: Ast, id: u64, name: u32) -> bool {
+    match place_root(in ast, id) {
+        Option::Some(root) => root == name,
+        Option::None => false,
+    }
+}
+
+// An assignment whose target is not a place may write any name in it.
+fn assigns(in ast: Ast, target: u64, name: u32) -> bool {
+    match place_root(in ast, target) {
+        Option::Some(root) => root == name,
+        Option::None => true,
+    }
+}
+
+// Whether `node` may write `name`. A method call on it counts, whatever the
+// method. A loop, a closure or a handler counts whether or not it names it.
+fn may_write(in ast: Ast, node: Ex, name: u32) -> bool {
+    if node.kind == X_CLOSURE || node.kind == X_HANDLE || node.kind == X_FOR {
+        return true;
+    }
+    if node.kind == X_ASSIGN {
+        return assigns(in ast, node.b, name);
+    }
+    if node.kind == X_MATCH {
+        return node.c == MATCH_WRITABLE && rooted_at(in ast, node.a, name);
+    }
+    if node.kind != X_CALL {
+        return false;
+    }
+    let callee = ast.ex(node.a);
+    if callee.kind == X_FIELD && rooted_at(in ast, callee.a, name) {
+        return true;
+    }
+    for i in 0..node.n {
+        let argument = add(node.b, i *% CALL_ARG_WORDS);
+        let pass = call_arg_mode_pass(ast.x(argument));
+        let value = ast.x(add(argument, CALL_ARG_VALUE_OFFSET));
+        if pass != TyPass::In && pass != TyPass::Sink && rooted_at(in ast, value, name) {
+            return true;
+        }
+    }
+    false
+}
+
+fn only_read(in ast: Ast, body: u64, name: u32) -> bool {
+    let Option::Some(nodes) = expression_nodes(in ast, body) else {
+        return false;
+    };
+    for i in 0..nodes.len() {
+        if may_write(in ast, ast.ex(u64_at(in nodes, i)), name) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the `match` only reads the view it matches on: the element is copy,
+// each arm is a wildcard or a constructor that binds at most one name, and no
+// arm writes that name.
+fn only_reads_view(in low: L, matched: Ex) -> bool {
+    let call = low.ast.ex(matched.a);
+    if call.kind != X_CALL || matched.c == MATCH_WRITABLE {
+        return false;
+    }
+    let option = low.ctx.world.expr_type(call.s0, call.s1);
+    if option == NONE32 || low.ctx.types.arity(option) != 1 {
+        return false;
+    }
+    let bounds = bounds_around(in low.ast, matched);
+    let element = low.ctx.types.arg(option, 0);
+    if !is_copy_type(in low.ctx.types, in low.ctx.names, in low.ctx.world, element, in bounds) {
+        return false;
+    }
+    for arm in 0..matched.n {
+        let pattern = low.ast.pt(low.ast.match_pattern(matched, arm));
+        if pattern.kind == Pat::Wild {
+            continue;
+        }
+        if pattern.kind != Pat::Constructor || pattern.n > SOME_FIELDS {
+            return false;
+        }
+        if pattern.n == 0 {
+            continue;
+        }
+        let bound = low.ast.pt(low.ast.px(add(pattern.b, PATTERN_FIELD_VALUE_OFFSET)));
+        if bound.kind == Pat::Wild {
+            continue;
+        }
+        if bound.kind != Pat::Bind
+            || !only_read(in low.ast, low.ast.match_body(matched, arm), n32(bound.a))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+// The view calls whose `match` only reads them.
+pub fn read_only_views(in low: L) -> ChunkSeq[u64] {
+    let mut found = ChunkSeq::new[u64]();
+    for i in 0..low.ast.exs.len() {
+        let matched = low.ast.ex(i);
+        if matched.kind == X_MATCH && only_reads_view(in low, matched) {
+            found.push(matched.a);
+        }
+    }
+    found
+}
