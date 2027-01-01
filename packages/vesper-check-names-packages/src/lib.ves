@@ -104,11 +104,13 @@ use self::rename::{
     type_alias,
 };
 use self::resolve::{
+    absent_rest,
     ambiguous,
     collect_module_aliases,
     excluded_import,
     group,
     imported_module,
+    invalid_rest,
     is_builtin_name,
     is_core_name,
     is_foreign,
@@ -119,7 +121,11 @@ use self::resolve::{
     overrides,
     package_name_prefix,
     prelude_declares,
+    prepare_rest,
     reexports,
+    rest_import,
+    rest_lookup,
+    rest_member,
     shown,
     unknown_import,
     use_module,
@@ -434,6 +440,13 @@ test {
     // Exclusions validate the real source item at the import's span but
     // must not become local names, targets, groups or public exports.
     fn exclusion_graph(in root: Str) -> ChunkSeq[u8] {
+        exclusion_graph_with_c(
+            in root,
+            in "pub fn f() -> u64 { 42 } pub copy enum Other { A } pub enum D: _ { A = 9 }",
+        )
+    }
+
+    fn exclusion_graph_with_c(in root: Str, in c: Str) -> ChunkSeq[u8] {
         let mut graph = ChunkSeq::new[u8]();
         fixture_word(inout graph, 1);
         fixture_string(inout graph, in "@fixture/pkg");
@@ -452,9 +465,9 @@ test {
             inout graph,
             1,
             in "b",
-            in "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 } fn hidden() {} pub enum E: _ { A = 1 }",
+            in "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 } fn hidden() {} pub enum E: _ { A = 1 } pub const N: u64 = 3; pub copy struct Point { x: u64 } pub copy enum Color { Red, Blue }",
         );
-        fixture_module(inout graph, 2, in "c", in "pub fn f() -> u64 { 42 }");
+        fixture_module(inout graph, 2, in "c", in c);
         fixture_word(inout graph, 0);
         // An actual import-only sugar declaration in module b.
         fixture_word(inout graph, 1);
@@ -548,6 +561,273 @@ test {
             return false;
         };
         hi(bound.definition) == 2 && excluded_local(in assembly.loader, in "_")
+    }
+
+    fn rest_candidate(inout loader: St, in name: Str) -> u32 {
+        let symbol = intern_str(inout loader, in name);
+        let found = rest_lookup(inout loader, 0, symbol, kind_value());
+        if found.second != absent_rest() {
+            3
+        } else if found.first == absent_rest() {
+            0
+        } else {
+            hi(found.first)
+        }
+    }
+
+    fn rest_clean(in root: Str) -> bool {
+        let graph = exclusion_graph(in root);
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        assembly_parse_errors(in assembly) == 0
+            && exclusion_advance(inout assembly, in graph.as_slice())
+            && !assembly_has_diagnostics(in assembly)
+    }
+
+    fn test_private_rest_is_lazy_and_canonical() -> bool {
+        let graph = exclusion_graph(
+            in "use self::b::..; use self::b::{..,}; use self::c::..; fn main() -> u64 { g() }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        let f = rest_candidate(inout assembly.loader, in "f");
+        let g = rest_candidate(inout assembly.loader, in "g");
+        let hidden = rest_candidate(inout assembly.loader, in "hidden");
+        let sugar = rest_candidate(inout assembly.loader, in "inc");
+        let member_path = intern_str(inout assembly.loader, in "E::A");
+        let member = rest_member(inout assembly.loader, 0, member_path);
+        f == 3
+            && g == 1
+            && hidden == 0
+            && sugar == 0
+            && excluded_local(in assembly.loader, in "f")
+            && excluded_local(in assembly.loader, in "g")
+            && member.definition != absent_rest()
+            && member.second_group == absent_rest()
+            && resolve_sugar_imports_bytes(in graph.as_slice()).is_empty()
+    }
+
+    fn test_private_rest_defers_only_referenced_ambiguity() -> bool {
+        exclusion_error(in "use self::b::..; use self::c::..; fn main() -> u64 { f() }", 113)
+            && rest_clean(in "use self::b::..; use self::c::..; fn main() -> u64 { 42 }")
+            && rest_clean(
+                in "use self::b::..; use self::c::..; fn f() -> u64 { 42 } fn main() -> u64 { f() }"
+            )
+            && rest_clean(
+                in "use self::b::..; use self::c::..; fn main() -> u64 { let f: u64 = 42; f }"
+            )
+            && rest_clean(in "use self::b::..; use self::c::f; fn main() -> u64 { f() }")
+    }
+
+    fn test_private_rest_exclusions_are_cross_statement() -> bool {
+        let graph = exclusion_graph(
+            in "use self::b::..; use self::b::{f as from_b, g as _}; use self::c::{..}; fn main() -> u64 { f() }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        rest_candidate(inout assembly.loader, in "f") == 2
+            && rest_candidate(inout assembly.loader, in "g") == 0
+            && !excluded_local(in assembly.loader, in "from_b")
+            && excluded_local(in assembly.loader, in "_")
+    }
+
+    fn test_private_rest_rejects_unimplemented_public_and_bad_placement() -> bool {
+        if !exclusion_error(in "pub use self::b::..;", 114) {
+            return false;
+        }
+        let misplaced = exclusion_graph(in "use self::b::{.., f};");
+        let alias = exclusion_graph(in "use self::b::.. as x;");
+        let repeated = exclusion_graph(in "use self::b::{.., ..};");
+        let a = assembly_begin_bytes(in misplaced.as_slice());
+        let b = assembly_begin_bytes(in alias.as_slice());
+        let c = assembly_begin_bytes(in repeated.as_slice());
+        assembly_parse_errors(in a) != 0
+            && assembly_parse_errors(in b) != 0
+            && assembly_parse_errors(in c) != 0
+    }
+
+    fn rest_root_dump(in root: Str) -> ChunkSeq[u8] {
+        let graph = exclusion_graph(in root);
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        let mut dump = ChunkSeq::new[u8]();
+        if assembly_parse_errors(in assembly) != 0 {
+            return dump;
+        }
+        let Option::Some(m) = assemble_next_bytes(inout assembly, in graph.as_slice()) else {
+            return dump;
+        };
+        if assembly_has_diagnostics(in assembly) {
+            return dump;
+        }
+        let mut module = m;
+        module.ast.m_uses.clear();
+        dump_ast(in module.ast, inout dump);
+        dump
+    }
+
+    fn test_private_rest_matches_explicit_renamed_constants_arrays_patterns_types() -> bool {
+        let explicit = rest_root_dump(
+            in "use self::b::{N,E,Point,Color}; pub const WIDTH: u64 = N +% 1; fn f(p: Point, a: [u64; N]) -> u64 { match E::A { E::A => WIDTH, _ => 0 } } fn main() -> Color { Color::Red }"
+        );
+        let rest = rest_root_dump(
+            in "use self::b::..;                pub const WIDTH: u64 = N +% 1; fn f(p: Point, a: [u64; N]) -> u64 { match E::A { E::A => WIDTH, _ => 0 } } fn main() -> Color { Color::Red }"
+        );
+        !explicit.is_empty() && rest.as_slice().eq(in explicit.as_slice())
+    }
+
+    // Module c exports the same g from b only after the reverse-order
+    // c -> d -> e forwarding chain has reached its fixed point.
+    fn rest_diamond_graph(in root: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 5);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 256);
+        fixture_string(inout graph, in "c.ves");
+        fixture_word(inout graph, 512);
+        fixture_string(inout graph, in "d.ves");
+        fixture_word(inout graph, 768);
+        fixture_string(inout graph, in "e.ves");
+        fixture_word(inout graph, 1024);
+        fixture_word(inout graph, 5);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(
+            inout graph,
+            1,
+            in "b",
+            in "pub fn f() -> u64 { 1 } pub fn g() -> u64 { 42 }",
+        );
+        fixture_module(inout graph, 2, in "c", in "pub use self::d::{f,g};");
+        fixture_module(inout graph, 3, in "d", in "pub use self::e::{f,g};");
+        fixture_module(inout graph, 4, in "e", in "pub use self::b::g; pub fn f() -> u64 { 2 }");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        graph
+    }
+
+    fn rest_diamond_check(in root: Str, used_ambiguity: bool) -> bool {
+        let graph = rest_diamond_graph(in root);
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+        {
+            return false;
+        }
+        let f = rest_candidate(inout assembly.loader, in "f");
+        let g = rest_candidate(inout assembly.loader, in "g");
+        if g != 1 || f != 3 {
+            return false;
+        }
+        let metadata = assembly_metadata(sink assembly);
+        if used_ambiguity {
+            metadata.diagnostic_rows.len() == 6
+                && metadata.diagnostic_rows.try_get(1) == Option::Some(113)
+        } else {
+            metadata.diagnostic_rows.is_empty()
+        }
+    }
+
+    fn test_private_rest_delayed_diamond_is_canonical_and_lazy() -> bool {
+        rest_diamond_check(in "use self::b::..; use self::c::..; fn main() -> u64 { g() }", false)
+            && rest_diamond_check(
+                in "use self::c::..; use self::b::..; fn main() -> u64 { g() }",
+                false,
+            )
+            && rest_diamond_check(
+                in "use self::b::..; use self::c::..; fn main() -> u64 { f() }",
+                true,
+            )
+            && rest_diamond_check(
+                in "use self::c::..; use self::b::..; fn main() -> u64 { f() }",
+                true,
+            )
+            && rest_diamond_check(
+                in "use self::b::..; use self::c::..; fn f() -> u64 { 42 } fn main() -> u64 { f() }",
+                false,
+            )
+    }
+
+    fn rest_group_conflict(in root: Str, conflict: bool) -> bool {
+        let graph = exclusion_graph_with_c(in root, in "pub enum E: _ { A = 2 }");
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+        {
+            return false;
+        }
+        let metadata = assembly_metadata(sink assembly);
+        if conflict {
+            metadata.diagnostic_rows.len() == 6
+                && metadata.diagnostic_rows.try_get(1) == Option::Some(113)
+        } else {
+            metadata.diagnostic_rows.is_empty()
+        }
+    }
+
+    fn test_private_rest_member_cannot_bypass_explicit_head() -> bool {
+        let type_named = rest_root_dump(
+            in "use self::c::Other as E;                  fn main() -> E { E::A }"
+        );
+        let type_rest = rest_root_dump(
+            in "use self::c::Other as E; use self::b::..; fn main() -> E { E::A }"
+        );
+        let group_named = rest_root_dump(
+            in "use self::c::D as E;                  pub const WIDTH: u64 = E::A; fn f(a: [u64; E::A]) -> u64 { match E::A { E::A => WIDTH, _ => 0 } }"
+        );
+        let group_rest = rest_root_dump(
+            in "use self::c::D as E; use self::b::..; pub const WIDTH: u64 = E::A; fn f(a: [u64; E::A]) -> u64 { match E::A { E::A => WIDTH, _ => 0 } }"
+        );
+        !type_named.is_empty()
+            && type_named.as_slice().eq(in type_rest.as_slice())
+            && !group_named.is_empty()
+            && group_named.as_slice().eq(in group_rest.as_slice())
+            && rest_group_conflict(
+                in "use self::b::..; use self::c::..; fn main() -> u64 { E::A }",
+                true,
+            )
+            && rest_group_conflict(
+                in "use self::b::..; use self::c::..; use self::c::E; fn main() -> u64 { E::A }",
+                false,
+            )
+    }
+
+    fn test_private_rest_does_not_activate_bare_variants() -> bool {
+        let graph = exclusion_graph(in "use self::b::..; fn main() -> Color { Color::Red }");
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        let Option::Some(color) = assembly.loader.interner.lookup(in "Color") else {
+            return false;
+        };
+        !assembly.loader.targets.contains_key(pair(1, color.id()))
+            && exclusion_error(in "use self::b::..; fn main() -> Color { Red }", 111)
+    }
+
+    fn test_private_rest_other_import_domains_fail_closed() -> bool {
+        let enum_rest = exclusion_graph(in "use self::b::Color::..;");
+        let sugar_rest = exclusion_graph(in "use sugar self::b::..;");
+        let a = assembly_begin_bytes(in enum_rest.as_slice());
+        let b = assembly_begin_bytes(in sugar_rest.as_slice());
+        assembly_parse_errors(in a) != 0 && assembly_parse_errors(in b) != 0
     }
 
     fn test_graph_keys_compare_full_paths_and_preserve_first_row() -> bool {
@@ -863,6 +1143,15 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
             let name_row = names_first +% k;
             let start = at32(in loader.import_start, name_row);
             let end = at32(in loader.import_end, name_row);
+            if rest_import(in loader, name_row) {
+                if public {
+                    err(inout loader, invalid_rest(), start, end);
+                    loader.err_msg
+                        .push_str(in "public rest imports are not supported by this resolver yet");
+                    binding_error(inout loader, file);
+                }
+                continue;
+            }
             // A value enum imports each member `E::M` as a constant.
             let group_status = group(
                 inout loader,
@@ -1509,7 +1798,7 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
             let names_count = w(at32(in loader.use_names_len, use_row));
             for index in 0..names_count {
                 let name_row = names_first +% index;
-                if excluded_import(in loader, name_row) {
+                if excluded_import(in loader, name_row) || rest_import(in loader, name_row) {
                     continue;
                 }
                 // The import-only graph has empty shells for most modules.
@@ -1653,6 +1942,7 @@ fn assembly_begin_with(
     reexports(inout loader);
     overrides(inout loader);
     collect_module_aliases(inout loader);
+    prepare_rest(inout loader);
     hidden_and_variants(inout loader);
     literals(inout loader);
     fold_package_constants(inout loader);
