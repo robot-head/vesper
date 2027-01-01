@@ -14,31 +14,32 @@ The source fixture copies the production `Tracker`, `Body`, `Part`, `Program` re
 
 The valid compiler interpretation assumes correct resolved slot membership/type decisions, complete and nonwrapping record and pattern layouts, valid word/index/slot widths, an acyclic finite split hierarchy with intended leaf identity and supplied graph projection. The actual source recursively expands a split parent in stored child-row order; borrowed copy-field projection on a split root is independent, but an unsplit resource stays borrowed. The fixed-point pass retires the slots of nonmoving reads, shared sequence results, closures/nullary constructors, and names bound from borrowed values. Calls consume sink values before suspension observation; whole-place `out` bindings and result obligations are published after. Aliases resolve a directly named root first, then the first resolvable pair. The producer fixtures preserve every token in actual order, and feed those tokens to the same actual balance checker, with exact resulting diagnostic and observed live words.
 
-The independent model computes full named/valued post-state, token sequence, semantic block spans, and first graph diagnostic/last observed packed state. The 59 finite equations compare these complete observations to the actual emitted source. Covers nested projected/sibling moves, copy and borrow distinctions, pattern bindings, closure/handler aliases, out and park boundaries, retirement fixed point, and matching/mismatched graph joins. No general source-to-token induction or broad linearity theorem is asserted.
+The independent model computes full named/valued post-state, token sequence, semantic block spans, and first graph diagnostic/last observed packed state. The 61 finite equations compare these complete observations to the actual emitted source. Covers nested projected/sibling moves, copy and borrow distinctions, pattern bindings, closure/handler aliases, out and park boundaries, retirement fixed point, and matching/mismatched graph joins. The separate seven symbolic equations prove actual name/value table default, first matching parent/name part scan by finite certificate, successful projected step, path exhaustion and missing move refusal, under supplied finite scan results/fuel. No general source-to-token induction, complete borrowed-projection scan theorem or broad linearity theorem is asserted.
 
 ## Replay
 
 Use official bootstrap-vesper-4 source `8d49ce537fdc83b0f9ee1f9140ad4e4e300a0026` and Lean 4.37.1. Concatenate the exact Vesper code blocks from [LinearTokenReplayA.md](LinearTokenReplayA.md) and [LinearTokenReplayB.md](LinearTokenReplayB.md) in that order as a single scratch `Main.ves`. Expected check JSON no diagnostics, evaluator/JIT/native entry 42. A failing observation returns its case index plus 100.
 
-For compact kernel replay retain all definitions before the first `// case 0:`, the complete case_0 function, and `fn main()->u64 {if case_0(){42}else{100}}` as scratch `Compact.ves`. With scratch on the Lean module search path:
+For compact kernel replay retain all definitions before the first `// case 0:`, the complete case_59 and case_60 functions, and `fn main()->u64 {if !case_59(){return 159;} if !case_60(){return 160;} 42}` as scratch `Compact.ves`. The full and compact normal emitted noncase/nonentry definitions must agree. With scratch on the Lean module search path:
 
 ```
 vesper emit Compact.ves --emit lean -o Extract.lean
 lean -o Extract.olean Extract.lean
 lean LinearTokenDirectProof.lean
+lean LinearTokenProjectionProof.lean
 ```
 
 Every direct equation must kernel-check. The named fuel is a finite replay allowance; only standard logical axioms may occur, not `sorryAx`.
 
 ## Source mutation controls
 
-Apply a single source substitution in the named production function; keep independent expected outputs unchanged. Each distinguished case rejects the altered native source and admits compact normal Lean emission. The inverted parent predicate inside projected_slot is not distinguished by these core observations: previous split-root cases contain a mix of matching and unrelated parent rows, while unsplit-root cases have no part rows. A focused boundary pair should use all matching split rows and an unsplit root with unrelated rows. This mutation is not counted by the core fixture. Individual mutant kernel proofs are outside this replay.
+Apply a single source substitution in the named production function; keep independent expected outputs unchanged. Each distinguished case rejects the altered native source and admits compact normal Lean emission. The inverted parent predicate inside projected_slot is distinguished by cases 59 and 60: a split root with only its matching child rows must not borrow a copy field, while an unsplit root with unrelated split rows must retain its borrow. Both complete token arrays differ on the altered source. Case 59 rejects at 159; the isolated case_60 entry rejects at 160. For this single mutation, emit its compact source as `MutantExtract.lean`, compile the module and run `LinearTokenParentMutantProof.lean` to check both changed arrays and the corresponding original-array negations. Other mutated source modules are native/normal-emission controls rather than kernel proof claims.
 
 | Production function | Original | Substitute | Rejecting case |
 | --- | --- | --- | --- |
 | `part_slot` | `part.parent == parent && part.name == name` | `part.parent == parent \|\| part.name == name` | 6 |
 | `projected_slot` | `if !borrow` | `if borrow` | 10 |
-| `projected_slot` | `if part.parent == slot {                     return NONE;` | `if part.parent != slot {                     return NONE;` | not distinguished |
+| `projected_slot` | `if part.parent == slot {                     return NONE;` | `if part.parent != slot {                     return NONE;` | 59 (also 60 isolated) |
 | `projected_slot` | `slot = next;` | `slot = root;` | 6 |
 | `access` | `if !split` | `if true` | 7 |
 | `access` | `ops.push(SemLinearOp::SemBindLinear(slot));` | `ops.push(SemLinearOp::SemBorrowLinear(slot));` | 1 |
