@@ -409,6 +409,9 @@ fn same_bytes(
     if (end -% start) != len {
         return false;
     }
+    if len > 0 && (off > pool.len() || len > pool.len() -% off) {
+        return false;
+    }
     for i in 0..len {
         if byte(in text, start +% i) != byte(in pool, off +% i) {
             return false;
@@ -714,4 +717,110 @@ pub fn diagnostics_check(
         limits.max_metadata_bytes,
         Resource::Metadata,
     );
+}
+
+test {
+    fn result_edit(
+        in text: Str,
+        in lines: Slice[u64],
+        start: u64,
+        end: u64,
+        off: u64,
+        len: u64,
+        in pool: Slice[u8],
+        in limits: Limits,
+    ) -> Result[usize, Error] {
+        let item = [start, end, off, len, 0u64];
+        handle Fail[Error] in {
+            edits_check(in text, in lines, in item[0..5], in pool, in limits, 1)
+        } with {
+            return output => Result::Ok(output),
+            raise(error, _) => Result::Err(error),
+        }
+    }
+
+    fn result_diagnostic(
+        in text: Str,
+        in lines: Slice[u64],
+        start: u64,
+        end: u64,
+        off: u64,
+        len: u64,
+        in pool: Slice[u8],
+    ) -> Option[Error] {
+        let data = [
+            1u64,
+            1u64,
+            0u64,
+            0u64,
+            1u64,
+            1u64,
+            0u64,
+            text.len(),
+            PRIMARY_BIT | 1,
+            1u64,
+            1u64,
+            1u64,
+            start,
+            end,
+            off,
+            len,
+            0u64,
+        ];
+        let limits = hard();
+        let sizes = Sizes { line: 1, edit: 1, label: 1, fix: 1, diagnostic: 1 };
+        handle Fail[Error] in {
+            diagnostics_check(in text, in lines, in data[0..17], 1, in pool, in limits, in sizes)
+        } with {
+            return _ => Option::None,
+            raise(error, _) => Option::Some(error),
+        }
+    }
+
+    fn test_edit_expected_bytes_must_exist_in_the_pool() -> bool {
+        let limits = hard();
+        let line = [0u64, 1u64];
+        let zero = [0u8];
+        let text = "\x00";
+        result_edit(in text, in line[0..2], 0, 1, 0, 1, in zero[0..0], in limits)
+            == Result::Err(Error::SourceMismatch)
+            && result_edit(in text, in line[0..2], 0, 1, MAX_U64, 1, in zero[0..1], in limits)
+                == Result::Err(Error::SourceMismatch)
+            && result_edit(in text, in line[0..2], 0, 0, MAX_U64, 0, in zero[0..1], in limits)
+                == Result::Ok(1)
+            && result_edit(in text, in line[0..2], 0, 1, 0, 1, in zero[0..1], in limits)
+                == Result::Ok(0)
+            && result_edit(in text, in line[0..2], 0, 0, 1, 0, in zero[0..1], in limits)
+                == Result::Ok(1)
+    }
+
+    fn test_expected_pool_preserves_source_range_and_work_priority() -> bool {
+        let limits = hard();
+        let line = [0u64, 2u64];
+        let text = "é";
+        let mut work = hard();
+        work.max_work = 0;
+        result_edit(in text, in line[0..2], 0, 2, 0, 2, in text.as_bytes(), in limits)
+            == Result::Ok(0)
+            && result_edit(in text, in line[0..2], 0, 2, 1, 2, in text.as_bytes(), in limits)
+                == Result::Err(Error::SourceMismatch)
+            && result_edit(in text, in line[0..2], 0, 1, MAX_U64, 1, in "".as_bytes(), in limits)
+                == Result::Err(Error::Utf8Boundary)
+            && result_edit(in text, in line[0..2], 2, 0, MAX_U64, 0, in "".as_bytes(), in limits)
+                == Result::Err(Error::ReversedRange)
+            && result_edit(in text, in line[0..2], 0, 2, MAX_U64, 2, in "".as_bytes(), in work)
+                == Result::Err(Error::Budget(Resource::Work))
+    }
+
+    fn test_diagnostic_fix_expected_bytes_must_exist_in_the_pool() -> bool {
+        let line = [0u64, 1u64];
+        let zero = [0u8];
+        let text = "\x00";
+        result_diagnostic(in text, in line[0..2], 0, 1, 0, 1, in zero[0..0])
+            == Option::Some(Error::SourceMismatch)
+            && result_diagnostic(in text, in line[0..2], 0, 0, MAX_U64, 0, in zero[0..1])
+                == Option::None
+            && result_diagnostic(in text, in line[0..2], 0, 1, 0, 1, in zero[0..1]) == Option::None
+            && result_diagnostic(in text, in line[0..2], 1, 1, 1, 0, in zero[0..1]) == Option::None
+    }
 }
