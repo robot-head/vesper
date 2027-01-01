@@ -1,0 +1,258 @@
+// What a driver of the board's virtio-mmio devices in Vesper cannot do itself:
+// find a transport, read and write a device register or a word of a queue's
+// memory at an address, and move bytes between that memory and a Vesper buffer.
+//
+// The image maps memory one to one, so an address is both what the processor
+// reads and what the device is given. A queue's indexes are published and read
+// with these accesses, which must stay in order with the accesses around them.
+// x86_64 keeps that order, as AArch64 does with the MMU off, where all memory
+// is device memory. RISC-V does not, so its accesses are atomic.
+use @vesper/cranelift-native::api::{
+    Builder,
+    FuncId,
+    Module,
+    SigId,
+    Value,
+    block_param,
+    builder_new,
+    cc_uge,
+    create_block,
+    declare_function,
+    import_function,
+    ins_atomic_load,
+    ins_atomic_store,
+    ins_brif0,
+    ins_call1,
+    ins_iadd,
+    ins_icmp_imm,
+    ins_iconst,
+    ins_imul_imm,
+    ins_ireduce,
+    ins_istore32,
+    ins_return1,
+    ins_uextend,
+    ins_uload32,
+    linkage_export,
+    mem_trusted,
+    switch_to_block,
+    ty_i32,
+    ty_i64,
+    vals1,
+    vals2,
+    vals3,
+};
+use self::{call, finish_runtime_function, ret, sig, start};
+
+// The functions `build_virtio` defines.
+pub const VIRTIO_FUNCTIONS: u64 = 6;
+
+// Where the board's virtio-mmio transports are: `slots` of them, `stride`
+// bytes apart from `base`.
+pub copy struct Transports {
+    pub base: u64,
+    pub stride: u64,
+    pub slots: u64,
+}
+
+copy struct VirtioIds {
+    slot: FuncId,
+    load32: FuncId,
+    store32: FuncId,
+    dma: FuncId,
+    copy_in: FuncId,
+    copy_out: FuncId,
+    calloc: FuncId,
+    memcpy: FuncId,
+    one_one: SigId,
+    two_none: SigId,
+    three_none: SigId,
+}
+
+fn export(inout module.{raw}: Module, in name: Str, signature: SigId) -> FuncId {
+    declare_function(inout module, in name.as_bytes(), linkage_export(), signature)
+}
+
+fn declare_virtio(inout module.{config.cc, raw}: Module) -> VirtioIds {
+    let one_one = sig(inout module, 1, 1);
+    let two_none = sig(inout module, 2, 0);
+    let three_none = sig(inout module, 3, 0);
+    let two_one = sig(inout module, 2, 1);
+    let three_one = sig(inout module, 3, 1);
+    VirtioIds {
+        slot: export(inout module, in "vesper_board_virtio_slot", one_one),
+        load32: export(inout module, in "vesper_board_load32", one_one),
+        store32: export(inout module, in "vesper_board_store32", two_none),
+        dma: export(inout module, in "vesper_board_dma", one_one),
+        copy_in: export(inout module, in "vesper_board_copy_in", three_none),
+        copy_out: export(inout module, in "vesper_board_copy_out", three_none),
+        // The heap's, declared again to call them.
+        calloc: export(inout module, in "calloc", two_one),
+        memcpy: export(inout module, in "memcpy", three_one),
+        one_one,
+        two_none,
+        three_none,
+    }
+}
+
+fn done(
+    inout module: Module,
+    sink builder: Builder,
+    id: FuncId,
+    in name: Str,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    finish_runtime_function(inout module, sink builder, id, in name.as_bytes(), inout traps)
+}
+
+fn answer(inout b.{raw}: Builder, value: Value) {
+    ins_return1(inout b, value);
+}
+
+// `slot(index)`: the address of that transport, or 0 past the last.
+fn build_slot(
+    inout module: Module,
+    ids: VirtioIds,
+    transports: Transports,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut b = match builder_new(in module, ids.one_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout b, ids.slot);
+    let index = block_param(inout b, entry, 0);
+    let past = create_block(inout b);
+    let inside = create_block(inout b);
+    let beyond = ins_icmp_imm(inout b, cc_uge(), index, wrapping_i64(transports.slots));
+    ins_brif0(inout b, beyond, past, inside);
+    switch_to_block(inout b, past);
+    let none = ins_iconst(inout b, ty_i64(), 0);
+    answer(inout b, none);
+    switch_to_block(inout b, inside);
+    let offset = ins_imul_imm(inout b, index, wrapping_i64(transports.stride));
+    let base = ins_iconst(inout b, ty_i64(), wrapping_i64(transports.base));
+    let address = ins_iadd(inout b, base, offset);
+    answer(inout b, address);
+    done(inout module, sink b, ids.slot, in "vesper_board_virtio_slot", inout traps)
+}
+
+// How a load or a store accesses memory.
+pub copy enum Access {
+    Word,
+    Half,
+    // A half word that orders the accesses around it.
+    OrderedHalf,
+}
+
+// `load32(address)`, zero extended.
+fn build_load(
+    inout module: Module,
+    ids: VirtioIds,
+    ordered: bool,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut b = match builder_new(in module, ids.one_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout b, ids.load32);
+    let address = block_param(inout b, entry, 0);
+    let value = if ordered {
+        let narrow = ins_atomic_load(inout b, ty_i32(), mem_trusted(), address);
+        ins_uextend(inout b, ty_i64(), narrow)
+    } else {
+        ins_uload32(inout b, mem_trusted(), address, 0)
+    };
+    answer(inout b, value);
+    done(inout module, sink b, ids.load32, in "vesper_board_load32", inout traps)
+}
+
+// `store32(address, value)`.
+fn build_store(
+    inout module: Module,
+    ids: VirtioIds,
+    ordered: bool,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut b = match builder_new(in module, ids.two_none) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout b, ids.store32);
+    let address = block_param(inout b, entry, 0);
+    let value = block_param(inout b, entry, 1);
+    if ordered {
+        let narrow = ins_ireduce(inout b, ty_i32(), value);
+        ins_atomic_store(inout b, mem_trusted(), narrow, address);
+    } else {
+        ins_istore32(inout b, mem_trusted(), value, address, 0);
+    }
+    ret(inout b);
+    done(inout module, sink b, ids.store32, in "vesper_board_store32", inout traps)
+}
+
+// `copy_in(to, src, len)` and `copy_out(dst, len, from)`: `memcpy` with its
+// arguments in the order the board's interface passes a buffer.
+fn build_copy(
+    inout module: Module,
+    ids: VirtioIds,
+    id: FuncId,
+    in name: Str,
+    outward: bool,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let mut b = match builder_new(in module, ids.three_none) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout b, id);
+    let first = block_param(inout b, entry, 0);
+    let second = block_param(inout b, entry, 1);
+    let third = block_param(inout b, entry, 2);
+    let args = if outward {
+        vals3(first, third, second)
+    } else {
+        vals3(first, second, third)
+    };
+    call(inout b, in module, ids.memcpy, in args.as_slice());
+    ret(inout b);
+    done(inout module, sink b, id, in name, inout traps)
+}
+
+// `dma(bytes)`: zeroed memory for a queue, aligned as the heap aligns.
+fn build_dma(inout module: Module, ids: VirtioIds, inout traps: ChunkSeq[u8]) -> bool {
+    let mut b = match builder_new(in module, ids.one_one) {
+        Option::Some(builder) => builder,
+        Option::None => return false,
+    };
+    let entry = start(inout b, ids.dma);
+    let bytes = block_param(inout b, entry, 0);
+    let one = ins_iconst(inout b, ty_i64(), 1);
+    let args = vals2(one, bytes);
+    let callee = import_function(inout b, in module, ids.calloc);
+    let memory = ins_call1(inout b, callee, in args.as_slice());
+    answer(inout b, memory);
+    done(inout module, sink b, ids.dma, in "vesper_board_dma", inout traps)
+}
+
+pub fn build_virtio(
+    inout module: Module,
+    transports: Transports,
+    ordered: bool,
+    inout traps: ChunkSeq[u8],
+) -> bool {
+    let ids = declare_virtio(inout module);
+    build_slot(inout module, ids, transports, inout traps)
+        && build_load(inout module, ids, ordered, inout traps)
+        && build_store(inout module, ids, ordered, inout traps)
+        && build_dma(inout module, ids, inout traps)
+        && build_copy(inout module, ids, ids.copy_in, in "vesper_board_copy_in", false, inout traps)
+        && build_copy(
+            inout module,
+            ids,
+            ids.copy_out,
+            in "vesper_board_copy_out",
+            true,
+            inout traps,
+        )
+}

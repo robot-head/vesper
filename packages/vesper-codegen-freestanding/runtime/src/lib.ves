@@ -81,6 +81,7 @@ use @vesper/cranelift-native::api::{
     vals2,
 };
 use self::heap::{HEAP_FUNCTIONS, build_heap};
+use self::virtio::{Transports, VIRTIO_FUNCTIONS, build_virtio};
 // @vesper/codegen-freestanding-runtime: the freestanding runtime
 // object of a bare-metal image, emitted in Vesper through
 // @vesper/cranelift.
@@ -125,7 +126,7 @@ const TARGET_RISCV: u64 = 0;
 const TARGET_X86_64: u64 = 2;
 // The functions before the heap's (`heap.ves`).
 const CONSOLE_FUNCTIONS: u64 = 6;
-const RUNTIME_FUNCTIONS: u64 = CONSOLE_FUNCTIONS + HEAP_FUNCTIONS;
+const RUNTIME_FUNCTIONS: u64 = CONSOLE_FUNCTIONS + HEAP_FUNCTIONS + VIRTIO_FUNCTIONS;
 const REQUEST_CLIF: u64 = 1;
 const TRAP_DEFINITION_READBACK: Str = ";vesper_definition_readback=traps";
 
@@ -214,6 +215,7 @@ struct Spec {
     uart_base: u64,
     // The address past the last byte of RAM, where the heap ends.
     heap_end: u64,
+    virtio: Transports,
     entry: Span,
     entry_func_id: u64,
     kind: u64,
@@ -232,6 +234,9 @@ fn read_spec(in req: Slice[u8], inout cursor: Reader) -> Spec {
     let uart = cursor.word(in req);
     let uart_base = cursor.word(in req);
     let heap_end = cursor.word(in req);
+    let virtio_base = cursor.word(in req);
+    let virtio_stride = cursor.word(in req);
+    let virtio_slots = cursor.word(in req);
     let entry = cursor.span(in req);
     let entry_func_id = cursor.word(in req);
     let kind = cursor.word(in req);
@@ -260,6 +265,7 @@ fn read_spec(in req: Slice[u8], inout cursor: Reader) -> Spec {
         uart,
         uart_base,
         heap_end,
+        virtio: Transports { base: virtio_base, stride: virtio_stride, slots: virtio_slots },
         entry,
         entry_func_id,
         kind,
@@ -421,7 +427,7 @@ fn emit_puts(
     call(inout builder, in module, puts, in args.as_slice());
 }
 
-fn ret(inout builder.{raw}: Builder) {
+pub fn ret(inout builder.{raw}: Builder) {
     let none: ChunkSeq[u32] = ChunkSeq::new[u32]();
     ins_return(inout builder, in none.as_slice());
 }
@@ -1066,6 +1072,8 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
     let trap_strings = TrapStrings { table, abort, unexpected, pc, cause, tval, newline };
     build_trap(inout module, ids, trap_strings, inout traps)
         && build_heap(inout module, ids.puts, ids.exit, spec.heap_end, inout traps)
+        // RISC-V may reorder plain accesses.
+    && build_virtio(inout module, spec.virtio, spec.target == TARGET_RISCV, inout traps)
 }
 
 fn isa_flags(target: u64) -> ChunkSeq[u8] {
@@ -1178,6 +1186,10 @@ test {
         push64(inout req, uart);
         push64(inout req, 0x10000000);
         push64(inout req, 0x90000000);
+        // Eight virtio-mmio transports, 4 KiB apart.
+        push64(inout req, 0x10001000);
+        push64(inout req, 4096);
+        push64(inout req, 8);
         put_str(inout req, in "entry".as_bytes());
         push64(inout req, 0);
         push64(inout req, KIND_SIGNED);

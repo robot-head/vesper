@@ -1,0 +1,138 @@
+//! A virtio-mmio transport and one split virtqueue (virtio 1.2, sections 4.2
+//! and 2.7), with one request outstanding at a time and no interrupts.
+use self::sys::board::{vesper_board_load32, vesper_board_store32, vesper_board_virtio_slot};
+
+// Register offsets of a transport.
+const REG_MAGIC: u64 = 0x000;
+const REG_VERSION: u64 = 0x004;
+const REG_DEVICE_ID: u64 = 0x008;
+const REG_DEVICE_FEATURES: u64 = 0x010;
+const REG_DEVICE_FEATURES_SELECT: u64 = 0x014;
+const REG_DRIVER_FEATURES: u64 = 0x020;
+const REG_DRIVER_FEATURES_SELECT: u64 = 0x024;
+const REG_QUEUE_SELECT: u64 = 0x030;
+const REG_QUEUE_NUM_MAX: u64 = 0x034;
+const REG_QUEUE_NUM: u64 = 0x038;
+const REG_QUEUE_READY: u64 = 0x044;
+const REG_QUEUE_NOTIFY: u64 = 0x050;
+const REG_STATUS: u64 = 0x070;
+const REG_QUEUE_DESCRIPTORS: u64 = 0x080;
+const REG_QUEUE_AVAILABLE: u64 = 0x090;
+const REG_QUEUE_USED: u64 = 0x0a0;
+pub const REG_CONFIG: u64 = 0x100;
+
+// "virt", the version of a transport that is not legacy, and the status bits.
+const MAGIC: u64 = 0x7472_6976;
+const VERSION: u64 = 2;
+const STATUS_ACKNOWLEDGE: u64 = 1;
+const STATUS_DRIVER: u64 = 2;
+const STATUS_DRIVER_OK: u64 = 4;
+const STATUS_FEATURES_OK: u64 = 8;
+// VIRTIO_F_VERSION_1 is the first bit of the second feature word.
+const FEATURE_VERSION_1_WORD: u64 = 1;
+
+// The queue's size, and where its parts are in its memory. A descriptor is 16
+// bytes: the buffer's address, its length, then flags and the next index.
+const QUEUE_SIZE: u64 = 8;
+const DESCRIPTOR_BYTES: u64 = 16;
+const AVAILABLE_AT: u64 = 128;
+const USED_AT: u64 = 256;
+// The bytes of a queue's memory that `submit` and `describe` use.
+pub const QUEUE_BYTES: u64 = 384;
+const DESCRIPTOR_NEXT: u64 = 1;
+// The device writes the buffer.
+pub const DESCRIPTOR_WRITE: u64 = 2;
+const LOW_WORD: u64 = 0xffff_ffff;
+const HALF_MASK: u64 = 0xffff;
+
+// The first transport that holds a device of kind `id`.
+pub fn find_device(id: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
+    let mut index: u64 = 0;
+    loop {
+        let transport = vesper_board_virtio_slot(index);
+        if transport == 0 {
+            break Option::None;
+        }
+        if vesper_board_load32(transport +% REG_MAGIC) == MAGIC
+            && vesper_board_load32(transport +% REG_VERSION) == VERSION
+            && vesper_board_load32(transport +% REG_DEVICE_ID) == id
+        {
+            break Option::Some(transport);
+        }
+        index = index +% 1;
+    }
+}
+
+// Resets the device and accepts those of its first 32 features that are in
+// `wanted`. The answer is the accepted ones, or `None` from a device that
+// refuses them.
+pub fn negotiate(transport: u64, wanted: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
+    vesper_board_store32(transport +% REG_STATUS, 0);
+    let driver = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    vesper_board_store32(transport +% REG_STATUS, driver);
+    vesper_board_store32(transport +% REG_DEVICE_FEATURES_SELECT, 0);
+    let accepted = vesper_board_load32(transport +% REG_DEVICE_FEATURES) & wanted;
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 0);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, accepted);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 1);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, FEATURE_VERSION_1_WORD);
+    vesper_board_store32(transport +% REG_STATUS, driver | STATUS_FEATURES_OK);
+    if (vesper_board_load32(transport +% REG_STATUS) & STATUS_FEATURES_OK) == 0 {
+        return Option::None;
+    }
+    Option::Some(accepted)
+}
+
+fn store_address(register: u64, address: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store32(register, address & LOW_WORD);
+    vesper_board_store32(register +% 4, address >> 32);
+}
+
+// Gives the device the queue `index` in `memory`, which is zeroed.
+pub fn set_queue(transport: u64, index: u64, memory: u64) -> bool eff [Ffi[VesperBoard]] {
+    vesper_board_store32(transport +% REG_QUEUE_SELECT, index);
+    if vesper_board_load32(transport +% REG_QUEUE_NUM_MAX) < QUEUE_SIZE {
+        return false;
+    }
+    vesper_board_store32(transport +% REG_QUEUE_NUM, QUEUE_SIZE);
+    store_address(transport +% REG_QUEUE_DESCRIPTORS, memory);
+    store_address(transport +% REG_QUEUE_AVAILABLE, memory +% AVAILABLE_AT);
+    store_address(transport +% REG_QUEUE_USED, memory +% USED_AT);
+    vesper_board_store32(transport +% REG_QUEUE_READY, 1);
+    true
+}
+
+pub fn start_device(transport: u64) eff [Ffi[VesperBoard]] {
+    let status = vesper_board_load32(transport +% REG_STATUS);
+    vesper_board_store32(transport +% REG_STATUS, status | STATUS_DRIVER_OK);
+}
+
+// Descriptor `index` of the request: `length` bytes at `address`. Unless it is
+// the `last`, the request goes on in the next one.
+pub fn describe(memory: u64, index: u64, address: u64, length: u64, flags: u64, last: bool)
+    eff [Ffi[VesperBoard]] {
+    let at = memory +% index *% DESCRIPTOR_BYTES;
+    let link = if last {
+        flags
+    } else {
+        flags | DESCRIPTOR_NEXT | ((index +% 1) << 16)
+    };
+    store_address(at, address);
+    vesper_board_store32(at +% 8, length);
+    vesper_board_store32(at +% 12, link);
+}
+
+// Makes the request that starts at descriptor 0 available, and waits until the
+// device has used it. The ring's entries are all zero, which names that
+// descriptor, so only the index moves. Its word also holds the flags, which
+// stay zero.
+pub fn submit(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
+    let sent = ((vesper_board_load32(memory +% AVAILABLE_AT) >> 16) +% 1) & HALF_MASK;
+    vesper_board_store32(memory +% AVAILABLE_AT, sent << 16);
+    vesper_board_store32(transport +% REG_QUEUE_NOTIFY, queue);
+    loop {
+        if (vesper_board_load32(memory +% USED_AT) >> 16) == sent {
+            break;
+        }
+    }
+}

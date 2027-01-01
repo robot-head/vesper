@@ -1,0 +1,276 @@
+//! The board's virtio block device (virtio 1.2, section 5.2) as the file
+//! `/dev/vda`. `with_disk` handles a service's `Storage` effect with it.
+use @vesper-std/io::{
+    IoError,
+    Storage,
+    StorageFile,
+    StorageOpenFlags,
+    already_exists,
+    io_error,
+    not_found,
+    other,
+    permission_denied,
+    storage_file_consume,
+    storage_file_from_token,
+    unsupported,
+};
+use self::sys::board::{
+    vesper_board_copy_in,
+    vesper_board_copy_out,
+    vesper_board_dma,
+    vesper_board_load32,
+    vesper_board_store32,
+};
+use self::virtio::{
+    DESCRIPTOR_WRITE,
+    QUEUE_BYTES,
+    REG_CONFIG,
+    describe,
+    find_device,
+    negotiate,
+    set_queue,
+    start_device,
+    submit,
+};
+
+const DISK_PATH: Str = "/dev/vda";
+const DISK_TOKEN: u64 = 1;
+const BLOCK_DEVICE: u64 = 2;
+const FEATURE_READ_ONLY: u64 = 1 << 5;
+const FEATURE_FLUSH: u64 = 1 << 9;
+const REQUEST_IN: u64 = 0;
+const REQUEST_OUT: u64 = 1;
+const REQUEST_FLUSH: u64 = 4;
+const REQUEST_DONE: u64 = 0;
+const STATUS_MASK: u64 = 0xff;
+const SECTOR_BYTES: u64 = 512;
+
+// A request's header, status byte and data, after the queue in its memory.
+const HEADER_AT: u64 = QUEUE_BYTES;
+const HEADER_BYTES: u64 = 16;
+const STATUS_AT: u64 = 400;
+const DATA_AT: u64 = 512;
+// The most bytes one request moves.
+const DATA_BYTES: u64 = 32768;
+const DISK_MEMORY_BYTES: u64 = DATA_AT + DATA_BYTES;
+
+copy struct Disk {
+    transport: u64,
+    memory: u64,
+    sectors: u64,
+    read_only: bool,
+    flush: bool,
+}
+
+fn open_disk() -> Option[Disk] eff [Ffi[VesperBoard]] {
+    let transport = match find_device(BLOCK_DEVICE) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let features = match negotiate(transport, FEATURE_READ_ONLY | FEATURE_FLUSH) {
+        Option::Some(accepted) => accepted,
+        Option::None => return Option::None,
+    };
+    let memory = vesper_board_dma(DISK_MEMORY_BYTES);
+    if memory == 0 || !set_queue(transport, 0, memory) {
+        return Option::None;
+    }
+    start_device(transport);
+    let low = vesper_board_load32(transport +% REG_CONFIG);
+    let high = vesper_board_load32(transport +% REG_CONFIG +% 4);
+    Option::Some(
+        Disk {
+            transport,
+            memory,
+            sectors: low | (high << 32),
+            read_only: (features & FEATURE_READ_ONLY) != 0,
+            flush: (features & FEATURE_FLUSH) != 0,
+        },
+    )
+}
+
+// One request of `bytes` bytes of data from `sector`, which the device writes
+// for a read. Whether the device did it.
+fn request(disk: Disk, kind: u64, sector: u64, bytes: u64) -> bool eff [Ffi[VesperBoard]] {
+    let memory = disk.memory;
+    vesper_board_store32(memory +% HEADER_AT, kind);
+    vesper_board_store32(memory +% HEADER_AT +% 4, 0);
+    vesper_board_store32(memory +% HEADER_AT +% 8, sector & 0xffff_ffff);
+    vesper_board_store32(memory +% HEADER_AT +% 12, sector >> 32);
+    vesper_board_store32(memory +% STATUS_AT, STATUS_MASK);
+    describe(memory, 0, memory +% HEADER_AT, HEADER_BYTES, 0, false);
+    let mut next: u64 = 1;
+    if bytes > 0 {
+        let flags = if kind == REQUEST_IN {
+            DESCRIPTOR_WRITE
+        } else {
+            0
+        };
+        describe(memory, next, memory +% DATA_AT, bytes, flags, false);
+        next = next +% 1;
+    }
+    describe(memory, next, memory +% STATUS_AT, 1, DESCRIPTOR_WRITE, true);
+    submit(disk.transport, 0, memory);
+    (vesper_board_load32(memory +% STATUS_AT) & STATUS_MASK) == REQUEST_DONE
+}
+
+fn failed() -> IoError { io_error(other(), 0) }
+
+// The part of the disk that one request covers to reach `wanted` bytes at
+// `offset`: where they start in the first sector, how many of them it moves,
+// and the bytes of its sectors.
+fn span(offset: u64, wanted: u64) -> (u64, u64, u64) {
+    let within = offset % SECTOR_BYTES;
+    let take = if wanted < DATA_BYTES -% within {
+        wanted
+    } else {
+        DATA_BYTES -% within
+    };
+    let sectors = (within +% take +% (SECTOR_BYTES - 1)) / SECTOR_BYTES;
+    (within, take, sectors *% SECTOR_BYTES)
+}
+
+// How many of the `wanted` bytes at `offset` the disk holds.
+fn held(disk: Disk, offset: u64, wanted: u64) -> u64 {
+    let length = disk.sectors *% SECTOR_BYTES;
+    if offset >= length {
+        0
+    } else if wanted < length -% offset {
+        wanted
+    } else {
+        length -% offset
+    }
+}
+
+fn read_disk(disk: Disk, offset: u64, max: u64) -> Result[ChunkSeq[u8], IoError]
+    eff [Ffi[VesperBoard]] {
+    let count = held(disk, offset, max);
+    let mut bytes = ChunkSeq::new[u8]();
+    while bytes.len() < count {
+        let at = offset +% bytes.len();
+        let (within, take, covered) = span(at, count -% bytes.len());
+        if !request(disk, REQUEST_IN, at / SECTOR_BYTES, covered) {
+            return Result::Err(failed());
+        }
+        let mut chunk = ChunkSeq::new[u8]();
+        chunk.resize(take, 0);
+        vesper_board_copy_out(inout chunk.as_slice_mut(), disk.memory +% DATA_AT +% within);
+        bytes.extend(in chunk.as_slice());
+    }
+    Result::Ok(bytes)
+}
+
+// Writes what fits on the disk of `src` at `offset`, and answers how much.
+// Sectors written only in part are read first.
+fn write_disk(disk: Disk, offset: u64, in src: Slice[u8]) -> Result[u64, IoError]
+    eff [Ffi[VesperBoard]] {
+    if disk.read_only {
+        return Result::Err(io_error(permission_denied(), 0));
+    }
+    let count = held(disk, offset, src.len());
+    let mut done: u64 = 0;
+    while done < count {
+        let at = offset +% done;
+        let (within, take, covered) = span(at, count -% done);
+        let sector = at / SECTOR_BYTES;
+        if (within != 0 || take % SECTOR_BYTES != 0)
+            && !request(disk, REQUEST_IN, sector, covered)
+        {
+            return Result::Err(failed());
+        }
+        vesper_board_copy_in(disk.memory +% DATA_AT +% within, in src[done..done +% take]);
+        if !request(disk, REQUEST_OUT, sector, covered) {
+            return Result::Err(failed());
+        }
+        done = done +% take;
+    }
+    Result::Ok(done)
+}
+
+fn flush_disk(disk: Disk) -> Result[Unit, IoError] eff [Ffi[VesperBoard]] {
+    if disk.flush && !request(disk, REQUEST_FLUSH, 0, 0) {
+        return Result::Err(failed());
+    }
+    Result::Ok(())
+}
+
+fn open_file(
+    in disk: Option[Disk],
+    in path: Slice[u8],
+    flags: StorageOpenFlags,
+) -> Result[StorageFile, IoError] {
+    let found = match disk {
+        Option::Some(found) => found,
+        Option::None => return Result::Err(io_error(not_found(), 0)),
+    };
+    if !path.eq(in DISK_PATH.as_bytes()) {
+        return Result::Err(io_error(not_found(), 0));
+    }
+    if flags.create_new {
+        return Result::Err(io_error(already_exists(), 0));
+    }
+    if flags.truncate {
+        return Result::Err(io_error(unsupported(), 0));
+    }
+    if flags.write && found.read_only {
+        return Result::Err(io_error(permission_denied(), 0));
+    }
+    Result::Ok(storage_file_from_token(DISK_TOKEN))
+}
+
+/// Runs `task` with its `Storage` on the board's block device: one file,
+/// `/dev/vda`, of the device's size. A file of any other path is not found,
+/// and what would change a directory or the size is unsupported.
+pub fn with_disk[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Storage, e],
+) -> T eff [Ffi[VesperBoard], e] {
+    let disk = open_disk();
+    handle Storage in {
+        task()
+    } with {
+        return v => v,
+        open(path, flags, resume) => resume(open_file(in disk, in path.as_slice(), flags)),
+        open_dir(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        close_stored(file, resume) => {
+            let _ = storage_file_consume(sink file);
+            resume(Result::Ok(()))
+        },
+        read_at(_, offset, max, resume) => resume(
+            match disk {
+                Option::Some(found) => read_disk(found, offset, max),
+                Option::None => Result::Err(failed()),
+            },
+        ),
+        write_at(_, offset, src, resume) => resume(
+            match disk {
+                Option::Some(found) => write_disk(found, offset, in src.as_slice()),
+                Option::None => Result::Err(failed()),
+            },
+        ),
+        sync_all(_, resume) => resume(
+            match disk {
+                Option::Some(found) => flush_disk(found),
+                Option::None => Result::Err(failed()),
+            },
+        ),
+        sync_data(_, resume) => resume(
+            match disk {
+                Option::Some(found) => flush_disk(found),
+                Option::None => Result::Err(failed()),
+            },
+        ),
+        set_len(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        length(_, resume) => resume(
+            match disk {
+                Option::Some(found) => Result::Ok(found.sectors *% SECTOR_BYTES),
+                Option::None => Result::Err(failed()),
+            },
+        ),
+        try_lock_exclusive(_, resume) => resume(Result::Ok(true)),
+        make_dir(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        remove_entry(_, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        rename_entry(_, _, resume) => resume(Result::Err(io_error(unsupported(), 0))),
+        direct_io_available(resume) => resume(false),
+        syncs_directories(resume) => resume(false),
+    }
+}
