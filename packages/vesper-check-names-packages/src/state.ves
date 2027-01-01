@@ -20,6 +20,17 @@ pub copy struct Binding {
     kind: u8,
 }
 
+// Public rest uses a per-spelling chain, rather than the single legacy
+// named-reexport slot. Distinct non-overlapping domains may coexist.
+pub copy struct PublicClaim {
+    module: u32,
+    local: u32,
+    definition: u64,
+    kind: u8,
+    origin: u64,
+    next: u32,
+}
+
 // An absent index or symbol.
 pub fn none() -> u32 { 4294967295 }
 
@@ -50,6 +61,70 @@ pub fn kind_has(kind: u8, ns: u8) -> bool {
                 || kind == kind_both()
                 || kind == kind_trait()
                 || kind == kind_model()))
+}
+
+// The primary Binding is retained for existing callers. Public facades can
+// also provide a distinct definition in a separate lexical namespace.
+pub fn domain_binding(in loader: St, name: u32, ns: u8) -> Option[Binding] {
+    if let Option::Some(binding) = loader.names.get(name) {
+        if kind_has(binding.kind, ns) {
+            return Option::Some(binding);
+        }
+    }
+    if ns == kind_value() {
+        if let Option::Some(binding) = loader.enum_names.get(name) {
+            return Option::Some(binding);
+        }
+    }
+    if ns == kind_associated() {
+        for raw in 2..7 {
+            let domain = wrapping_u8(raw);
+            if domain == kind_type() || domain == kind_trait() || domain == kind_model() {
+                if let Option::Some(binding) = loader.domain_names
+                    .get(pair(name, widen_u32(domain)))
+                {
+                    return Option::Some(binding);
+                }
+            }
+        }
+    }
+    loader.domain_names.get(pair(name, widen_u32(ns)))
+}
+
+pub fn has_domain_binding(in loader: St, name: u32) -> bool {
+    loader.domain_names.contains_key(pair(name, widen_u32(kind_value())))
+        || loader.domain_names.contains_key(pair(name, widen_u32(kind_type())))
+        || loader.domain_names.contains_key(pair(name, widen_u32(kind_trait())))
+        || loader.domain_names.contains_key(pair(name, widen_u32(kind_model())))
+        || loader.domain_names.contains_key(pair(name, widen_u32(kind_sugar())))
+}
+
+pub fn associated_domain_conflict(in loader: St, name: u32) -> bool {
+    if !has_domain_binding(in loader, name) {
+        return false;
+    }
+    let mut first: Option[u64] = Option::None;
+    for raw in 2..7 {
+        let ns = wrapping_u8(raw);
+        if ns != kind_type() && ns != kind_trait() && ns != kind_model() {
+            continue;
+        }
+        if let Option::Some(binding) = domain_binding(in loader, name, ns) {
+            if let Option::Some(previous) = first {
+                if previous != binding.definition {
+                    return true;
+                }
+            } else {
+                first = Option::Some(binding.definition);
+            }
+        }
+    }
+    false
+}
+
+pub fn hidden_in_domain(in loader: St, name: u32, ns: u8) -> bool {
+    kind_has(loader.hidden.get(name).unwrap_or(0), ns)
+        || loader.hidden_domains.contains_key(pair(name, widen_u32(ns)))
 }
 
 pub fn w(value: u32) -> u64 {
@@ -241,9 +316,14 @@ pub struct St {
     // root module's re-exported local names in insertion order.
     reexport_key: FlatTable[u64, u64],
     reexport_kind: FlatTable[u64, u8],
+    public_claim_head: FlatTable[u64, u32],
+    public_claims: ChunkSeq[PublicClaim],
+    public_claim_conflicts: FlatTable[u64, u8],
     root_reexports: ChunkSeq[u32],
     // The re-exported path locals `E::M` of each module, listed by (module,
     // E) through `path_reexport_next`: the members of re-exported value enums.
+    // Canonical source head of each forwarded value-enum group.
+    group_export_owner: FlatTable[u64, u64],
     path_reexport_head: FlatTable[u64, u32],
     path_reexport_name: ChunkSeq[u32],
     path_reexport_next: ChunkSeq[u32],
@@ -290,6 +370,7 @@ pub struct St {
     // enums declaring each variant name, and the first module declaring each
     // effect operation name.
     hidden: FlatTable[u32, u8],
+    hidden_domains: FlatTable[u64, u8],
     // The enums that declare a variant name, in load order. `variant_head`
     // holds a name's first row; a row has its enum's key, that key as
     // diagnostics show it, and the name's next row (`none()` ends the list).
@@ -318,6 +399,9 @@ pub struct St {
     // Explicit enum members inhabit only the value namespace; they never
     // populate the owner's whole-enum target set.
     enum_names: FlatTable[u32, Binding],
+    // Additional explicit bindings from a domain-stratified public facade.
+    // Pair(name, namespace) selects the canonical binding in that domain.
+    domain_names: FlatTable[u64, Binding],
     targets: FlatTable[u64, u8],
     values: ChunkSeq[u32],
     types: ChunkSeq[u32],
@@ -490,7 +574,11 @@ pub fn st_new() -> St {
         variant_member_owner: flat_table_new[u64, u64](),
         reexport_key: flat_table_new[u64, u64](),
         reexport_kind: flat_table_new[u64, u8](),
+        public_claim_head: flat_table_new[u64, u32](),
+        public_claims: ChunkSeq::new[PublicClaim](),
+        public_claim_conflicts: flat_table_new[u64, u8](),
         root_reexports: ChunkSeq::new[u32](),
+        group_export_owner: flat_table_new[u64, u64](),
         path_reexport_head: flat_table_new[u64, u32](),
         path_reexport_name: ChunkSeq::new[u32](),
         path_reexport_next: ChunkSeq::new[u32](),
@@ -523,6 +611,7 @@ pub fn st_new() -> St {
         err_start: 0,
         err_end: 0,
         hidden: flat_table_new[u32, u8](),
+        hidden_domains: flat_table_new[u64, u8](),
         variant_head: flat_table_new[u32, u32](),
         variant_enum: ChunkSeq::new[u64](),
         variant_shown: ChunkSeq::new[u32](),
@@ -536,6 +625,7 @@ pub fn st_new() -> St {
         root_public: ChunkSeq::new[u32](),
         names: flat_table_new[u32, Binding](),
         enum_names: flat_table_new[u32, Binding](),
+        domain_names: flat_table_new[u64, Binding](),
         targets: flat_table_new[u64, u8](),
         values: ChunkSeq::new[u32](),
         types: ChunkSeq::new[u32](),
