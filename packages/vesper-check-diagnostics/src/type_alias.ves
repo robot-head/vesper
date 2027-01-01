@@ -18,7 +18,9 @@ use @vesper/ast::{
     ALIAS_PACKED,
     ALIAS_PLAIN,
     ALIAS_UNPACKABLE,
+    ASSOC_EQ_TYPE_NAME,
     Ast,
+    DYN_TYPE_NAME,
     EX_BINARY,
     EX_LITERAL,
     EX_NAME,
@@ -29,6 +31,7 @@ use @vesper/ast::{
     FUNCTION_PARAM_WORDS,
     LIT_INT,
     PAT_CONSTRUCTOR,
+    PROJECTION_TYPE_NAME,
     PatNode,
     SUBSET_ARITY,
     SUBSET_BASE_INDEX,
@@ -92,6 +95,9 @@ struct Expander {
     state: ChunkSeq[u8],
     // Whether each type node that existed before the pass is expanded.
     done: ChunkSeq[u8],
+    // Type-arena nodes holding a trait or associated-member identity, rather
+    // than a type name. Kept through alias substitution and the final sweep.
+    roles: ChunkSeq[u8],
     work: u64,
     failed: bool,
     // The alias whose right-hand side is being resolved, if inside one, and
@@ -152,6 +158,107 @@ pub enum AliasExpansion {
 
 fn type_at(in a: Ast, t: u32) -> TypeNode {
     a.types.get_or(idx_from_raw[TypeNode](t), TypeNode { kind: 0, a: 0, b: 0, c: 0, d: 0 })
+}
+
+// A Named node may hold a type, or be the symbol-bearing child of dyn,
+// $projection or $assoc_eq. Their heads are not type-alias substitution
+// sites; the actual type arguments under those heads still are.
+const ROLE_IDENTITY: u8 = 1;
+const ROLE_TYPE: u8 = 2;
+const ROLE_MIXED: u8 = ROLE_IDENTITY | ROLE_TYPE;
+const DYN_TRAIT_SLOT: u64 = 0;
+const PROJECTION_TRAIT_SLOT: u64 = 1;
+const PROJECTION_MEMBER_SLOT: u64 = 2;
+const ASSOC_EQ_MEMBER_SLOT: u64 = 0;
+
+fn marker_symbol(in a: Ast, in marker: Str) -> u32 {
+    match a.names.lookup(in marker) {
+        Option::Some(symbol) => symbol.id(),
+        Option::None => none(),
+    }
+}
+
+fn add_type_role(inout roles: ChunkSeq[u8], t: u32, role: u8) {
+    let at = widen_u64(t);
+    if let Option::Some(before) = roles.try_get(at) {
+        let _ = roles.try_set(at, before | role);
+    }
+}
+
+fn identity_head(in roles: Slice[u8], t: u32) -> bool {
+    roles.try_get(widen_u64(t)).unwrap_or(0) == ROLE_IDENTITY
+}
+
+fn type_roles(in a: Ast) -> ChunkSeq[u8] {
+    let dyn_marker = marker_symbol(in a, DYN_TYPE_NAME);
+    let projection = marker_symbol(in a, PROJECTION_TYPE_NAME);
+    let assoc_eq = marker_symbol(in a, ASSOC_EQ_TYPE_NAME);
+    let mut roles = ChunkSeq::new[u8]();
+    roles.resize(a.types.len(), 0);
+    for i in 0..a.types.len() {
+        let node = type_at(in a, n32(i));
+        if node.kind == TYPE_NAMED {
+            let count = list_len(in a, node.b);
+            for j in 0..count {
+                let identity = (node.a == dyn_marker && count == 1 && j == DYN_TRAIT_SLOT)
+                    || (node.a == projection
+                        && count == 3
+                        && (j == PROJECTION_TRAIT_SLOT || j == PROJECTION_MEMBER_SLOT))
+                    || (node.a == assoc_eq && count == 2 && j == ASSOC_EQ_MEMBER_SLOT);
+                add_type_role(
+                    inout roles,
+                    list_at(in a, node.b, j),
+                    if identity { ROLE_IDENTITY } else { ROLE_TYPE },
+                );
+            }
+        } else if node.kind == TYPE_TUPLE {
+            for j in 0..list_len(in a, node.a) {
+                add_type_role(inout roles, list_at(in a, node.a, j), ROLE_TYPE);
+            }
+        } else if node.kind == TYPE_FUNCTION {
+            let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
+            for j in 0..params {
+                let word = j *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
+                add_type_role(inout roles, list_at(in a, node.a, word), ROLE_TYPE);
+            }
+            add_type_role(inout roles, node.b, ROLE_TYPE);
+        }
+    }
+    // Effect arguments are actual types, even if currently unreachable.
+    for i in 0..a.effect_nodes.len() {
+        if let Option::Some(effect) = a.effect_nodes.at(i) {
+            for j in 0..list_len(in a, effect.args) {
+                add_type_role(inout roles, list_at(in a, effect.args, j), ROLE_TYPE);
+            }
+        }
+    }
+    for i in 0..a.type_aliases.len() {
+        add_type_role(inout roles, alias_at(in a, i).ty, ROLE_TYPE);
+    }
+    for i in 0..a.constants.len() {
+        if let Option::Some(c) = a.constants.try_get(i) {
+            add_type_role(inout roles, c.ty, ROLE_TYPE);
+        }
+    }
+    roles
+}
+
+fn roles_separate(in roles: Slice[u8]) -> bool {
+    for i in 0..roles.len() {
+        if roles.try_get(i).unwrap_or(0) == ROLE_MIXED {
+            return false;
+        }
+    }
+    true
+}
+
+fn retain_identity(inout roles: ChunkSeq[u8], old: u32, fresh: u32) {
+    if identity_head(in roles.as_slice(), old) {
+        while roles.len() <= widen_u64(fresh) {
+            roles.push(0);
+        }
+        add_type_role(inout roles, fresh, ROLE_IDENTITY);
+    }
 }
 
 fn alias_at(in a: Ast, k: u64) -> TypeAliasNode {
@@ -320,7 +427,7 @@ fn expand(inout a: Ast, inout x: Expander, t: u32, in bound: Slice[u32], depth: 
     let node = type_at(in a, t);
     if node.kind == TYPE_NAMED {
         // The alias this use applies: a parameter in scope hides it.
-        let slot = if bound_has(in bound, node.a) {
+        let slot = if identity_head(in x.roles.as_slice(), t) || bound_has(in bound, node.a) {
             Option::None
         } else {
             alias_of(in x, node.a)
@@ -398,7 +505,11 @@ fn mark_packed_options(inout a: Ast, in x: Expander) {
     let option = a.names.intern(in OPTION_NAME).id();
     for t in 0..a.types.len() {
         let node = type_at(in a, n32(t));
-        if node.kind != TYPE_NAMED || node.a != option || list_len(in a, node.b) != 1 {
+        if identity_head(in x.roles.as_slice(), n32(t))
+            || node.kind != TYPE_NAMED
+            || node.a != option
+            || list_len(in a, node.b) != 1
+        {
             continue;
         }
         let payload = list_at(in a, node.b, 0);
@@ -591,6 +702,9 @@ fn substitute_type(
     let node = type_at(in a, t);
     if node.kind == TYPE_NAMED {
         if list_len(in a, node.b) == 0 {
+            if identity_head(in x.roles.as_slice(), t) {
+                return t;
+            }
             for i in 0..names.len() {
                 if u32_at(in names, i) == node.a {
                     return list_at(in a, values, i);
@@ -602,8 +716,16 @@ fn substitute_type(
         if list == node.b {
             return t;
         }
-        return a.types.alloc(TypeNode { kind: node.kind, a: node.a, b: list, c: node.c, d: node.d })
+        let fresh = a.types.alloc(TypeNode {
+            kind: node.kind,
+            a: node.a,
+            b: list,
+            c: node.c,
+            d: node.d,
+        })
             .raw();
+        retain_identity(inout x.roles, t, fresh);
+        return fresh;
     }
     if node.kind == TYPE_TUPLE {
         let list = substitute_list(inout a, inout x, in names, values, node.a, 1, 0, next);
@@ -743,6 +865,7 @@ const BLANK_MENTIONS: u8 = 2;
 fn blank_parameters(
     inout a: Ast,
     in names: ChunkSeq[u32],
+    in roles: Slice[u8],
     inout seen: ChunkSeq[u8],
     t: u32,
     depth: u64,
@@ -758,17 +881,31 @@ fn blank_parameters(
     let node = type_at(in a, t);
     let mut mentions = false;
     if node.kind == TYPE_NAMED {
-        if bound_has(in names.as_slice(), node.a) {
+        if !identity_head(in roles, t) && bound_has(in names.as_slice(), node.a) {
             mentions = true;
         }
         for i in 0..list_len(in a, node.b) {
-            if blank_parameters(inout a, in names, inout seen, list_at(in a, node.b, i), next) {
+            if blank_parameters(
+                inout a,
+                in names,
+                in roles,
+                inout seen,
+                list_at(in a, node.b, i),
+                next,
+            ) {
                 mentions = true;
             }
         }
     } else if node.kind == TYPE_TUPLE {
         for i in 0..list_len(in a, node.a) {
-            if blank_parameters(inout a, in names, inout seen, list_at(in a, node.a, i), next) {
+            if blank_parameters(
+                inout a,
+                in names,
+                in roles,
+                inout seen,
+                list_at(in a, node.a, i),
+                next,
+            ) {
                 mentions = true;
             }
         }
@@ -776,18 +913,25 @@ fn blank_parameters(
         let params = list_len(in a, node.a) / FUNCTION_PARAM_WORDS;
         for i in 0..params {
             let word = i *% FUNCTION_PARAM_WORDS +% FUNCTION_PARAM_TYPE;
-            if blank_parameters(inout a, in names, inout seen, list_at(in a, node.a, word), next) {
+            if blank_parameters(
+                inout a,
+                in names,
+                in roles,
+                inout seen,
+                list_at(in a, node.a, word),
+                next,
+            ) {
                 mentions = true;
             }
         }
-        if blank_parameters(inout a, in names, inout seen, node.b, next) {
+        if blank_parameters(inout a, in names, in roles, inout seen, node.b, next) {
             mentions = true;
         }
-        if blank_effects(inout a, in names, inout seen, node.c, next) {
+        if blank_effects(inout a, in names, in roles, inout seen, node.c, next) {
             mentions = true;
         }
     } else if node.kind == TYPE_ROW {
-        mentions = blank_effects(inout a, in names, inout seen, node.a, next);
+        mentions = blank_effects(inout a, in names, in roles, inout seen, node.a, next);
     }
     let _ = seen.try_set(widen_u64(t), if mentions { BLANK_MENTIONS } else { BLANK_SEEN });
     if mentions {
@@ -802,6 +946,7 @@ fn blank_parameters(
 fn blank_effects(
     inout a: Ast,
     in names: ChunkSeq[u32],
+    in roles: Slice[u8],
     inout seen: ChunkSeq[u8],
     effects: u32,
     depth: u64,
@@ -818,6 +963,7 @@ fn blank_effects(
             if blank_parameters(
                 inout a,
                 in names,
+                in roles,
                 inout seen,
                 list_at(in a, effect.args, j),
                 depth,
@@ -1144,6 +1290,16 @@ fn validate_argument(
         }
         return validate_argument(inout a, inout x, node.b, in bound, next);
     }
+    if node.kind == TYPE_NAMED && identity_head(in x.roles.as_slice(), t) {
+        // The trait/member arity is checked by its own resolver, not by
+        // looking up the head as an ordinary type alias.
+        for i in 0..list_len(in a, node.b) {
+            if !validate_argument(inout a, inout x, list_at(in a, node.b, i), in bound, next) {
+                return false;
+            }
+        }
+        return true;
+    }
     if node.kind != TYPE_NAMED || skipped_spelling(in a, node.a) {
         return true;
     }
@@ -1205,6 +1361,7 @@ fn resolve_module(
         by_name: empty_ids(a.names.len()),
         state: ChunkSeq::new[u8](),
         done: ChunkSeq::new[u8](),
+        roles: ChunkSeq::new[u8](),
         work: MAX_WORK,
         failed: false,
         top: Option::None,
@@ -1233,6 +1390,19 @@ fn resolve_module(
     if !declarations_valid(in copy, inout x) {
         return answer_of(sink x);
     }
+    x.roles = type_roles(in a);
+    // Explicit sites are ordinary type roots. A malformed/shared arena node
+    // used as both a symbolic head and an ordinary type is not safe to
+    // rewrite in place: decline rather than silently changing either role.
+    let sites = collect_sites(in a);
+    for i in 0..sites.root.len() {
+        if sites.kind.try_get(i).unwrap_or(SITE_TYPE) == SITE_TYPE {
+            add_type_role(inout x.roles, u32_at(in sites.root, i), ROLE_TYPE);
+        }
+    }
+    if !roles_separate(in x.roles.as_slice()) {
+        return AliasExpansion::AliasUnmodeled;
+    }
     // Every alias is resolved, used or not: a cycle is an error either way.
     for k in 0.. copy.type_aliases.len() {
         x.top = Option::Some(k);
@@ -1243,7 +1413,6 @@ fn resolve_module(
     }
     x.top = Option::None;
     // Every use in Rust's order, each in the scope of its item.
-    let sites = collect_sites(in a);
     if sites.overflow {
         return AliasExpansion::AliasUnmodeled;
     }
@@ -1297,11 +1466,25 @@ fn resolve_module(
         seen.resize(copy.types.len(), BLANK_UNSEEN);
         let parameter_count = names.len();
         if parameter_count != 0 {
-            let _ = blank_parameters(inout copy, in names, inout seen, alias.ty, 0);
+            let _ = blank_parameters(
+                inout copy,
+                in names,
+                in x.roles.as_slice(),
+                inout seen,
+                alias.ty,
+                0,
+            );
             for i in 0..x.orphan_root.len() {
                 if x.orphan_owner.try_get(i) == Option::Some(k) {
                     let root = x.orphan_root.try_get(i).unwrap_or(none());
-                    let _ = blank_parameters(inout copy, in names, inout seen, root, 0);
+                    let _ = blank_parameters(
+                        inout copy,
+                        in names,
+                        in x.roles.as_slice(),
+                        inout seen,
+                        root,
+                        0,
+                    );
                 }
             }
         }
@@ -1598,5 +1781,164 @@ fn answer_of(sink x: Expander) -> AliasExpansion {
     match x.fault {
         Option::Some(rejection) => AliasExpansion::AliasRejected(rejection),
         Option::None => AliasExpansion::AliasUnmodeled,
+    }
+}
+
+test {
+    use @vesper/ast::FnNode;
+    use @vesper/ast::lower::lower_source;
+
+    fn expanded(in source: Str) -> Option[Ast] {
+        let parsed = lower_source(in source);
+        if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
+            return Option::None;
+        }
+        match expand_type_aliases(in parsed.ast) {
+            AliasExpansion::AliasExpanded(a) => Option::Some(a),
+            _ => Option::None,
+        }
+    }
+
+    fn function_id(in a: Ast, in word: Str) -> u32 {
+        for i in 0..a.fns.len() {
+            let f = fn_node_at(in a, n32(i));
+            if name_text(in a, f.name).as_str() == word {
+                return n32(i);
+            }
+        }
+        none()
+    }
+
+    fn named_as(in a: Ast, t: u32, in word: Str) -> bool {
+        let node = type_at(in a, t);
+        node.kind == TYPE_NAMED && name_text(in a, node.a).as_str() == word
+    }
+
+    fn item_type(in a: Ast, t: u32, at: u64) -> u32 {
+        list_at(in a, type_at(in a, t).b, at)
+    }
+
+    fn test_alias_expansion_keeps_projection_member_identity() -> bool {
+        let source = "type Out = bool; copy struct Point { x: u64 } type PointAlias = Point; trait Score { type Out: mod copy; fn score(in self) -> Self::Out; } impl Score for Point { type Out = u64; fn score(in self) -> u64 { self.x } } type Seen = [PointAlias as Score]::Out; fn projected(in p: PointAlias) -> Seen { p.score() } fn ordinary() -> Out { true }";
+        let Option::Some(a) = expanded(in source) else {
+            return false;
+        };
+        let projected = function_id(in a, in "projected");
+        let ordinary = function_id(in a, in "ordinary");
+        if projected == none() || ordinary == none() {
+            return false;
+        }
+        let t = fn_node_at(in a, projected).result;
+        named_as(in a, t, PROJECTION_TYPE_NAME)
+            && named_as(in a, item_type(in a, t, 0), in "Point")
+            && named_as(in a, item_type(in a, t, 1), in "Score")
+            && named_as(in a, item_type(in a, t, 2), in "Out")
+            && named_as(in a, fn_node_at(in a, ordinary).result, in "bool")
+    }
+
+    fn test_associated_equality_preserves_member_and_expands_value_type() -> bool {
+        let source = "type Out = bool; trait Score { type Out: mod copy; fn score(in self) -> Self::Out; } fn read[T: Score[Out = Out]](in x: T) -> Out { x.score() }";
+        let Option::Some(a) = expanded(in source) else {
+            return false;
+        };
+        let read = function_id(in a, in "read");
+        if read == none() || !named_as(in a, fn_node_at(in a, read).result, in "bool") {
+            return false;
+        }
+        for i in 0..a.trait_refs.len() {
+            let Option::Some(tr) = a.trait_refs.at(i) else {
+                continue;
+            };
+            if name_text(in a, tr.name).as_str() != "Score" {
+                continue;
+            }
+            for j in 0..list_len(in a, tr.args) {
+                let eq = list_at(in a, tr.args, j);
+                if named_as(in a, eq, ASSOC_EQ_TYPE_NAME) {
+                    return named_as(in a, item_type(in a, eq, 0), in "Out")
+                        && named_as(in a, item_type(in a, eq, 1), in "bool");
+                }
+            }
+        }
+        false
+    }
+
+    fn test_generic_alias_substitution_cannot_replace_dyn_trait_identity() -> bool {
+        let source = "trait Meter { fn value(in self) -> u64; } type Holder[Meter] = Box[dyn Meter]; fn read(in x: Holder[bool]) -> u64 { 42 }";
+        let Option::Some(a) = expanded(in source) else {
+            return false;
+        };
+        let read = function_id(in a, in "read");
+        if read == none() {
+            return false;
+        }
+        let f = fn_node_at(in a, read);
+        let p = param_at(in a, list_at(in a, f.params, 0));
+        let dy = item_type(in a, p.ty, 0);
+        named_as(in a, p.ty, in "Box")
+            && named_as(in a, dy, DYN_TYPE_NAME)
+            && named_as(in a, item_type(in a, dy, 0), in "Meter")
+    }
+
+    fn test_nested_generic_clone_retains_trait_role_and_expands_arguments() -> bool {
+        let source = "trait Meter[T] { fn value(in self) -> T; } type First[T] = dyn Meter[T]; type Second[Meter, T] = Box[First[T]]; fn read(in x: Second[bool, u64]) -> u64 { 42 }";
+        let Option::Some(a) = expanded(in source) else {
+            return false;
+        };
+        let read = function_id(in a, in "read");
+        if read == none() {
+            return false;
+        }
+        let f = fn_node_at(in a, read);
+        let p = param_at(in a, list_at(in a, f.params, 0));
+        let dy = item_type(in a, p.ty, 0);
+        let trait_head = item_type(in a, dy, 0);
+        named_as(in a, p.ty, in "Box")
+            && named_as(in a, dy, DYN_TYPE_NAME)
+            && named_as(in a, trait_head, in "Meter")
+            && named_as(in a, item_type(in a, trait_head, 0), in "u64")
+    }
+
+    fn conflicting(in source: Str) -> bool {
+        let parsed = lower_source(in source);
+        if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
+            return false;
+        }
+        match expand_type_aliases(in parsed.ast) {
+            AliasExpansion::AliasRejected(r) =>
+                alias_rejection_code(r.unpackable) == ALIAS_ERROR_CODE,
+            _ => false,
+        }
+    }
+
+    fn test_nominal_alias_collisions_remain_rejected() -> bool {
+        conflicting(in "type Meter = u64; trait Meter { fn read(in self) -> u64; }")
+            && conflicting(in "type Meter = u64; copy struct Meter { x: u64 }")
+            && conflicting(in "type Meter = u64; effect Meter { fn read() -> u64; }")
+            && conflicting(in "type Meter = u64; type Meter = bool;")
+    }
+
+    fn test_shared_type_and_identity_slot_declines_instead_of_rewriting() -> bool {
+        // A deliberately corrupted arena: source lowering allocates the
+        // projection member separately. Force that node to be an ordinary
+        // return type too, so an in-place rewrite would change one role.
+        let source = "type Out = bool; copy struct Point { x: u64 } trait Score { type Out; } fn projected() -> [Point as Score]::Out { 42 } fn ordinary() -> Out { true }";
+        let mut parsed = lower_source(in source);
+        if !parsed.p.d.code.is_empty() || parsed.desync != 0 {
+            return false;
+        }
+        let projected = function_id(in parsed.ast, in "projected");
+        let ordinary = function_id(in parsed.ast, in "ordinary");
+        if projected == none() || ordinary == none() {
+            return false;
+        }
+        let member = item_type(in parsed.ast, fn_node_at(in parsed.ast, projected).result, 2);
+        let mut other = fn_node_at(in parsed.ast, ordinary);
+        other.result = member;
+        let _ = parsed.ast.fns.set(idx_from_raw[FnNode](ordinary), other);
+        match expand_type_aliases(in parsed.ast) {
+            AliasExpansion::AliasUnmodeled => true,
+            _ => false,
+        }
     }
 }
