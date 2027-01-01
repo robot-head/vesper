@@ -886,7 +886,21 @@ pub copy struct MethodRange {
     end: u64,
 }
 
+// The type one call gives a type parameter of the function it calls.
+copy struct GenericUse {
+    callee: u32,
+    param: u32,
+    ty: u32,
+    // The calling function's `fns` index.
+    caller: u32,
+}
+
 pub struct Ck {
+    // Every call's type for a type parameter without a usage bound.
+    generic_uses: ChunkSeq[GenericUse],
+    // The type parameters, by `generic_key`, that the program only gives
+    // `copy` types (`mark_copy_instances`).
+    copy_generics: ChunkSeq[u64],
     work: WorkVectors,
     ctx: Ctx,
     pats: Pats,
@@ -1360,6 +1374,8 @@ pub fn ck_clone_in_heap(in ck: Ck) -> Ck {
         lost_names: copy_seq[LostName](in ck.lost_names),
         insts: inst_rows_clone(in ck.insts.as_slice()),
         inst_args: copy_seq[u32](in ck.inst_args),
+        generic_uses: copy_seq[GenericUse](in ck.generic_uses),
+        copy_generics: copy_seq[u64](in ck.copy_generics),
         current: ck.current,
         zero_alloc: ck.zero_alloc,
         reusing: ck.reusing,
@@ -1862,6 +1878,8 @@ pub fn ck_new(sink ctx: Ctx) -> Ck {
         lost_names: ChunkSeq::new[LostName](),
         insts: ChunkSeq::new[Inst](),
         inst_args: ChunkSeq::new[u32](),
+        generic_uses: ChunkSeq::new[GenericUse](),
+        copy_generics: ChunkSeq::new[u64](),
         current: NONE32,
         zero_alloc: false,
         reusing: false,
@@ -3591,10 +3609,167 @@ fn bounds_of(in ck: Ck, sig: FnSig) -> Bounds {
     for i in 0..w(sig.generic_count) {
         let generic = ck.gen(add(w(sig.generic_start), i));
         if !generic.row {
-            bounds.set(generic.name, generic.bound);
+            let copied = !ck.copy_generics.is_empty()
+                && position_of_key(
+                    in ck.copy_generics.as_slice(),
+                    generic_key(sig.name, generic.name),
+                )
+                    < ck.copy_generics.len();
+            bounds.set(generic.name, if copied { TyMode::Copy } else { generic.bound });
         }
     }
     bounds
+}
+
+const GENERIC_KEY_SHIFT: u64 = 32;
+
+fn generic_key(function: u32, param: u32) -> u64 {
+    (w(function) << GENERIC_KEY_SHIFT) | w(param)
+}
+
+fn position_of_key(in keys: Slice[u64], key: u64) -> u64 {
+    for i in 0..keys.len() {
+        if keys.try_get(i) == Option::Some(key) {
+            return i;
+        }
+    }
+    keys.len()
+}
+
+// Whether a type parameter has no usage bound, so its values are linear.
+fn unbounded(generic: Generic) -> bool {
+    !generic.row && generic.bound == TyMode::Linear
+}
+
+fn record_generic_uses(inout ck: Ck, sig: FnSig, in vars: Vars) {
+    for i in 0..w(sig.generic_count) {
+        let generic = ck.gen(add(w(sig.generic_start), i));
+        if unbounded(generic) {
+            ck.generic_uses.push(
+                GenericUse {
+                    callee: sig.name,
+                    param: generic.name,
+                    ty: vars.get(generic.name),
+                    caller: ck.current,
+                },
+            );
+        }
+    }
+}
+
+// Whether every call of the program gives the parameter of `u` a type that is
+// `copy` in its caller, under the caller's own marks.
+fn copy_in_caller(in ck: Ck, u: GenericUse) -> bool {
+    if u.ty == NONE32 {
+        return false;
+    }
+    let bounds = if u.caller == NONE32 {
+        bounds_new()
+    } else {
+        bounds_of(in ck, ck.fsig(u.caller))
+    };
+    mode_of(in ck.ctx.types, in ck.ctx.names, in ck.ctx.world, u.ty, in bounds) == TyMode::Copy
+}
+
+fn unmark(inout keys: ChunkSeq[u64], at: u64) {
+    if let Option::Some(last) = keys.pop() {
+        let _ = keys.try_set(at, last);
+    }
+}
+
+// The prefix of a trait `impl`'s method names, after any package's.
+const IMPL_METHOD_MARK: Str = "impl$";
+
+// Whether the function `name` is a trait `impl`'s method, which a bound or a
+// `dyn` object calls without a call that names it.
+fn impl_method(in ck: Ck, name: u32) -> bool {
+    let mut text = ChunkSeq::new[u8]();
+    ck.ctx.names.write(name, inout text);
+    let mark = IMPL_METHOD_MARK.as_bytes();
+    if text.len() < mark.len() {
+        return false;
+    }
+    for at in 0..(text.len() -% mark.len() +% 1) {
+        let mut same = true;
+        for i in 0..mark.len() {
+            if text.try_get(at +% i) != mark.try_get(i) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `mark_copy_instances` marked the type parameter `param` of the
+// function `function`, both written out.
+pub fn copy_instance(
+    inout ck.{ctx.names, copy_generics}: Ck,
+    in function: Slice[u8],
+    in param: Slice[u8],
+) -> bool {
+    let key = generic_key(ck.ctx.names.intern(in function), ck.ctx.names.intern(in param));
+    position_of_key(in ck.copy_generics.as_slice(), key) < ck.copy_generics.len()
+}
+
+pub fn clear_copy_instances(inout ck.{copy_generics}: Ck) {
+    ck.copy_generics.clear();
+}
+
+// Marks as `copy` each type parameter without a usage bound that the program
+// only gives `copy` types, so the ownership walk checks its function as it is
+// instantiated. A trait `impl`'s method and a function read as a value keep
+// their marks off, since not all their calls are seen. Whether any parameter
+// was marked.
+pub fn mark_copy_instances(inout ck: Ck) -> bool {
+    ck.copy_generics.clear();
+    for i in 0..ck.fns.len() {
+        let sig = ck.fsig(n32(i));
+        if sig.generic_count == 0 || impl_method(in ck, sig.name) {
+            continue;
+        }
+        for j in 0..w(sig.generic_count) {
+            let generic = ck.gen(add(w(sig.generic_start), j));
+            if unbounded(generic) {
+                ck.copy_generics.push(generic_key(sig.name, generic.name));
+            }
+        }
+    }
+    for e in 0..ck.exs.len() {
+        let ex = ck.ex(n32(e));
+        if ex.kind != E_NAME || id_at(in ck.callee_calls, e).is_some() {
+            continue;
+        }
+        let mut at: u64 = 0;
+        while at < ck.copy_generics.len() {
+            if (ck.copy_generics.try_get(at).unwrap_or(0) >> GENERIC_KEY_SHIFT) == w(ex.x) {
+                unmark(inout ck.copy_generics, at);
+            } else {
+                at = at +% 1;
+            }
+        }
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..ck.generic_uses.len() {
+            let Option::Some(u) = ck.generic_uses.try_get(i) else {
+                continue;
+            };
+            let at = position_of_key(
+                in ck.copy_generics.as_slice(),
+                generic_key(u.callee, u.param),
+            );
+            if at < ck.copy_generics.len() && !copy_in_caller(in ck, u) {
+                unmark(inout ck.copy_generics, at);
+                changed = true;
+            }
+        }
+    }
+    !ck.copy_generics.is_empty()
 }
 
 // Index both function-row layouts by source page. Link rows in original
@@ -13338,6 +13513,7 @@ fn apply_specialized(
     if ck.skip {
         return hole;
     }
+    record_generic_uses(inout ck, sig, in vars);
     refuse_view_generics(inout ck, sig, ex, in generics, in vars);
     set_request(inout ck, ex);
     // Record call edges so allocation propagation runs once after inference
