@@ -9,6 +9,7 @@ use @vesper-std/bytes::ascii::{
     LOWER_A,
     LOWER_Z,
     PERCENT,
+    SLASH,
     SPACE,
     UNDERSCORE,
     UPPER_A,
@@ -24,8 +25,9 @@ use @vesper/cli-platform::native_effect;
 use @vesper/doc::pretty_json;
 use @vesper/doc::codex::{FUNS, SPECS, search_script, signature_page};
 use @vesper/doc::package::render_package;
+use @vesper/driver-front::check_refusal;
 use @vesper/driver-front::host::host_session_new;
-use @vesper/driver-front::load::{no_sugar_expansions, sugar_expansions};
+use @vesper/driver-front::load::{SourceRead, read_source_graph};
 use @vesper/front::diag::diags_new;
 use @vesper/front::lex::lex_raw;
 use @vesper/loom-calculus::loader::parse_manifest;
@@ -332,6 +334,168 @@ fn checked_file(in file: Slice[u8], in source: Slice[u8], json: bool, inout job:
     result
 }
 
+// Adds one of the package's source files to the link catalog and the sources
+// its pages are written from.
+fn add_source(
+    in req: Request,
+    inout job: Job,
+    in file: Slice[u8],
+    in text: Slice[u8],
+    inout sources: Strs,
+) -> DocRun eff [Ffi[CodegenProgress]] {
+    if (sources.bytes.len() +% text.len()) > MAX_PACKAGE_SOURCE {
+        return failed_text(in "package source byte budget exceeded", req.json);
+    }
+    let href = page_path(in file, true);
+    add_page(inout job.symbols, in file, in href.as_slice());
+    guard let Option::Some(source) = String::from_utf8(in text) else {
+        return failed_text(in "documentation input is not UTF-8", req.json);
+    };
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text, inout diags);
+    let budget = budget_error(in tokens);
+    if !diags.code.is_empty() || !budget.is_empty() {
+        return checked_file(in file, in text, req.json, inout job);
+    }
+    let lowered = lower_source(in source.as_str());
+    if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+        return checked_file(in file, in text, req.json, inout job);
+    }
+    if !inventory(inout job.symbols, in lowered.ast, true, false, in text, in tokens) {
+        return failed_text(in "intra-doc link budget exceeded", req.json);
+    }
+    push(inout sources, in text);
+    success(req.json, ChunkSeq::new[u8]())
+}
+
+// The `.ves` files below `root`, added to the job's files.
+fn discover_sources(in root: Slice[u8], in req: Request, inout job: Job) -> DocRun
+    eff [Ffi[StdFs]] {
+    let mut seen = 0u64;
+    if !discover(in root, in "".as_bytes(), 0, inout seen, inout job.files) {
+        return failed_text(
+            in "cannot enumerate bounded package sources with portable paths",
+            req.json,
+        );
+    }
+    if count(in job.files) == 0 {
+        return failed_text(in "package has no .ves sources", req.json);
+    }
+    success(req.json, ChunkSeq::new[u8]())
+}
+
+// A directory without `Loom.toml`: each file stands alone, so none imports.
+fn loose_sources(in root: Slice[u8], in req: Request, inout job: Job, inout sources: Strs) -> DocRun
+    eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let found = discover_sources(in root, in req, inout job);
+    if found.declined || !found.error.is_empty() {
+        return found;
+    }
+    let mut imports = false;
+    for i in 0..count(in job.files) {
+        let file = get(in job.files, i);
+        let path = join(in root, in file.as_slice(), false);
+        let src = read_source(in path.as_slice());
+        if src.failed {
+            return file_error(in file.as_slice(), in src.error.as_slice(), req.json);
+        }
+        let added = add_source(
+            in req,
+            inout job,
+            in file.as_slice(),
+            in src.bytes.as_slice(),
+            inout sources,
+        );
+        if added.declined || !added.error.is_empty() {
+            return added;
+        }
+        guard let Option::Some(text) = String::from_utf8(in src.bytes.as_slice()) else {
+            return failed_text(in "documentation input is not UTF-8", req.json);
+        };
+        let lowered = lower_source(in text.as_str());
+        if !lowered.ast.m_uses.is_empty() || !lowered.ast.m_model_uses.is_empty() {
+            imports = true;
+        }
+    }
+    if imports {
+        return failed_text(in "package dependency or manifest validation failed", req.json);
+    }
+    success(req.json, ChunkSeq::new[u8]())
+}
+
+// The one of `files` that the checker names `named`, which is the path the
+// loader gave it; `named` itself when it is none of them.
+fn refused_file(in files: Strs, in named: Slice[u8]) -> ChunkSeq[u8] {
+    let mut found = ChunkSeq::new[u8]();
+    for i in 0..count(in files) {
+        let file = get(in files, i);
+        let tail = file.len();
+        if tail < named.len() && tail > found.len() {
+            let start = named.len() -% tail;
+            if byte(in named, start -% 1) == SLASH
+                && named[start..named.len()].eq(
+                    in file.as_slice(),
+                )
+            {
+                found = file;
+            }
+        }
+    }
+    if found.is_empty() {
+        found.extend(in named);
+    }
+    found
+}
+
+// The loader refused the package. A source file that does not parse is named
+// with its own diagnostic; anything else is the loader's message.
+fn refused_load(
+    in root: Slice[u8],
+    in req: Request,
+    inout job: Job,
+    in message: Slice[u8],
+) -> DocRun eff [Ffi[StdFs], Ffi[CodegenProgress]] {
+    let found = discover_sources(in root, in req, inout job);
+    if found.declined || !found.error.is_empty() {
+        return found;
+    }
+    for i in 0..count(in job.files) {
+        let file = get(in job.files, i);
+        let path = join(in root, in file.as_slice(), false);
+        let src = read_source(in path.as_slice());
+        if src.failed {
+            return file_error(in file.as_slice(), in src.error.as_slice(), req.json);
+        }
+        guard let Option::Some(text) = String::from_utf8(in src.bytes.as_slice()) else {
+            return failed_text(in "documentation input is not UTF-8", req.json);
+        };
+        let mut diags = diags_new();
+        let tokens = lex_raw(in src.bytes.as_slice(), inout diags);
+        if !diags.code.is_empty() || !budget_error(in tokens).is_empty() {
+            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
+        }
+        let lowered = lower_source(in text.as_str());
+        if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
+        }
+    }
+    failed_run(in message, req.json)
+}
+
+// Whether each name of the `/`-separated `path` can appear in a page path.
+fn portable_path(in path: Slice[u8]) -> bool {
+    let mut start: u64 = 0;
+    for i in 0..(path.len() +% 1) {
+        if i == path.len() || byte(in path, i) == SLASH {
+            if !portable(in path[start..i]) {
+                return false;
+            }
+            start = i +% 1;
+        }
+    }
+    true
+}
+
 fn prepare(
     in root: Slice[u8],
     in req: Request,
@@ -344,7 +508,6 @@ fn prepare(
     let manifest = join(in root, in MANIFEST.as_bytes(), false);
     let has_manifest = regular(in manifest.as_slice());
     let mut manifest_bytes = ChunkSeq::new[u8]();
-    let mut imports = false;
     if has_manifest {
         let data = read_source(in manifest.as_slice());
         if data.failed || data.bytes.len() > MAX_MANIFEST {
@@ -364,91 +527,92 @@ fn prepare(
         }
         put(inout name, in "(no Loom.toml)");
     }
-    let mut seen = 0u64;
-    if !discover(in root, in "".as_bytes(), 0, inout seen, inout job.files) {
-        return failed_text(
-            in "cannot enumerate bounded package sources with portable paths",
-            req.json,
-        );
+    if !lean(in root, in FUNS, inout job.funs) || !lean(in root, in SPECS, inout job.specs) {
+        return failed_text(in "invalid or oversized extracted Lean source", req.json);
+    }
+    if !has_manifest {
+        return loose_sources(in root, in req, inout job, inout sources);
+    }
+    // The package graph is the one `vesper check` loads.
+    if job.scope.project.is_empty() {
+        job.scope.project.extend(in root);
+    }
+    let mut session = host_session_new();
+    let graph = match read_source_graph(
+        inout session,
+        in root,
+        in job.scope.project.as_slice(),
+        job.scope.registry,
+    ) {
+        SourceRead::SourceGraphRead(graph) => graph,
+        SourceRead::SourceGraphRefused(message) =>
+            return refused_load(in root, in req, inout job, in message.as_slice()),
+    };
+    // The root's source files are the first modules.
+    for module in graph.modules {
+        if module.package != 0 || module.file.is_empty() {
+            break;
+        }
+        if !portable_path(in module.file.as_slice()) || count(in job.files) >= MAX_FILES {
+            return failed_text(
+                in "cannot enumerate bounded package sources with portable paths",
+                req.json,
+            );
+        }
+        push(inout job.files, in module.file.as_slice());
     }
     if count(in job.files) == 0 {
         return failed_text(in "package has no .ves sources", req.json);
     }
-    if !lean(in root, in FUNS, inout job.funs) || !lean(in root, in SPECS, inout job.specs) {
-        return failed_text(in "invalid or oversized extracted Lean source", req.json);
+    // The package documents only when `vesper check` accepts it. A dependency's
+    // child pages rest on the check of the package that asked for them.
+    if job.scope.project.as_slice().eq(in root) {
+        if let Option::Some(refusal) = check_refusal(in root) {
+            let file = refused_file(in job.files, in refusal.file.as_slice());
+            let mut message = ChunkSeq::new[u8]();
+            if !file.is_empty() {
+                message.extend(in file.as_slice());
+                message.extend(in ": ".as_bytes());
+            }
+            message.extend(in refusal.message.as_slice());
+            return failed_run(in message.as_slice(), req.json);
+        }
     }
-    // Sugar is expanded before the source is read, as `vesper check` does.
-    let sugar = if has_manifest {
-        let mut session = host_session_new();
-        sugar_expansions(inout session, in root)
-    } else {
-        no_sugar_expansions()
-    };
-    for i in 0..count(in job.files) {
-        let file = get(in job.files, i);
-        let path = join(in root, in file.as_slice(), false);
-        let mut src = read_source(in path.as_slice());
-        if src.failed {
-            return file_error(in file.as_slice(), in src.error.as_slice(), req.json);
+    let mut next = 0u64;
+    for module in graph.modules {
+        if next >= count(in job.files) {
+            break;
         }
-        src.bytes = self::assembly::expanded_source(in sugar.pairs, in src.bytes.as_slice());
-        if (sources.bytes.len() +% src.bytes.len()) > MAX_PACKAGE_SOURCE {
-            return failed_text(in "package source byte budget exceeded", req.json);
-        }
-        let href = page_path(in file.as_slice(), true);
-        add_page(inout job.symbols, in file.as_slice(), in href.as_slice());
-        guard let Option::Some(text) = String::from_utf8(in src.bytes.as_slice()) else {
-            return failed_text(in "documentation input is not UTF-8", req.json);
-        };
-        let mut diags = diags_new();
-        let tokens = lex_raw(in src.bytes.as_slice(), inout diags);
-        let budget = budget_error(in tokens);
-        if !diags.code.is_empty() || !budget.is_empty() {
-            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
-        }
-        let lowered = lower_source(in text.as_str());
-        if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
-            return checked_file(in file.as_slice(), in src.bytes.as_slice(), req.json, inout job);
-        }
-        if !lowered.ast.m_uses.is_empty() || !lowered.ast.m_model_uses.is_empty() {
-            imports = true;
-        }
-        if !inventory(
-            inout job.symbols,
-            in lowered.ast,
-            true,
-            false,
-            in src.bytes.as_slice(),
-            in tokens,
-        ) {
-            return failed_text(in "intra-doc link budget exceeded", req.json);
-        }
-        push(inout sources, in src.bytes.as_slice());
-    }
-    if has_manifest || imports {
-        let registry = job.scope.registry;
-        let errors = self::assembly::check(
-            inout job.symbols,
-            inout job.scope,
-            registry,
-            in root,
-            in manifest_bytes.as_slice(),
-            in job.files,
-            in sources,
-            !req.baseline.is_empty(),
-            in sugar,
-            inout api,
-            inout job.assembly_key,
-            inout job.graph,
-            inout job.layouts,
+        let file = get(in job.files, next);
+        let added = add_source(
+            in req,
+            inout job,
+            in file.as_slice(),
+            in module.text.as_slice(),
+            inout sources,
         );
-        if !errors.is_empty() {
-            return failed_run(in errors.as_slice(), req.json);
+        if added.declined || !added.error.is_empty() {
+            return added;
         }
-        job.package_checked = true;
-        if !api.is_empty() {
-            job.mif = @vesper/cli-commands::doc_store::interface_mif(in api.as_slice());
-        }
+        next = next +% 1;
+    }
+    let errors = self::assembly::check(
+        inout job.symbols,
+        inout job.scope,
+        in graph,
+        in job.files,
+        !req.baseline.is_empty(),
+        inout api,
+        inout job.assembly_key,
+        inout job.graph,
+        inout job.layouts,
+    );
+    if !errors.is_empty() {
+        return failed_run(in errors.as_slice(), req.json);
+    }
+    job.package_checked = true;
+    if !api.is_empty() {
+        job.mif = @vesper/cli-commands::doc_store::interface_mif(in api.as_slice());
     }
     job.manifest = manifest_bytes;
     success(req.json, ChunkSeq::new[u8]())
