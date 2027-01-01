@@ -1012,3 +1012,558 @@ end Vesper.OccurrenceRepresentation
 #print axioms Vesper.OccurrenceRepresentation.repeated_valid_pair_sources
 #print axioms Vesper.OccurrenceRepresentation.repeated_rejects_incompatible_relation
 #print axioms Vesper.OccurrenceRepresentation.repeated_wrong_snapshot_is_not_exchange
+
+namespace Vesper.PartialOccurrenceRepresentation
+open Vesper.Metatheory.Places
+open Vesper.OccurrenceRepresentation (Key address address_inj childKey child_distinct parentFor
+  parent_child RepresentsAt leafNode pairNode binaryFields representsAt_root)
+open Vesper.StrongUpdate.Graph (Node OwnedTree Valid StoreWalk)
+open Vesper.TypedPlaceRefinements (pathIndices)
+open Vesper.UpdateCorrespondence (verifyPath treeEnvironment pathWords owned_path)
+
+/-- A finite root table for physical owner-frame/local pairs. No separate
+owner roots for borrow slots. The producer must provide a representable
+injective table for the actual finite stack. -/
+structure RootTable (st : List Frame) where
+  encode : Nat → Nat → UInt64
+  decode : UInt64 → Option (Nat × Nat)
+  inverse : ∀ slot pos x, decode slot = some (pos,x) → encode pos x = slot
+  complete : ∀ pos fr x v, st[pos]? = some fr → fr.own[x]? = some v →
+    decode (encode pos x) = some (pos,x)
+
+def rootValue {st : List Frame} (table : RootTable st) (slot : UInt64) : Val :=
+  match table.decode slot with
+  | some (pos,x) => stGet st pos x
+  | none => .undef
+
+def partialValue {st : List Frame} (table : RootTable st) (key : Key) : Val :=
+  (rootValue table key.1).at key.2
+
+/-- An uninitialized cell has no graph node or incoming field edge. A
+partially initialized product can still be a structural parent, but that
+does not make its whole value readable through the PCG. -/
+def Live {st : List Frame} (table : RootTable st) (key : Key) : Prop :=
+  partialValue table key ≠ .undef
+
+def optionalChild (key : Key) (bit : Bool) (v : Val) : Option Nat :=
+  if v = .undef then none else some (address (childKey key bit))
+
+def partialNode (payload : Val → Int) (key : Key) (v : Val) : Node :=
+  match v with
+  | .pair a b =>
+    ⟨payload (.pair a b), fun k =>
+      if k = 0 then optionalChild key false a
+      else if k = 1 then optionalChild key true b else none⟩
+  | v => leafNode (payload v)
+
+theorem child_value_at {st : List Frame} {table : RootTable st} {key : Key} {a b : Val}
+    (shape : partialValue table key = .pair a b) :
+    partialValue table (childKey key false) = a ∧ partialValue table (childKey key true) = b := by
+  constructor <;> simp [partialValue, childKey, at_append] <;>
+    rw [show (rootValue table key.1).at key.2 = .pair a b from shape] <;> simp [Val.at]
+
+theorem partial_node_payload (payload : Val → Int) (key : Key) (v : Val) :
+    (partialNode payload key v).payload = payload v := by cases v <;> rfl
+
+noncomputable def partialKeyAt {st : List Frame} (table : RootTable st) (addr : Nat) : Option Key := by
+  classical
+  exact if h : ∃ key : Key, Live table key ∧ address key = addr then
+    some (Classical.choose h) else none
+
+theorem partial_key_hit {st : List Frame} {table : RootTable st} {key : Key}
+    (live : Live table key) : partialKeyAt table (address key) = some key := by
+  classical
+  unfold partialKeyAt
+  split
+  · rename_i h
+    have same := address_inj (Classical.choose_spec h).2
+    rw [same]
+  · rename_i no
+    exact False.elim (no ⟨key, live, rfl⟩)
+
+theorem partial_key_sound {st : List Frame} {table : RootTable st} {addr : Nat} {key : Key}
+    (hit : partialKeyAt table addr = some key) :
+    Live table key ∧ address key = addr := by
+  classical
+  unfold partialKeyAt at hit
+  split at hit
+  · rename_i h
+    have eq := Option.some.inj hit
+    rw [← eq]
+    exact Classical.choose_spec h
+  · simp at hit
+
+noncomputable def partialStore {st : List Frame} (table : RootTable st) (payload : Val → Int) :
+    Vesper.StrongUpdate.Graph.Store :=
+  fun i => (partialKeyAt table i).map (fun key => partialNode payload key (partialValue table key))
+
+theorem partial_store_at {st : List Frame} {table : RootTable st} {payload : Val → Int} {key : Key}
+    (live : Live table key) :
+    partialStore table payload (address key) = some (partialNode payload key (partialValue table key)) := by
+  simp [partialStore, partial_key_hit live]
+
+theorem partial_store_absent {st : List Frame} {table : RootTable st} {payload : Val → Int} {key : Key}
+    (absent : partialValue table key = .undef) :
+    partialStore table payload (address key) = none := by
+  classical
+  unfold partialStore partialKeyAt
+  split
+  · rename_i h
+    have eq := address_inj (Classical.choose_spec h).2
+    have live := (Classical.choose_spec h).1
+    exact False.elim (live (by rwa [eq]))
+  · rfl
+
+noncomputable def partialParent {st : List Frame} (table : RootTable st) :
+    Nat → Option (Sum UInt64 (Nat × Nat)) :=
+  fun i => (partialKeyAt table i).map parentFor
+
+noncomputable def partialRoot {st : List Frame} (table : RootTable st) (slot : UInt64) : Option Nat := by
+  classical
+  exact if Live table (slot,[]) then some (address (slot,[])) else none
+
+theorem partial_field {st : List Frame} {table : RootTable st} {payload : Val → Int}
+    {i : Nat} {n : Node} {k j : Nat}
+    (hit : partialStore table payload i = some n) (edge : n.field k = some j) :
+    ∃ key a b bit, Live table key ∧ address key = i ∧
+      partialValue table key = .pair a b ∧ n.payload = payload (.pair a b) ∧
+      Live table (childKey key bit) ∧ k = (if bit then 1 else 0) ∧
+      j = address (childKey key bit) := by
+  cases keys : partialKeyAt table i with
+  | none => simp [partialStore, keys] at hit
+  | some key =>
+    have facts := partial_key_sound keys
+    have eq : partialNode payload key (partialValue table key) = n := by
+      simpa [partialStore, keys] using hit
+    subst n
+    cases shape : partialValue table key with
+    | nat _ => simp [partialNode, shape, leafNode] at edge
+    | buf => simp [partialNode, shape, leafNode] at edge
+    | hdl _ => simp [partialNode, shape, leafNode] at edge
+    | undef => simp [partialNode, shape, leafNode] at edge
+    | pair a b =>
+      by_cases zero : k = 0
+      · by_cases present : a = .undef
+        · simp [partialNode, shape, optionalChild, zero, present] at edge
+        · have next : Live table (childKey key false) := by
+            simpa [Live, (child_value_at shape).1] using present
+          exact ⟨key,a,b,false,facts.1,facts.2,shape,by simp [partial_node_payload],next,
+            zero,by simpa [partialNode, shape, optionalChild, zero, present] using edge.symm⟩
+      · by_cases one : k = 1
+        · by_cases present : b = .undef
+          · simp [partialNode, shape, optionalChild, one, present] at edge
+          · have next : Live table (childKey key true) := by
+              simpa [Live, (child_value_at shape).2] using present
+            exact ⟨key,a,b,true,facts.1,facts.2,shape,by simp [partial_node_payload],next,
+              one,by simpa [partialNode, shape, optionalChild, zero, one, present] using edge.symm⟩
+        · simp [partialNode, shape, zero, one] at edge
+
+noncomputable def partialTree {st : List Frame} (table : RootTable st) (payload : Val → Int) :
+    OwnedTree UInt64 (partialStore table payload) := by
+  classical
+  refine ⟨partialRoot table, partialParent table, ?_, ?_⟩
+  · intro slot i hit
+    unfold partialRoot at hit
+    split at hit
+    · rename_i live
+      have eq := Option.some.inj hit
+      subst i
+      exact ⟨⟨_, partial_store_at live⟩,
+        by simp [partialParent, partial_key_hit live, parentFor]⟩
+    · simp at hit
+  · intro i n k j _ hit edge
+    obtain ⟨key,a,b,bit,live,here,shape,_,next,rfl,rfl⟩ := partial_field hit edge
+    exact ⟨⟨_, partial_store_at next⟩,
+      by simp [partialParent, partial_key_hit next, parent_child, here]⟩
+
+/-- Graph validity is genuinely about present physical edges, not merely
+the PCG. Moved holes do not demand a relation to a fabricated value. -/
+def PartialCompatible {st : List Frame} (table : RootTable st) (payload : Val → Int)
+    (rel : Vesper.StrongUpdate.Graph.Relation) : Prop :=
+  ∀ key a b, Live table key → partialValue table key = .pair a b →
+    (a ≠ .undef → rel (payload (.pair a b)) 0 (payload a)) ∧
+    (b ≠ .undef → rel (payload (.pair a b)) 1 (payload b))
+
+theorem partial_valid {st : List Frame} {table : RootTable st} {payload : Val → Int}
+    {rel : Vesper.StrongUpdate.Graph.Relation}
+    (compatible : PartialCompatible table payload rel) :
+    Valid rel (partialStore table payload) := by
+  intro i n hit k j edge
+  obtain ⟨key,a,b,bit,live,_,shape,pay,next,rfl,rfl⟩ := partial_field hit edge
+  refine ⟨_, partial_store_at next, ?_⟩
+  have ok := compatible key a b live shape
+  rw [pay, partial_node_payload]
+  cases bit
+  · rw [(child_value_at shape).1]
+    exact ok.1 (by simpa [Live, (child_value_at shape).1] using next)
+  · rw [(child_value_at shape).2]
+    exact ok.2 (by simpa [Live, (child_value_at shape).2] using next)
+
+/-- Every genuinely initialized subtree has the complete occurrence
+representation of #12464, even when an unrelated ancestor/sibling is
+partially moved. -/
+theorem initialized_rep {st : List Frame} {table : RootTable st} {payload : Val → Int}
+    {key : Key} {v : Val} {ty : Ty}
+    (shape : partialValue table key = v) (typed : VT v ty) :
+    RepresentsAt payload (partialStore table payload) (address key) v := by
+  have live : Live table key := by
+    rw [Live, shape]
+    intro empty
+    rw [empty] at typed
+    exact vt_not_undef typed
+  induction v generalizing key ty with
+  | nat n => simpa [RepresentsAt, partialNode, shape] using (partial_store_at (payload := payload) live)
+  | buf => simpa [RepresentsAt, partialNode, shape] using (partial_store_at (payload := payload) live)
+  | hdl r => simpa [RepresentsAt, partialNode, shape] using (partial_store_at (payload := payload) live)
+  | undef => exact False.elim (vt_not_undef typed)
+  | pair a b ihA ihB =>
+    cases ty <;> simp [VT] at typed
+    rename_i ta tb
+    have aPresent : a ≠ .undef := by
+      intro empty
+      rw [empty] at typed
+      exact vt_not_undef typed.1
+    have bPresent : b ≠ .undef := by
+      intro empty
+      rw [empty] at typed
+      exact vt_not_undef typed.2
+    refine ⟨address (childKey key false), address (childKey key true), ?_, child_distinct key,
+      ihA (child_value_at shape).1 typed.1 (by simpa [Live, (child_value_at shape).1] using aPresent),
+      ihB (child_value_at shape).2 typed.2 (by simpa [Live, (child_value_at shape).2] using bPresent)⟩
+    have hit := partial_store_at (payload := payload) live
+    rw [shape] at hit
+    have same : partialNode payload key (.pair a b) =
+        pairNode (payload (.pair a b)) (address (childKey key false)) (address (childKey key true)) := by
+      unfold partialNode pairNode Vesper.OccurrenceRepresentation.binaryFields
+      simp [optionalChild, aPresent, bPresent]
+    rw [same] at hit
+    exact hit
+
+/-- Root-to-target walk needs only a typed subvalue. The whole ancestor
+does not need to be fully initialized. -/
+theorem initialized_walk {st : List Frame} {table : RootTable st} {payload : Val → Int}
+    (key : Key) (path : Path) {ty : Ty}
+    (typed : VT ((partialValue table key).at path) ty) :
+    StoreWalk (partialStore table payload) (address key) (pathIndices path)
+      (address (key.1, key.2 ++ path)) := by
+  induction path generalizing key with
+  | nil =>
+    cases key
+    simpa [pathIndices] using (StoreWalk.refl (h := partialStore table payload))
+  | cons bit path ih =>
+    have live : Live table key := by
+      intro empty
+      rw [empty, undef_at] at typed
+      exact vt_not_undef typed
+    cases shape : partialValue table key with
+    | nat n => cases bit <;> simp [shape, Val.at] at typed <;> exact False.elim (vt_not_undef typed)
+    | buf => cases bit <;> simp [shape, Val.at] at typed <;> exact False.elim (vt_not_undef typed)
+    | hdl r => cases bit <;> simp [shape, Val.at] at typed <;> exact False.elim (vt_not_undef typed)
+    | undef => exact False.elim (live shape)
+    | pair a b =>
+      have hit := partial_store_at (payload := payload) live
+      rw [shape] at hit
+      cases bit
+      · have t : VT ((partialValue table (childKey key false)).at path) ty := by
+          simpa [shape, Val.at, (child_value_at shape).1] using typed
+        have present : a ≠ .undef := by
+          intro empty
+          rw [(child_value_at shape).1, empty, undef_at] at t
+          exact vt_not_undef t
+        have edge : (partialNode payload key (.pair a b)).field 0 =
+            some (address (childKey key false)) := by simp [partialNode, optionalChild, present]
+        simpa [pathIndices, childKey, List.append_assoc] using
+          (StoreWalk.step hit edge (ih (childKey key false) t))
+      · have t : VT ((partialValue table (childKey key true)).at path) ty := by
+          simpa [shape, Val.at, (child_value_at shape).2] using typed
+        have present : b ≠ .undef := by
+          intro empty
+          rw [(child_value_at shape).2, empty, undef_at] at t
+          exact vt_not_undef t
+        have edge : (partialNode payload key (.pair a b)).field 1 =
+            some (address (childKey key true)) := by simp [partialNode, optionalChild, present]
+        simpa [pathIndices, childKey, List.append_assoc] using
+          (StoreWalk.step hit edge (ih (childKey key true) t))
+
+theorem partial_root_path {st : List Frame} {table : RootTable st}
+    (payload : Val → Int) {slot : UInt64} {path : Path} {ty : Ty}
+    (typed : VT ((rootValue table slot).at path) ty) :
+    verifyPath (treeEnvironment (partialTree table payload))
+      (partialStore table payload) ⟨slot, pathWords path⟩ = some (address (slot,path), true) ∧
+    RepresentsAt payload (partialStore table payload) (address (slot,path)) ((rootValue table slot).at path) := by
+  have live : Live table (slot,[]) := by
+    intro empty
+    have gone : rootValue table slot = .undef := by simpa [partialValue] using empty
+    rw [gone, undef_at] at typed
+    exact vt_not_undef typed
+  have root : (partialTree table payload).root slot = some (address (slot,[])) := by
+    change partialRoot table slot = _
+    simp [partialRoot, live]
+  have walk := initialized_walk (table := table) (payload := payload) (slot,[]) path
+    (by simpa [partialValue] using typed)
+  exact ⟨owned_path (partialTree table payload) root path (by simpa using walk),
+    initialized_rep rfl typed⟩
+
+
+theorem physical_root_value {st : List Frame} (table : RootTable st) {loc : Loc} {ty : Ty}
+    (typed : VT ((stGet st loc.pos loc.x).at loc.path) ty) :
+    rootValue table (table.encode loc.pos loc.x) = stGet st loc.pos loc.x := by
+  have pos := stGet_lt typed
+  let fr := st[loc.pos]
+  have frameHit : st[loc.pos]? = some fr := List.getElem?_eq_getElem pos
+  have valEq : stGet st loc.pos loc.x = fr.get loc.x := by simp [stGet, frameHit]
+  have initialized : VT ((fr.get loc.x).at loc.path) ty := by rwa [valEq] at typed
+  have ix := get_lt initialized
+  let v := fr.own[loc.x]
+  have valHit : fr.own[loc.x]? = some v := List.getElem?_eq_getElem ix
+  simp [rootValue, table.complete _ _ _ _ frameHit valHit]
+
+/-- Resolve the actual caller location directly from the existing model.
+A borrowed source root names its original owned frame/local and full
+path, not a fresh graph owner. This theorem covers partial local roots
+and reborrows independently of the separate capability-recovery module. -/
+theorem resolved_graph_path {P : Prog} {pre : List Frame} {fr : Frame} {G : Pcg}
+    {q : Vesper.Metatheory.Places.Place} {mu : Mu} {ty : Ty}
+    (stack : StackOK P (pre ++ [fr]))
+    (frame : FrameOK P pre pre.length fr G)
+    (read : G.read q = some ty) (writable : mu = .mut → G.Writable q)
+    (table : RootTable (pre ++ [fr])) (payload : Val → Int) :
+    let loc := resolve pre.length fr (q,(mu,ty))
+    let slot := table.encode loc.pos loc.x
+    let key : Key := (slot,loc.path)
+    (∃ owner H, (pre ++ [fr])[loc.pos]? = some owner ∧
+      FrameOK P (pre ++ [fr]) loc.pos owner H ∧
+      (owner.get loc.x).at loc.path = rd pre fr q) ∧
+    verifyPath (treeEnvironment (partialTree table payload))
+      (partialStore table payload) ⟨slot, pathWords loc.path⟩ = some (address key,true) ∧
+    RepresentsAt payload (partialStore table payload) (address key) (rd pre fr q) ∧
+    loc.mu = mu ∧
+    (match q.root with
+      | .own _ => loc.pos = pre.length
+      | .bor b => ∃ original, fr.slots[b]? = some original ∧
+          loc.pos = original.pos ∧ loc.x = original.x ∧
+          loc.path = original.path ++ q.path ∧
+          (mu = .mut → original.mu = .mut)) := by
+  let loc := resolve pre.length fr (q,(mu,ty))
+  have sound : SlotOK (pre ++ [fr]) (pre.length+1) loc (mu,ty) :=
+    arg_slot_ok (ss := []) (fr1 := fr) frame.vals frame.slots read
+      (fun _ => ⟨rfl,rfl⟩)
+  have actual : (stGet (pre ++ [fr]) loc.pos loc.x).at loc.path = rd pre fr q := by
+    rcases q with ⟨x | b, p⟩
+    · simp [loc, resolve, stGet, rd]
+    · obtain ⟨original, _, slot, _, older, _, _⟩ := read_bor frame.slots read
+      have value : stGet (pre ++ [fr]) original.pos original.x =
+          stGet pre original.pos original.x := stGet_congr (getElem_opt_append_lt older)
+      simp [loc, resolve, slot, rd, value]
+  have pos := stGet_lt sound.2.2
+  let owner := (pre ++ [fr])[loc.pos]
+  have hit : (pre ++ [fr])[loc.pos]? = some owner := List.getElem?_eq_getElem pos
+  obtain ⟨H, ok⟩ := stack.frames _ _ hit
+  have value : stGet (pre ++ [fr]) loc.pos loc.x = owner.get loc.x := by simp [stGet, hit]
+  have root := physical_root_value table sound.2.2
+  have initialized : VT ((rootValue table (table.encode loc.pos loc.x)).at loc.path) ty := by
+    rw [root]
+    exact sound.2.2
+  obtain ⟨verified, rep⟩ := partial_root_path payload initialized
+  rw [root, actual] at rep
+  refine ⟨⟨owner,H,hit,ok,by rwa [value] at actual⟩, verified, rep, resolve_mu _ _ _, ?_⟩
+  rcases q with ⟨x | b,p⟩
+  · rfl
+  · obtain ⟨original, t0, slot, mode, _, _, _⟩ := read_bor frame.slots read
+    have sameMode : mu = .mut → original.mu = .mut := by
+      intro hmut
+      obtain ⟨t1, cap⟩ := writable hmut
+      rw [mode] at cap
+      simp at cap
+      exact cap.1
+    simpa [loc, resolve, slot] using sameMode
+
+/-- The concrete source-model graph after a left field has been moved.
+Only the right field remains a live value; the root is a structural
+partial parent, not a fully initialized value. -/
+def partialExample : Frame := ⟨[.pair .undef (.nat 28)],[],[]⟩
+def reborrowExample : Frame := ⟨[],[⟨.mut,0,0,[true]⟩],[]⟩
+def partialExampleStack : List Frame := [partialExample,reborrowExample]
+
+def exampleTable : RootTable partialExampleStack := by
+  refine ⟨fun _ _ => 0, fun slot => if slot = 0 then some (0,0) else none, ?_, ?_⟩
+  · intro slot pos x hit
+    by_cases zero : slot = 0
+    · exact zero.symm
+    · simp [zero] at hit
+  · intro pos fr x v hit value
+    cases pos with
+    | zero =>
+      simp [partialExampleStack] at hit
+      subst fr
+      cases x with
+      | zero => rfl
+      | succ x => simp [partialExample] at value
+    | succ pos =>
+      cases pos with
+      | zero =>
+        simp [partialExampleStack] at hit
+        subst fr
+        simp [reborrowExample] at value
+      | succ pos => simp [partialExampleStack] at hit
+
+def partialPayload : Val → Int
+  | .nat n => Int.ofNat n
+  | .pair _ _ => -1
+  | _ => -2
+
+theorem example_root_shape :
+    rootValue exampleTable 0 = .pair .undef (.nat 28) := by rfl
+
+theorem example_moved_node_absent :
+    partialStore exampleTable partialPayload (address (0,[false])) = none :=
+  partial_store_absent rfl
+
+theorem example_partial_right_path :
+    verifyPath (treeEnvironment (partialTree exampleTable partialPayload))
+      (partialStore exampleTable partialPayload) ⟨0,pathWords [true]⟩ =
+      some (address (0,[true]),true) ∧
+    RepresentsAt partialPayload (partialStore exampleTable partialPayload)
+      (address (0,[true])) (.nat 28) := by
+  exact partial_root_path partialPayload (ty := .nat) (slot := 0) (path := [true]) trivial
+
+theorem example_moved_field_absent :
+    let h := partialStore exampleTable partialPayload
+    ∃ n, h (address (0,[])) = some n ∧ n.field 0 = none ∧
+      n.field 1 = some (address (0,[true])) := by
+  have live : Live exampleTable (0,[]) := by
+    change Val.pair .undef (.nat 28) ≠ .undef
+    intro empty
+    cases empty
+  refine ⟨_, partial_store_at live, ?_, ?_⟩
+  · rfl
+  · rfl
+
+theorem example_moved_path_rejected :
+    verifyPath (treeEnvironment (partialTree exampleTable partialPayload))
+      (partialStore exampleTable partialPayload) ⟨0,pathWords [false]⟩ = none := by
+  have live : Live exampleTable (0,[]) := by
+    change Val.pair .undef (.nat 28) ≠ .undef
+    intro empty
+    cases empty
+  have root : (partialTree exampleTable partialPayload).root 0 = some (address (0,[])) := by
+    change partialRoot exampleTable 0 = _
+    simp [partialRoot, live]
+  obtain ⟨_, parent⟩ := (partialTree exampleTable partialPayload).root_live _ _ root
+  obtain ⟨n, atRoot, absent, _⟩ := example_moved_field_absent
+  simp [verifyPath, pathWords, Vesper.UpdateCorrespondence.firstCursor,
+    Vesper.UpdateCorrespondence.advance, treeEnvironment, root, parent, atRoot, absent]
+
+theorem example_only_present_edge_valid :
+    Valid (fun parent key child => parent = -1 ∧ key = 1 ∧ child = 28)
+      (partialStore exampleTable partialPayload) := by
+  apply partial_valid
+  intro key a b live shape
+  -- Keep this control concrete: the only non-leaf is the partial root.
+  rcases key with ⟨slot,path⟩
+  have slotZero : slot = 0 := by
+    by_cases eq : slot = 0
+    · exact eq
+    · have ne := eq
+      have undef : rootValue exampleTable slot = .undef := by simp [rootValue, exampleTable, ne]
+      simp [partialValue, Live, undef, undef_at] at live
+  subst slot
+  cases path with
+  | nil =>
+    change Val.pair .undef (.nat 28) = .pair a b at shape
+    cases shape
+    simp [partialPayload]
+  | cons bit path =>
+    cases bit <;>
+      simp [partialValue, example_root_shape, Val.at, undef_at] at shape
+    cases path <;> simp [Val.at] at shape
+
+
+def partialExamplePcg : Pcg := ⟨[.pair (.moved .nat) (.full .nat)],[]⟩
+def reborrowExamplePcg : Pcg := ⟨[],[(.mut,.nat)]⟩
+
+theorem example_partial_owner_frame : FrameOK [] [] 0 partialExample partialExamplePcg := by
+  refine ⟨?_,trivial,partialExamplePcg,.nil _,?_⟩
+  · simp [partialExample, partialExamplePcg, VSL, VS, VT]
+  · simp [partialExamplePcg, Done, Sh.dropOK, Ty.kind, Mode.Le]
+
+theorem example_reborrow_frame :
+    FrameOK [] [partialExample] 1 reborrowExample reborrowExamplePcg := by
+  refine ⟨trivial,?_,reborrowExamplePcg,.nil _,?_⟩
+  · simp [reborrowExample, reborrowExamplePcg, SlotsOK, SlotOK, stGet,
+      partialExample, Frame.get, Val.at, VT]
+  · simp [reborrowExamplePcg, Done]
+
+private theorem example_only_slot {i a : Nat} {l : Loc}
+    (hit : slotAt partialExampleStack i a = some l) : i = 1 ∧ a = 0 := by
+  cases i with
+  | zero => simp [slotAt, partialExampleStack, partialExample] at hit
+  | succ i =>
+    cases i with
+    | zero =>
+      cases a with
+      | zero => exact ⟨rfl,rfl⟩
+      | succ a => simp [slotAt, partialExampleStack, reborrowExample] at hit
+    | succ i => simp [slotAt, partialExampleStack] at hit
+
+theorem example_stack_ok : StackOK [] partialExampleStack := by
+  constructor
+  · change PreOK [] ([partialExample] ++ [reborrowExample])
+    apply preOK_snoc.mpr
+    refine ⟨?_,reborrowExamplePcg,example_reborrow_frame⟩
+    change PreOK [] ([] ++ [partialExample])
+    apply preOK_snoc.mpr
+    refine ⟨?_,partialExamplePcg,example_partial_owner_frame⟩
+    intro i f hit
+    simp at hit
+  · intro i a j b la lb first second distinct _ _
+    obtain ⟨rfl,rfl⟩ := example_only_slot first
+    obtain ⟨rfl,rfl⟩ := example_only_slot second
+    exact False.elim (distinct.elim (fun h => h rfl) (fun h => h rfl))
+
+theorem example_reborrow_graph_path :
+    let loc := resolve 1 reborrowExample (⟨.bor 0,[]⟩,(.mut,.nat))
+    loc = ⟨.mut,0,0,[true]⟩ ∧
+    verifyPath (treeEnvironment (partialTree exampleTable partialPayload))
+      (partialStore exampleTable partialPayload)
+      ⟨exampleTable.encode loc.pos loc.x, pathWords loc.path⟩ = some (address (0,[true]),true) ∧
+    RepresentsAt partialPayload (partialStore exampleTable partialPayload)
+      (address (0,[true])) (.nat 28) := by
+  have path := resolved_graph_path (pre := [partialExample]) (fr := reborrowExample)
+    (G := reborrowExamplePcg) (q := ⟨.bor 0,[]⟩) (mu := .mut) (ty := .nat)
+    example_stack_ok example_reborrow_frame rfl (fun _ => ⟨.nat,rfl⟩)
+    exampleTable partialPayload
+  exact ⟨rfl,path.2.1,path.2.2.1⟩
+
+theorem example_no_root_capability :
+    partialExamplePcg.read ⟨.own 0,[]⟩ = none ∧
+      partialExamplePcg.read ⟨.own 0,[false]⟩ = none ∧
+      partialExamplePcg.read ⟨.own 0,[true]⟩ = some .nat := by
+  exact ⟨rfl,rfl,rfl⟩
+
+end Vesper.PartialOccurrenceRepresentation
+
+#print axioms Vesper.PartialOccurrenceRepresentation.child_value_at
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_node_payload
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_key_hit
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_key_sound
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_store_at
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_store_absent
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_field
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_valid
+#print axioms Vesper.PartialOccurrenceRepresentation.initialized_rep
+#print axioms Vesper.PartialOccurrenceRepresentation.initialized_walk
+#print axioms Vesper.PartialOccurrenceRepresentation.partial_root_path
+#print axioms Vesper.PartialOccurrenceRepresentation.physical_root_value
+#print axioms Vesper.PartialOccurrenceRepresentation.resolved_graph_path
+#print axioms Vesper.PartialOccurrenceRepresentation.example_root_shape
+#print axioms Vesper.PartialOccurrenceRepresentation.example_moved_node_absent
+#print axioms Vesper.PartialOccurrenceRepresentation.example_partial_right_path
+#print axioms Vesper.PartialOccurrenceRepresentation.example_moved_field_absent
+#print axioms Vesper.PartialOccurrenceRepresentation.example_moved_path_rejected
+#print axioms Vesper.PartialOccurrenceRepresentation.example_only_present_edge_valid
+#print axioms Vesper.PartialOccurrenceRepresentation.example_partial_owner_frame
+#print axioms Vesper.PartialOccurrenceRepresentation.example_reborrow_frame
+#print axioms Vesper.PartialOccurrenceRepresentation.example_stack_ok
+#print axioms Vesper.PartialOccurrenceRepresentation.example_reborrow_graph_path
+#print axioms Vesper.PartialOccurrenceRepresentation.example_no_root_capability
