@@ -11331,7 +11331,7 @@ Routes are data: a program registers each method and path pattern, such as `/v1/
 Prism encodes RFC 9110 HTTP and RFC 6455 WebSocket state machines directly into substructural modal types:
 
 + `linear struct Responder[S]` is parameterized by typestate `S` (`HeadersPending` or `StreamingBody`). Consuming transitions such as `res.json(status, in payload)`, `res.problem(status, msg)`, or `res.upgrade_websocket(in req)` discharge `Responder[HeadersPending]` and return the `ResponseSent` receipt required by the router signature. Omitting a reply on an error branch or dropping a WebSocket session without a close handshake fails compilation under Theorem 2 (Total Linear Exhaustion).
-+ Socket disconnects and request deadlines use *Pulse*'s abortable `Cancel` effect (`q = affine`), while `TenantDb`, `Storage`, and socket DMA flushes (`Net`) are `linear effect` (`q = linear`). Before a linear `DbTxn` is acquired, `Cancel::check()?` may return through the connection handler's unwind boundary. Once `let mut db_tx: DbTxn = TenantDb::begin_write(...)` is live, `[T-Let]` rejects `linear ⊑ res(Cancel)` because `linear ⊑ affine` is false. Under this baseline rule, timeout or disconnect aborts wait until `db_tx.commit()` or `db_tx.rollback()` discharges the transaction.
++ Socket disconnects and request deadlines use *Pulse*'s abortable `Cancel` effect (`q = affine`), while `TenantDb`, `Storage`, and socket DMA flushes (`Net`) are `linear effect` (`q = linear`). A handler holds a linear `Responder`, so an abort cannot leave the handler itself: work that may be cancelled runs in `res.until_cancelled`, whose `Cancel::check()` gives it up and returns to the handler. Once `let mut db_tx: DbTxn = TenantDb::begin_write(...)` is live, `[T-Let]` rejects `linear ⊑ res(Cancel)` because `linear ⊑ affine` is false. Under this baseline rule, timeout or disconnect aborts wait until `db_tx.commit()` or `db_tx.rollback()` discharges the transaction.
 
 === 36.3 Middleware as Lexical Effect Handlers and Disjoint Shard State
 <ch-33-3>
@@ -11568,24 +11568,28 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux.
 
-The `Cancel` effect is not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
+`@vesper/prism-shards` (`packages/vesper-prism-shards`) runs one server loop for each core, on Linux. `shards_fork(core_count())` makes the process into that many, each of which goes on from the call with a number of its own, makes its own state, and listens with `server_listen_shared` on the port all of them serve, where the kernel gives each new connection to one. The shards share no memory and take no locks, so what one changes the others do not see. A shard is a process rather than a thread so that it has regions of its own, which a thread that C started does not (`E0832`). The program calls `shards_fork` before it starts a thread. Shard 0 ends the others with `shards_stop`, and they are killed if it ends without. The shards are not pinned to cores.
+
+`@vesper/prism-uring` (`packages/vesper-prism-uring`) serves a `Server` over `io_uring`, on Linux. `uring_new` makes a ring, and `uring_serve` repeats a turn that waits for completions and for the listener, accepts, calls the handler and asks the kernel for the next reads and writes. A connection's bytes go through its pipe, as they do under `@vesper/prism-tls`, and `server_pump` lends the pipes to the layer that fills and drains them, which for plain HTTP is `uring_plain`. The ring accepts with `accept`, keeps one read and one write of a connection in the kernel at a time, and cancels them before it closes a connection that the server has let go. The kernel reads into and writes from buffers that the driver owns, so bytes are copied between them and the pipe. A shard makes its own ring. For TLS, `secure_pump` of `@vesper/prism-tls` is the layer: a turn is `uring_receive`, `secure_pump`, `server_answer`, `secure_pump` and `uring_send` on `secure.server`. `serve`, without a ring, waits with `poll`.
+
+`res.until_cancelled(inout state, work)` runs `work` with a handler for Pulse's `Cancel`: the first `Cancel::check()` made after the request is past its deadline, or its client has closed or reset the connection, gives the work up, and the call returns `None`. What the work had changed stays changed, and the handler still holds its responder. `work` can perform no effect besides `Cancel` (#link("https://github.com/robot-head/vesper/issues/12164")[issue 12164]). A handler whose work has other effects handles `Cancel` itself, asking `peer_stream_reset` and `deadline_passed` in its clause. Nothing cancels work that does not ask.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
 <ch-34>
 #chapter-deck[Session Endpoints, RDMA Lifetimes, Protocol Projection, and Quorum Models]
 
-*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects `@choreography` protocols into dual `Session` endpoints. `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
+*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects a `@choreography` protocol into one function for each role (#link(<ch-34-3>)[Section 37.3]). `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
 
 === 37.1 Deadlock-Free Session Typing, RDMA Registration, and Consensus Guarantees
 <ch-34-1>
-`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The WASI macro runs with `macro_emits_effects = []` (#link(<ch-6-4>)[Section 7.4]) and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
+`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The compiler builds the projection in, and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
 
 Chorus types every protocol channel as a `Mode::Linear` `Session[P]` obligation stepping through `Send[Msg, Next]`, `Recv[Msg, Next]`, `Select[L, R]`, `Offer[L, R]`, and `End`. Under Theorem 2 and #link(<ch-4>)[Chapter 4]'s `[T-Let]` Resumption Frame Condition, every channel must reach `End` or transition explicitly onto a fault-recovery handler on transport failure (`NetFail`). Dropped mid-handshake streams and out-of-order replies fail at compile time.
 
 In Rust `ibverbs` wrappers, registering a memory region (`ibv_reg_mr`) and posting one-sided `IBV_WR_RDMA_WRITE` work requests requires `unsafe` or heap `Arc` guards because mutating or dropping host buffers before the RNIC posts a Completion Queue Entry (`ibv_wc`) causes DMA corruption or PCIe faults. Chorus allocates registered regions in Hardware Domain 1 (`DmaSlab` 2 MiB hugepages, #link(<ch-12-3>)[Section 13.3]) and returns a `Mode::Linear` `InFlightRdmaOp[B]` token on Queue Pair submission so host memory stays live and unaliased until *Vesper Pulse* harvests the RNIC completion.
 
-Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed.
+Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed. `@vesper/chorus-sim` runs such clusters on the SimPulse scheduler: `run_cluster` for Raft and `run_paxos` for Multi-Paxos.
 
 Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) translates projected Chorus roles into `EffM` state machines and checks *Election Safety* (at most one leader per term) and *Log-Matching* via quorum-intersection arithmetic (`omega`).
 
@@ -11667,7 +11671,7 @@ linear effect RdmaQp {
 
 === 37.3 Endpoint Projection (`@choreography`) for Zero-Copy Quorum Replication
 <ch-34-3>
-A single `@choreography` block lets Vesper Forge (`@vesper/loom-host`) project synchronized `Leader` and `Follower` functions without global-heap allocation:
+A single `@choreography` function is projected into synchronized `Leader` and `Follower` functions:
 
 ```
 copy struct AppendAck {
@@ -11677,13 +11681,21 @@ copy struct AppendAck {
     accepted: WireFlag8,
 }
 
-// Global choreography: verified mergeable & projected to `Leader` and `Follower` endpoints in <80us!
-@choreography(roles = [Leader, Follower])
+// The transport is an effect: the program declares it and handles it.
+effect ReplicaLink {
+    fn write_ring_va(to: u64, hdr: RaftAppendWireHeader, batch_dma: DmaSlice);
+    fn await_ring_va(from: u64, ring_va: RemoteSlotGrant);
+    fn send_ack(to: u64, ack: AppendAck);
+    fn recv_ack(from: u64) -> AppendAck;
+}
+
+// Lowered to `raft_replicate_slot_leader` and `raft_replicate_slot_follower`.
+@choreography(roles = [Leader, Follower], via = ReplicaLink)
 fn raft_replicate_slot(
     Leader.hdr: RaftAppendWireHeader,
     Leader.batch_dma: DmaSlice,
     Follower.ring_va: RemoteSlotGrant,
-) -> Leader.AppendAck {
+) -> Leader.AppendAck eff [ReplicaLink] {
     // 1. One-sided RDMA WRITE_WITH_IMM delivers payload into Follower's dedicated single-flight slot
     //    and posts a CQ completion fence before Follower snapshots/revokes the Type-2 Memory Window:
     rdma_write_imm Leader.(hdr, batch_dma) -> Follower.ring_va;
@@ -11691,7 +11703,17 @@ fn raft_replicate_slot(
     let Follower.ack: AppendAck = Follower.fence_snapshot_persist_and_ack(sink ring_va);
     comm Follower.ack -> Leader
 }
+```
 
+`@choreography(roles = [..], via = E)` lowers the function once for each role. Role `R`'s function is named `f_r`, takes the `R.` parameters and returns a value only if the result type is `-> R.T`. Every statement of the body names the role that runs it, and each function keeps its own:
+
+- `comm A.x -> B;` calls `E::send_x` in `A` and binds `x` to `E::recv_x` in `B`. Both pass the other role's place in `roles`. As the body's last statement, what `B` receives is its result.
+- `rdma_write_imm A.(x, y) -> B.z;` calls `E::write_z` in `A` and `E::await_z` in `B`.
+- `if A.condition { .. } else { .. }` is a choice that `A` makes. `select A -> B;` at the start of both branches tells `B` which way it went (`E::choose` and `E::chosen`). A role that is not told has to do the same in both branches, or the compiler rejects the choreography.
+
+Any handler of `E` is a transport, so one protocol runs over RDMA, a session, or a scripted test.
+
+```
 // Projected Leader quorum driver combining local WAL write (Section 1.4) + parallel RDMA fan-out:
 fn commit_quorum_batch(
     inout node.{term, commit_index, peers}: RaftLeaderState,
@@ -11766,7 +11788,7 @@ theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
 
 === 37.5 Self-Hosted Endpoint Projection and Mergeability Verifier (`@vesper/chorus`)
 <ch-34-5>
-`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, and deterministic `SimNet` fault injection.
+`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, a Multi-Paxos server (module `paxos`), and deterministic `SimNet` fault injection. A Multi-Paxos server turns messages and timeouts into messages; `run_paxos` in `@vesper/chorus-sim` runs a seeded cluster of them under lost, repeated and reordered messages, two-way and one-way partitions, skewed clocks and crashes, reports a slot for which two servers learn different values, and replays a run from its journal.
 
 
 == 38. Vesper Quarry: Hermetic SQL, Buffer Pools, and AoSoA Execution

@@ -372,6 +372,18 @@ use self::{
 };
 use self::benchmark::{BENCH_MARK, lower_aligned_input, region_loans};
 use self::ebpf_attrs::{attribute_problem, bad_attribute_text, pointer_names};
+use self::choreography::{
+    CHOREOGRAPHY_ATTRIBUTE,
+    Choreography,
+    choreography_attr,
+    choreography_none,
+    choreography_statement,
+    own_qualifier,
+    report,
+    role_ending,
+    role_function_name,
+    take_qualifier,
+};
 use self::effect_aliases::expand_effect_aliases;
 use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
@@ -581,6 +593,8 @@ pub struct L {
     pipe_params: bool,
     // Whether the last `declaration` was `pub` (its tuple's `bool`).
     decl_public: bool,
+    // The `@choreography` function being lowered, if any.
+    choreo: Choreography,
     buf: String,
     s: Syms,
     // Test blocks are parsed (`include_tests`), as in the template-scopes
@@ -702,7 +716,7 @@ pub fn kind(in l: L) -> u8 {
     tk(in l, idx(in l, 0))
 }
 
-fn nth(in l: L, n: u64) -> u8 {
+pub fn nth(in l: L, n: u64) -> u8 {
     let mut r: u32 = 0;
     if let Option::Some(v) = l.p.rank.try_get(l.pos) {
         r = v;
@@ -852,7 +866,7 @@ pub fn eat(inout l: L, k: u8) -> bool {
 }
 
 // `Parser::expect`: its diagnostic is the front end's.
-fn expect(inout l: L, k: u8) {
+pub fn expect(inout l: L, k: u8) {
     eat(inout l, k);
 }
 
@@ -978,7 +992,7 @@ fn val_insert(inout l.{vals, vals_trail}: L, sym: u32) {
     val_declare(inout l, sym, none(), false, none(), false);
 }
 
-fn val_declare(
+pub fn val_declare(
     inout l.{vals, vals_trail}: L,
     sym: u32,
     ty: u32,
@@ -2028,7 +2042,7 @@ pub fn receiver_marker(pass: u8) -> Str {
 }
 
 // `Parser::pass`: the pass, plus 4 when it was written.
-fn pass(inout l: L) -> u8 {
+pub fn pass(inout l: L) -> u8 {
     let k = kind(in l);
     if k == k_in() {
         bump(inout l);
@@ -3178,6 +3192,10 @@ fn declaration(inout l: L) -> u32 {
             grammar.marked = true;
             continue;
         }
+        if at(in l, k_at()) && at_text(in l, 1, in CHOREOGRAPHY_ATTRIBUTE) {
+            choreography_attr(inout l);
+            continue;
+        }
         if !public && at_word(in l, 0, w_pub()) && pub_item_follows(in l) {
             bump(inout l);
             public = true;
@@ -3468,20 +3486,50 @@ fn declaration(inout l: L) -> u32 {
         });
         item_node(inout l, 3, e.raw())
     } else if k == k_fn() {
-        let first = l.ast.exprs.len();
-        let f = function(inout l, false, fip);
-        if benchmark {
-            lower_aligned_input(inout l, f, first);
+        // A choreography is lowered once for each of its roles.
+        let copies = if l.choreo.roles.is_empty() {
+            1
+        } else {
+            l.choreo.roles.len()
+        };
+        let choreography = !l.choreo.roles.is_empty();
+        let pos = l.pos;
+        let evc = l.evc;
+        let after = l.last;
+        let mut item = none();
+        for copy in 0..copies {
+            l.pos = pos;
+            l.evc = evc;
+            l.last = after;
+            if choreography {
+                l.choreo.role = wrapping_u32(copy +% 1);
+            }
+            let first = l.ast.exprs.len();
+            let f = function(inout l, false, fip);
+            if benchmark {
+                lower_aligned_input(inout l, f, first);
+            }
+            if xdp {
+                check_xdp_function(inout l, f, start);
+            }
+            if realtime {
+                realtime_callback(inout l, f, start);
+            } else if public || fip || has_run_attr || inspect || limited || xdp {
+                set_fn_start(inout l, f, start);
+            }
+            if copy != 0 {
+                tell_copies_apart(inout l, f, first, copy);
+            }
+            let lowered = item_node(inout l, 2, f);
+            if copy == 0 {
+                item = lowered;
+            } else {
+                l.extra.push(lowered);
+            }
         }
-        if xdp {
-            check_xdp_function(inout l, f, start);
-        }
-        if realtime {
-            realtime_callback(inout l, f, start);
-        } else if public || fip || has_run_attr || inspect || limited || xdp {
-            set_fn_start(inout l, f, start);
-        }
-        item_node(inout l, 2, f)
+        l.choreo.role = 0;
+        l.choreo.roles.clear();
+        item
     } else if k == k_impl() {
         impl_decl(inout l, start)
     } else {
@@ -3530,6 +3578,29 @@ fn set_fn_start(inout l: L, f: u32, start: u64) {
     let mut v = fn_at(in l, f);
     v.start = n32(start);
     l.ast.fns.set(idx_from_raw[FnNode](f), v);
+}
+
+// The roles' functions are lowered from one declaration, and core typing
+// checks a function, and records a block's type, under its span. Each copy
+// past the first ends its function, blocks and branches `copy` bytes later, so
+// that each has its own.
+fn tell_copies_apart(inout l.{ast.fns, ast.exprs}: L, f: u32, first: u64, copy: u64) {
+    let id = idx_from_raw[FnNode](f);
+    if let Option::Some(found) = l.ast.fns.get(id) {
+        let mut v = found;
+        v.end = n32(widen_u64(v.end) +% copy);
+        l.ast.fns.set(id, v);
+    }
+    for i in first..l.ast.exprs.len() {
+        let at = idx_from_raw[ExprNode](wrapping_u32(i));
+        if let Option::Some(found) = l.ast.exprs.get(at) {
+            if found.kind == EX_BLOCK || found.kind == EX_IF {
+                let mut e = found;
+                e.end = n32(widen_u64(e.end) +% copy);
+                l.ast.exprs.set(at, e);
+            }
+        }
+    }
 }
 
 // Takes the pending bounds (`std::mem::take(&mut self.pending_bounds)`)
@@ -3996,7 +4067,14 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     } else {
         expect(inout l, k_fn());
     }
-    let name = lower(inout l);
+    let written = lower(inout l);
+    let choreography = l.choreo.role != 0;
+    let name = if choreography {
+        let ending = role_ending(in l);
+        role_function_name(inout l, written, ending)
+    } else {
+        written
+    };
     l.regions.clear();
     let views = l.view_scopes.len();
     let gs = generic_params(inout l, true, false);
@@ -4007,7 +4085,13 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
     }
     l.pending.clear();
     expect(inout l, k_l_paren());
+    l.choreo.owners.clear();
     let ps = params(inout l, k_r_paren());
+    let ps = if choreography {
+        own_params(inout l, ps)
+    } else {
+        ps
+    };
     for i in 0..list_len(in l.ast, ps) {
         if let Option::Some(p) = l.ast.params
             .get(idx_from_raw[ParamNode](list_at(in l.ast, ps, i)))
@@ -4031,7 +4115,11 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         let name = l.ast.names.intern(in GHOST_MEASURE_TYPE_NAME).id();
         named(inout l, name, args)
     } else if eat(inout l, k_arrow()) {
-        result_type(inout l)
+        if choreography {
+            own_result(inout l)
+        } else {
+            result_type(inout l)
+        }
     } else if infer_result {
         infer(inout l)
     } else {
@@ -4098,6 +4186,7 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         expect(inout l, k_semi());
         none()
     } else {
+        l.choreo.body = choreography;
         block(inout l)
     };
     l.inline_generics = previous;
@@ -4122,6 +4211,59 @@ pub fn function_with_result(inout l: L, op: bool, fip: bool, infer_result: bool)
         end: n32(end),
     });
     f.raw()
+}
+
+// An argument of a call that the lowering writes itself.
+pub fn push_arg(inout l.{ast.args, stk}: L, mode: u8, explicit: bool, value: u32) {
+    let a = l.ast.args.alloc(ArgNode { pass: mode, explicit, expr: value, projections: 0 });
+    l.stk.push(a.raw());
+}
+
+pub fn lower_name(inout l: L) -> u32 {
+    lower(inout l)
+}
+
+// Add the source bytes of the token `n` ahead to `text`.
+pub fn token_bytes(in l: L, n: u64, inout text: ChunkSeq[u8]) {
+    let i = idx(in l, n);
+    let from = tstart(in l, i);
+    let to = tend(in l, i);
+    for at in from..to {
+        text.push(l.p.src.try_get(at).unwrap_or(0));
+    }
+}
+
+// The parameters of `ps` that the role being lowered has.
+fn own_params(inout l: L, ps: u32) -> u32 {
+    let m = mark(in l);
+    for i in 0..list_len(in l.ast, ps) {
+        let owner = l.choreo.owners.try_get(i).unwrap_or(0);
+        if owner == l.choreo.role {
+            let p = list_at(in l.ast, ps, i);
+            push(inout l, p);
+        }
+    }
+    list_from(inout l, m)
+}
+
+// `-> R.T`: `R`'s function returns the value and the others nothing.
+fn own_result(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    let owner = take_qualifier(inout l);
+    if owner == 0 {
+        report(
+            inout l,
+            start,
+            start +% 1,
+            in "a choreography's result names the role that has it, as in `-> A.T`",
+        );
+    }
+    let ty = result_type(inout l);
+    if owner == l.choreo.role {
+        ty
+    } else {
+        unit(inout l)
+    }
 }
 
 // `region_parameters_into_row`: the header's region parameters become
@@ -6411,7 +6553,7 @@ fn register_typed_value_enum_aliases(inout ast: Ast, in enums: ChunkSeq[u32]) {
 }
 
 // The written-pass encoding is biased, not a two-bit field.
-fn pass_mode(written: u8) -> u8 {
+pub fn pass_mode(written: u8) -> u8 {
     if written >= EXPLICIT_PASS_BASE {
         written -% EXPLICIT_PASS_BASE
     } else {
@@ -6438,6 +6580,19 @@ fn params(inout l: L, end: u8) -> u32 {
         let start = cur_start(in l);
         let ghost = ghost_type_modifier(inout l);
         let mut ps = pass_mode(pass(inout l));
+        if end == k_r_paren() && l.choreo.role != 0 {
+            let at = cur_start(in l);
+            let owner = take_qualifier(inout l);
+            if owner == 0 {
+                report(
+                    inout l,
+                    at,
+                    at +% 1,
+                    in "a choreography's parameter names the role that has it, as in `A.x: T`",
+                );
+            }
+            l.choreo.owners.push(owner);
+        }
         let name = lower(inout l);
         let selector = if node_ahead(in l, NodeKind::ParamIndex) {
             param_index(inout l)
@@ -7847,6 +8002,10 @@ fn block_body_expr(inout l: L) -> u32 {
     let outer = vals_mark(in l);
     let start = cur_start(in l);
     expect(inout l, k_l_brace());
+    let choreography = l.choreo.body;
+    l.choreo.body = false;
+    let outer_tail = l.choreo.tail;
+    l.choreo.tail = none();
     let m = mark(in l);
     let mut tail: u32 = none();
     loop {
@@ -7862,6 +8021,12 @@ fn block_body_expr(inout l: L) -> u32 {
             let e = sugar_phrase(inout l, 209);
             if l.p.template_scopes {
                 push_stmt(inout l, e);
+            }
+            continue;
+        }
+        if choreography && choreography_statement(inout l) {
+            if before == l.pos {
+                bump(inout l);
             }
             continue;
         }
@@ -8002,6 +8167,10 @@ fn block_body_expr(inout l: L) -> u32 {
     expect(inout l, k_r_brace());
     vals_restore(inout l, outer);
     let end = l.last;
+    if choreography && l.choreo.tail != none() {
+        tail = l.choreo.tail;
+    }
+    l.choreo.tail = outer_tail;
     let stmts = list_from(inout l, m);
     for i in 0..l.ast.m_model_uses.len() {
         let ui = idx_from_raw[ModelUseNode](u32_at(in l.ast.m_model_uses, i));
@@ -8358,7 +8527,7 @@ fn at_continue(in l: L) -> bool {
     at_word(in l, 0, w_continue()) && !bound(in l, l.s.cont) && ends_value(nth(in l, 1))
 }
 
-fn restricted(inout l: L) -> u32 {
+pub fn restricted(inout l: L) -> u32 {
     let old = l.no_struct;
     l.no_struct = true;
     let e = expr(inout l);
@@ -10061,6 +10230,7 @@ fn args(inout l: L) -> u32 {
 }
 
 fn primary(inout l: L) -> u32 {
+    own_qualifier(inout l);
     let start = cur_start(in l);
     if node_ahead(in l, NodeKind::GhostExpression) {
         bump_ghost(inout l);
@@ -10515,6 +10685,7 @@ fn pattern_range(inout l: L) -> u32 {
 }
 
 fn pattern_atom(inout l: L) -> u32 {
+    own_qualifier(inout l);
     let start = cur_start(in l);
     if l.p.surface && !at(in l, k_minus()) && node_ahead(in l, 218) {
         // A pattern phrase is a wildcard to the core parser.
@@ -11080,6 +11251,7 @@ fn lower_permanent(
         payload_writes: 0,
         pipe_params: false,
         decl_public: false,
+        choreo: choreography_none(),
         buf: String::new(),
         s: out_s,
         tests: false,
@@ -11633,6 +11805,7 @@ fn lower_core_bytes_limited(
         payload_writes: 0,
         pipe_params: false,
         decl_public: false,
+        choreo: choreography_none(),
         buf: String::new(),
         s,
         tests: include_tests,
@@ -11769,6 +11942,7 @@ fn lower_parsed(in source: Str, sink p: P, include_tests: bool) -> L {
         payload_writes: 0,
         pipe_params: false,
         decl_public: false,
+        choreo: choreography_none(),
         buf: String::new(),
         s,
         tests: include_tests,
@@ -11844,6 +12018,7 @@ pub fn l_for_assembled(sink ast: Ast) -> L {
         payload_writes: 0,
         pipe_params: false,
         decl_public: false,
+        choreo: choreography_none(),
         buf: String::new(),
         s,
         tests: false,

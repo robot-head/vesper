@@ -1,0 +1,776 @@
+// `@choreography(roles = [A, B], via = E)`: one protocol written once and
+// lowered once for each role, so that `fn f` becomes `f_a` and `f_b`.
+//
+// Each statement of the body names the role that runs it (`A.x`), and a role's
+// function keeps only its own. `comm A.x -> B;` sends `x`: `A` calls the
+// operation `send_x` of the effect `E`, `B` binds `x` to `recv_x`, and both
+// name the other role by its place in `roles`. `rdma_write_imm A.(x, y) -> B.z;`
+// is `write_z` on `A`'s side and `await_z` on `B`'s. A role that branches on
+// its own value says which way it went with `select A -> B;` at the start of
+// both branches (`choose` and `chosen`); a role that is told nothing has to do
+// the same in both.
+use @vesper/front::kinds::{
+    k_arrow,
+    k_colon,
+    k_comma,
+    k_dot,
+    k_else,
+    k_eof,
+    k_eq,
+    k_if,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_let,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_upper,
+};
+use @vesper/check-data::types::TyPass;
+use self::{EX_CALL, EX_IF, EX_LITERAL, EX_NAME, LIT_BOOL, LIT_INT, none};
+use self::lower::{
+    L,
+    at_text,
+    block,
+    cur_start,
+    declaration_error,
+    expect,
+    expr_stmt,
+    infer,
+    intern_buf,
+    kind,
+    let_stmt,
+    list_from,
+    lit,
+    lower_name,
+    mark,
+    mk,
+    mkp,
+    nth,
+    pass,
+    pass_mode,
+    push,
+    push_arg,
+    push_name,
+    restricted,
+    token_bytes,
+    val_declare,
+};
+
+pub const CHOREOGRAPHY_ATTRIBUTE: Str = "choreography";
+
+const PATTERN_BIND: u8 = 2;
+// The difference between an upper case ASCII letter and its lower case.
+const ASCII_CASE: u8 = 32;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+
+const WORD_COMM: Str = "comm";
+const WORD_WRITE: Str = "rdma_write_imm";
+const WORD_SELECT: Str = "select";
+
+// The choreography being lowered. `role` is 0 outside one.
+pub struct Choreography {
+    // The role being lowered, as its place in `roles` plus 1.
+    pub role: u32,
+    pub roles: ChunkSeq[u32],
+    // Each role's name in lower case, the ending of its function's name.
+    pub endings: ChunkSeq[u32],
+    pub via: u32,
+    // Where the attribute is.
+    pub at: u64,
+    // The next block is the choreography's body or one of its branches.
+    pub body: bool,
+    // In a branch of the role's own choice, which way it went.
+    pub taken: bool,
+    // The role that makes the choice being lowered, as its place plus 1.
+    pub decider: u32,
+    // The value of the body, when its last statement is a choice.
+    pub tail: u32,
+    // For each header parameter, its role's place plus 1.
+    pub owners: ChunkSeq[u32],
+}
+
+pub fn choreography_none() -> Choreography {
+    Choreography {
+        role: 0,
+        roles: ChunkSeq::new[u32](),
+        endings: ChunkSeq::new[u32](),
+        via: 0,
+        at: 0,
+        body: false,
+        taken: false,
+        decider: 0,
+        tail: none(),
+        owners: ChunkSeq::new[u32](),
+    }
+}
+
+// Report once: every role's copy reads the whole body and finds it again.
+pub fn report(inout l.{p.d}: L, start: u64, end: u64, in message: Str) {
+    for i in 0..l.p.d.start.len() {
+        if widen_u64(l.p.d.start.try_get(i).unwrap_or(0)) == start {
+            return;
+        }
+    }
+    declaration_error(inout l, start, end, in message);
+}
+
+fn fail(inout l: L, in message: Str) {
+    let start = cur_start(in l);
+    report(inout l, start, start +% 1, in message);
+}
+
+fn want(inout l: L, k: u8, in message: Str) {
+    if kind(in l) != k {
+        fail(inout l, in message);
+    }
+    expect(inout l, k);
+}
+
+// The place of role `name` plus 1, or 0.
+fn role_of(in l: L, name: u32) -> u32 {
+    for i in 0..l.choreo.roles.len() {
+        if l.choreo.roles.try_get(i) == Option::Some(name) {
+            return wrapping_u32(i +% 1);
+        }
+    }
+    0
+}
+
+// `@choreography(roles = [A, B], via = E)`, at the `@`.
+pub fn choreography_attr(inout l: L) {
+    l.choreo.roles.clear();
+    l.choreo.endings.clear();
+    l.choreo.via = 0;
+    l.choreo.at = cur_start(in l);
+    expect(inout l, kind(in l));
+    expect(inout l, kind(in l));
+    expect(inout l, k_l_paren());
+    expect(inout l, kind(in l));
+    expect(inout l, k_eq());
+    expect(inout l, k_l_bracket());
+    loop {
+        if kind(in l) != k_upper() {
+            break;
+        }
+        let ending = lowered(inout l);
+        let name = lower_name(inout l);
+        if role_of(in l, name) != 0 {
+            fail(inout l, in "a role is listed twice");
+        }
+        l.choreo.roles.push(name);
+        l.choreo.endings.push(ending);
+        if kind(in l) == k_comma() {
+            expect(inout l, k_comma());
+        }
+    }
+    expect(inout l, k_r_bracket());
+    if kind(in l) == k_comma() {
+        expect(inout l, k_comma());
+        expect(inout l, kind(in l));
+        expect(inout l, k_eq());
+        l.choreo.via = lower_name(inout l);
+    }
+    expect(inout l, k_r_paren());
+}
+
+// The token at the cursor in lower case, as a symbol.
+fn lowered(inout l: L) -> u32 {
+    let mut word = ChunkSeq::new[u8]();
+    token_bytes(in l, 0, inout word);
+    l.buf.clear();
+    for i in 0..word.len() {
+        let mut b = word.try_get(i).unwrap_or(0);
+        if b >= UPPER_A && b <= UPPER_Z {
+            b = b +% ASCII_CASE;
+        }
+        let _ = l.buf.push_char(widen_u32(b));
+    }
+    intern_buf(inout l)
+}
+
+// The ending of the function the role being lowered gets.
+pub fn role_ending(in l: L) -> u32 {
+    let at = widen_u64(l.choreo.role -% 1);
+    l.choreo.endings.try_get(at).unwrap_or(0)
+}
+
+pub fn role_function_name(inout l.{ast.names, buf}: L, name: u32, ending: u32) -> u32 {
+    l.buf.clear();
+    push_name(inout l, name);
+    l.buf.push_str(in "_");
+    push_name(inout l, ending);
+    intern_buf(inout l)
+}
+
+// Whether `R.` is at the cursor, `n` tokens ahead.
+fn qualified(in l: L, n: u64) -> bool {
+    nth(in l, n) == k_upper() && nth(in l, n +% 1) == k_dot()
+}
+
+// Consume `R.` if it is there: its role's place plus 1, else 0.
+pub fn take_qualifier(inout l: L) -> u32 {
+    if l.choreo.role == 0 || !qualified(in l, 0) {
+        return 0;
+    }
+    let start = cur_start(in l);
+    let name = lower_name(inout l);
+    let end = cur_start(in l);
+    expect(inout l, k_dot());
+    let role = role_of(in l, name);
+    if role == 0 {
+        report(inout l, start, end, in "this is not a role of the choreography");
+    }
+    role
+}
+
+// Consume `R.` inside a statement of the role being lowered, where `R` can
+// only be that role: the others' values are not here.
+pub fn own_qualifier(inout l: L) {
+    if l.choreo.role == 0 || !qualified(in l, 0) {
+        return;
+    }
+    let start = cur_start(in l);
+    let role = take_qualifier(inout l);
+    if role != 0 && role != l.choreo.role {
+        report(
+            inout l,
+            start,
+            cur_start(in l),
+            in "this value belongs to another role; send it with `comm`",
+        );
+    }
+}
+
+// A role's name after `->` or `select`: its place plus 1.
+fn role_name(inout l: L) -> u32 {
+    if kind(in l) != k_upper() {
+        fail(inout l, in "expected a role of the choreography");
+        return 0;
+    }
+    let start = cur_start(in l);
+    let name = lower_name(inout l);
+    let role = role_of(in l, name);
+    if role == 0 {
+        report(inout l, start, cur_start(in l), in "this is not a role of the choreography");
+    }
+    role
+}
+
+// Every node the lowering writes takes the span of its own tokens: core typing
+// records each expression's type under its span, so two nodes of different
+// types cannot share one.
+struct Span {
+    start: u64,
+    end: u64,
+}
+
+// The span of the token at the cursor, or of the tokens `take` consumed from
+// `start`.
+fn token_span(in l: L) -> Span {
+    Span { start: cur_start(in l), end: cur_start(in l) +% 1 }
+}
+
+fn consumed(in l: L, start: u64) -> Span {
+    Span { start, end: l.last }
+}
+
+fn name_expr(inout l: L, in span: Span, name: u32) -> u32 {
+    mk(inout l, EX_NAME, span.start, span.end, name, none(), none())
+}
+
+fn literal_expr(inout l: L, in span: Span, what: u8, bits: u64) -> u32 {
+    let value = lit(inout l, what, false, bits);
+    mk(inout l, EX_LITERAL, span.start, span.end, value, none(), none())
+}
+
+// The argument naming the role at `role`, which is its place plus 1.
+fn role_argument(inout l: L, in span: Span, role: u32) {
+    let place = literal_expr(inout l, in span, LIT_INT, widen_u64(role -% 1));
+    push_arg(inout l, TyPass::In, false, place);
+}
+
+// `via::<verb><noun>`, the noun a name of the source.
+fn operation(inout l: L, in span: Span, in verb: Str, noun: u32) -> u32 {
+    if l.choreo.via == 0 {
+        let at = l.choreo.at;
+        report(inout l, at, at +% 1, in "@choreography needs `via = Effect` to send messages");
+    }
+    l.buf.clear();
+    let via = l.choreo.via;
+    push_name(inout l, via);
+    l.buf.push_str(in "::");
+    l.buf.push_str(in verb);
+    if noun != 0 {
+        push_name(inout l, noun);
+    }
+    let name = intern_buf(inout l);
+    name_expr(inout l, in span, name)
+}
+
+// A call of `callee` with the arguments pushed since `m`.
+fn call(inout l: L, in span: Span, callee: u32, m: u64) -> u32 {
+    let args = list_from(inout l, m);
+    mk(inout l, EX_CALL, span.start, span.end, callee, 0, args)
+}
+
+fn statement_of(inout l.{ast.stmts, stk}: L, e: u32) {
+    let statement = expr_stmt(inout l, e);
+    push(inout l, statement);
+}
+
+fn bind(
+    inout l.{ast.pats, ast.stmts, ast.types, stk, vals, vals_trail}: L,
+    start: u64,
+    end: u64,
+    name: u32,
+    value: u32,
+) {
+    let pattern = mkp(inout l, PATTERN_BIND, start, end, name, none(), none());
+    let annotation = infer(inout l);
+    val_declare(inout l, name, annotation, false, value, false);
+    let statement = let_stmt(inout l, pattern, annotation, value, false);
+    push(inout l, statement);
+}
+
+// `comm [sink] A.x -> B;`
+fn comm(inout l: L) {
+    let keyword = token_span(in l);
+    expect(inout l, kind(in l));
+    let written = pass(inout l);
+    let from_start = cur_start(in l);
+    let from = take_qualifier(inout l);
+    let sender = consumed(in l, from_start);
+    let value_start = cur_start(in l);
+    let name = lower_name(inout l);
+    let value_span = consumed(in l, value_start);
+    let arrow = token_span(in l);
+    want(inout l, k_arrow(), in "expected `->` and the role that receives");
+    let to_start = cur_start(in l);
+    let to = role_name(inout l);
+    let receiver = consumed(in l, to_start);
+    // As the body's last statement, without a `;`, what `B` receives is its value.
+    let last = kind(in l) == k_r_brace();
+    if !last {
+        want(inout l, k_semi(), in "expected `;`");
+    }
+    if to == 0 {
+        return;
+    }
+    if from == 0 || from == to {
+        fail(inout l, in "`comm A.x -> B;` sends from one role to another");
+        return;
+    }
+    if from == l.choreo.role {
+        let callee = operation(inout l, in keyword, in "send_", name);
+        let m = mark(in l);
+        role_argument(inout l, in receiver, to);
+        let value = name_expr(inout l, in value_span, name);
+        push_arg(inout l, pass_mode(written), written >= EXPLICIT_PASS, value);
+        let statement = consumed(in l, keyword.start);
+        let sent = call(inout l, in statement, callee, m);
+        statement_of(inout l, sent);
+    } else if to == l.choreo.role {
+        let callee = operation(inout l, in arrow, in "recv_", name);
+        let m = mark(in l);
+        role_argument(inout l, in sender, from);
+        let arrival = consumed(in l, arrow.start);
+        let received = call(inout l, in arrival, callee, m);
+        bind(inout l, value_span.start, value_span.end, name, received);
+        if last {
+            let value = name_expr(inout l, in value_span, name);
+            l.choreo.tail = value;
+        }
+    }
+}
+
+// The first pass code of a mode that was written.
+const EXPLICIT_PASS: u8 = 4;
+
+// `rdma_write_imm A.(x, y) -> B.z;`
+fn write(inout l: L) {
+    let keyword = token_span(in l);
+    expect(inout l, kind(in l));
+    let from_start = cur_start(in l);
+    let from = take_qualifier(inout l);
+    let writer = consumed(in l, from_start);
+    want(inout l, k_l_paren(), in "expected `(` and the values written");
+    let mut names = ChunkSeq::new[u32]();
+    let mut starts = ChunkSeq::new[u64]();
+    let mut ends = ChunkSeq::new[u64]();
+    loop {
+        if kind(in l) == k_r_paren() || kind(in l) == k_eof() {
+            break;
+        }
+        starts.push(cur_start(in l));
+        names.push(lower_name(inout l));
+        ends.push(l.last);
+        if kind(in l) != k_comma() {
+            break;
+        }
+        expect(inout l, k_comma());
+    }
+    want(inout l, k_r_paren(), in "expected `)`");
+    let arrow = token_span(in l);
+    want(inout l, k_arrow(), in "expected `->` and the place written");
+    let to_start = cur_start(in l);
+    let to = take_qualifier(inout l);
+    let target = consumed(in l, to_start);
+    let place_start = cur_start(in l);
+    let place = lower_name(inout l);
+    let place_span = consumed(in l, place_start);
+    want(inout l, k_semi(), in "expected `;`");
+    if from == 0 || to == 0 || from == to {
+        fail(inout l, in "`rdma_write_imm` writes from one role into another's place");
+        return;
+    }
+    if from == l.choreo.role {
+        let callee = operation(inout l, in keyword, in "write_", place);
+        let m = mark(in l);
+        role_argument(inout l, in target, to);
+        for i in 0..names.len() {
+            let span = Span {
+                start: starts.try_get(i).unwrap_or(keyword.start),
+                end: ends.try_get(i).unwrap_or(keyword.end),
+            };
+            let value = name_expr(inout l, in span, names.try_get(i).unwrap_or(0));
+            push_arg(inout l, TyPass::In, false, value);
+        }
+        let statement = consumed(in l, keyword.start);
+        let written = call(inout l, in statement, callee, m);
+        statement_of(inout l, written);
+    } else if to == l.choreo.role {
+        let callee = operation(inout l, in arrow, in "await_", place);
+        let m = mark(in l);
+        role_argument(inout l, in writer, from);
+        let value = name_expr(inout l, in place_span, place);
+        push_arg(inout l, TyPass::In, false, value);
+        let arrival = consumed(in l, arrow.start);
+        let arrived = call(inout l, in arrival, callee, m);
+        statement_of(inout l, arrived);
+    }
+}
+
+// `select A -> B;`: the pair, and the choice made of it for this role. `A` has
+// to be `decider`, the role whose branch this is.
+fn select(inout l: L, decider: u32) {
+    let keyword = token_span(in l);
+    expect(inout l, kind(in l));
+    let from = role_name(inout l);
+    let arrow = token_span(in l);
+    want(inout l, k_arrow(), in "expected `->` and the role that is told");
+    let to_start = cur_start(in l);
+    let to = role_name(inout l);
+    let told = consumed(in l, to_start);
+    want(inout l, k_semi(), in "expected `;`");
+    if from != decider || to == from {
+        fail(inout l, in "only the role that decides a branch selects in it, and tells another");
+        return;
+    }
+    if from == l.choreo.role {
+        let callee = operation(inout l, in keyword, in "choose", 0);
+        let m = mark(in l);
+        role_argument(inout l, in told, to);
+        let way = literal_expr(inout l, in arrow, LIT_BOOL, if l.choreo.taken { 1 } else { 0 });
+        push_arg(inout l, TyPass::In, false, way);
+        let statement = consumed(in l, keyword.start);
+        let chosen = call(inout l, in statement, callee, m);
+        statement_of(inout l, chosen);
+    }
+}
+
+fn opens(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_paren() || k == k_l_bracket()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_brace() || k == k_r_paren() || k == k_r_bracket()
+}
+
+// Consume one statement, to its `;`, or to the `}` of the block for a tail or
+// after the last block of an `if`. `mentioned` is set if role `watched`
+// appears, and its bytes are added to `text`.
+fn pass_over(inout l: L, watched: u32, inout text: ChunkSeq[u8]) -> bool {
+    let branching = kind(in l) == k_if();
+    let mut depth: u64 = 0;
+    let mut mentioned = false;
+    loop {
+        let k = kind(in l);
+        if k == k_eof() || (depth == 0 && k == k_r_brace()) {
+            break;
+        }
+        if watched != 0 && k == k_upper() {
+            let mut word = ChunkSeq::new[u8]();
+            token_bytes(in l, 0, inout word);
+            let watched_name = role_of_place(in l, watched);
+            let name = role_text(inout l, watched_name);
+            mentioned = mentioned || same_bytes(in word.as_slice(), in name.as_slice());
+        }
+        token_bytes(in l, 0, inout text);
+        text.push(0);
+        expect(inout l, k);
+        if opens(k) {
+            depth = depth +% 1;
+        } else if closes(k) {
+            depth = depth -% 1;
+        }
+        if depth == 0 && k == k_semi() {
+            break;
+        }
+        if depth == 0 && branching && k == k_r_brace() && kind(in l) != k_else() {
+            break;
+        }
+    }
+    mentioned
+}
+
+// The name of the role at `role`, which is its place plus 1.
+fn role_of_place(in l: L, role: u32) -> u32 {
+    l.choreo.roles.try_get(widen_u64(role -% 1)).unwrap_or(0)
+}
+
+fn role_text(inout l.{ast.names, buf}: L, name: u32) -> ChunkSeq[u8] {
+    l.buf.clear();
+    push_name(inout l, name);
+    let mut text = ChunkSeq::new[u8]();
+    let bytes = l.buf.as_bytes();
+    for i in 0..bytes.len() {
+        text.push(bytes.try_get(i).unwrap_or(0));
+    }
+    text
+}
+
+// Whether `word` is one of the choreography's roles.
+fn names_a_role(inout l.{ast.names, buf}: L, in roles: Slice[u32], in word: Slice[u8]) -> bool {
+    for i in 0..roles.len() {
+        let name = roles.try_get(i).unwrap_or(0);
+        let text = role_text(inout l, name);
+        if same_bytes(in word, in text.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn same_bytes(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    for i in 0..a.len() {
+        if a.try_get(i) != b.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+// What one branch asks of role `watched`, which does not decide it.
+struct Branch {
+    // It is told which way the choice went.
+    told: bool,
+    // Its statements' text, to compare with the other branch's.
+    text: ChunkSeq[u8],
+}
+
+// Consume a branch's block.
+fn scan(inout l: L, decider: u32, watched: u32) -> Branch {
+    let mut branch = Branch { told: false, text: ChunkSeq::new[u8]() };
+    want(inout l, k_l_brace(), in "expected `{`");
+    let mut leading = true;
+    loop {
+        if kind(in l) == k_r_brace() || kind(in l) == k_eof() {
+            break;
+        }
+        if at_text(in l, 0, in WORD_SELECT) && nth(in l, 1) == k_upper() {
+            let start = cur_start(in l);
+            expect(inout l, kind(in l));
+            let from = role_name(inout l);
+            expect(inout l, k_arrow());
+            let to = role_name(inout l);
+            expect(inout l, k_semi());
+            if to == watched && from == decider {
+                if !leading {
+                    fail(inout l, in "`select` comes before everything else in its branch");
+                }
+                // A second message would find no `chosen` to take it.
+                if branch.told {
+                    report(inout l, start, start +% 1, in "a branch tells a role its way once");
+                }
+                branch.told = true;
+            }
+            continue;
+        }
+        leading = false;
+        let mut text = ChunkSeq::new[u8]();
+        if pass_over(inout l, watched, inout text) {
+            branch.text.extend(in text.as_slice());
+        }
+    }
+    want(inout l, k_r_brace(), in "expected `}`");
+    branch
+}
+
+// A branch's block, lowered for this role.
+fn branch(inout l: L, taken: bool) -> u32 {
+    let outer = l.choreo.taken;
+    l.choreo.taken = taken;
+    l.choreo.body = true;
+    let e = block(inout l);
+    l.choreo.taken = outer;
+    e
+}
+
+fn condition_of(inout l: L) {
+    loop {
+        let k = kind(in l);
+        if k == k_eof() || k == k_l_brace() {
+            break;
+        }
+        expect(inout l, k);
+    }
+}
+
+// The value of a choice, or `none()` if this role does nothing in it.
+fn choice_value(inout l: L) -> u32 {
+    let start = cur_start(in l);
+    let keyword = token_span(in l);
+    expect(inout l, k_if());
+    let decider_start = cur_start(in l);
+    let decider = take_qualifier(inout l);
+    let decided = consumed(in l, decider_start);
+    if decider == 0 {
+        fail(inout l, in "a choice is made by one role: `if A.condition { .. }`");
+    }
+    let outer = l.choreo.decider;
+    l.choreo.decider = decider;
+    let value = if decider == l.choreo.role {
+        let condition = restricted(inout l);
+        let then = branch(inout l, true);
+        want(inout l, k_else(), in "a choice has both branches");
+        let otherwise = branch(inout l, false);
+        let end = l.last;
+        mk(inout l, EX_IF, start, end, condition, then, otherwise)
+    } else {
+        other_choice(inout l, in keyword, in decided, decider)
+    };
+    l.choreo.decider = outer;
+    value
+}
+
+// A choice another role makes.
+fn other_choice(inout l: L, in keyword: Span, in decided: Span, decider: u32) -> u32 {
+    let start = keyword.start;
+    condition_of(inout l);
+    let pos = l.pos;
+    let evc = l.evc;
+    let last = l.last;
+    let watched = l.choreo.role;
+    let first = scan(inout l, decider, watched);
+    want(inout l, k_else(), in "a choice has both branches");
+    let second = scan(inout l, decider, watched);
+    let after_pos = l.pos;
+    let after_evc = l.evc;
+    let after_last = l.last;
+    let told = first.told && second.told;
+    let alike = !first.told
+        && !second.told
+        && same_bytes(in first.text.as_slice(), in second.text.as_slice());
+    if !told && !alike {
+        report(
+            inout l,
+            start,
+            start +% 1,
+            in "a role cannot tell which branch was taken; begin both with `select` to it",
+        );
+        return none();
+    }
+    if alike && first.text.is_empty() {
+        return none();
+    }
+    l.pos = pos;
+    l.evc = evc;
+    l.last = last;
+    let value = if told {
+        let callee = operation(inout l, in keyword, in "chosen", 0);
+        let m = mark(in l);
+        role_argument(inout l, in decided, decider);
+        let asked = consumed(in l, start);
+        let condition = call(inout l, in asked, callee, m);
+        let then = branch(inout l, true);
+        expect(inout l, k_else());
+        let otherwise = branch(inout l, false);
+        let end = l.last;
+        mk(inout l, EX_IF, start, end, condition, then, otherwise)
+    } else {
+        branch(inout l, true)
+    };
+    l.pos = after_pos;
+    l.evc = after_evc;
+    l.last = after_last;
+    value
+}
+
+// Lower the statement at the cursor in the choreography's body or a branch, if
+// it is one that only a choreography has or one of another role. Otherwise the
+// block lowers it.
+pub fn choreography_statement(inout l: L) -> bool {
+    let k = kind(in l);
+    if at_text(in l, 0, in WORD_COMM) && !opens(nth(in l, 1)) {
+        comm(inout l);
+        return true;
+    }
+    if at_text(in l, 0, in WORD_WRITE) && !opens(nth(in l, 1)) {
+        write(inout l);
+        return true;
+    }
+    if at_text(in l, 0, in WORD_SELECT) && nth(in l, 1) == k_upper() {
+        let decider = l.choreo.decider;
+        if decider == 0 {
+            fail(inout l, in "`select` belongs at the start of a choice's branch");
+        }
+        select(inout l, decider);
+        return true;
+    }
+    if k == k_if() {
+        let value = choice_value(inout l);
+        if value != none() {
+            if kind(in l) == k_r_brace() {
+                l.choreo.tail = value;
+            } else {
+                statement_of(inout l, value);
+            }
+        }
+        return true;
+    }
+    let after_let = if k == k_let() {
+        if at_text(in l, 1, in "mut") && nth(in l, 2) != k_colon() {
+            2
+        } else {
+            1
+        }
+    } else {
+        0
+    };
+    if !qualified(in l, after_let) {
+        fail(inout l, in "a choreography statement names the role that runs it, as in `A.f()`");
+        let mut text = ChunkSeq::new[u8]();
+        let _ = pass_over(inout l, 0, inout text);
+        return true;
+    }
+    let mut word = ChunkSeq::new[u8]();
+    token_bytes(in l, after_let, inout word);
+    let own_name = role_of_place(in l, l.choreo.role);
+    let own = role_text(inout l, own_name);
+    if same_bytes(in word.as_slice(), in own.as_slice()) {
+        return false;
+    }
+    if !names_a_role(inout l, in l.choreo.roles.as_slice(), in word.as_slice()) {
+        fail(inout l, in "this is not a role of the choreography");
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let _ = pass_over(inout l, 0, inout text);
+    true
+}

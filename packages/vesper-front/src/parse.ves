@@ -1365,6 +1365,111 @@ fn fip_attr(inout p: P) -> bool {
     }
 }
 
+fn choreography_word() -> String {
+    "choreography"
+}
+
+// `@choreography(roles = [A, B], via = E)`, at the `@`. The lowering of
+// @vesper/ast projects the function onto each role.
+fn choreography_attr(inout p: P) {
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    if !at_lower(in p, 0, in "roles") {
+        err(inout p, in "expected `roles = [..]` in @choreography");
+    }
+    bump(inout p);
+    expect(inout p, k_eq());
+    expect(inout p, k_l_bracket());
+    let mut roles: u64 = 0;
+    while at(in p, k_upper()) {
+        bump(inout p);
+        roles = roles +% 1;
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_bracket());
+    if roles < SMALLEST_CHOREOGRAPHY {
+        err(inout p, in "@choreography needs at least two roles");
+    }
+    if eat(inout p, k_comma()) {
+        if !at_lower(in p, 0, in "via") {
+            err(inout p, in "expected `via = Effect` in @choreography");
+        }
+        bump(inout p);
+        expect(inout p, k_eq());
+        upper(inout p);
+    }
+    expect(inout p, k_r_paren());
+}
+
+const SMALLEST_CHOREOGRAPHY: u64 = 2;
+
+// The `R.` that says which role has a name, in a `@choreography` function.
+fn role_qualifier(inout p: P) {
+    if p.choreography && at(in p, k_upper()) && nth(in p, 1) == k_dot() {
+        bump(inout p);
+        bump(inout p);
+    }
+}
+
+fn role_word(inout p: P) {
+    if at(in p, k_upper()) {
+        bump(inout p);
+    } else {
+        err(inout p, in "expected a role of the choreography");
+    }
+}
+
+// The statements only a choreography has: `comm`, `rdma_write_imm` and
+// `select`. Their words are names elsewhere.
+fn choreography_statement(inout p: P) -> bool {
+    let called = opens_group(nth(in p, 1));
+    if at_lower(in p, 0, in "comm") && !called {
+        bump(inout p);
+        pass(inout p);
+        role_qualifier(inout p);
+        lower(inout p);
+        expect(inout p, k_arrow());
+        role_word(inout p);
+        if !at(in p, k_r_brace()) {
+            expect(inout p, k_semi());
+        }
+        return true;
+    }
+    if at_lower(in p, 0, in "rdma_write_imm") && !called {
+        bump(inout p);
+        role_qualifier(inout p);
+        expect(inout p, k_l_paren());
+        while at(in p, k_lower()) {
+            bump(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_paren());
+        expect(inout p, k_arrow());
+        role_qualifier(inout p);
+        lower(inout p);
+        expect(inout p, k_semi());
+        return true;
+    }
+    if at_lower(in p, 0, in "select") && nth(in p, 1) == k_upper() {
+        bump(inout p);
+        role_word(inout p);
+        expect(inout p, k_arrow());
+        role_word(inout p);
+        expect(inout p, k_semi());
+        return true;
+    }
+    false
+}
+
+fn opens_group(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_paren() || k == k_l_bracket()
+}
+
 // `Parser::attr_paren_args`: a balanced `(...)` list for `@test(...)` or
 // `@test_case(...)` or `@case(...)`.
 fn attr_paren_args(inout p: P) {
@@ -1996,6 +2101,7 @@ fn declaration(inout p: P) -> bool {
         return false;
     }
     p.item_start = cur_start(in p);
+    p.choreography = false;
     let cli = at(in p, k_at())
         && at_lower(in p, 1, in "cli")
         && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0));
@@ -2025,6 +2131,7 @@ fn declaration(inout p: P) -> bool {
     let mut derive_requests: u8 = 0;
     let mut xdp = false;
     let mut btf = false;
+    let mut choreography = false;
     let mut public = false;
     loop {
         if ebpf_attr(inout p, in XDP_ATTRIBUTE, xdp) {
@@ -2102,6 +2209,14 @@ fn declaration(inout p: P) -> bool {
             wire_grammar_attr(inout p);
             continue;
         }
+        if at(in p, k_at()) && at_lower(in p, 1, in choreography_word()) {
+            if choreography {
+                err(inout p, in "duplicate @choreography attribute");
+            }
+            choreography = true;
+            choreography_attr(inout p);
+            continue;
+        }
         if !public && at_word(in p, 0, w_pub()) && pub_item_follows(in p) {
             bump(inout p);
             public = true;
@@ -2112,6 +2227,10 @@ fn declaration(inout p: P) -> bool {
     if fip && !at(in p, k_fn()) {
         err(inout p, in "@fip may only annotate a fn declaration");
     }
+    if choreography && !at(in p, k_fn()) {
+        err(inout p, in "@choreography may only annotate a fn declaration");
+    }
+    p.choreography = choreography && at(in p, k_fn());
     if trusted && !at(in p, k_fn()) {
         err(inout p, in "@trusted may only annotate a fn declaration");
     }
@@ -2688,6 +2807,7 @@ fn function_header(inout p: P, generator: bool) -> bool {
         expect(inout p, k_arrow());
         ty(inout p);
     } else if eat(inout p, k_arrow()) {
+        role_qualifier(inout p);
         ghost_signature_type(inout p);
         ty(inout p);
     }
@@ -3022,6 +3142,9 @@ fn params(inout p: P, end: u8) {
             && ghost_type_modifier(inout p);
         let inout_mode = at(in p, k_inout());
         let root_mode = pass(inout p);
+        if header {
+            role_qualifier(inout p);
+        }
         let receiver = at(in p, k_self_kw());
         let name = lower(inout p);
         let sym = tsym(in p, name);
@@ -4102,6 +4225,12 @@ fn block_inner(inout p: P) -> Ex {
         let before = p.pos;
         if at_word(in p, 0, w_use()) && at_word(in p, 1, w_model()) {
             use_model(inout p);
+            continue;
+        }
+        if p.choreography && choreography_statement(inout p) {
+            if before == p.pos {
+                bump(inout p);
+            }
             continue;
         }
         if p.surface && at_sugar_phrase(in p) {
@@ -5712,6 +5841,7 @@ fn primary(inout p: P) -> Ex {
 }
 
 fn primary_inner(inout p: P) -> Ex {
+    role_qualifier(inout p);
     let start = cur_start(in p);
     if at_generator_expression(in p) {
         return inline_generator(inout p);
@@ -6102,6 +6232,7 @@ fn pattern(inout p: P) {
 }
 
 fn pattern_inner(inout p: P) {
+    role_qualifier(inout p);
     start_node(inout p, NodeKind::Pattern);
     pattern_range(inout p);
     while p.allow_or_pattern && eat(inout p, k_pipe()) {
@@ -6468,6 +6599,7 @@ fn parse_tokens_new(
         deferred_int: 0,
         deferred_misfit: false,
         pipe_params: false,
+        choreography: false,
         surface: false,
         template_scopes: false,
         before_handler_in: false,
