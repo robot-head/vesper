@@ -121,6 +121,9 @@ export const ALLOWED_TAGS = Object.freeze([
   "a",
 ]);
 
+// The attribute that also sets an element's inline width.
+const ATTR_NAME_WIDTH_PX = "data-width-px";
+
 // Closed attribute lookup table matching src/codes.ves (indices 1..18, zero on* handlers).
 export const ALLOWED_ATTRS = Object.freeze([
   null,
@@ -140,7 +143,7 @@ export const ALLOWED_ATTRS = Object.freeze([
   "for",
   "title",
   "data-key",
-  "data-width-px",
+  ATTR_NAME_WIDTH_PX,
   "aria-checked",
 ]);
 
@@ -474,7 +477,7 @@ export class AuraWebHost {
           const node = this.resolveLiveNode(targetSlot, targetGen);
           if (node) {
             node.setAttribute(attrName, attrVal);
-            if (attrName === "data-width-px" && node.style) {
+            if (attrName === ATTR_NAME_WIDTH_PX && node.style) {
               const px = Number(attrVal);
               if (Number.isFinite(px) && px >= 0) {
                 node.style.width = `${px}px`;
@@ -493,7 +496,7 @@ export class AuraWebHost {
           const node = this.resolveLiveNode(targetSlot, targetGen);
           if (node) {
             node.removeAttribute(attrName);
-            if (attrName === "data-width-px" && node.style) {
+            if (attrName === ATTR_NAME_WIDTH_PX && node.style) {
               node.style.width = "";
             }
             applied += 1;
