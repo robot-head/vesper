@@ -103,3 +103,6 @@ fixture and exact normal emitted files retain their original hashes.
 No new giant recursive 255/256/257 direct kernel control is required
 by this ordinal proof; the general admitted theorem and native width
 boundary controls cover the specified source boundary.
+
+The direct local typed call/frame/stack extension and actual ordinary
+source shape interface are in [FreshInitializerOrdinalFrameProof.md](FreshInitializerOrdinalFrameProof.md).
