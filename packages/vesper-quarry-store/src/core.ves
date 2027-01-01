@@ -608,6 +608,14 @@ fn dispatch_route(in b: Slice[u8], id: u64, route: u64, detail: u64) -> Result[b
 
 // Validates a page read from the device: checksum, id and structure.
 pub fn check_disk(in b: Slice[u8], id: u64) -> Result[bool, StoreError] {
+    if b.len() != PAGE_SIZE {
+        return Result::Err(number_error(
+            StoreErrorKind::Corrupt,
+            in "page ",
+            id,
+            in " has invalid byte length",
+        ));
+    }
     let mut detail = ChunkSeq::new[u64]();
     detail.push(0);
     let route = store_pages_check_disk_route(in b, id, inout detail.as_slice_mut());
@@ -617,8 +625,124 @@ pub fn check_disk(in b: Slice[u8], id: u64) -> Result[bool, StoreError] {
 // Structural validation independent of the checksum (also applied to logged
 // page images and after every redo).
 pub fn check_structure(in b: Slice[u8], id: u64) -> Result[bool, StoreError] {
+    if b.len() != PAGE_SIZE {
+        return Result::Err(number_error(
+            StoreErrorKind::Corrupt,
+            in "page ",
+            id,
+            in " has invalid byte length",
+        ));
+    }
     let mut detail = ChunkSeq::new[u64]();
     detail.push(0);
     let route = page_structure_route(in b, id, inout detail.as_slice_mut());
     dispatch_route(in b, id, route, detail.try_get(0).unwrap_or(0))
+}
+
+test {
+    use @vesper/quarry::internal_build;
+    use @vesper/quarry-tree::page_format::HDR_KIND;
+
+    const TEST_PAGE: u64 = 2;
+    const TEST_CHILD: u64 = 3;
+    const TEST_SHORT_HEADER_AND_CHILD: u64 = 36;
+
+    fn internal_page() -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(PAGE_SIZE, 0);
+        let children = [TEST_CHILD];
+        let keys = ChunkSeq::new[u64]();
+        internal_build(
+            inout bytes.as_slice_mut(),
+            TEST_PAGE,
+            1,
+            in children[0..1],
+            in keys.as_slice(),
+        );
+        store_pages_seal(inout bytes.as_slice_mut());
+        bytes
+    }
+
+    fn accepted(sink result: Result[bool, StoreError]) -> bool {
+        match result {
+            Result::Ok(true) => true,
+            _ => false,
+        }
+    }
+
+    fn rejected(sink result: Result[bool, StoreError], in expected: Str) -> bool {
+        match result {
+            Result::Err(e) =>
+                e.kind == StoreErrorKind::Corrupt
+                    && e.sql == 0
+                    && e.message.as_slice().eq(in expected.as_bytes()),
+            _ => false,
+        }
+    }
+
+    fn size_rejected(in b: Slice[u8]) -> bool {
+        rejected(check_structure(in b, TEST_PAGE), in "page 2 has invalid byte length")
+            && rejected(check_disk(in b, TEST_PAGE), in "page 2 has invalid byte length")
+    }
+
+    fn test_fixed_size_page_validation_requires_all_bytes() -> bool {
+        let mut page = internal_page();
+        if !accepted(check_structure(in page.as_slice(), TEST_PAGE))
+            || !accepted(check_disk(in page.as_slice(), TEST_PAGE))
+        {
+            return false;
+        }
+        // A complete internal header and its sole child, but none of the
+        // padding that the internal verifier must inspect.
+        store_pages_seal(inout page[0..TEST_SHORT_HEADER_AND_CHILD]);
+        if !size_rejected(in page[0..TEST_SHORT_HEADER_AND_CHILD]) {
+            return false;
+        }
+        // Every short prefix, including the lengths of partial headers.
+        for n in 0..PAGE_SIZE {
+            if !rejected(
+                check_structure(in page[0..n], TEST_PAGE),
+                in "page 2 has invalid byte length",
+            ) {
+                return false;
+            }
+        }
+        if !size_rejected(in page[0..0]) || !size_rejected(in page[0..PAGE_SIZE -% 1]) {
+            return false;
+        }
+        // The checksum and structural route only inspect PAGE_SIZE bytes;
+        // trailing bytes must not be silently accepted either.
+        store_pages_seal(inout page.as_slice_mut());
+        page.push(0xa5);
+        size_rejected(in page.as_slice())
+    }
+
+    fn test_full_size_page_validation_keeps_error_precedence() -> bool {
+        let mut page = internal_page();
+        if !rejected(check_disk(in page.as_slice(), TEST_CHILD), in "page 3 holds page id 2")
+            || !rejected(
+                check_structure(in page.as_slice(), TEST_CHILD),
+                in "page 3 holds page id 2",
+            )
+        {
+            return false;
+        }
+        let _ = page.try_set(PAGE_SIZE -% 1, 1);
+        if !rejected(check_disk(in page.as_slice(), TEST_CHILD), in "page 3 failed its checksum")
+            || !rejected(check_structure(in page.as_slice(), TEST_PAGE), in "internal node padding")
+        {
+            return false;
+        }
+        store_pages_seal(inout page.as_slice_mut());
+        if !rejected(check_disk(in page.as_slice(), TEST_PAGE), in "internal node padding") {
+            return false;
+        }
+        let _ = page.try_set(HDR_KIND, 99);
+        store_pages_seal(inout page.as_slice_mut());
+        rejected(check_structure(in page.as_slice(), TEST_PAGE), in "page 2 has unexpected kind 99")
+            && rejected(
+                check_disk(in page.as_slice(), TEST_PAGE),
+                in "page 2 has unexpected kind 99",
+            )
+    }
 }
