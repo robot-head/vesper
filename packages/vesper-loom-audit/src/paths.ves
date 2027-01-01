@@ -2,9 +2,9 @@
 // and `dependency_paths`, one shortest deterministic path from each
 // reaching root to every reachable Vesper and native package.
 use @vesper/loom-calculus::{Snap};
-use @vesper/loom-calculus::util::{Order, dep, gnode, man, none, sedge, sw};
+use @vesper/loom-calculus::util::{Order, dep, gnode, man, sedge, sw};
 use self::A;
-use self::util::{ErrorKind, fail, setw, spend, word};
+use self::util::{ErrorKind, fail, set_slot, setw, slot, spend, word};
 
 fn snap0(in s: A) -> Snap {
     match s.l.snaps.try_get(0) {
@@ -82,24 +82,24 @@ fn index_graph(inout s: A) -> bool {
     s.nodeof.clear();
     s.natof.clear();
     for i in 0..k {
-        s.nodeof.push(none());
-        s.natof.push(none());
+        s.nodeof.push(Option::None);
+        s.natof.push(Option::None);
     }
     for i in 0..x.node_n {
         let g = gnode(in s.l, x.node_at +% i);
-        setw(inout s.nodeof, g.name, i);
+        set_slot(inout s.nodeof, g.name, Option::Some(i));
     }
     for j in 0..x.sys_n {
         let name = sw(in s.l.gl, x.sys_at +% (j +% j));
-        setw(inout s.natof, name, j);
+        set_slot(inout s.natof, name, Option::Some(j));
     }
     let nk = s.nn +% s.ns;
     for i in 0..nk {
-        s.k_head.push(none());
-        s.k_tail.push(none());
+        s.k_head.push(Option::None);
+        s.k_tail.push(Option::None);
     }
     for i in 0..s.nn {
-        s.parent.push(none());
+        s.parent.push(Option::None);
         s.pstamp.push(0);
     }
     true
@@ -110,14 +110,12 @@ fn add_record(inout s.{k_head, k_tail, p_at, p_n, p_next}: A, key: u64, at: u64,
     let p = s.p_at.len();
     s.p_at.push(at);
     s.p_n.push(n);
-    s.p_next.push(none());
-    let t = word(in s.k_tail, key);
-    if t == none() {
-        setw(inout s.k_head, key, p);
-    } else {
-        setw(inout s.p_next, t, p);
+    s.p_next.push(Option::None);
+    match slot(in s.k_tail, key) {
+        Option::Some(last) => set_slot(inout s.p_next, last, Option::Some(p)),
+        Option::None => set_slot(inout s.k_head, key, Option::Some(p)),
     }
-    setw(inout s.k_tail, key, p);
+    set_slot(inout s.k_tail, key, Option::Some(p));
 }
 
 // Whether the path pw[at .. at + n] orders before record p, as
@@ -152,7 +150,7 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
     s.queue.clear();
     s.queue.push(root);
     setw(inout s.pstamp, root, stamp);
-    setw(inout s.parent, root, none());
+    set_slot(inout s.parent, root, Option::None);
     let x = snap0(in s);
     let mut head: u64 = 0;
     loop {
@@ -165,11 +163,11 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
             return false;
         }
         s.rev.clear();
-        let mut cur = node;
+        let mut link = Option::Some(node);
         loop {
-            if cur == none() {
+            let Option::Some(cur) = link else {
                 break;
-            }
+            };
             if !spend(inout s, 1) {
                 return false;
             }
@@ -178,7 +176,7 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
                 return false;
             }
             s.rev.push(cur);
-            cur = word(in s.parent, cur);
+            link = slot(in s.parent, cur);
         }
         let rl = s.rev.len();
         if !add_nodes(inout s, rl, "dependency path nodes") {
@@ -200,7 +198,8 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
                 return false;
             }
             let e = sedge(in s.l.gs, g.s_at +% j);
-            let key = s.nn +% word(in s.natof, e.name);
+            // Validation selects a candidate for every native edge.
+            let key = s.nn +% slot(in s.natof, e.name).unwrap_or(0);
             if !spend(inout s, rl +% 1) {
                 return false;
             }
@@ -212,17 +211,17 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
             s.pw.push(key);
             let n = rl +% 1;
             // The record of this root, if any.
-            let mut p = word(in s.k_head, key);
+            let mut record = slot(in s.k_head, key);
             loop {
-                if p == none() {
+                let Option::Some(p) = record else {
                     break;
-                }
+                };
                 if word(in s.pw, word(in s.p_at, p)) == root {
                     break;
                 }
-                p = word(in s.p_next, p);
+                record = slot(in s.p_next, p);
             }
-            if p != none() {
+            if let Option::Some(p) = record {
                 if shorter(in s, nat_at, n, p) {
                     setw(inout s.p_at, p, nat_at);
                     setw(inout s.p_n, p, n);
@@ -244,11 +243,12 @@ fn from_root(inout s: A, root: u64, stamp: u64) -> bool {
             if !spend(inout s, 1) {
                 return false;
             }
-            let t = word(in s.nodeof, word(in s.deps, j));
-            if t != none() && word(in s.pstamp, t) != stamp {
-                setw(inout s.pstamp, t, stamp);
-                setw(inout s.parent, t, node);
-                s.queue.push(t);
+            if let Option::Some(t) = slot(in s.nodeof, word(in s.deps, j)) {
+                if word(in s.pstamp, t) != stamp {
+                    setw(inout s.pstamp, t, stamp);
+                    set_slot(inout s.parent, t, Option::Some(node));
+                    s.queue.push(t);
+                }
             }
         }
     }
@@ -284,9 +284,11 @@ pub fn paths(inout s: A) {
     let x = snap0(in s);
     for i in 0..x.root_n {
         let name = sw(in s.l.gl, x.root_at +% i);
-        let root = word(in s.nodeof, name);
-        if !from_root(inout s, root, i +% 1) {
-            return;
+        // Validation puts every root in the graph.
+        if let Option::Some(root) = slot(in s.nodeof, name) {
+            if !from_root(inout s, root, i +% 1) {
+                return;
+            }
         }
     }
 }
