@@ -5922,7 +5922,7 @@ A module of the package imports the functions with `use self::sys::stdio::{fclos
 - *Linking and Loading Libraries:* An executable links each library it calls by its link name (`<name>.lib` on Windows, an import library or a static archive; `c` and `m` come from the C runtime every executable links). `vesper jit`, `vesper run` and `vesper test` (excluding `--doc`) bind every library from the shared library its link name names: `c` (with `m`, `pthread` and `dl`) from the running process on Unix or `ucrtbase.dll` then `msvcrt.dll` on Windows, and any other name from the `--link-search` directories first and then the system's search path (`lib<name>.so`, `lib<name>.dylib` or `<name>.dll`); a library that does not load, lacks a symbol, or resolves a symbol to a different address than another imported library is refused before running. `vesper run` marshals each call's source values into the C ABI the module's declarations define.
 - *`c struct`s behind Pointers:* `in p: *const S`, `inout p: *mut S` and `out p: *out S` take a `c struct` `S`. `*const [S]`, `*mut [S]` and `*out [S]` with `@len_elems(n)` or `@len_bytes(n)` take a `Slice[S]`, as `in` for `*const` and as `inout` for the others; `n` counts elements or their bytes, and the function takes no parameter for it. `S` is aligned to at most 8 bytes, the alignment of the copy C is given. C receives each element in the C layout of `S`, with zeros for padding, in a copy made for the call, and what C writes through a `*mut` or `*out` pointer is copied back into the caller's `S` values before the function returns. C writes only structs whose every byte pattern is a value, so a struct behind a `*mut` or `*out` pointer holds no `bool` or `enum` (`E0844`). `Option[*const S]`, `Option[*mut S]` and `Option[*out S]` take an `Option[S]`, as `in` for `*const` and as `inout` for the others: C receives `NULL` for `None`, which stays `None`. A slice pointer to integers whose `@len_elems(n)` or `@len_bytes(n)` no other slice shares may also be in an `Option`: it takes an `Option[ChunkSeq[T]]`, as `in` for `*const` and as `inout` for the others, C receives `NULL` and a length of zero for `None`, and the call passes the whole sequence. One function has at most five optional struct and slice parameters together, and a `link wasm_import` module declares none. A struct that holds a pointer, union or opaque struct cannot be passed this way.
 - *Foreign Resources:* `linear extern resource R: C (invalid = -1);` or `affine extern resource R: C (invalid = -1);` declares an object a library owns, which C knows as a value of the integer type `C`. `invalid = v`, `invalid = [v, w]` and `invalid = < n` name the values that are not an object. In `sys::<name>`, `R` is an opaque type, stored as one word, with no constructor, fields or equality in any module: source code makes one from an integer, or reads the integer back, only through the conversions below. A `linear` resource reaches one `sink` on every path: dropping it (`E0302`), consuming it on only some paths (`E0309`), consuming it twice or using it after its finalizer (`E0303`), or keeping it live across an unhandled abortable effect such as `Fail` (`E0402`) is rejected, and a module declaring a `linear` resource declares a function that takes it as `sink`. A foreign call itself always returns once, so a resource may stay live across one. An `affine` resource may also be dropped; without a `drop` function, dropping it calls nothing, which suits a view the library keeps alive. An exported library function does not take or return a resource, except that an export ABI v4 library takes a pointer-sized one whose only invalid value is 0 as an `in` parameter lent by Rust (§16.6). A function takes it `in`, `inout` or `sink`, and C receives the value of `C`. Where the module declares `*const R` or `*const Option[R]`, the function takes `R` or `Option[R]` as `in`, or with `@len_elems` or `@len_bytes` on a slice a `Slice` of them, and C reads the values of `C`, an invalid one for `None`. `C` is not `isize` there. A function returns it as `Option[R]`, which is `None` for an invalid value: the module checks what C returns before a value of `R` exists. `Option[R]` is one word: `None` is stored as an invalid value, the first that `invalid` lists or the one below the `n` of `invalid = < n`. Where no value is invalid, or that word is `u64::MAX - 1` (a signed -2), the `Option` keeps a tag. A pointer-sized `C` whose only invalid value is 0 is also returned as `Validated[R]` or `AssumeValid[R]`. `affine extern resource R: C (invalid = -1) drop f;` names the module's function `fn f(sink r: R)`, which answers `Unit`: wherever source code drops an `R`, or an `Option[R]` holding one, without consuming it (the end of its scope, an overwrite, a discarded result, a branch or early exit that leaves it, a loop iteration), `f` runs once. Dropping it therefore performs the module's `Ffi`, which the dropping function's effect row must hold (`E0401`), and such a resource may not stay live across an unhandled abortable effect (`E0402`), since an abort would skip `f`. An aggregate other than `Option` that holds one is released field by field when it is a binding; dropped whole as a temporary, it is rejected. A `_` inside a destructuring pattern that would discard one and a closure that moves one are rejected, and so is a generator that keeps one in its frame: nothing releases what a closure or a generator frame holds. A `linear` resource names no `drop` function, so an object whose release can fail, or must happen at a chosen point, is `linear`. Every resource has three conversions. `r.as_raw()` is the value of `C` while `r` stays borrowed. `r.into_raw()` consumes `r` without calling its `drop` function and gives the value, so releasing the object is then the caller's duty. Neither performs an effect. `R::from_raw(raw)` is `Option[R]`, `None` for an invalid value, and performs `Ffi[<name>]`, so only code with that authority makes a resource from a number; the caller vouches that the value names an object nothing else owns.
-- *Foreign Memory:* `linear extern mapping M (invalid = -1);` (or `affine`) declares memory a library maps. A function returns it as `Option[M[bytes = n]]`, `n` an unsigned parameter, where `NULL` and each listed invalid address are `None`; parameters take it `in`, `inout` or `sink`, and C receives its address alone. `@map_base` on a `sink` mapping, with `@map_len_bytes(len)`, passes the mapping's length where C declares `len`, so `munmap` releases exactly what `mmap` returned. In `sys::<name>`, `M` is an opaque type with no fields, two words holding the address and the length in bytes, so only the module's operations make one or read either word. It has `len()`, `read_volatile_u8` to `read_volatile_u64`, `write_volatile_u8` to `write_volatile_u64`, `atomic_load_uN`, `atomic_store_uN`, `atomic_cas_u32`, `atomic_cas_u64`, `copy_to_slice` and `copy_from_slice`, and for `u32` and `u64` cells `atomic_swap_uN`, `atomic_fetch_add_uN`, `atomic_fetch_sub_uN`, `atomic_fetch_and_uN`, `atomic_fetch_or_uN` and `atomic_fetch_xor_uN`, each of which answers what the cell held; addition and subtraction wrap. Each takes a byte offset, performs `Ffi[<name>]`, and raises `IndexOutOfBounds` for an access past the end or one not aligned to its width; the native backend emits every access as a sequentially consistent atomic instruction, whatever `MemoryOrder` asks for, so memory another thread or the kernel writes is read directly. `M::from_raw(base, byte_len)` performs `Ffi[<name>]` and makes a mapping of memory no import of the module returned, such as a region at a fixed address that a signal handler reaches. It is `None` for `NULL`, for each invalid address and where `byte_len` wraps the address space; the program is trusted that the bytes stay mapped while the value is used. `into_raw` consumes a mapping and gives its address and length in bytes, and the memory stays mapped. `view()` consumes the mapping and gives an `MView`, whose `data` is sliced to read the bytes where they lie and whose `unview()` gives the mapping back; making a view allocates its sequence header. A view shares no bytes with another live view or with a live `PinnedBuf` of integers: the program traps where one would be made over the other. A `@retains` pointer, `in` or `inout`, to an integer or a slice of integers takes a `PinnedBuf[T]` of `@vesper/ffi`, whose sequence keeps its allocation until `into_seq` gives it back, and `address()` is the address C receives. The program is trusted to keep the buffer unmoved while C holds the address.
+- *Foreign Memory:* `linear extern mapping M (invalid = -1);` (or `affine`) declares memory a library maps. A function returns it as `Option[M[bytes = n]]`, `n` an unsigned parameter, where `NULL` and each listed invalid address are `None`; parameters take it `in`, `inout` or `sink`, and C receives its address alone. `@map_base` on a `sink` mapping, with `@map_len_bytes(len)`, passes the mapping's length where C declares `len`, so `munmap` releases exactly what `mmap` returned. In `sys::<name>`, `M` is an opaque type with no fields, two words holding the address and the length in bytes, so only the module's operations make one or read either word. It has `len()`, `read_volatile_u8` to `read_volatile_u64`, `write_volatile_u8` to `write_volatile_u64`, `atomic_load_uN`, `atomic_store_uN`, `atomic_cas_u32`, `atomic_cas_u64`, `copy_to_slice` and `copy_from_slice`, and for `u32` and `u64` cells `atomic_swap_uN`, `atomic_fetch_add_uN`, `atomic_fetch_sub_uN`, `atomic_fetch_and_uN`, `atomic_fetch_or_uN` and `atomic_fetch_xor_uN`, each of which answers what the cell held; addition and subtraction wrap. Each takes a byte offset, performs `Ffi[<name>]`, and raises `IndexOutOfBounds` for an access past the end or one not aligned to its width; the native backend emits every access as a sequentially consistent atomic instruction, whatever `MemoryOrder` asks for, so memory another thread or the kernel writes is read directly. `M::from_raw(base, byte_len)` performs `Ffi[<name>]` and makes a mapping of memory no import of the module returned, such as a region at a fixed address that a signal handler reaches or a device's registers. A module may declare mappings alone, with no `link` line and no function. A bare-metal build (`riscv64imac-unknown-none-elf` or `aarch64-unknown-none`) links no library, so it takes only such modules. It is `None` for `NULL`, for each invalid address and where `byte_len` wraps the address space; the program is trusted that the bytes stay mapped while the value is used. `into_raw` consumes a mapping and gives its address and length in bytes, and the memory stays mapped. `view()` consumes the mapping and gives an `MView`, whose `data` is sliced to read the bytes where they lie and whose `unview()` gives the mapping back; making a view allocates its sequence header. A view shares no bytes with another live view or with a live `PinnedBuf` of integers: the program traps where one would be made over the other. A `@retains` pointer, `in` or `inout`, to an integer or a slice of integers takes a `PinnedBuf[T]` of `@vesper/ffi`, whose sequence keeps its allocation until `into_seq` gives it back, and `address()` is the address C receives. The program is trusted to keep the buffer unmoved while C holds the address.
 
 === 16.4 Hardware-Isolated Zero-Copy Sandboxing (Intel MPK/PKRU and Arm POE)
 <ch-15-4>
@@ -7815,7 +7815,7 @@ The remaining `L05xx` and `L06xx` catalog targets semantic redundancy, algorithm
     [`L0607`],
     [`adhoc_sentinel_protocol`],
     [`suspicious`],
-    [An integer stands for "none" where an `Option` can: a function returns a reserved value (the greatest value of an unsigned type, or `-1` of a signed one, written as a literal or a `const`) on one path and another value on a different path (a signed function that also answers `1` is a three-way comparison, and a `const` named `MAX` or `MASK` is a saturating answer; neither is reported); `==` or `!=` compares with the greatest `u32` or `u64` or with `-1`, unless a `const` named `MAX` or `MASK` supplies it; or an integer `const`, or a function of no arguments, is named for an absence (`NONE`, `NIL`, `ABSENT`, `UNSET`, `SENTINEL` or `NOT_FOUND` anywhere in the name, `NO` as its first word, `MISSING` as its first or last word; a later `NO` or an inner `MISSING` counts only when the value is that greatest one or `-1`, and so does a name of three or more words that ends in `BYTES`, `LEN`, `LENGTH`, `SIZE` or `WORDS`, which is a length). The conversions derived for a closed enum are not reported. This rule is `allow` until it or its group is named.],
+    [An integer stands for "none" where an `Option` can: a function returns a reserved value (the greatest value of an unsigned type, or `-1` of a signed one, written as a literal or a `const`) on one path and another value on a different path (a signed function that also answers `1` is a three-way comparison, and a `const` named `MAX` or `MASK` is a saturating answer; neither is reported); `==` or `!=` compares with the greatest `u32` or `u64` or with `-1`, unless a `const` named `MAX` or `MASK` supplies it, an enum's named value such as `Index::Missing` does, or the function compares the same operand with `1` by the same operator (a test for a unit); or an integer `const`, or a function of no arguments, is named for an absence (`NONE`, `NIL`, `ABSENT`, `UNSET`, `SENTINEL` or `NOT_FOUND` anywhere in the name, `NO` as its first word, `MISSING` as its first or last word; a later `NO` or an inner `MISSING` counts only when the value is that greatest one or `-1`, and so does a name of three or more words that ends in `BYTES`, `LEN`, `LENGTH`, `SIZE` or `WORDS`, which is a length). The conversions derived for a closed enum are not reported. This rule is `allow` until it or its group is named.],
     [`L0611`],
     [`unreserved_loop_push`],
     [`perf`],
@@ -9807,7 +9807,39 @@ The Linux kernel eBPF verifier requires explicit `pkt_ptr + offset <= data_end` 
 
 Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with no heap allocation. A `for` loop over a range with constant bounds compiles to one `bpf_loop` call, which the verifier checks as a callback rather than once per iteration; such a loop runs at most 8,388,607 times. Every other loop (`while`, `loop`, a range with a computed bound, or tail self-recursion) keeps its back edge, and the program loads only when the verifier can bound it.
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@btf_core` emits Compile-Once-Run-Everywhere (CO-RE) BTF field relocations without `bindgen` or host `clang`. Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
+`@xdp_prog` marks the function an XDP program runs, which takes exactly `in pkt: XdpPacketCtx`. `section` names its ELF section: `xdp` (the default), `xdp.frags`, `xdp/devmap`, `xdp/cpumap`, `xdp.frags/devmap` or `xdp.frags/cpumap`. `stack_budget_bytes`, from 1 to the kernel's 512, bounds the stack of its call chain. A module with no `main` and one `@xdp_prog` function builds that function; otherwise `--entry` names it.
+
+A `@btf_core` struct reads a kernel struct whose layout differs between kernel versions (Compile-Once-Run-Everywhere, CO-RE), with no `bindgen` or host `clang`. It names the kernel struct that is its own name in snake case (`ThreadInfo` is `thread_info`) unless `@btf_core(name = "...")` says otherwise, and declares only the members it reads: `u8`, `u16`, `u32`, `u64`, `i64`, or another `@btf_core` struct embedded at that member. CO-RE matches a member only with a member of its kind, so a field the kernel declares as a pointer is a `u64` that `pointers = "..."` names, as in `@btf_core(name = "task_struct", pointers = "real_parent, mm")`. Another `view_kernel` reads through its address. `W::view_kernel(address)` returns `Option[W]`, `None` for a null address. `vesper check` accepts the call, and only `vesper build --target bpf` compiles it. Each field read calls `bpf_probe_read_kernel`, which yields zero for an address it cannot read, and the object carries a CO-RE relocation for each member's offset that the loader resolves against the running kernel's BTF. `Bpf::get_current_task()` is the address of the current task's `task_struct`. Loading a program that calls either helper also needs `CAP_PERFMON`.
+
+```
+copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+
+effect Bpf {
+    fn get_current_task() -> u64;
+}
+
+@btf_core(name = "task_struct")
+struct Task {
+    pid: u32,
+    tgid: u32,
+}
+
+@xdp_prog(section = "xdp", stack_budget_bytes = 256)
+fn pass_group_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => {
+            if task.pid == task.tgid {
+                XdpAction::Pass
+            } else {
+                XdpAction::Drop
+            }
+        },
+        Option::None => XdpAction::Pass,
+    }
+}
+```
+
+Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
 Stage 5 (`packages/vesper-ebpf`) runs a pre-flight abstract interpreter over emitted eBPF bytecode to track scalar intervals, `PTR_TO_PACKET` validated byte ranges, call-graph depth, and live reference IDs before ELF emission; user-space loading invokes `bpf()` directly through `.vsys`. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) maps `@xdp_prog` and `@lsm_prog` functions to `BitVec` specifications to check filter accuracy and absence of false-positive drops.
 
@@ -10658,9 +10690,61 @@ theorem telemetry_point_json_roundtrip (pt : TelemetryPoint) :
 
 === 33.1 Canonical Non-Malleability, Secret Parsing, and Arrow IPC Guarantees
 <ch-30-1>
-`@wire_grammar` binds parsed views to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) and expresses dependent lengths (such as TLS 1.3 `u24` headers and ASN.1 TLV envelopes) without attaching explicit slice lifetimes to every node. The macro runs in *Forge*'s fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]) and emits branch-coalesced state machines. Parser termination and elimination of redundant bounds checks remain separate proof obligations; macro fuel alone establishes neither.
+`@wire_grammar(canonical = true)` on a `wire struct` (#link(<ch-15-2>)[Section 16.2]) generates its canonical codec. `encoded_byte_len` is the size of the layout, and `serialize_canonical` appends that many bytes to a `ChunkSeq[u8]`. `parse_canonical` reads them from the front of a slice and returns the value with the offset where the next one starts. It returns `WireLayoutError::ShortBuffer` for a slice that is too short, and `WireLayoutError::ConstMismatch { offset }` for a `const` field that does not hold its declared value or a `ZeroPad` byte that is not zero. A wire struct nested in one from another module is marked too.
 
-Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. Grammar enforces *Strong Non-Malleability* on every `@wire_grammar(canonical = true)` format by compiling it into a bijection where `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit.
+```vesper
+@wire_grammar(canonical = true)
+wire struct Frame {
+    const magic: u16be = 51966,
+    kind: u8,
+    pad: ZeroPad[1],
+    length: u32be,
+}
+
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    Frame { kind: 1, pad: (), length: 4 }.serialize_canonical(inout bytes);
+    match Frame::parse_canonical(in bytes.as_slice()) {
+        Result::Ok(parsed) => {
+            let (frame, end) = parsed;
+            if frame.length == 4 && end == 8 { 0 } else { 1 }
+        },
+        Result::Err(_) => 2,
+    }
+}
+```
+
+A format whose layout is followed by a payload says what gives its length. `payload_len = field` takes it from a field of the layout, an unsigned integer or a `ByteArray` of up to eight bytes read big-endian, so `ByteArray[3]` is the `u24` of a TLS 1.3 handshake header. `der_payload = true` puts an ASN.1 DER length after the layout, which makes the layout the tag of a tag-length-value envelope. For both, `parse_canonical` returns the value with the offsets where the payload starts and ends, `encoded_byte_len` takes the payload's length, and `serialize_canonical` takes the payload as a slice and writes its length, whatever the value's length field holds. With `payload_len`, it answers `false` and writes nothing for a payload longer than the field holds. Parsing returns `ShortBuffer` for a payload cut short, and `ConstMismatch` for a DER length in more bytes than it needs or of indefinite form. Values nest: the inner format's parser reads `bytes[start..end]`, and the payload holds exactly one value when that parser ends where the payload does.
+
+```vesper
+@wire_grammar(canonical = true, payload_len = length)
+wire struct Handshake {
+    kind: u8,
+    length: ByteArray[3],
+}
+
+fn main() -> u64 {
+    let mut bytes = ChunkSeq::new[u8]();
+    let body: [u8; 2] = [7, 9];
+    let header = Handshake { kind: 1, length: (0, 0, 0) };
+    if !header.serialize_canonical(in body[0..2], inout bytes) {
+        return 1;
+    }
+    region scratch(cap = 64) {
+        match Handshake::parse_canonical_in[scratch: Region](in bytes.as_slice()) {
+            Result::Ok(Option::Some(message)) => {
+                let (_, payload, end) = message;
+                if payload.len() == 2 && end == 6 { 0 } else { 2 }
+            },
+            _ => 3,
+        }
+    }
+}
+```
+
+The compiler generates this code beside the view decoders. A payload is a pair of offsets into the input, so no node carries a slice lifetime. To keep a payload past its input, each struct with one also has `parse_canonical_in[r: Region](in bytes)`, which parses as `parse_canonical` does and copies the payload into the lexical region `r` (#link(<ch-12-2>)[Section 13.2]), so the message cannot leave the region and takes no lifetime. It answers `Ok(None)` when the region has no room for the payload. Parser termination and the elimination of redundant bounds checks are separate proof obligations.
+
+Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. The goal for every `@wire_grammar(canonical = true)` format is *Strong Non-Malleability*: `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit over the bytes parsed. The generated parser refuses every byte of a layout and its length that the value and the payload's length do not determine.
 
 Parsing decrypted PKCS\#8 private keys, TLS 1.3 inner plaintexts, or *Vesper Aegis* enclave payloads (#link(<ch-28>)[Chapter 31]) with general-purpose `nom` or `prost` combinators leaks field values and padding lengths through data-dependent branches. The cursors of `@vesper/grammar-secret` read fixed-layout and zero-padded fields as *Vesper Vault* `SecU8`, `SecU32` and `SecU64`: positions and lengths are public, and every step that depends on a value runs in an `eff [ConstTime]` function (#link(<ch-27-2>)[Section 30.2]), where `check` refuses secret-dependent branches and indices.
 
@@ -10806,7 +10890,7 @@ theorem canonical_leb128_2byte_rejects_overlong
 
 === 33.5 Canonical Non-Malleable LEB128 Decoder and Arrow Buffer Verifier (`@vesper/grammar`)
 <ch-30-5>
-`@vesper/grammar` (`packages/vesper-grammar`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for `@wire_grammar(canonical = true)` combinators, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators. `@vesper/grammar-secret` (`packages/vesper-grammar-secret`) has length-bounded cursors over secret buffers: positions and lengths are public, the values read are Vault's `SecU8`, `SecU32` and `SecU64`, and `secret_unpad` strips a zero-padded field by reading every byte, with no branch on a value.
+`@vesper/grammar` (`packages/vesper-grammar`) implements the canonical unsigned and ZigZag LEB128 codecs (rejecting trailing zero-padded continuation bytes `idx > 0 && byte == 0` and 10th-byte `> 0x01` 64-bit overflows per `canonical_leb128_2byte_rejects_overlong`), LL($k$) `FIRST`-set branch disjointness checks for its rule tables, and overflow-checked 64-byte-aligned Apache Arrow IPC buffer validators. `@vesper/grammar-secret` (`packages/vesper-grammar-secret`) has length-bounded cursors over secret buffers: positions and lengths are public, the values read are Vault's `SecU8`, `SecU32` and `SecU64`, and `secret_unpad` strips a zero-padded field by reading every byte, with no branch on a value.
 
 
 == 34. Vesper Beacon: Distributed TraceContext and OTLP-Arrow Telemetry

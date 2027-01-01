@@ -402,12 +402,125 @@ fn share_two(inout failed: u64, inout a: ForkClone, inout b: ForkClone, in image
     let wrapped = a.write(in image, 0xffffffffffffffff, in two.as_slice());
     check(inout failed, is_error(wrapped, CloneError::OutOfSpan), 61);
     check(inout failed, a.private_page_count() == before, 62);
+    check_read_ranges(inout failed, in a, in b, in image);
     other_image(inout failed, inout a, in image);
     twin_image(inout failed, inout a, changed_memory(), 103);
     let faster = memory_of(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET, KHZ +% 1, DEVICES);
     twin_image(inout failed, inout a, sink faster, 184);
     let wider = memory_of(MEMORY_PAGES, GENID_PAGE, GENID_OFFSET, KHZ, DEVICES +% 1);
     twin_image(inout failed, inout a, sink wider, 185);
+}
+
+// Independent byte oracle for the two clones after the writes above.
+fn shared_read_byte(offset: u64, first: bool) -> u8 {
+    let boundary = 3 *% PAGE_BYTES -% 2;
+    if first && offset >= 10 && offset < 15 {
+        return "hello".as_bytes().try_get(offset -% 10).unwrap_or(0);
+    }
+    if !first && offset >= boundary && offset < boundary +% 4 {
+        return 9;
+    }
+    let page = offset / PAGE_BYTES;
+    if page == ZERO_PAGE_INDEX {
+        0
+    } else {
+        wrapping_u8(page +% 1)
+    }
+}
+
+fn check_read_range(
+    inout failed: u64,
+    in clone: ForkClone,
+    in image: SnapshotImage,
+    offset: u64,
+    length: u64,
+    first: bool,
+) {
+    let total = MEMORY_PAGES *% PAGE_BYTES;
+    let valid = offset <= total && length <= total -% offset;
+    let mut output = filled(length +% 2, 0xa5);
+    let result = clone.read(in image, offset, inout output[1..length +% 1]);
+    check(
+        inout failed,
+        if valid {
+            is_ok(result)
+        } else {
+            is_error(result, CloneError::OutOfSpan)
+        },
+        188,
+    );
+    check(
+        inout failed,
+        output.try_get(0) == Option::Some(0xa5)
+            && output.try_get(length +% 1) == Option::Some(0xa5),
+        189,
+    );
+    for i in 0..length {
+        let expected = if valid {
+            shared_read_byte(offset +% i, first)
+        } else {
+            0xa5
+        };
+        check(inout failed, output.try_get(i +% 1) == Option::Some(expected), 190);
+    }
+}
+
+fn check_read_ranges(
+    inout failed: u64,
+    in a: ForkClone,
+    in b: ForkClone,
+    in image: SnapshotImage,
+) {
+    let before_a = a.private_page_count();
+    let before_b = b.private_page_count();
+    let total = MEMORY_PAGES *% PAGE_BYTES;
+    let offsets = [
+        0u64,
+        9,
+        10,
+        14,
+        15,
+        PAGE_BYTES -% 2,
+        PAGE_BYTES -% 1,
+        PAGE_BYTES,
+        2 *% PAGE_BYTES -% 2,
+        2 *% PAGE_BYTES -% 1,
+        2 *% PAGE_BYTES,
+        3 *% PAGE_BYTES -% 2,
+        3 *% PAGE_BYTES -% 1,
+        3 *% PAGE_BYTES,
+        total -% 2,
+        total -% 1,
+        total,
+        total +% 1,
+        0xffffffffffffffff,
+    ];
+    let lengths = [
+        0u64,
+        1,
+        2,
+        3,
+        5,
+        8,
+        32,
+        PAGE_BYTES -% 1,
+        PAGE_BYTES,
+        PAGE_BYTES +% 1,
+        2 *% PAGE_BYTES,
+        total,
+        total +% 1,
+    ];
+    for offset in offsets {
+        for length in lengths {
+            check_read_range(inout failed, in a, in image, offset, length, true);
+            check_read_range(inout failed, in b, in image, offset, length, false);
+        }
+    }
+    check(
+        inout failed,
+        a.private_page_count() == before_a && b.private_page_count() == before_b,
+        191,
+    );
 }
 
 // The memory of `sharing` with its last page changed.
@@ -470,6 +583,18 @@ fn other_image(inout failed: u64, inout clone: ForkClone, in image: SnapshotImag
                             let mut output = filled(1, 0);
                             let read = clone.read(in other, 0, inout output.as_slice_mut());
                             check(inout failed, is_error(read, CloneError::OtherImage), 66);
+                            check(inout failed, every(in output.as_slice(), 0), 192);
+                            let wrong = clone.read(
+                                in other,
+                                0xffffffffffffffff,
+                                inout output.as_slice_mut(),
+                            );
+                            check(
+                                inout failed,
+                                is_error(wrong, CloneError::OtherImage)
+                                    && every(in output.as_slice(), 0),
+                                193,
+                            );
                             let wrote = clone.write(in other, 0, in output.as_slice());
                             check(inout failed, is_error(wrote, CloneError::OtherImage), 67);
                         },

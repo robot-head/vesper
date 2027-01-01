@@ -170,6 +170,7 @@ use @vesper/check-core-typing::exprs::{
     check_exprs,
     check_exprs_with_budgets,
     ck_new,
+    clear_copy_instances,
     ex_site,
     first_span,
     fn_index,
@@ -177,6 +178,7 @@ use @vesper/check-core-typing::exprs::{
     frozen_fact,
     index_spans,
     is_join_handle,
+    mark_copy_instances,
     mode,
     stream_query,
 };
@@ -779,6 +781,9 @@ pub const REASON_PUSH_GENERATOR: Str = "push-generator";
 const REASON_PUSH_UNREAD: Str = "push-generator-unread";
 const AS_SLICE_METHOD: Str = "as_slice";
 const AS_SLICE_MUT_METHOD: Str = "as_slice_mut";
+// A package whose Pulse children borrow what only the Stage 2 typer follows
+// the loans of: the typer answers for it.
+pub const REASON_NURSERY_LOANS: Str = "nursery-loans";
 const REASON_OPTION_TRY: Str = "option-try";
 const REASON_ELEMENT_PATH: Str = "element-path";
 const REASON_REGION_ARGUMENT: Str = "region-argument";
@@ -9527,7 +9532,8 @@ fn rewritten_module(
             d.own_len,
         );
         if let Option::Some(rewritten) = found {
-            d.synthetic_from = after;
+            // Keep an earlier rewrite's start: its temporaries are synthetic too.
+            d.synthetic_from = recorded_span(d.synthetic_from, after);
             return Option::Some((rewritten, recorded_span(loops_after, after)));
         }
     }
@@ -10350,7 +10356,8 @@ fn typed_checks(
     let proj = projections_of(inout ck, in a);
     let loop_after = lent_loop_after(in a, in ck, loops_after);
     let mut declined_expr = NONE32;
-    let ownership = maybe_ownership_error(
+    let moved_before = d.generator_move;
+    let mut ownership = maybe_ownership_error(
         inout ck,
         inout declined_expr,
         in user,
@@ -10362,6 +10369,27 @@ fn typed_checks(
         d.skip_generator_moves,
         inout d.generator_move,
     );
+    // The walk takes a type parameter without a usage bound as linear. Where it
+    // gives up, it checks again with the parameters the program only gives
+    // `copy` types as `copy`.
+    if is_ownership_decline(in ownership) && mark_copy_instances(inout ck) {
+        unwinds.clear();
+        declined_expr = NONE32;
+        d.generator_move = moved_before;
+        ownership = maybe_ownership_error(
+            inout ck,
+            inout declined_expr,
+            in user,
+            inout unwinds,
+            in proj,
+            generated_from,
+            loop_after,
+            in source.as_bytes(),
+            d.skip_generator_moves,
+            inout d.generator_move,
+        );
+        clear_copy_instances(inout ck);
+    }
     // A check that declines after it has established findings reports them: the
     // decline must not let those errors through.
     // A dependency may require Stage 2's ownership checker. Defer only
@@ -10813,6 +10841,22 @@ fn pass1_ownership_rows(
         return false;
     }
     finish_rows(inout d, in ck, in unwinds, in a, false);
+    true
+}
+
+const OWNERSHIP_DECLINE_PREFIX: Str = "ownership-";
+
+fn is_ownership_decline(in reason: Str) -> bool {
+    let bytes = reason.as_bytes();
+    let prefix = OWNERSHIP_DECLINE_PREFIX.as_bytes();
+    if bytes.len() < prefix.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if bytes.try_get(i) != prefix.try_get(i) {
+            return false;
+        }
+    }
     true
 }
 
@@ -11557,6 +11601,14 @@ fn merge_package_prelude(
     (merged, builtin_from)
 }
 
+// Applies the region arguments of calls to functions the injection added,
+// such as a `@wire_grammar` parser into a region, which the merged module did
+// not have when its other calls were specialized. A call that cannot be
+// specialized stays, and the check reports it.
+fn specialize_injected(inout merged: Ast) {
+    let _ = specialize_regions(inout merged);
+}
+
 // A package's merged module `a` with the error and the decoders of its wire
 // projections, which `text`, its joined sources, ends with
 // (`wire_view_items`).
@@ -11587,6 +11639,7 @@ pub fn wire_view_merged(in text: Str, sink a: Ast) -> Ast {
     modules.push(sink extra);
     let mut merged = ast_merge(in modules);
     ast_merge_public(inout merged, in a.names, in a.m_public);
+    specialize_injected(inout merged);
     merged
 }
 
@@ -11693,7 +11746,8 @@ fn checked_package_injected(
             let (built, builtin_from) = merge_package_prelude(in a, in injection, sink lowered);
             // The prelude's lowering and the copy of the module the merge
             // consumed are garbage for the rest of the check.
-            let merged = module_above_garbage(base, sink built);
+            let mut merged = module_above_garbage(base, sink built);
+            specialize_injected(inout merged);
             let reason = checked_core_tensors(
                 in text,
                 in merged,

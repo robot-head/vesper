@@ -1,6 +1,7 @@
 // `vesper build` for a bare-metal triple (`riscv64imac-unknown-none-elf`,
-// `aarch64-unknown-none`): the bootable ELF image of an executable request,
-// for the target's QEMU `virt` board.
+// `aarch64-unknown-none`, `x86_64-unknown-none`): the bootable ELF image of an
+// executable request, for the target's QEMU `virt` board, or for x86_64 its
+// `microvm`, which enters the image by PVH.
 //
 // The request's code is generated for the board's ISA
 // (@vesper/native-lib `freestanding_object`) and linked with the entry stub
@@ -18,20 +19,27 @@ use @vesper/codegen-freestanding-runtime::freestanding_runtime;
 use @vesper/native-lib::{FreestandingEntry, freestanding_entry, freestanding_object};
 
 const TRIPLE_RISCV: Str = "riscv64imac-unknown-none-elf";
+const TRIPLE_X86_64: Str = "x86_64-unknown-none";
 
 // The `target` word of the freestanding packages' requests.
 const TARGET_RISCV: u64 = 0;
 const TARGET_AARCH64: u64 = 1;
+const TARGET_X86_64: u64 = 2;
 // Their `uart` words.
 const UART_NS16550: u64 = 0;
 const UART_PL011: u64 = 1;
 // Their exit-device words.
 const EXIT_SIFIVE_TEST: u64 = 0;
 const EXIT_SEMIHOSTING: u64 = 1;
+const EXIT_DEBUG_PORT: u64 = 3;
 // What the AArch64 semihosting exit stub pushes.
 const SEMIHOSTING_STACK_BYTES: u64 = 16;
+// The return address a call to the x86_64 exit stub pushes.
+const X86_EXIT_STACK_BYTES: u64 = 8;
 
-// The QEMU `virt` boards.
+// The QEMU boards. An x86_64 image starts at 1 MiB, above the memory the
+// firmware and the boot stub's tables use; its UART and `isa-debug-exit`
+// device are I/O ports.
 const RAM_BYTES: u64 = 134217728;
 const STACK_BYTES: u64 = 16384;
 const RISCV_RAM_BASE: u64 = 2147483648;
@@ -40,6 +48,9 @@ const RISCV_EXIT_BASE: u64 = 1048576;
 const AARCH64_RAM_BASE: u64 = 1073741824;
 const AARCH64_IMAGE_BASE: u64 = 1074266112;
 const AARCH64_UART_BASE: u64 = 150994944;
+const X86_IMAGE_BASE: u64 = 1048576;
+const X86_UART_PORT: u64 = 1016;
+const X86_DEBUG_EXIT_PORT: u64 = 244;
 
 // What the code generator is asked for. AArch64 has its full backend, which
 // takes the hosted request's flags; only the unwind tables, which the static
@@ -121,6 +132,17 @@ fn board_of(in triple: Slice[u8]) -> Board {
             exit_base: RISCV_EXIT_BASE,
             exit_stack: 0,
         }
+    } else if same(in triple, in TRIPLE_X86_64) {
+        Board {
+            target: TARGET_X86_64,
+            ram_base: 0,
+            image_base: X86_IMAGE_BASE,
+            uart: UART_NS16550,
+            uart_base: X86_UART_PORT,
+            exit: EXIT_DEBUG_PORT,
+            exit_base: X86_DEBUG_EXIT_PORT,
+            exit_stack: X86_EXIT_STACK_BYTES,
+        }
     } else {
         Board {
             target: TARGET_AARCH64,
@@ -139,6 +161,8 @@ fn board_of(in triple: Slice[u8]) -> Board {
 fn board_isa(target: u64) -> Str {
     if target == TARGET_RISCV {
         "riscv64"
+    } else if target == TARGET_X86_64 {
+        "x86_64-unknown-none-elf"
     } else {
         "aarch64-unknown-none-elf"
     }
@@ -148,6 +172,8 @@ fn board_isa(target: u64) -> Str {
 pub fn board_name(target: u64) -> Str {
     if target == TARGET_RISCV {
         "qemu-riscv64-virt"
+    } else if target == TARGET_X86_64 {
+        "qemu-x86_64-microvm"
     } else {
         "qemu-aarch64-virt"
     }
@@ -262,10 +288,14 @@ fn image_request(in request: Slice[u8], in board: Board, optimized: bool) -> Chu
     let _triple = r.span(in request);
     let hosted = r.span(in request);
     let mut flags = ChunkSeq::new[u8]();
-    if board.target == TARGET_RISCV {
+    if board.target == TARGET_RISCV || board.target == TARGET_X86_64 {
+        // Neither takes anything of the host's CPU. x86_64 has the hosted
+        // code generator, whose defaults are what an image needs.
         let level = if optimized { OPT_SPEED } else { OPT_NONE };
         flags.extend(in level.as_bytes());
-        flags.extend(in RISCV_FLAGS.as_bytes());
+        if board.target == TARGET_RISCV {
+            flags.extend(in RISCV_FLAGS.as_bytes());
+        }
     } else {
         flags.extend(in request[hosted.start..hosted.end]);
         flags.extend(in AARCH64_EXTRA_FLAGS.as_bytes());

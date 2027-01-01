@@ -1316,6 +1316,9 @@ fn const_field_ahead(in p: P, offset: u64) -> bool {
     at_word(in p, offset, w_const()) && nth(in p, inc(offset)) == k_lower()
 }
 
+// The name after `@` of the schema id expression.
+fn span_schema_word() -> String { "span_schema" }
+
 // The padding type, and the name of its one value, in a `const` wire field.
 fn zero_pad_word() -> String { "ZeroPad" }
 
@@ -1386,6 +1389,10 @@ fn attr_paren_args(inout p: P) {
 
 pub const MUST_INSPECT: Str = "must_inspect";
 pub const REALTIME_ATTRIBUTE: Str = "realtime";
+// The eBPF attributes of Chapter 28: an XDP program, and a struct that views a
+// kernel struct.
+pub const XDP_ATTRIBUTE: Str = "xdp_prog";
+pub const BTF_ATTRIBUTE: Str = "btf_core";
 // The arguments of `@realtime(..)`, each a positive integer.
 pub const REALTIME_STACK_BUDGET: Str = "stack_budget_bytes";
 pub const REALTIME_PERIOD: Str = "period_us";
@@ -1457,6 +1464,29 @@ fn at_sentinel_packed(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at()
         && nth(in p, name) == k_lower()
         && tok_is(in p, idx(in p, name), in SENTINEL_PACKED_ATTRIBUTE)
+}
+
+fn at_ebpf_attr(in p: P, offset: u64, in name: Str) -> bool {
+    let at = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, at) == k_lower()
+        && tok_is(in p, idx(in p, at), in name)
+}
+
+// `@xdp_prog` or `@btf_core` with its argument list, which lowering checks.
+fn ebpf_attr(inout p: P, in name: Str, seen: bool) -> bool {
+    if !at_ebpf_attr(in p, 0, in name) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate eBPF attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    if at(in p, k_l_paren()) {
+        attr_paren_args(inout p);
+    }
+    true
 }
 
 fn realtime_attr(inout p: P, seen: bool) -> bool {
@@ -1824,12 +1854,68 @@ fn import_root(in p: P, n: u64) -> bool {
         || (at_word(in p, n, w_sys()) && nth(in p, n +% 1) == k_colon_colon())
 }
 
+// The attribute of a generated codec and its arguments.
+fn wire_grammar_word() -> String {
+    "wire_grammar"
+}
+
+fn canonical_word() -> String { "canonical" }
+
+fn payload_len_word() -> String { "payload_len" }
+
+fn der_payload_word() -> String { "der_payload" }
+
+// `@wire_grammar` or `@wire_grammar(canonical = true)` before a `wire struct`.
+fn at_wire_grammar(in p: P, offset: u64) -> bool {
+    nth(in p, offset) == k_at() && at_lower(in p, inc(offset), in wire_grammar_word())
+}
+
+// The attribute. Only canonical formats are generated.
+fn wire_grammar_attr(inout p: P) {
+    bump(inout p);
+    bump(inout p);
+    if !eat(inout p, k_l_paren()) {
+        return;
+    }
+    if at_lower(in p, 0, in canonical_word())
+        && nth(in p, 1) == k_eq()
+        && nth(in p, 2) == k_true()
+    {
+        bump(inout p);
+        bump(inout p);
+        bump(inout p);
+    } else {
+        err(inout p, in "@wire_grammar takes `canonical = true`");
+    }
+    if eat(inout p, k_comma()) && !at(in p, k_r_paren()) {
+        wire_grammar_payload(inout p);
+    }
+    expect(inout p, k_r_paren());
+}
+
+// What follows the layout: `payload_len = field` or `der_payload = true`.
+fn wire_grammar_payload(inout p: P) {
+    let length = at_lower(in p, 0, in payload_len_word()) && nth(in p, 2) == k_lower();
+    let der = at_lower(in p, 0, in der_payload_word()) && nth(in p, 2) == k_true();
+    if (length || der) && nth(in p, 1) == k_eq() {
+        bump(inout p);
+        bump(inout p);
+        bump(inout p);
+    } else {
+        err(
+            inout p,
+            in "after `canonical = true` comes `payload_len = field` or `der_payload = true`",
+        );
+    }
+}
+
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
         || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || (at_word(in p, 1, w_tiled()) && nth(in p, 2) == k_l_paren())
         || at_quotient(in p, 1)
+        || at_wire_grammar(in p, 1)
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
         || at_decl_mode_spec(in p, 1)
@@ -1848,6 +1934,8 @@ fn pub_item_follows(in p: P) -> bool {
         || at_realtime(in p, 1)
         || at_stack_limit(in p, 1)
         || at_isr(in p, 1)
+        || at_ebpf_attr(in p, 1, in XDP_ATTRIBUTE)
+        || at_ebpf_attr(in p, 1, in BTF_ATTRIBUTE)
         || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
         || (nth(in p, 1) == k_at()
@@ -2018,11 +2106,22 @@ fn declaration(inout p: P) -> bool {
     let mut bench = false;
     let mut has_test_attr = false;
     let mut exported = false;
+    let mut grammar = false;
     let mut inspect = false;
     let mut packed = false;
     let mut derive_requests: u8 = 0;
+    let mut xdp = false;
+    let mut btf = false;
     let mut public = false;
     loop {
+        if ebpf_attr(inout p, in XDP_ATTRIBUTE, xdp) {
+            xdp = true;
+            continue;
+        }
+        if ebpf_attr(inout p, in BTF_ATTRIBUTE, btf) {
+            btf = true;
+            continue;
+        }
         if fip_attr(inout p) {
             fip = true;
             continue;
@@ -2086,6 +2185,14 @@ fn declaration(inout p: P) -> bool {
             derive_requests = derive_attr(inout p, derive_requests);
             continue;
         }
+        if at_wire_grammar(in p, 0) {
+            if grammar {
+                err(inout p, in "duplicate @wire_grammar attribute");
+            }
+            grammar = true;
+            wire_grammar_attr(inout p);
+            continue;
+        }
         if !public && at_word(in p, 0, w_pub()) && pub_item_follows(in p) {
             bump(inout p);
             public = true;
@@ -2136,6 +2243,9 @@ fn declaration(inout p: P) -> bool {
             || at_word(in p, 0, w_tiled()))
     {
         err(inout p, in "@derive may only annotate a struct declaration");
+    }
+    if grammar && !(at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct()) {
+        err(inout p, in "@wire_grammar may only annotate a wire struct");
     }
     if cli && !(at(in p, k_struct()) || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_struct())) {
         err(inout p, in "@cli must precede a non-generic struct");
@@ -5711,7 +5821,7 @@ fn primary_inner(inout p: P) -> Ex {
     // `@span_schema`, the schema id of this call site: an integer that the
     // lowering computes, so it parses as a literal does.
     if at(in p, k_at())
-        && at_lower(in p, 1, in "span_schema")
+        && at_lower(in p, 1, in span_schema_word())
         && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0))
     {
         bump(inout p);

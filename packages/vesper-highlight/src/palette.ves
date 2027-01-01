@@ -223,16 +223,35 @@ fn foreground_luminances(palette: ChromaPalette) -> ChunkSeq[u32] {
     lums
 }
 
-// The integer WCAG gate over `rel_lum_x1000` against `bg_card`: at least 7:1
-// for the six primary token colours and 4.5:1 for comments.
-// `lean/ChromaHighlightSafety.lean` proves that the integer test implies the
-// ratio bound.
+// Require the integer WCAG gate over `rel_lum_x1000` and the contrast of
+// the actual sRGB fallbacks against `bg_card`: at least 7:1 for the six
+// primary token colours and 4.5:1 for comments.
+// `lean/ChromaHighlightSafety.lean` covers the integer ratio. Rounding a
+// luminance to thousandths can promote a below-threshold fallback to it.
 pub fn verify_contrast_gates(palette: ChromaPalette) eff [Fail[ChromaError]] {
     let lums = foreground_luminances(palette);
     let gates = palette_verify_contrast_gates(palette.bg_card.rel_lum_x1000, in lums.as_slice());
     if let Option::Some(failing) = gates {
         let role = ROLE_FG_DEFAULT +% wrapping_u8(failing);
         Fail::raise(ChromaError::InsufficientContrast(swatch_of(palette, role).srgb_hex));
+    }
+    // Keep the integer gate's diagnostic precedence; then audit the colors
+    // themselves without trusting their rounded or cached luminances.
+    let bg_luminance = color_relative_luminance(palette.bg_card.srgb_hex);
+    for k in 0..FOREGROUND_COUNT {
+        let role = ROLE_FG_DEFAULT +% wrapping_u8(k);
+        let hex = swatch_of(palette, role).srgb_hex;
+        let required = if role == ROLE_COMMENT_SLATE {
+            REQUIRED_COMMENT_RATIO
+        } else {
+            REQUIRED_PRIMARY_RATIO
+        };
+        let ratio = from_bits_f64(
+            color_contrast_ratio_from_lums(color_relative_luminance(hex), bg_luminance),
+        );
+        if !(ratio >= required) {
+            Fail::raise(ChromaError::InsufficientContrast(hex));
+        }
     }
 }
 
@@ -408,4 +427,96 @@ pub fn stylesheet(interactive: bool) -> ChunkSeq[u8] {
     }
     sheet.truncate(size);
     sheet
+}
+
+test {
+    fn black_card_palette() -> ChromaPalette {
+        let mut palette = vesper_dusk();
+        let black = swatch_new(0, 0, 0, 0);
+        let white = swatch_new(10000, 0, 0, 0xFFFFFF);
+        palette.bg_card = black;
+        palette.fg_default = white;
+        palette.linear_amber = white;
+        palette.inout_cyan = white;
+        palette.effect_iris = white;
+        palette.wire_emerald = white;
+        palette.keyword_rose = white;
+        palette.comment_slate = white;
+        palette
+    }
+
+    fn gate_accepts(palette: ChromaPalette) -> bool {
+        handle Fail[ChromaError] in {
+            verify_contrast_gates(palette);
+            true
+        } with {
+            return valid => valid,
+            raise(_, _) => false,
+        }
+    }
+
+    fn gate_refuses(palette: ChromaPalette, expected: u32) -> bool {
+        handle Fail[ChromaError] in {
+            verify_contrast_gates(palette);
+            false
+        } with {
+            return valid => valid,
+            raise(error, _) => match error {
+                ChromaError::InsufficientContrast(hex) => hex == expected,
+                _ => false,
+            },
+        }
+    }
+
+    fn test_palette_primary_gate_checks_unrounded_fallback() -> bool {
+        let low = swatch_new(0, 0, 0, 0x009AF9);
+        let high = swatch_new(0, 0, 0, 0x009AFA);
+        let mut palette = black_card_palette();
+        let background = palette.bg_card.srgb_hex;
+        if low.rel_lum_x1000 != high.rel_lum_x1000
+            || !(contrast_ratio(low.srgb_hex, background) < REQUIRED_PRIMARY_RATIO)
+            || !(contrast_ratio(high.srgb_hex, background) >= REQUIRED_PRIMARY_RATIO)
+        {
+            return false;
+        }
+        palette.keyword_rose = high;
+        if !gate_accepts(palette) {
+            return false;
+        }
+        palette.keyword_rose = low;
+        gate_refuses(palette, low.srgb_hex)
+    }
+
+    fn test_palette_comment_gate_checks_unrounded_fallback() -> bool {
+        let low = swatch_new(0, 0, 0, 0x006AFE);
+        let high = swatch_new(0, 0, 0, 0x006AFF);
+        let mut palette = black_card_palette();
+        let background = palette.bg_card.srgb_hex;
+        if low.rel_lum_x1000 != high.rel_lum_x1000
+            || !(contrast_ratio(low.srgb_hex, background) < REQUIRED_COMMENT_RATIO)
+            || !(contrast_ratio(high.srgb_hex, background) >= REQUIRED_COMMENT_RATIO)
+        {
+            return false;
+        }
+        palette.comment_slate = high;
+        if !gate_accepts(palette) {
+            return false;
+        }
+        palette.comment_slate = low;
+        gate_refuses(palette, low.srgb_hex)
+    }
+
+    fn test_palette_gate_checks_fallback_and_preserves_integer_priority() -> bool {
+        let mut palette = black_card_palette();
+        // A caller can retain the previous cached white luminance while
+        // changing its public fallback field.
+        palette.linear_amber.srgb_hex = 0;
+        if !gate_refuses(palette, 0) {
+            return false;
+        }
+        palette = black_card_palette();
+        palette.fg_default = swatch_new(0, 0, 0, 0x009AF9);
+        palette.keyword_rose = swatch_new(0, 0, 0, 0x101010);
+        gate_refuses(palette, 0x101010) && audit_theme(vesper_dusk()) && audit_theme(vesper_dawn())
+    }
 }

@@ -138,12 +138,17 @@ use self::idioms::{
     BOOLEAN_IF,
     IdiomFinding,
     LENGTH_ZERO,
+    UNFOUND_WORD,
+    compiler_entry,
+    compiler_row,
     idiom_boolean_replacement,
     idiom_findings,
     idiom_message,
     length_zero_replacement,
+    present,
     syntax_idiom_findings,
 };
+use self::pedantic_util::NO_FUNCTION;
 pub use self::authority::{collect_authority};
 use self::check_advice::newtype_models;
 use self::check_scan::check_findings;
@@ -280,7 +285,9 @@ const RULE_UNUSED_EFFECT: u64 = 1;
 const DETAIL_KEY_INDENT: u64 = 8;
 const WORD_BYTES: u64 = 8;
 const BYTE_MASK: u64 = 255;
-const NONE: u64 = 18446744073709551615;
+// The upper bound of an unrestricted range, and the start of a minimum.
+@allow(adhoc_sentinel_protocol, reason = "a bound, not an absent value")
+const UNBOUNDED_END: u64 = 18446744073709551615;
 const CANDIDATE_WORDS: u64 = 6;
 const EDIT_APPLY_FAILURE_STALE: u64 = 16;
 const EDIT_APPLY_FAILURE_CANDIDATE: u64 = 18;
@@ -429,7 +436,7 @@ fn shorthand_span(
     field_len: u64,
     value_start: u64,
     value_end: u64,
-) -> u64 {
+) -> Option[u64] {
     let n = t.kind.len();
     let mut i: u64 = 0;
     let mut hi = n;
@@ -442,18 +449,18 @@ fn shorthand_span(
         }
     }
     if i >= n {
-        return NONE;
+        return Option::None;
     }
     let ident_start = widen_u64(t.start.try_get(i).unwrap_or(0));
     let ident_end = token_end(in t, i);
     if ident_start != value_start || ident_end != value_end {
-        return NONE;
+        return Option::None;
     }
     if !same_text(in source, ident_start, ident_end, in names[field_at..(field_at +% field_len)]) {
-        return NONE;
+        return Option::None;
     }
-    let mut colon = NONE;
-    let mut key = NONE;
+    let mut colon_found: Option[u64] = Option::None;
+    let mut key_found: Option[u64] = Option::None;
     let mut back = i;
     loop {
         if back == 0 {
@@ -463,18 +470,17 @@ fn shorthand_span(
         if t.kind.try_get(back).unwrap_or(0) == k_whitespace() {
             continue;
         }
-        if colon == NONE {
-            colon = back;
+        if colon_found.is_none() {
+            colon_found = Option::Some(back);
         } else {
-            key = back;
+            key_found = Option::Some(back);
             break;
         }
     }
-    if colon == NONE || key == NONE {
-        return NONE;
-    }
+    let colon = colon_found?;
+    let key = key_found?;
     if t.kind.try_get(colon).unwrap_or(0) != k_colon() {
-        return NONE;
+        return Option::None;
     }
     let key_start = widen_u64(t.start.try_get(key).unwrap_or(0));
     if !same_text(
@@ -483,9 +489,9 @@ fn shorthand_span(
         token_end(in t, key),
         in names[field_at..(field_at +% field_len)],
     ) {
-        return NONE;
+        return Option::None;
     }
-    key_start
+    Option::Some(key_start)
 }
 
 fn token_end(in t: Tokens, i: u64) -> u64 {
@@ -998,6 +1004,14 @@ fn put_policy(
     put(inout o, in "}\n  },\n");
 }
 
+// How a finding's repair edits the source.
+copy enum LintEdit {
+    LintNoEdit,
+    LintEffectEdit,
+    LintReplaceEdit,
+    LintViewEdit,
+}
+
 copy struct Found {
     code: u64,
     start: u64,
@@ -1010,7 +1024,7 @@ copy struct Found {
     detail_len: u64,
     fixable: bool,
     denied: bool,
-    edit_kind: u64,
+    edit_kind: LintEdit,
     fn_index: u64,
     effect_index: u64,
     edit_start: u64,
@@ -1022,10 +1036,6 @@ copy struct Found {
     local_check: bool,
 }
 
-const EDIT_NONE: u64 = 0;
-const EDIT_EFFECT: u64 = 1;
-const EDIT_REPLACE: u64 = 2;
-const EDIT_VIEW: u64 = 3;
 const IN_KEYWORD_BYTES: u64 = 2;
 
 fn no_found() -> Found {
@@ -1041,7 +1051,7 @@ fn no_found() -> Found {
         detail_len: 0,
         fixable: false,
         denied: false,
-        edit_kind: EDIT_NONE,
+        edit_kind: LintEdit::LintNoEdit,
         fn_index: 0,
         effect_index: 0,
         edit_start: 0,
@@ -1086,7 +1096,7 @@ struct PassResult {
     reps: ChunkSeq[u8],
     view_edits: ChunkSeq[PlannedEdit],
     fn_spans: ChunkSeq[u64],
-    fn_body_starts: ChunkSeq[u64],
+    fn_body_starts: ChunkSeq[Option[u64]],
     fn_names: ChunkSeq[u64],
     fn_name_bytes: ChunkSeq[u8],
     fn_effect_counts: ChunkSeq[u64],
@@ -1120,11 +1130,14 @@ fn put_paths(
     o.push(91);
     for i in 0..n {
         let action = base +% word(in result.as_slice(), (at +% 1) +% i);
-        let from = facts.path_at.try_get(action).unwrap_or(NONE);
-        let segments = facts.path_count.try_get(action).unwrap_or(NONE);
-        if from == NONE || segments == NONE {
-            return false;
-        }
+        let from = match compiler_entry(in facts.path_at, action) {
+            Option::Some(from) => from,
+            Option::None => return false,
+        };
+        let segments = match compiler_entry(in facts.path_count, action) {
+            Option::Some(segments) => segments,
+            Option::None => return false,
+        };
         put(inout o, in "\n          ");
         if segments == 0 {
             put(inout o, in "[]");
@@ -1163,8 +1176,8 @@ copy struct ProjectionPath {
 
 fn projection_path(in facts: LintFacts, action: u64) -> Option[ProjectionPath] {
     let start = facts.path_at.try_get(action)?;
-    let segments = facts.path_count.try_get(action)?;
-    if segments == 0 || segments == NONE || start >= facts.paths.len() {
+    let segments = compiler_entry(in facts.path_count, action)?;
+    if segments == 0 || start >= facts.paths.len() {
         return Option::None;
     }
     let mut remaining = segments;
@@ -1634,7 +1647,7 @@ fn projection_signature_replacement(
         return Option::None;
     }
     let mut inout_seen = false;
-    let mut name_end = NONE;
+    let mut name_end: Option[u64] = Option::None;
     for i in 0..t.kind.len() {
         let lo = widen_u64(t.start.try_get(i).unwrap_or(none()));
         if lo < start {
@@ -1645,7 +1658,7 @@ fn projection_signature_replacement(
         }
         let kind = t.kind.try_get(i).unwrap_or(0);
         if kind == k_comment() || kind == k_block_comment() {
-            if authored_projection && name_end != NONE {
+            if authored_projection && name_end.is_some() {
                 return Option::None;
             }
             continue;
@@ -1656,25 +1669,29 @@ fn projection_signature_replacement(
         let hi = token_end(in t, i);
         if !inout_seen && kind == k_inout() {
             inout_seen = true;
-        } else if inout_seen && name_end == NONE && identifier_matches(in bytes, lo, hi, in name) {
-            name_end = hi;
-        } else if kind == k_colon() && name_end != NONE {
+        } else if inout_seen
+            && name_end.is_none()
+            && identifier_matches(in bytes, lo, hi, in name)
+        {
+            name_end = Option::Some(hi);
+        } else if kind == k_colon() && name_end.is_some() {
+            let stop = name_end.unwrap_or(start);
             let mut rep = ChunkSeq::new[u8]();
-            rep.extend(in bytes[start..name_end]);
+            rep.extend(in bytes[start..stop]);
             rep.extend(in projection);
             rep.extend(
                 in bytes[
                     if authored_projection {
                         lo
                     } else {
-                        name_end
+                        stop
                     }
                     ..end
                 ]
             );
             return Option::Some(rep);
         } else if !(authored_projection
-            && name_end != NONE
+            && name_end.is_some()
             && (kind == k_dot()
                 || kind == k_l_brace()
                 || kind == k_r_brace()
@@ -1714,21 +1731,23 @@ const ALIAS_KEYWORD: Str = "alias";
 
 fn effect_alias_tokens(in t: Tokens, in bytes: Slice[u8]) -> ChunkSeq[u64] {
     let mut aliases = ChunkSeq::new[u64]();
-    let mut previous = NONE;
+    let mut previous: Option[u64] = Option::None;
     let mut after_effect = false;
     for i in 0..t.kind.len() {
         let kind = t.kind.try_get(i).unwrap_or(0);
         if kind == k_whitespace() || kind == k_comment() || kind == k_block_comment() {
             continue;
         }
-        if after_effect {
-            let lo = widen_u64(t.start.try_get(previous).unwrap_or(0));
-            if same_text(in bytes, lo, token_end(in t, previous), in ALIAS_KEYWORD.as_bytes()) {
-                aliases.push(i);
+        if let Option::Some(prior) = previous {
+            if after_effect {
+                let lo = widen_u64(t.start.try_get(prior).unwrap_or(0));
+                if same_text(in bytes, lo, token_end(in t, prior), in ALIAS_KEYWORD.as_bytes()) {
+                    aliases.push(i);
+                }
             }
+            after_effect = t.kind.try_get(prior) == Option::Some(k_effect());
         }
-        after_effect = t.kind.try_get(previous) == Option::Some(k_effect());
-        previous = i;
+        previous = Option::Some(i);
     }
     aliases
 }
@@ -1760,12 +1779,12 @@ fn effect_header(in t: Tokens, from: u64, to: u64) -> Option[(ChunkSeq[u64], u64
         header.push(i);
     }
     let mut depth: u64 = 0;
-    let mut position = NONE;
+    let mut effects_at: Option[u64] = Option::None;
     for j in 0..header.len() {
         let k = t.kind.try_get(header.try_get(j).unwrap_or(0)).unwrap_or(0);
         let next = t.kind.try_get(header.try_get(j +% 1).unwrap_or(0)).unwrap_or(0);
         if k == k_eff() && depth == 0 && (j +% 1) < header.len() && next == k_l_bracket() {
-            position = j;
+            effects_at = Option::Some(j);
         }
         if k == k_l_paren() || k == k_l_bracket() || k == k_l_brace() {
             depth = depth +% 1;
@@ -1773,9 +1792,7 @@ fn effect_header(in t: Tokens, from: u64, to: u64) -> Option[(ChunkSeq[u64], u64
             depth = depth -% 1;
         }
     }
-    if position == NONE {
-        return Option::None;
-    }
+    let position = effects_at?;
     let mut closed = false;
     depth = 1;
     let mut j = position +% EFFECT_OPEN_WORDS;
@@ -1812,9 +1829,9 @@ fn effect_site(
     let row = header[(position +% EFFECT_OPEN_WORDS)..close];
     let mut entries: u64 = 0;
     let mut open = false;
-    let mut start = NONE;
-    let mut end = NONE;
-    let mut last = NONE;
+    let mut start: Option[u64] = Option::None;
+    let mut end: Option[u64] = Option::None;
+    let mut last: u64 = 0;
     let mut aliased = false;
     let mut depth: u64 = 0;
     for r in 0..concrete_row_end(in t, in row) {
@@ -1842,24 +1859,26 @@ fn effect_site(
                 }
             }
             if entries == index {
-                start = lo;
+                start = Option::Some(lo);
             }
             entries = entries +% 1;
             open = true;
         }
         last = token_end(in t, tok);
         if entries -% 1 == index {
-            end = last;
+            end = Option::Some(last);
         }
     }
     if aliased {
         let first = row.try_get(0)?;
         return Option::Some((widen_u64(t.start.try_get(first)?), last, true));
     }
-    if entries != expected || start == NONE || end == NONE {
+    if entries != expected {
         return Option::None;
     }
-    Option::Some((start, end, false))
+    let first_byte = start?;
+    let end_byte = end?;
+    Option::Some((first_byte, end_byte, false))
 }
 
 fn empty_pass(declined: bool, sink error: String) -> PassResult {
@@ -1873,7 +1892,7 @@ fn empty_pass(declined: bool, sink error: String) -> PassResult {
         reps: ChunkSeq::new[u8](),
         view_edits: ChunkSeq::new[PlannedEdit](),
         fn_spans: ChunkSeq::new[u64](),
-        fn_body_starts: ChunkSeq::new[u64](),
+        fn_body_starts: ChunkSeq::new[Option[u64]](),
         fn_names: ChunkSeq::new[u64](),
         fn_name_bytes: ChunkSeq::new[u8](),
         fn_effect_counts: ChunkSeq::new[u64](),
@@ -1993,14 +2012,14 @@ fn apply_generated_ranges(
         let mut item = finding;
         // The source map indexes the original bytes. Edits before or within
         // its last record would require publishing a revised map as well.
-        let edit_floor = if item.edit_kind == EDIT_EFFECT {
+        let edit_floor = if item.edit_kind == LintEdit::LintEffectEdit {
             // Removing a row entry can also remove neighboring punctuation.
             pass.fn_spans.try_get(item.fn_index *% FN_SPAN_WORDS).unwrap_or(0)
         } else {
             item.edit_start
         };
         let mut crosses_generated = edit_floor < last_end;
-        if item.edit_kind == EDIT_VIEW {
+        if item.edit_kind == LintEdit::LintViewEdit {
             for edit in pass.view_edits.as_slice() {
                 if edit.finding == item.start && edit.start < last_end {
                     crosses_generated = true;
@@ -2011,7 +2030,7 @@ fn apply_generated_ranges(
         if item.has_edit && crosses_generated {
             item.fixable = false;
             item.has_edit = false;
-            item.edit_kind = EDIT_NONE;
+            item.edit_kind = LintEdit::LintNoEdit;
         }
         if item.denied {
             pass.denied = pass.denied +% 1;
@@ -2270,7 +2289,7 @@ fn package_advisories(inout pass.{items}: PassResult) {
         if let Option::Some(item) = pass.items.try_get_mut(i) {
             item.fixable = false;
             item.has_edit = false;
-            item.edit_kind = EDIT_NONE;
+            item.edit_kind = LintEdit::LintNoEdit;
         }
     }
 }
@@ -2444,7 +2463,7 @@ fn keep_body_repairs(inout pass.{items}: PassResult) -> bool {
                 named = named || item.has_edit;
             } else if item.code != operators {
                 item.has_edit = false;
-                item.edit_kind = EDIT_NONE;
+                item.edit_kind = LintEdit::LintNoEdit;
             }
         }
     }
@@ -2473,8 +2492,8 @@ fn compiler_sugar_map(
     let mut end = base;
     for i in 0..rows.len() / MAP_WORDS {
         let at = i *% MAP_WORDS;
-        let lo = rows.try_get(at +% MAP_EXP_START).unwrap_or(NONE);
-        let hi = rows.try_get(at +% MAP_EXP_END).unwrap_or(NONE);
+        let lo = rows.try_get(at +% MAP_EXP_START)?;
+        let hi = rows.try_get(at +% MAP_EXP_END)?;
         if lo > hi || hi > text.len() -% base {
             return Option::None;
         }
@@ -2484,8 +2503,8 @@ fn compiler_sugar_map(
         if rows.try_get(at +% MAP_COPIED) != Option::Some(1) {
             continue;
         }
-        let from = rows.try_get(at +% MAP_ORIG_START).unwrap_or(NONE);
-        let to = rows.try_get(at +% MAP_ORIG_END).unwrap_or(NONE);
+        let from = rows.try_get(at +% MAP_ORIG_START)?;
+        let to = rows.try_get(at +% MAP_ORIG_END)?;
         if from > to || to > bytes.len() || !text[base +% lo..base +% hi].eq(in bytes[from..to]) {
             return Option::None;
         }
@@ -3551,8 +3570,7 @@ fn apply_authority(
     let authority_rule = rule_for_number(UNUSED_AUTHORITY);
     if authority_complete {
         let mut needs_check = ChunkSeq::new[u64]();
-        for i in 0..pass.unavailable_denied.len() {
-            let id = pass.unavailable_denied.try_get(i).unwrap_or(NONE);
+        for id in pass.unavailable_denied.as_slice() {
             if id != authority_rule {
                 needs_check.push(id);
             }
@@ -4076,8 +4094,7 @@ fn apply_sugar_availability(
     pass.sugar_complete = complete;
     if complete {
         let mut remaining = ChunkSeq::new[u64]();
-        for i in 0..pass.unavailable_denied.len() {
-            let id = pass.unavailable_denied.try_get(i).unwrap_or(NONE);
+        for id in pass.unavailable_denied.as_slice() {
             if !surface_sugar_rule(id) {
                 remaining.push(id);
             }
@@ -4440,10 +4457,10 @@ fn include_map(
     let mut original: u64 = 0;
     for i in 0..sites.len() / INCLUDE_SITE_WORDS {
         let at = i *% INCLUDE_SITE_WORDS;
-        let es = sites.try_get(at).unwrap_or(NONE);
-        let ee = sites.try_get(at +% 1).unwrap_or(NONE);
-        let os = sites.try_get(at +% 2).unwrap_or(NONE);
-        let oe = sites.try_get(at +% 3).unwrap_or(NONE);
+        let es = sites.try_get(at).unwrap_or(0);
+        let ee = sites.try_get(at +% 1).unwrap_or(0);
+        let os = sites.try_get(at +% 2).unwrap_or(0);
+        let oe = sites.try_get(at +% 3).unwrap_or(0);
         if es < previous
             || es >= ee
             || ee > capacity
@@ -4511,7 +4528,7 @@ fn include_position(in mappings: Slice[u64], offset: u64) -> Option[u64] {
 // are empty or describe includes.
 fn mapped_window(in mappings: Slice[u64]) -> (u64, u64) {
     if mappings.is_empty() || mappings.try_get(MAP_COPIED) == Option::Some(MAP_INCLUDES) {
-        return (0, NONE);
+        return (0, UNBOUNDED_END);
     }
     if mappings.try_get(MAP_COPIED) == Option::Some(MAP_SUGAR_INCLUDES) {
         return (
@@ -4519,7 +4536,7 @@ fn mapped_window(in mappings: Slice[u64]) -> (u64, u64) {
             mappings.try_get(MAP_EXP_END).unwrap_or(0),
         );
     }
-    let mut lo = NONE;
+    let mut lo = UNBOUNDED_END;
     let mut hi: u64 = 0;
     for r in 0..(mappings.len() / MAP_WORDS) {
         let base = r *% MAP_WORDS;
@@ -4726,10 +4743,19 @@ fn function_spans(
     spans
 }
 
-fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
+// Whether `offset` lies in function `fi`'s body: false for no function, and for
+// one whose body has no authored start.
+fn in_body(in starts: ChunkSeq[Option[u64]], fi: u64, offset: u64) -> bool {
+    match present(in starts, fi) {
+        Option::Some(start) => offset >= start,
+        Option::None => false,
+    }
+}
+
+fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> Option[u64] {
     let count = fn_spans.len() / FN_SPAN_WORDS;
-    let mut best = NONE;
-    let mut best_len = NONE;
+    let mut best: Option[u64] = Option::None;
+    let mut best_len = UNBOUNDED_END;
     for fi in 0..count {
         let fs = fn_spans.try_get(fi *% FN_SPAN_WORDS).unwrap_or(0);
         let fe = fn_spans.try_get((fi *% FN_SPAN_WORDS) +% 1).unwrap_or(0);
@@ -4737,7 +4763,7 @@ fn find_enclosing_fn(in fn_spans: Slice[u64], start: u64, end: u64) -> u64 {
             let len = fe -% fs;
             if len < best_len {
                 best_len = len;
-                best = fi;
+                best = Option::Some(fi);
             }
         }
     }
@@ -4783,7 +4809,8 @@ fn listed_source(
     let spans = function_spans(in ast, in order, in mappings, FunctionExtent::DiagnosticOwner);
     for i in before..findings.len() {
         if let Option::Some(item) = findings.try_get_mut(i) {
-            item.function_index = find_enclosing_fn(in spans.as_slice(), item.start, item.end);
+            let owner = find_enclosing_fn(in spans.as_slice(), item.start, item.end);
+            item.function_index = owner.unwrap_or(NO_FUNCTION);
         }
     }
 }
@@ -5340,8 +5367,9 @@ fn analyze_checked_pass(
             || referenced.try_get(widen_u64(node.name)).unwrap_or(true)
             || (semver_safe && !private_function(in module, id, node.name))
         {
-            let offset = facts.body_words.try_get(fi).unwrap_or(NONE);
-            let _ = facts.words.try_set(offset, PINNED_EFFECT_BODY);
+            if let Option::Some(offset) = facts.body_words.try_get(fi) {
+                let _ = facts.words.try_set(offset, PINNED_EFFECT_BODY);
+            }
         }
     }
     let blob_text = match String::from_utf8(in facts.blob.as_slice()) {
@@ -5379,7 +5407,7 @@ fn analyze_checked_pass(
         in mappings,
         FunctionExtent::Contiguous,
     );
-    let mut fn_body_starts = ChunkSeq::new[u64]();
+    let mut fn_body_starts = ChunkSeq::new[Option[u64]]();
     let mut fn_names = ChunkSeq::new[u64]();
     let mut fn_name_bytes = ChunkSeq::new[u8]();
     let mut fn_effect_counts = ChunkSeq::new[u64]();
@@ -5392,8 +5420,8 @@ fn analyze_checked_pass(
         extend_range(inout fn_name_bytes, in facts.blob.as_slice(), ns, ns +% nl);
         let body_start = lint_body_start(in module, node);
         fn_body_starts.push(match map_span(in mappings, body_start, body_start +% 1) {
-            Option::Some((start, _end)) => start,
-            Option::None => NONE,
+            Option::Some((start, _end)) => Option::Some(start),
+            Option::None => Option::None,
         });
         fn_effect_counts.push(lint_effect_count(in module, node));
     }
@@ -5416,7 +5444,7 @@ fn analyze_checked_pass(
         let name_len = facts.name_lens.try_get(fi).unwrap_or(0);
         text.detail.clear();
         let mut fixable = false;
-        let mut edit_kind = EDIT_NONE;
+        let mut edit_kind = LintEdit::LintNoEdit;
         let mut replacement_at: u64 = 0;
         let mut replacement_len: u64 = 0;
         let mut effect_index: u64 = 0;
@@ -5465,7 +5493,7 @@ fn analyze_checked_pass(
                         node.name,
                     ));
             if fixable {
-                edit_kind = EDIT_EFFECT;
+                edit_kind = LintEdit::LintEffectEdit;
             }
         } else {
             code_id = CODE_OVERBROAD;
@@ -5590,7 +5618,7 @@ fn analyze_checked_pass(
                             authored_projection,
                         ) {
                             fixable = true;
-                            edit_kind = EDIT_REPLACE;
+                            edit_kind = LintEdit::LintReplaceEdit;
                             replacement_at = reps.len();
                             replacement_len = rep.len();
                             reps.extend(in rep.as_slice());
@@ -5665,7 +5693,7 @@ fn analyze_checked_pass(
                     edit_end: orig_end,
                     rep_at: replacement_at,
                     rep_len: replacement_len,
-                    has_edit: edit_kind != EDIT_NONE,
+                    has_edit: edit_kind != LintEdit::LintNoEdit,
                     local_check: false,
                 });
             },
@@ -5681,10 +5709,10 @@ fn analyze_checked_pass(
     {
         (
             mappings.try_get(MAP_EXP_START).unwrap_or(0),
-            mappings.try_get(MAP_EXP_END).unwrap_or(NONE),
+            mappings.try_get(MAP_EXP_END).unwrap_or(UNBOUNDED_END),
         )
     } else {
-        (0, NONE)
+        (0, UNBOUNDED_END)
     };
     for x in 0..skipped {
         let sat = (skipped_at +% 1) +% (x *% 2);
@@ -5738,7 +5766,7 @@ fn analyze_checked_pass(
         let base = r *% CANDIDATE_WORDS;
         let fstart = word(in candidates.as_slice(), base +% 2);
         let flen = word(in candidates.as_slice(), base +% 3);
-        let span_start = shorthand_span(
+        let found_span = shorthand_span(
             in checked_bytes,
             in tokens,
             in names.as_slice(),
@@ -5747,9 +5775,10 @@ fn analyze_checked_pass(
             word(in candidates.as_slice(), base +% 4),
             word(in candidates.as_slice(), base +% 5),
         );
-        if span_start == NONE {
-            continue;
-        }
+        let span_start = match found_span {
+            Option::Some(start) => start,
+            Option::None => continue,
+        };
         let span_end = word(in candidates.as_slice(), base +% 5);
         let (orig_start, orig_end) = match map_span(in mappings, span_start, span_end) {
             Option::Some(pair) => pair,
@@ -5768,10 +5797,10 @@ fn analyze_checked_pass(
         }
         let function_at = shorthand_strings.len();
         if candidate_name_len == 0 {
-            let owner = find_enclosing_fn(in fn_spans.as_slice(), orig_start, orig_end);
-            if owner == NONE {
-                continue;
-            }
+            let owner = match find_enclosing_fn(in fn_spans.as_slice(), orig_start, orig_end) {
+                Option::Some(owner) => owner,
+                Option::None => continue,
+            };
             let name = owner *% FN_NAME_WORDS;
             let start = word(in fn_names.as_slice(), name);
             let len = word(in fn_names.as_slice(), name +% 1);
@@ -5862,7 +5891,7 @@ fn analyze_checked_pass(
             detail_len: strings.len() -% detail_at,
             fixable: true,
             denied: false,
-            edit_kind: EDIT_REPLACE,
+            edit_kind: LintEdit::LintReplaceEdit,
             fn_index: 0,
             effect_index: 0,
             edit_start: s.start,
@@ -5978,7 +6007,7 @@ fn analyze_checked_pass(
                 put_json_string(inout strings, in lint_name(rule).as_bytes());
                 put(inout strings, in "\n      }");
                 let mut fixable = false;
-                let mut edit_kind = EDIT_NONE;
+                let mut edit_kind = LintEdit::LintNoEdit;
                 let mut rep_at: u64 = 0;
                 let mut rep_len: u64 = 0;
                 let mut has_edit = false;
@@ -6009,7 +6038,7 @@ fn analyze_checked_pass(
                             ) {
                                 edit_end = end;
                                 fixable = true;
-                                edit_kind = EDIT_VIEW;
+                                edit_kind = LintEdit::LintViewEdit;
                                 rep_at = reps.len();
                                 rep_len = IN_KEYWORD_BYTES;
                                 put(inout reps, in "in");
@@ -6036,7 +6065,7 @@ fn analyze_checked_pass(
                             edit_start = start;
                             edit_end = end;
                             fixable = true;
-                            edit_kind = EDIT_REPLACE;
+                            edit_kind = LintEdit::LintReplaceEdit;
                             rep_at = reps.len();
                             rep_len = text.detail.len();
                             reps.extend(in text.detail.as_slice());
@@ -6068,7 +6097,7 @@ fn analyze_checked_pass(
                             edit_start = start;
                             edit_end = end;
                             fixable = true;
-                            edit_kind = EDIT_REPLACE;
+                            edit_kind = LintEdit::LintReplaceEdit;
                             rep_at = reps.len();
                             rep_len = text.detail.len();
                             reps.extend(in text.detail.as_slice());
@@ -6124,9 +6153,9 @@ fn analyze_checked_pass(
                     {
                         fixable = true;
                         edit_kind = if item.code == OVEROWNED_VIEW {
-                            EDIT_VIEW
+                            LintEdit::LintViewEdit
                         } else {
-                            EDIT_REPLACE
+                            LintEdit::LintReplaceEdit
                         };
                         rep_at = reps.len();
                         rep_len = rep.len();
@@ -6221,9 +6250,10 @@ fn analyze_checked_pass(
                     continue;
                 }
                 let unambiguous = ties == 1 && lexical_sugar_edits;
-                let fi = find_enclosing_fn(in fn_spans.as_slice(), m.start, m.end);
+                let enclosing = find_enclosing_fn(in fn_spans.as_slice(), m.start, m.end);
+                let fi = enclosing.unwrap_or(NO_FUNCTION);
                 let function_at = strings.len();
-                let function_len = if fi == NONE {
+                let function_len = if enclosing.is_none() {
                     0
                 } else {
                     let ns = fn_names.try_get(fi *% FN_NAME_WORDS).unwrap_or(0);
@@ -6257,7 +6287,11 @@ fn analyze_checked_pass(
                     detail_len: strings.len() -% detail_at,
                     fixable: unambiguous,
                     denied: false,
-                    edit_kind: if unambiguous { EDIT_REPLACE } else { EDIT_NONE },
+                    edit_kind: if unambiguous {
+                        LintEdit::LintReplaceEdit
+                    } else {
+                        LintEdit::LintNoEdit
+                    },
                     fn_index: fi,
                     effect_index: 0,
                     edit_start: m.start,
@@ -6277,11 +6311,14 @@ fn analyze_checked_pass(
     let mut suppressed: u64 = 0;
     for i in 0..items.len() {
         let mut item = items.try_get(i).unwrap_or(no_found());
-        if semver_safe && item.edit_kind == EDIT_REPLACE && item.code != CODE_OVERBROAD {
+        if semver_safe
+            && item.edit_kind == LintEdit::LintReplaceEdit
+            && item.code != CODE_OVERBROAD
+        {
             let owner = find_enclosing_fn(in fn_spans.as_slice(), item.edit_start, item.edit_end);
-            if owner == NONE || item.edit_start < fn_body_starts.try_get(owner).unwrap_or(NONE) {
+            if !in_body(in fn_body_starts, owner.unwrap_or(NO_FUNCTION), item.edit_start) {
                 item.fixable = false;
-                item.edit_kind = EDIT_NONE;
+                item.edit_kind = LintEdit::LintNoEdit;
                 item.has_edit = false;
             }
         }
@@ -6468,7 +6505,7 @@ fn collect_effect_row_edits(
     // retained entry. Drop each intervening run once, in source order.
     let base = position +% EFFECT_OPEN_WORDS;
     let mut first: u64 = 0;
-    let mut last_kept = NONE;
+    let mut last_kept: Option[u64] = Option::None;
     for idx in 0..entries.len() {
         if unused_mask.try_get(idx).unwrap_or(false) {
             continue;
@@ -6485,10 +6522,10 @@ fn collect_effect_row_edits(
                 inout planned,
             );
         }
-        last_kept = entry.end;
+        last_kept = Option::Some(entry.end);
         first = entry.end +% 1;
     }
-    if last_kept == NONE {
+    if last_kept.is_none() {
         // An open row retains its variable. An empty closed row loses
         // the entire clause, leaving a gap before the body or constraints.
         let has_tail = concrete_end < row.len();
@@ -6510,7 +6547,7 @@ fn collect_effect_row_edits(
         drop_effect_tokens(
             in tokens,
             in header.as_slice(),
-            base +% last_kept,
+            base +% last_kept.unwrap_or(0),
             base +% concrete_end,
             true,
             finding,
@@ -6616,9 +6653,12 @@ fn replay_effect_contractions(
     removed.resize(before.fn_effect_counts.len(), 0);
     for i in 0..before.items.len() {
         let item = before.items.try_get(i).unwrap_or(no_found());
-        if item.edit_kind == EDIT_EFFECT && selected.try_get(i).unwrap_or(false) {
-            let count = removed.try_get(item.fn_index).unwrap_or(NONE);
-            if count == NONE || !removed.try_set(item.fn_index, count +% 1) {
+        if item.edit_kind == LintEdit::LintEffectEdit && selected.try_get(i).unwrap_or(false) {
+            let count = match removed.try_get(item.fn_index) {
+                Option::Some(count) => count,
+                Option::None => return false,
+            };
+            if !removed.try_set(item.fn_index, count +% 1) {
                 return false;
             }
         }
@@ -6628,20 +6668,26 @@ fn replay_effect_contractions(
         if count == 0 {
             continue;
         }
-        let old = before.fn_effect_counts.try_get(i).unwrap_or(NONE);
+        let old = match compiler_entry(in before.fn_effect_counts, i) {
+            Option::Some(old) => old,
+            Option::None => return false,
+        };
         let Option::Some(new_count) = after.fn_effect_counts.try_get(i) else {
             return false;
         };
-        let remaining = if new_count == NONE { 0 } else { new_count };
+        let remaining = compiler_row(new_count).unwrap_or(0);
         let at = i *% FN_NAME_WORDS;
-        let left = before.fn_names.try_get(at).unwrap_or(NONE);
-        let right = after.fn_names.try_get(at).unwrap_or(NONE);
+        let left = match before.fn_names.try_get(at) {
+            Option::Some(left) => left,
+            Option::None => return false,
+        };
+        let right = match after.fn_names.try_get(at) {
+            Option::Some(right) => right,
+            Option::None => return false,
+        };
         let len = before.fn_names.try_get(at +% 1).unwrap_or(0);
-        if old == NONE
-            || count > old
+        if count > old
             || remaining != (old -% count)
-            || left == NONE
-            || right == NONE
             || len == 0
             || after.fn_names.try_get(at +% 1) != Option::Some(len)
             || !before.fn_name_bytes[left..(left +% len)]
@@ -6663,7 +6709,7 @@ fn validate_fix_delta(
         return false;
     }
     for i in 0..after.unavailable_denied.len() {
-        let rule = after.unavailable_denied.try_get(i).unwrap_or(NONE);
+        let rule = after.unavailable_denied.try_get(i).unwrap_or(0);
         if !has_rule(in before.unavailable_denied.as_slice(), rule) {
             return false;
         }
@@ -7252,8 +7298,7 @@ pub fn lexical_sugar_choices(
         let item = before.items.try_get(i).unwrap_or(no_found());
         if (item.code != sugar && item.code != tag)
             || item.rep_len == 0
-            || item.fn_index == NONE
-            || item.start < before.fn_body_starts.try_get(item.fn_index).unwrap_or(NONE)
+            || !in_body(in before.fn_body_starts, item.fn_index, item.start)
             || item.end <= first
             || (
                 if first == last {
@@ -7823,7 +7868,11 @@ fn followup_edits(in pass: PassResult, modes: bool) -> ChunkSeq[PlannedEdit] {
     }
     for idx in 0..pass.items.len() {
         let item = pass.items.try_get(idx).unwrap_or(no_found());
-        if item.code == mode && item.edit_kind == EDIT_VIEW && item.fixable && item.has_edit {
+        if item.code == mode
+            && item.edit_kind == LintEdit::LintViewEdit
+            && item.fixable
+            && item.has_edit
+        {
             edits.push(PlannedEdit {
                 finding: idx,
                 start: item.edit_start,
@@ -7849,7 +7898,7 @@ fn schedule_effects(
 ) -> bool {
     let mut required = false;
     for item in before.items.as_slice() {
-        if item.edit_kind == EDIT_EFFECT {
+        if item.edit_kind == LintEdit::LintEffectEdit {
             required = true;
             break;
         }
@@ -7870,7 +7919,7 @@ fn schedule_effects(
     let mut mask = ChunkSeq::new[bool]();
     for fi in 0..fn_count {
         let ecount = before.fn_effect_counts.try_get(fi).unwrap_or(0);
-        if ecount == 0 || ecount == NONE {
+        if compiler_row(ecount).unwrap_or(0) == 0 {
             continue;
         }
         mask.clear();
@@ -7879,7 +7928,10 @@ fn schedule_effects(
         let mut first_finding: u64 = 0;
         for idx in 0..before.items.len() {
             let item = before.items.try_get(idx).unwrap_or(no_found());
-            if item.edit_kind == EDIT_EFFECT && item.fn_index == fi && item.effect_index < ecount {
+            if item.edit_kind == LintEdit::LintEffectEdit
+                && item.fn_index == fi
+                && item.effect_index < ecount
+            {
                 if !any {
                     first_finding = idx;
                 }
@@ -7891,7 +7943,10 @@ fn schedule_effects(
         if any {
             let fs = before.fn_spans.try_get(fi *% FN_SPAN_WORDS).unwrap_or(0);
             let fe = before.fn_spans.try_get(fi *% FN_SPAN_WORDS +% 1).unwrap_or(0);
-            let bs = before.fn_body_starts.try_get(fi).unwrap_or(0);
+            let bs = match present(in before.fn_body_starts, fi) {
+                Option::Some(bs) => bs,
+                Option::None => return false,
+            };
             if fs >= bs || bs >= fe || fe > bytes.len() {
                 return false;
             }
@@ -8006,7 +8061,7 @@ fn prepare_lint_pass(
     let mut body_count: u64 = 0;
     for idx in 0..before.items.len() {
         let item = before.items.try_get(idx).unwrap_or(no_found());
-        if (item.edit_kind == EDIT_REPLACE || item.edit_kind == EDIT_VIEW)
+        if (item.edit_kind == LintEdit::LintReplaceEdit || item.edit_kind == LintEdit::LintViewEdit)
             && item.has_edit
             && item.edit_start < item.edit_end
         {
@@ -8054,13 +8109,19 @@ fn prepare_lint_pass(
         // Its original caller edits cannot cover that new edge. Recompute
         // the entire mode batch on the checked candidate, including
         // signatures whose old call spans did not overlap the replacement.
-        if defer_modes && calls_changed && item.code == mode && item.edit_kind == EDIT_VIEW {
+        if defer_modes
+            && calls_changed
+            && item.code == mode
+            && item.edit_kind == LintEdit::LintViewEdit
+        {
             deferred = true;
             let _ = scheduled_finding.try_set(idx, true);
             continue;
         }
         if !overlaps_any(in scheduled.as_slice(), item.edit_start, item.edit_end) {
-            if item.edit_kind == EDIT_VIEW && view_edit_overlap(in before, in scheduled, item) {
+            if item.edit_kind == LintEdit::LintViewEdit
+                && view_edit_overlap(in before, in scheduled, item)
+            {
                 if defer_modes && item.code == mode {
                     deferred = true;
                     let _ = scheduled_finding.try_set(idx, true);
@@ -8077,7 +8138,7 @@ fn prepare_lint_pass(
             if item.code != mode {
                 calls_changed = true;
             }
-            if item.edit_kind == EDIT_VIEW {
+            if item.edit_kind == LintEdit::LintViewEdit {
                 for edit in before.view_edits.as_slice() {
                     if edit.finding == item.start {
                         let mut caller = edit;
@@ -9512,6 +9573,9 @@ test {
         );
         let order = "fn order(a: u64, b: u64) -> i32 { if a < b { return -1; } if a > b { 1 } else { 0 } }\n";
         let ordered = lint_prepare(in order.as_bytes(), true, in config, false);
+        // A unit test of a weight, and an enum's own "missing" value.
+        let typed = "enum Index: _ {\n    Missing = 4294967295,\n}\nfn unit(w: i64) -> bool { w != 1 && w != -1 }\nfn gone(raw: u32) -> bool { raw == Index::Missing }\n";
+        let exempt = lint_prepare(in typed.as_bytes(), true, in config, false);
         let allowed = lint_prepare(
             in "@allow(adhoc_sentinel_protocol, reason = \"wire value\")\nconst NO_VOTE: u64 = 0;\n"
                 .as_bytes(),
@@ -9530,6 +9594,7 @@ test {
             && !contains(in answer.stdout.as_slice(), in "L0607")
             && contains(in later.stdout.as_slice(), in "L0607")
             && !contains(in ordered.stdout.as_slice(), in "L0607")
+            && !contains(in exempt.stdout.as_slice(), in "L0607")
     }
 
     fn test_total_math_rechecks_unused_effects() -> bool {
@@ -9587,7 +9652,7 @@ test {
         let mut spoiled = false;
         for i in 0..before.items.len() {
             let item = before.items.try_get(i).unwrap_or(no_found());
-            if !spoiled && item.has_edit && item.edit_kind == EDIT_REPLACE {
+            if !spoiled && item.has_edit && item.edit_kind == LintEdit::LintReplaceEdit {
                 let bad = ")".as_bytes().try_get(0).unwrap_or(0);
                 let _ = before.reps.try_set(item.rep_at, bad);
                 spoiled = true;
@@ -10794,12 +10859,12 @@ test {
         next.skips.clear();
         let mut item = no_found();
         item.fn_index = 0;
-        item.edit_kind = EDIT_EFFECT;
+        item.edit_kind = LintEdit::LintEffectEdit;
         old.items.push(item);
         let mut selected = ChunkSeq::new[bool]();
         selected.push(true);
         old.fn_effect_counts.push(2);
-        next.fn_effect_counts.push(NONE);
+        next.fn_effect_counts.push(UNFOUND_WORD);
         old.fn_names.push(0);
         old.fn_names.push(1);
         next.fn_names.extend(in old.fn_names.as_slice());
