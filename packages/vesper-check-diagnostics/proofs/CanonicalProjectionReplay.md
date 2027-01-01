@@ -76,9 +76,11 @@ Exact final replay source SHA256
 (47,892 bytes); actual **normal** emitted Lean module SHA256
 `890df18aac64f065504cdb52496d044e5725ee86bdf0a922f4212e08bf02ae10`.
 The actual module imported successfully unchanged. All final proofs tested
-on that exact emission using `--trust=0`; all 51 baseline statements and
-six selected mutation statements audited only standard
-`propext, Classical.choice, Quot.sound`, no sorry or admissions.
+on that exact emission using `--trust=0`; the original 51 baseline statements
+and six selected mutation statements audited only standard
+`propext, Classical.choice, Quot.sound`, no sorry or admissions. The additive
+replay rechecked the 51 baseline statements and adds 26 kernel/audit
+statements, for 77 baseline statements; see below.
 No hosted CI run claimed.
 
 - **28 concrete actual emitted observation equations** with independent
@@ -106,10 +108,10 @@ No hosted CI run claimed.
   projected_read gate rejects a duplicate found offset, wrong uniform
   pass, or wrong path count; if those gates pass it enters the path
   scan with the exact count. These are real arbitrary-length component
-  and per-candidate guard results; **full arbitrary outer instruction
-  scan and all-path composition for projected_read remain open**.
-  Neither packed wire serialization/decoder nor general source-to-model
-  PCG/root/version/physical representation correspondence is inferred.
+  and per-candidate guard results. The additive replay below proves the
+  full arbitrary projected_read traversal. Neither packed wire
+  serialization/decoder nor general source-to-model PCG/root/version/physical
+  representation correspondence is inferred.
 
 The standalone result is not the complete Chapter 1 criterion.
 It supplies the actual arbitrary admitted argument permutation and
@@ -117,6 +119,72 @@ ordered mode publication needed for subsequent source-to-model
 composition. #12452 and #12467 concern root/place mapping, #12463
 version stability, and #12464 occurrence representation; not dependencies
 of these proofs.
+
+## Additive arbitrary projected-Read and selected argument composition
+
+The exact unchanged replay and normal emission above now have six
+additional Lean modules (26 audited statements). They establish:
+
+- **AllBranches (5):** declared symbol count and actual declared-path
+  subcall replay at sufficient fuel; exact arbitrary branch-array scan
+  using the emitted blocks24–42, including empty, length-mismatched and
+  symbol-mismatched paths. The logical all-branches condition gives
+  every path's nonempty/equal-width shape and mapped name equality in
+  declaration order, not merely a successful first path.
+- **OuterScan (6):** actual outer instruction selection and traversal
+  blocks1–12, 26, 43–44, computed replay cost, and the full actual
+  projected_read function. The independent singleton-match model
+  returns the operand offset iff precisely one matching Read opcode
+  and source start/end exists and its uniform pass, count and every
+  path agree; otherwise it returns the sentinel. Finite word bounds
+  and sufficient declaration subcall fuel are explicit. The singleton
+  corollary additionally requires all scanned instruction offsets not to equal the
+  absent sentinel: an invalid sentinel offset cannot be treated as
+  proof of unique identity.
+- **SelectedMode (5):** actual first_mode (duplicate offset search) and
+  actual read_modes block43 chooses the checker expression reached
+  through actual_arg, executes the verified projected-read scan, checks
+  for previous operand offset, rejects failures, or executes block50
+  and the existing ordered append proof to block54. The logical
+  no-duplicate interpretation requires every prior recorded first
+  field to differ from the sentinel. This is an explicit array/
+  representation premise, not an assertion about arbitrary malformed
+  input.
+- **Classify (4):** actual read_modes block27 classification for every
+  mode; any non-In/non-Inout value refuses, and homogeneous flags skip
+  publication while both flags enter block43. Block21 dispatches on the
+  actual argument_projection subcall result; the result is an explicit
+  premise rather than an assumption that every source expression
+  selects a declaration.
+- **ProjectedAt (2):** actual arbitrary declaration-span lookup.
+- **Composition (4):** full projected_read singleton theorem at
+  sufficient fuel, count/offset and ordered mode stream, and actual
+  block21 → block25 → block43 → block54 composed for an actual selected
+  projection and both classified modes. The resulting row's first
+  offset is the previous pass vector length encoded as u64 and exactly
+  path_count mode bytes are appended in declaration order; an
+  interpretation as a nonwrapping packed offset requires the existing
+  word/representation premise.
+
+These theorems do **not** prove the entire read_modes outer call and
+argument enumeration: block21's actual argument_projection return
+value and the incoming modes are premises. The exact selected argument
+path begins with that real result, not a guessed mode stream. The full
+arbitrary callee resolution/parser/root identity, global packed wire
+encoding/decoder, stable version and physical representation remain
+separate. The adapter and counterexamples above remain unchanged.
+
+Additive verification: same source SHA and **normal** emitted Lean
+SHA; all 28 original independent state cases checker JSON[], evaluator
+42 and Linux native exit42. The unchanged 51 original baseline and 26
+new baseline kernel statements replayed at Lean 4.37.1 `--trust=0`, with
+77 axiom reports, no warning/error or `sorryAx` in the logs. Eight
+affected actual single-hunk mutations 9, 11, 13, 14, 15, 17, 18, 19
+were independently rechecked, rebuilt and rerun; evaluator/native
+both returned respectively 115, 117, 100, 118, 112, 120, 100, 100.
+The other twelve source mutations and three mutated Lean emission
+pairs below refer to the original exact-source validation, not a new
+rerun. No CI or production code change.
 
 ## Independent complete fixture cases
 
@@ -447,6 +515,16 @@ sha256sum Extract.lean
 "$LEAN" --trust=0 -o Extract.olean Extract.lean
 for name in CanonicalProjectionObservationProof CanonicalProjectionPermutationProof CanonicalProjectionModeAppendProof CanonicalProjectionReadPathProof; do
   LEAN_PATH="$work" "$LEAN" --trust=0 "$proofs/$name.lean"
+done
+# Compile the additional modules in their actual import order, using
+# short scratch module names (the repository files retain unique names).
+cp "$proofs/CanonicalProjectionReadPathProof.lean" ReadPath.lean
+cp "$proofs/CanonicalProjectionModeAppendProof.lean" ModeAppend.lean
+for name in AllBranches OuterScan SelectedMode Classify ProjectedAt Composition; do
+  cp "$proofs/CanonicalProjection${name}Proof.lean" "$name.lean"
+done
+for name in ReadPath ModeAppend AllBranches OuterScan SelectedMode Classify ProjectedAt Composition; do
+  LEAN_PATH="$work" "$LEAN" --trust=0 -o "$name.olean" "$name.lean"
 done
 ```
 (The source SHA includes the final newline after the last blank line;
