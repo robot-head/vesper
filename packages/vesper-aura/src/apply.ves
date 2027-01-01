@@ -261,6 +261,11 @@ pub fn do_recorder_apply(
     if count > rec.lim.patches {
         return budget(Budget::Patches);
     }
+    // The frame is exactly PATCH_WORDS words per patch. A partial suffix is
+    // not an empty patch and must not publish the complete prefix.
+    if w.len() % PATCH_WORDS != 0 {
+        return invalid(Invalid::Limits);
+    }
     let has_reject = rec.has_reject;
     let reject = rec.reject;
     rec.has_reject = false;
@@ -292,4 +297,210 @@ pub fn do_recorder_apply(
     rec.stage.revision = next;
     swap(inout rec.st, inout rec.stage);
     Option::None
+}
+
+test {
+    use self::{recorder_apply, recorder_new, recorder_reject_next_at};
+    use self::codes::WidgetKind;
+    use self::winui::{winui_stage};
+
+    const TEST_SESSION: u64 = 19;
+    const TEST_ROOT: u64 = 41;
+    const TEST_LIMIT: u64 = 16;
+    const TEST_MOUNT_WORDS: u64 = PATCH_WORDS *% 2;
+
+    fn new_recorder() -> Recorder {
+        let limits = [TEST_LIMIT; 8];
+        recorder_new(in limits[0..8])
+    }
+
+    fn mount_words() -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.resize(TEST_MOUNT_WORDS, 0);
+        let _ = words.try_set(0, OpTag::Create);
+        let _ = words.try_set(1, TEST_SESSION);
+        let _ = words.try_set(2, TEST_ROOT);
+        let _ = words.try_set(3, WidgetKind::Button);
+        let _ = words.try_set(PATCH_WORDS, OpTag::SetRoot);
+        let _ = words.try_set(PATCH_WORDS +% 1, 1);
+        let _ = words.try_set(PATCH_WORDS +% 2, TEST_SESSION);
+        let _ = words.try_set(PATCH_WORDS +% 3, TEST_ROOT);
+        words
+    }
+
+    fn malformed() -> Option[BackendFault] {
+        Option::Some(BackendFault::Invalid(Invalid::Limits))
+    }
+
+    fn still_empty(in rec: Recorder) -> bool {
+        !rec.st.has_session
+            && !rec.st.has_root
+            && rec.st.revision == 0
+            && rec.st.high_water == 0
+            && rec.st.nwidgets == 0
+            && rec.st.events.is_empty()
+    }
+
+    fn mounted(in rec: Recorder, revision: u64) -> bool {
+        rec.st.has_session
+            && rec.st.session == TEST_SESSION
+            && rec.st.has_root
+            && rec.st.root == TEST_ROOT
+            && rec.st.revision == revision
+            && rec.st.high_water == TEST_ROOT
+            && rec.st.nwidgets == 1
+    }
+
+    fn test_partial_patch_frames_do_not_publish_prefix_or_revision() -> bool {
+        let text = ChunkSeq::new[u8]();
+        for suffix in 1..PATCH_WORDS {
+            let mut rec = new_recorder();
+            let mut partial = ChunkSeq::new[u64]();
+            partial.resize(suffix, MAX_U64);
+            if recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                0,
+                1,
+                in partial.as_slice(),
+                in text.as_slice(),
+            )
+                != malformed()
+                || !still_empty(in rec)
+            {
+                return false;
+            }
+            let mut words = mount_words();
+            words.resize(TEST_MOUNT_WORDS +% suffix, MAX_U64);
+            if recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                0,
+                1,
+                in words.as_slice(),
+                in text.as_slice(),
+            )
+                != malformed()
+                || !still_empty(in rec)
+            {
+                return false;
+            }
+            words.truncate(TEST_MOUNT_WORDS);
+            if recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                0,
+                1,
+                in words.as_slice(),
+                in text.as_slice(),
+            )
+                != Option::None
+                || !mounted(in rec, 1)
+                || rec.st.events.len() != 2
+            {
+                return false;
+            }
+            let staged = winui_stage(
+                in rec,
+                TEST_SESSION,
+                1,
+                2,
+                in partial.as_slice(),
+                in text.as_slice(),
+            );
+            match staged {
+                Result::Err(fault) => if Option::Some(fault) != malformed() {
+                    return false;
+                },
+                Result::Ok(_) => return false,
+            }
+            if recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                1,
+                2,
+                in partial.as_slice(),
+                in text.as_slice(),
+            )
+                != malformed()
+                || !mounted(in rec, 1)
+                || rec.st.events.len() != 2
+            {
+                return false;
+            }
+            partial.clear();
+            if recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                1,
+                2,
+                in partial.as_slice(),
+                in text.as_slice(),
+            )
+                != Option::None
+                || !mounted(in rec, 2)
+                || !rec.st.events.is_empty()
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_partial_patch_frame_preserves_fault_priority_and_injection() -> bool {
+        let mut rec = new_recorder();
+        let text = ChunkSeq::new[u8]();
+        let mut words = mount_words();
+        words.push(MAX_U64);
+        recorder_reject_next_at(inout rec, 0);
+        if recorder_apply(inout rec, TEST_SESSION, 0, 1, in words.as_slice(), in text.as_slice())
+            != malformed()
+            || !still_empty(in rec)
+            || !rec.has_reject
+            || rec.reject != 0
+        {
+            return false;
+        }
+        words.truncate(TEST_MOUNT_WORDS);
+        if recorder_apply(inout rec, TEST_SESSION, 0, 1, in words.as_slice(), in text.as_slice())
+            != Option::Some(BackendFault::Injected(0))
+            || !still_empty(in rec)
+            || rec.has_reject
+        {
+            return false;
+        }
+        if recorder_apply(inout rec, TEST_SESSION, 0, 1, in words.as_slice(), in text.as_slice())
+            != Option::None
+            || !mounted(in rec, 1)
+        {
+            return false;
+        }
+        words.push(MAX_U64);
+        if recorder_apply(
+            inout rec,
+            TEST_SESSION +% 1,
+            0,
+            1,
+            in words.as_slice(),
+            in text.as_slice(),
+        )
+            != Option::Some(BackendFault::ForeignSession)
+            || recorder_apply(
+                inout rec,
+                TEST_SESSION,
+                0,
+                1,
+                in words.as_slice(),
+                in text.as_slice(),
+            )
+                != Option::Some(BackendFault::StaleRevision)
+        {
+            return false;
+        }
+        words.resize((TEST_LIMIT +% 1) *% PATCH_WORDS +% 1, 0);
+        recorder_apply(inout rec, TEST_SESSION, 1, 2, in words.as_slice(), in text.as_slice())
+            == Option::Some(BackendFault::Budget(Budget::Patches))
+            && mounted(in rec, 1)
+            && rec.st.events.len() == 2
+    }
 }

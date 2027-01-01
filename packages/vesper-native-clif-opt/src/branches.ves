@@ -8,6 +8,7 @@
 // dominator tree's postorder follows `DominatorTree::compute`.
 
 use @vesper-std/sugar::guard;
+use @vesper/check-data::row_slots::{RowSlots, empty_slots};
 use @vesper/clif::{Blk, Dst, Func, Ins, Val, inc, n32, u32_at, u64_at, w};
 use @vesper/clif::codes::{
     CC_EQ,
@@ -47,9 +48,11 @@ use super::{
     edges_of,
     has_block_params,
     layout_blocks,
+    layout_blocks_into,
     layout_insts,
     low_bits,
     none,
+    params_into,
     params_of,
     remove_unreachable,
     some,
@@ -318,71 +321,41 @@ pub fn count_values_of_u64(in f: Func, i: u32, inout uses: ChunkSeq[u64]) {
     }
 }
 
-// How often each value is used by an instruction in the layout.
-pub fn use_counts(in f: Func) -> ChunkSeq[u32] {
-    let mut uses = ChunkSeq::with_capacity[u32](f.nvalues());
-    uses.resize(f.nvalues(), 0);
-    let blks_s = f.blks.as_slice();
-    let insts_s = f.insts.as_slice();
-    let args_s = f.args.as_slice();
-    let dests_s = f.dests.as_slice();
-    let vals_s = f.vals.as_slice();
-    let mut b = f.lfirst;
-    loop {
-        if b == NONE {
-            break;
-        }
-        let blk = match blks_s.try_get(widen_u64(b)) {
+fn use_counts_plain_all(
+    in insts_s: Slice[Ins],
+    in args_s: Slice[u32],
+    in dests_s: Slice[Dst],
+    inout uses: ChunkSeq[u32],
+) {
+    for i in 0..insts_s.len() {
+        let row = match insts_s.try_get(i) {
             Option::Some(r) => r,
             Option::None => break,
         };
-        let mut i = blk.first;
-        loop {
-            if i == NONE {
-                break;
-            }
-            let row = match insts_s.try_get(widen_u64(i)) {
-                Option::Some(r) => r,
-                Option::None => break,
-            };
-            let a0 = widen_u64(row.a0);
-            for k in 0..widen_u64(row.an) {
-                let mut arg = NONE;
-                if let Option::Some(a) = args_s.try_get(a0 +% k) {
-                    arg = a;
-                }
-                let mut rv = arg;
-                if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
-                    if vd.kind == V_ALIAS && vd.a != NONE {
-                        rv = resolve_from(in vals_s, vd.a);
-                    }
-                }
-                let v = widen_u64(rv);
+        if row.block == NONE {
+            continue;
+        }
+        let a0 = widen_u64(row.a0);
+        for k in 0..widen_u64(row.an) {
+            if let Option::Some(arg) = args_s.try_get(a0 +% k) {
+                let v = widen_u64(arg);
                 if let Option::Some(prev) = uses.try_get(v) {
                     let _ = uses.try_set(v, prev +% 1);
                 }
             }
-            if row.dn != 0 {
-                let d0 = widen_u64(row.d0);
-                for d in 0..widen_u64(row.dn) {
-                    let dst = match dests_s.try_get(d0 +% d) {
-                        Option::Some(x) => x,
-                        Option::None => continue,
-                    };
-                    let da0 = widen_u64(dst.a0);
-                    for a in 0..widen_u64(dst.an) {
-                        let mut arg = NONE;
-                        if let Option::Some(x) = args_s.try_get(da0 +% a) {
-                            arg = x;
-                        }
+        }
+        if row.dn != 0 {
+            let d0 = widen_u64(row.d0);
+            for d in 0..widen_u64(row.dn) {
+                let dst = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                let da0 = widen_u64(dst.a0);
+                for a in 0..widen_u64(dst.an) {
+                    if let Option::Some(arg) = args_s.try_get(da0 +% a) {
                         if arg != NONE {
-                            let mut rv = arg;
-                            if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
-                                if vd.kind == V_ALIAS && vd.a != NONE {
-                                    rv = resolve_from(in vals_s, vd.a);
-                                }
-                            }
-                            let v = widen_u64(rv);
+                            let v = widen_u64(arg);
                             if let Option::Some(prev) = uses.try_get(v) {
                                 let _ = uses.try_set(v, prev +% 1);
                             }
@@ -390,11 +363,197 @@ pub fn use_counts(in f: Func) -> ChunkSeq[u32] {
                     }
                 }
             }
-            i = row.next;
         }
-        b = blk.next;
     }
+}
+
+fn use_counts_plain_checked(
+    in blks_s: Slice[Blk],
+    in insts_s: Slice[Ins],
+    in args_s: Slice[u32],
+    in dests_s: Slice[Dst],
+    inout uses: ChunkSeq[u32],
+) {
+    for i in 0..insts_s.len() {
+        let row = match insts_s.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if row.block == NONE {
+            continue;
+        }
+        let placed = match blks_s.try_get(widen_u64(row.block)) {
+            Option::Some(blk) => blk.placed,
+            Option::None => false,
+        };
+        if !placed {
+            continue;
+        }
+        let a0 = widen_u64(row.a0);
+        for k in 0..widen_u64(row.an) {
+            if let Option::Some(arg) = args_s.try_get(a0 +% k) {
+                let v = widen_u64(arg);
+                if let Option::Some(prev) = uses.try_get(v) {
+                    let _ = uses.try_set(v, prev +% 1);
+                }
+            }
+        }
+        if row.dn != 0 {
+            let d0 = widen_u64(row.d0);
+            for d in 0..widen_u64(row.dn) {
+                let dst = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                let da0 = widen_u64(dst.a0);
+                for a in 0..widen_u64(dst.an) {
+                    if let Option::Some(arg) = args_s.try_get(da0 +% a) {
+                        if arg != NONE {
+                            let v = widen_u64(arg);
+                            if let Option::Some(prev) = uses.try_get(v) {
+                                let _ = uses.try_set(v, prev +% 1);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn use_counts_aliased(
+    in blks_s: Slice[Blk],
+    in insts_s: Slice[Ins],
+    in args_s: Slice[u32],
+    in dests_s: Slice[Dst],
+    in vals_s: Slice[Val],
+    all_placed: bool,
+    inout uses: ChunkSeq[u32],
+) {
+    for i in 0..insts_s.len() {
+        let row = match insts_s.try_get(i) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if row.block == NONE {
+            continue;
+        }
+        if !all_placed {
+            let placed = match blks_s.try_get(widen_u64(row.block)) {
+                Option::Some(blk) => blk.placed,
+                Option::None => false,
+            };
+            if !placed {
+                continue;
+            }
+        }
+        let a0 = widen_u64(row.a0);
+        for k in 0..widen_u64(row.an) {
+            let mut arg = NONE;
+            if let Option::Some(a) = args_s.try_get(a0 +% k) {
+                arg = a;
+            }
+            let mut rv = arg;
+            if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                if vd.kind == V_ALIAS && vd.a != NONE {
+                    rv = resolve_from(in vals_s, vd.a);
+                }
+            }
+            let v = widen_u64(rv);
+            if let Option::Some(prev) = uses.try_get(v) {
+                let _ = uses.try_set(v, prev +% 1);
+            }
+        }
+        if row.dn != 0 {
+            let d0 = widen_u64(row.d0);
+            for d in 0..widen_u64(row.dn) {
+                let dst = match dests_s.try_get(d0 +% d) {
+                    Option::Some(x) => x,
+                    Option::None => continue,
+                };
+                let da0 = widen_u64(dst.a0);
+                for a in 0..widen_u64(dst.an) {
+                    let mut arg = NONE;
+                    if let Option::Some(x) = args_s.try_get(da0 +% a) {
+                        arg = x;
+                    }
+                    if arg != NONE {
+                        let mut rv = arg;
+                        if let Option::Some(vd) = vals_s.try_get(widen_u64(arg)) {
+                            if vd.kind == V_ALIAS && vd.a != NONE {
+                                rv = resolve_from(in vals_s, vd.a);
+                            }
+                        }
+                        let v = widen_u64(rv);
+                        if let Option::Some(prev) = uses.try_get(v) {
+                            let _ = uses.try_set(v, prev +% 1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// How often each value is used by an instruction in the layout, reusing `uses`.
+pub fn use_counts_into(in f: Func, inout uses: ChunkSeq[u32]) {
+    let nv = f.nvalues();
+    uses.clear();
+    uses.resize(nv, 0);
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let args_s = f.args.as_slice();
+    let dests_s = f.dests.as_slice();
+    let vals_s = f.vals.as_slice();
+    let mut has_alias = false;
+    for v in 0..nv {
+        if let Option::Some(vd) = vals_s.try_get(v) {
+            if vd.kind == V_ALIAS && vd.a != NONE {
+                has_alias = true;
+                break;
+            }
+        }
+    }
+    let mut all_placed = true;
+    for b in 0..blks_s.len() {
+        if let Option::Some(blk) = blks_s.try_get(b) {
+            if !blk.placed {
+                all_placed = false;
+                break;
+            }
+        }
+    }
+    if !has_alias {
+        if all_placed {
+            use_counts_plain_all(in insts_s, in args_s, in dests_s, inout uses);
+        } else {
+            use_counts_plain_checked(in blks_s, in insts_s, in args_s, in dests_s, inout uses);
+        }
+    } else {
+        use_counts_aliased(
+            in blks_s,
+            in insts_s,
+            in args_s,
+            in dests_s,
+            in vals_s,
+            all_placed,
+            inout uses,
+        );
+    }
+}
+
+// How often each value is used by an instruction in the layout.
+pub fn use_counts(in f: Func) -> ChunkSeq[u32] {
+    let mut uses = ChunkSeq::new[u32]();
+    use_counts_into(in f, inout uses);
     uses
+}
+
+pub fn ensure_use_counts(in f: Func, inout uses: ChunkSeq[u32], inout valid: bool) {
+    if !valid {
+        use_counts_into(in f, inout uses);
+        valid = true;
+    }
 }
 
 pub fn use_count(in uses: ChunkSeq[u32], v: u32) -> u32 {
@@ -412,11 +571,16 @@ pub fn contains(in s: ChunkSeq[u32], x: u32) -> bool {
 
 // The arguments of destination `k` of `i`, as they are (NONE for one that
 // is not a value).
-fn dest_args(in f: Func, i: u32, k: u64) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
+fn dest_args_into(in f: Func, i: u32, k: u64, inout r#out: ChunkSeq[u32]) {
+    r#out.clear();
     for a in 0..f.dest_nargs(i, k) {
         r#out.push(f.dest_arg(i, k, a));
     }
+}
+
+fn dest_args(in f: Func, i: u32, k: u64) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    dest_args_into(in f, i, k, inout r#out);
     r#out
 }
 
@@ -436,6 +600,10 @@ pub struct Cfg {
     at: ChunkSeq[u64],
     inst: ChunkSeq[u32],
     pred_blk: ChunkSeq[u32],
+}
+
+pub fn cfg_empty() -> Cfg {
+    Cfg { at: ChunkSeq::new[u64](), inst: ChunkSeq::new[u32](), pred_blk: ChunkSeq::new[u32]() }
 }
 
 fn first_dest_in(in dests_s: Slice[Dst], d0: u64, d: u64, b: u32) -> bool {
@@ -472,14 +640,14 @@ fn sort_u32(inout s: ChunkSeq[u32]) {
     }
 }
 
-// Distinct predecessor branch count per block, without sorting or CSR arrays.
-pub fn pred_counts_of(in f: Func) -> ChunkSeq[u32] {
+// Writes distinct predecessor branch count per block into `counts`.
+pub fn pred_counts_into(in f: Func, inout counts: ChunkSeq[u32]) {
     let nb = f.nblocks();
     let ni = f.ninsts();
     let blks_s = f.blks.as_slice();
     let insts_s = f.insts.as_slice();
     let dests_s = f.dests.as_slice();
-    let mut counts = ChunkSeq::with_capacity[u32](nb);
+    counts.clear();
     counts.resize(nb, 0);
     for b0 in 0..nb {
         let blk = match blks_s.try_get(b0) {
@@ -508,16 +676,31 @@ pub fn pred_counts_of(in f: Func) -> ChunkSeq[u32] {
             }
         }
     }
+}
+
+// Distinct predecessor branch count per block, without sorting or CSR arrays.
+pub fn pred_counts_of(in f: Func) -> ChunkSeq[u32] {
+    let mut counts = ChunkSeq::with_capacity[u32](f.nblocks());
+    pred_counts_into(in f, inout counts);
     counts
 }
 
-pub fn cfg_of(in f: Func) -> Cfg {
+pub fn cfg_of_into(
+    in f: Func,
+    inout cfg: Cfg,
+    inout terms: ChunkSeq[u32],
+    inout edge_dst: ChunkSeq[u32],
+    inout edge_inst: ChunkSeq[u32],
+    inout edge_blk: ChunkSeq[u32],
+    inout fill: ChunkSeq[u64],
+) {
     let nb = f.nblocks();
     let ni = f.ninsts();
     let blks_s = f.blks.as_slice();
     let insts_s = f.insts.as_slice();
     let dests_s = f.dests.as_slice();
-    let mut terms = ChunkSeq::with_capacity[u32](nb);
+    terms.clear();
+    terms.reserve(nb);
     let mut sorted = true;
     let mut prev_t: u32 = 0;
     let mut have_t = false;
@@ -547,11 +730,14 @@ pub fn cfg_of(in f: Func) -> Cfg {
     }
     let terms_s = terms.as_slice();
     let est_edges = terms_s.len() *% CFG_EDGES_PER_TERM;
-    let mut edge_dst = ChunkSeq::with_capacity[u32](est_edges);
-    let mut edge_inst = ChunkSeq::with_capacity[u32](est_edges);
-    let mut edge_blk = ChunkSeq::with_capacity[u32](est_edges);
-    let mut at = ChunkSeq::with_capacity[u64](nb +% 1);
-    at.resize(nb +% 1, 0);
+    edge_dst.clear();
+    edge_dst.reserve(est_edges);
+    edge_inst.clear();
+    edge_inst.reserve(est_edges);
+    edge_blk.clear();
+    edge_blk.reserve(est_edges);
+    cfg.at.clear();
+    cfg.at.resize(nb +% 1, 0);
     for t_idx in 0..terms_s.len() {
         let i = match terms_s.try_get(t_idx) {
             Option::Some(x) => x,
@@ -572,33 +758,34 @@ pub fn cfg_of(in f: Func) -> Cfg {
                 edge_inst.push(i);
                 edge_blk.push(row.block);
                 let slot = widen_u64(b) +% 1;
-                if let Option::Some(prev) = at.try_get(slot) {
-                    let _ = at.try_set(slot, prev +% 1);
+                if let Option::Some(prev) = cfg.at.try_get(slot) {
+                    let _ = cfg.at.try_set(slot, prev +% 1);
                 }
             }
         }
     }
     for b in 0..nb {
         let mut cur: u64 = 0;
-        if let Option::Some(x) = at.try_get(b) {
+        if let Option::Some(x) = cfg.at.try_get(b) {
             cur = x;
         }
         let mut next: u64 = 0;
-        if let Option::Some(x) = at.try_get(b +% 1) {
+        if let Option::Some(x) = cfg.at.try_get(b +% 1) {
             next = x;
         }
-        let _ = at.try_set(b +% 1, cur +% next);
+        let _ = cfg.at.try_set(b +% 1, cur +% next);
     }
     let mut total: u64 = 0;
-    if let Option::Some(x) = at.try_get(nb) {
+    if let Option::Some(x) = cfg.at.try_get(nb) {
         total = x;
     }
-    let mut fill = ChunkSeq::with_capacity[u64](nb +% 1);
-    fill.extend(in at.as_slice());
-    let mut insts = ChunkSeq::with_capacity[u32](total);
-    insts.resize(total, NONE);
-    let mut pred_blk = ChunkSeq::with_capacity[u32](total);
-    pred_blk.resize(total, NONE);
+    fill.clear();
+    fill.reserve(nb +% 1);
+    fill.extend(in cfg.at.as_slice());
+    cfg.inst.clear();
+    cfg.inst.resize(total, NONE);
+    cfg.pred_blk.clear();
+    cfg.pred_blk.resize(total, NONE);
     let ed_s = edge_dst.as_slice();
     let ei_s = edge_inst.as_slice();
     let eb_s = edge_blk.as_slice();
@@ -609,15 +796,33 @@ pub fn cfg_of(in f: Func) -> Cfg {
         }
         if let Option::Some(slot) = fill.try_get(widen_u64(dst)) {
             if let Option::Some(inst) = ei_s.try_get(k) {
-                let _ = insts.try_set(slot, inst);
+                let _ = cfg.inst.try_set(slot, inst);
             }
             if let Option::Some(blk) = eb_s.try_get(k) {
-                let _ = pred_blk.try_set(slot, blk);
+                let _ = cfg.pred_blk.try_set(slot, blk);
             }
             let _ = fill.try_set(widen_u64(dst), slot +% 1);
         }
     }
-    Cfg { at, inst: insts, pred_blk }
+}
+
+pub fn cfg_of(in f: Func) -> Cfg {
+    let mut cfg = cfg_empty();
+    let mut terms = ChunkSeq::new[u32]();
+    let mut edge_dst = ChunkSeq::new[u32]();
+    let mut edge_inst = ChunkSeq::new[u32]();
+    let mut edge_blk = ChunkSeq::new[u32]();
+    let mut fill = ChunkSeq::new[u64]();
+    cfg_of_into(
+        in f,
+        inout cfg,
+        inout terms,
+        inout edge_dst,
+        inout edge_inst,
+        inout edge_blk,
+        inout fill,
+    );
+    cfg
 }
 
 pub fn pred_lo(in c: Cfg, b: u32) -> u64 {
@@ -790,12 +995,58 @@ pub fn eval_icmp(cc: u64, ty: u64, a: u64, b: u64) -> Konst {
 // nowhere else and a `brif` on it takes the comparison's result instead;
 // each incoming jump or `brif` compares its own argument.
 pub fn sink_compares(inout f: Func) {
-    let uses = use_counts(in f);
+    let mut uses = ChunkSeq::new[u32]();
+    let mut uses_valid = false;
+    let mut blocks = ChunkSeq::new[u32]();
+    let mut seen = ChunkSeq::new[u8]();
+    let mut tmp = ChunkSeq::new[u32]();
+    sink_compares_with(inout f, inout uses, inout uses_valid, inout blocks, inout seen, inout tmp);
+}
+
+pub fn sink_compares_with(
+    inout f: Func,
+    inout uses: ChunkSeq[u32],
+    inout uses_valid: bool,
+    inout blocks: ChunkSeq[u32],
+    inout seen: ChunkSeq[u8],
+    inout tmp: ChunkSeq[u32],
+) {
+    let has_cand = {
+        let blks_s = f.blks.as_slice();
+        let insts_s = f.insts.as_slice();
+        let mut found = false;
+        let mut scan_b = f.lfirst;
+        while scan_b != NONE {
+            let Option::Some(blk) = blks_s.try_get(w(scan_b)) else {
+                break;
+            };
+            let cmp = blk.first;
+            if blk.pn != 0 && cmp != NONE && cmp != blk.last {
+                if let Option::Some(cmp_row) = insts_s.try_get(w(cmp)) {
+                    let br = cmp_row.next;
+                    if br == blk.last && cmp_row.op == OP_ICMP_IMM {
+                        if let Option::Some(br_row) = insts_s.try_get(w(br)) {
+                            if br_row.op == OP_BRIF {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            scan_b = blk.next;
+        }
+        found
+    };
+    if !has_cand {
+        return;
+    }
+    ensure_use_counts(in f, inout uses, inout uses_valid);
     let e = edges_of(in f);
     let nb = f.nblocks();
-    let mut table_target = ChunkSeq::new[u8]();
-    table_target.resize(nb, 0);
-    let blocks = layout_blocks(in f);
+    seen.clear();
+    seen.resize(nb, 0);
+    layout_blocks_into(in f, inout blocks);
     for q in 0..blocks.len() {
         let i = f.last_inst(u32_at(in blocks, q));
         if i == NONE {
@@ -806,12 +1057,14 @@ pub fn sink_compares(inout f: Func) {
             continue;
         }
         for d in 0..f.ndests(i) {
-            let ok = table_target.try_set(w(f.dest_block(i, d)), 1);
+            let ok = seen.try_set(w(f.dest_block(i, d)), 1);
         }
     }
+    let none_dests = ChunkSeq::new[u32]();
+    let mut a = ChunkSeq::new[u32]();
     for q in 0..blocks.len() {
         let block = u32_at(in blocks, q);
-        let is_table_target = match table_target.try_get(w(block)) {
+        let is_table_target = match seen.try_get(w(block)) {
             Option::Some(v) => v,
             Option::None => 0,
         };
@@ -859,7 +1112,7 @@ pub fn sink_compares(inout f: Func) {
             continue;
         }
         let mut ok = true;
-        let mut values = ChunkSeq::new[u32]();
+        tmp.clear();
         for x in lo..hi {
             let inst = u32_at(in e.inst, x);
             let k = match e.dest.try_get(x) {
@@ -874,22 +1127,21 @@ pub fn sink_compares(inout f: Func) {
             if v == NONE {
                 ok = false;
             }
-            values.push(v);
+            tmp.push(v);
         }
         if !ok {
             continue;
         }
         let row = f.inst(w(cmp));
         let new_param = f.append_param(block, f.value_type(flag));
-        let none_dests = ChunkSeq::new[u32]();
         for x in lo..hi {
             let inst = u32_at(in e.inst, x);
             let k = match e.dest.try_get(x) {
                 Option::Some(v) => v,
                 Option::None => 0,
             };
-            let mut a = ChunkSeq::new[u32]();
-            a.push(u32_at(in values, x -% lo));
+            a.clear();
+            a.push(u32_at(in tmp, x -% lo));
             let c = f.ins_before(
                 inst,
                 OP_ICMP_IMM,
@@ -906,7 +1158,7 @@ pub fn sink_compares(inout f: Func) {
         }
         f.remove_param(p);
         f.remove_inst(cmp);
-        let mut a = ChunkSeq::new[u32]();
+        a.clear();
         a.push(new_param);
         f.set_args(br, in a);
     }
@@ -916,14 +1168,15 @@ pub fn sink_compares(inout f: Func) {
 
 // Destination `k` of `brif` with its arguments resolved and every
 // parameter of its block in `pk` replaced by the matching `pv`.
-fn remap_args(
+fn remap_args_into(
     in f: Func,
     brif: u32,
     k: u64,
     in pk: ChunkSeq[u32],
     in pv: ChunkSeq[u32],
-) -> ChunkSeq[u32] {
-    let mut r#out = ChunkSeq::new[u32]();
+    inout r#out: ChunkSeq[u32],
+) {
+    r#out.clear();
     for a in 0..f.dest_nargs(brif, k) {
         let x = f.dest_arg(brif, k, a);
         if x == NONE {
@@ -940,6 +1193,17 @@ fn remap_args(
         }
         r#out.push(m);
     }
+}
+
+fn remap_args(
+    in f: Func,
+    brif: u32,
+    k: u64,
+    in pk: ChunkSeq[u32],
+    in pv: ChunkSeq[u32],
+) -> ChunkSeq[u32] {
+    let mut r#out = ChunkSeq::new[u32]();
+    remap_args_into(in f, brif, k, in pk, in pv, inout r#out);
     r#out
 }
 
@@ -947,33 +1211,108 @@ fn remap_args(
 // its parameters (used nowhere else) goes straight to the successor when
 // the condition is a constant there, and a jump there becomes the `brif`.
 pub fn thread_branches(inout f: Func) {
-    let mut vals = ChunkSeq::new[u32]();
+    let mut uses = ChunkSeq::new[u32]();
+    let mut uses_valid = false;
+    let mut bw = branch_work_new();
+    thread_branches_with(inout f, inout uses, inout uses_valid, inout bw);
+}
+
+fn has_thread_branch_cand(in f: Func) -> bool {
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let params_s = f.params.as_slice();
+    let args_s = f.args.as_slice();
+    let vals_s = f.vals.as_slice();
+    let dests_s = f.dests.as_slice();
+    let mut scan_b = f.lfirst;
+    while scan_b != NONE {
+        let Option::Some(blk) = blks_s.try_get(w(scan_b)) else {
+            break;
+        };
+        let first = blk.first;
+        if blk.placed && first != NONE && blk.last == first && blk.pn != 0 {
+            if let Option::Some(row) = insts_s.try_get(w(first)) {
+                if row.op == OP_BRIF && row.an != 0 {
+                    let arg0 = match args_s.try_get(w(row.a0)) {
+                        Option::Some(v) => v,
+                        Option::None => NONE,
+                    };
+                    let cond = resolve_in(in vals_s, arg0);
+                    let mut in_params = false;
+                    let p0 = w(blk.p0);
+                    for k in 0..w(blk.pn) {
+                        let pv = match params_s.try_get(p0 +% k) {
+                            Option::Some(v) => v,
+                            Option::None => NONE,
+                        };
+                        if pv == cond {
+                            in_params = true;
+                            break;
+                        }
+                    }
+                    if in_params {
+                        let mut self_loop = false;
+                        let d0 = w(row.d0);
+                        for d in 0..w(row.dn) {
+                            if let Option::Some(dst) = dests_s.try_get(d0 +% d) {
+                                if dst.block == scan_b {
+                                    self_loop = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !self_loop {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        scan_b = blk.next;
+    }
+    false
+}
+
+pub fn thread_branches_with(
+    inout f: Func,
+    inout uses: ChunkSeq[u32],
+    inout uses_valid: bool,
+    inout bw.{blocks, cand, else_args, params, pv, then_args, vals}: BranchWork,
+) {
+    if !has_thread_branch_cand(in f) {
+        return;
+    }
     for _ in 0..MAX_THREAD_ROUNDS {
-        let uses = use_counts(in f);
-        let mut cand = ChunkSeq::new[u32]();
-        cand.resize(f.nblocks(), NONE);
+        ensure_use_counts(in f, inout uses, inout uses_valid);
+        bw.cand.clear();
+        bw.cand.resize(f.nblocks(), NONE);
+        bw.blocks.clear();
+        let mut lb = f.lfirst;
+        while lb != NONE {
+            bw.blocks.push(lb);
+            lb = f.next_block(lb);
+        }
         let mut any = false;
-        let blocks = layout_blocks(in f);
-        for q in 0..blocks.len() {
-            let block = u32_at(in blocks, q);
+        for q in 0..bw.blocks.len() {
+            let block = u32_at(in bw.blocks, q);
             let inst = f.first_inst(block);
             if inst == NONE || f.last_inst(block) != inst || f.op(inst) != OP_BRIF {
                 continue;
             }
-            let params = params_of(in f, block);
-            if !contains(in params, f.resolve(f.arg(inst, 0))) {
+            params_into(in f, block, inout bw.params);
+            if !contains(in bw.params, f.resolve(f.arg(inst, 0))) {
                 continue;
             }
-            values_into(in f, inst, inout vals);
+            values_into(in f, inst, inout bw.vals);
             let mut local: u64 = 0;
-            for k in 0..vals.len() {
-                if contains(in params, u32_at(in vals, k)) {
+            for k in 0..bw.vals.len() {
+                if contains(in bw.params, u32_at(in bw.vals, k)) {
                     local = inc(local);
                 }
             }
             let mut total: u64 = 0;
-            for k in 0..params.len() {
-                total = total +% w(use_count(in uses, u32_at(in params, k)));
+            for k in 0..bw.params.len() {
+                total = total +% w(use_count(in uses, u32_at(in bw.params, k)));
             }
             if local != total {
                 continue;
@@ -987,15 +1326,15 @@ pub fn thread_branches(inout f: Func) {
             if self_loop {
                 continue;
             }
-            let ok = cand.try_set(w(block), inst);
+            let ok = bw.cand.try_set(w(block), inst);
             any = true;
         }
         if !any {
             return;
         }
         let mut changed = false;
-        for q in 0..blocks.len() {
-            let inst = f.last_inst(u32_at(in blocks, q));
+        for q in 0..bw.blocks.len() {
+            let inst = f.last_inst(u32_at(in bw.blocks, q));
             if inst == NONE {
                 continue;
             }
@@ -1006,39 +1345,46 @@ pub fn thread_branches(inout f: Func) {
             let nd = f.ndests(inst);
             for k in 0..nd {
                 let target = f.dest_block(inst, k);
-                let brif = u32_at(in cand, w(target));
+                let brif = u32_at(in bw.cand, w(target));
                 if brif == NONE || target == inst_block(in f, inst) {
                     continue;
                 }
-                let pk = params_of(in f, target);
-                let pv = dest_args(in f, inst, k);
-                if pv.len() != pk.len() || contains(in pv, NONE) {
+                params_into(in f, target, inout bw.params);
+                dest_args_into(in f, inst, k, inout bw.pv);
+                if bw.pv.len() != bw.params.len() || contains(in bw.pv, NONE) {
                     continue;
                 }
                 let c0 = f.resolve(f.arg(brif, 0));
                 let mut cond = NONE;
-                for j in 0..pk.len() {
-                    if u32_at(in pk, j) == c0 {
-                        cond = u32_at(in pv, j);
+                for j in 0..bw.params.len() {
+                    if u32_at(in bw.params, j) == c0 {
+                        cond = u32_at(in bw.pv, j);
                     }
                 }
                 if cond == NONE {
                     continue;
                 }
                 let then_block = f.dest_block(brif, 0);
-                let then_args = remap_args(in f, brif, 0, in pk, in pv);
+                remap_args_into(in f, brif, 0, in bw.params, in bw.pv, inout bw.then_args);
                 let else_block = f.dest_block(brif, 1);
-                let else_args = remap_args(in f, brif, 1, in pk, in pv);
+                remap_args_into(in f, brif, 1, in bw.params, in bw.pv, inout bw.else_args);
                 let c = constant(in f, cond, 0);
                 if c.some {
                     if c.v != 0 {
-                        f.set_dest(inst, k, then_block, in then_args);
+                        f.set_dest(inst, k, then_block, in bw.then_args);
                     } else {
-                        f.set_dest(inst, k, else_block, in else_args);
+                        f.set_dest(inst, k, else_block, in bw.else_args);
                     }
                     changed = true;
                 } else if op == OP_JUMP {
-                    f.replace_brif(inst, cond, then_block, in then_args, else_block, in else_args);
+                    f.replace_brif(
+                        inst,
+                        cond,
+                        then_block,
+                        in bw.then_args,
+                        else_block,
+                        in bw.else_args,
+                    );
                     changed = true;
                     break;
                 }
@@ -1047,6 +1393,7 @@ pub fn thread_branches(inout f: Func) {
         if !changed {
             return;
         }
+        uses_valid = false;
     }
 }
 
@@ -1156,8 +1503,14 @@ fn branches_to(in f: Func, i: u32, b: u32) -> bool {
 // `b`, in instruction order and once each. Recomputing the graph after each
 // redirected block cost a body's whole instruction list every time, which
 // made a block-heavy body quadratic.
-fn current_preds(in f: Func, in cfg: Cfg, in redirects: Redirects, b: u32) -> ChunkSeq[u32] {
-    let mut preds = ChunkSeq::new[u32]();
+fn current_preds_into(
+    in f: Func,
+    in cfg: Cfg,
+    in redirects: Redirects,
+    b: u32,
+    inout preds: ChunkSeq[u32],
+) {
+    preds.clear();
     for x in pred_lo(in cfg, b)..pred_hi(in cfg, b) {
         let i = u32_at(in cfg.inst, x);
         if branches_to(in f, i, b) {
@@ -1201,44 +1554,104 @@ fn current_preds(in f: Func, in cfg: Cfg, in redirects: Redirects, b: u32) -> Ch
         }
         let ok = preds.try_set(pos, i);
     }
-    preds
 }
 
 // `thread_decided_branches`: a block with no parameters that only computes
 // a test from values defined elsewhere and branches on it is skipped on
 // each incoming edge where a dominating branch already decided the test.
+const MIN_DECIDED_BRIFS: u64 = 2;
+
 pub fn thread_decided_branches(inout f: Func) {
-    let cfg = cfg_of(in f);
+    let mut cw = cycle_work_new();
+    let mut bw = branch_work_new();
+    thread_decided_branches_with(inout f, inout cw, inout bw);
+}
+
+fn has_decided_branch_cand(in f: Func) -> bool {
+    let mut brif_count: u64 = 0;
+    let mut has_zero_param_brif = false;
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let mut scan_b = f.lfirst;
+    loop {
+        if scan_b == NONE || (brif_count >= MIN_DECIDED_BRIFS && has_zero_param_brif) {
+            break;
+        }
+        let blk = match blks_s.try_get(w(scan_b)) {
+            Option::Some(r) => r,
+            Option::None => break,
+        };
+        if blk.placed && blk.last != NONE {
+            if let Option::Some(row) = insts_s.try_get(w(blk.last)) {
+                if row.op == OP_BRIF {
+                    brif_count = inc(brif_count);
+                    if blk.pn == 0 {
+                        has_zero_param_brif = true;
+                    }
+                }
+            }
+        }
+        scan_b = blk.next;
+    }
+    brif_count >= MIN_DECIDED_BRIFS && has_zero_param_brif
+}
+
+pub fn thread_decided_branches_with(
+    inout f: Func,
+    inout cw.{cfg, cfg_blk, cfg_dst, cfg_fill, cfg_inst, cfg_terms, cfg_valid}: CycleWork,
+    inout bw.{
+        blocks,
+        else_args,
+        outer_preds,
+        outers,
+        outside,
+        preds,
+        red_heads,
+        red_inst,
+        red_next,
+        then_args,
+        vals,
+    }: BranchWork,
+) {
+    if !has_decided_branch_cand(in f) {
+        return;
+    }
+    cycle_cfg(in f, inout cw);
     let mut redirects = Redirects {
         heads: ChunkSeq::new[u32](),
         inst: ChunkSeq::new[u32](),
         next: ChunkSeq::new[u32](),
     };
+    swap(inout redirects.heads, inout bw.red_heads);
+    swap(inout redirects.inst, inout bw.red_inst);
+    swap(inout redirects.next, inout bw.red_next);
+    redirects.heads.clear();
     redirects.heads.resize(f.nblocks(), NONE);
-    let mut outside = ChunkSeq::new[u8]();
-    outside.resize(f.nvalues(), 0);
-    let blocks = layout_blocks(in f);
-    let mut vals = ChunkSeq::new[u32]();
-    for q in 0..blocks.len() {
-        let block = u32_at(in blocks, q);
+    redirects.inst.clear();
+    redirects.next.clear();
+    bw.outside.clear();
+    bw.outside.resize(f.nvalues(), 0);
+    layout_blocks_into(in f, inout bw.blocks);
+    for q in 0..bw.blocks.len() {
+        let block = u32_at(in bw.blocks, q);
         let mut i = f.first_inst(block);
         loop {
             if i == NONE {
                 break;
             }
-            values_into(in f, i, inout vals);
-            for k in 0..vals.len() {
-                let v = u32_at(in vals, k);
+            values_into(in f, i, inout bw.vals);
+            for k in 0..bw.vals.len() {
+                let v = u32_at(in bw.vals, k);
                 let d = f.def_inst(v);
                 if d != NONE && inst_block(in f, d) != block {
-                    let ok = outside.try_set(w(v), 1);
+                    let ok = bw.outside.try_set(w(v), 1);
                 }
             }
             i = f.next_inst(i);
         }
     }
-    for q in 0..blocks.len() {
-        let block = u32_at(in blocks, q);
+    for q in 0..bw.blocks.len() {
+        let block = u32_at(in bw.blocks, q);
         if f.nparams(block) != 0 {
             continue;
         }
@@ -1256,7 +1669,7 @@ pub fn thread_decided_branches(inout f: Func) {
                 pure = false;
             }
             for r in 0..f.nresults(i) {
-                if g8_at(in outside.as_slice(), w(f.result(i, r)), 0) != 0 {
+                if g8_at(in bw.outside.as_slice(), w(f.result(i, r)), 0) != 0 {
                     pure = false;
                 }
             }
@@ -1279,31 +1692,31 @@ pub fn thread_decided_branches(inout f: Func) {
         }
         let cond = f.arg(brif, 0);
         let then_block = f.dest_block(brif, 0);
-        let then_args = dest_args(in f, brif, 0);
+        dest_args_into(in f, brif, 0, inout bw.then_args);
         let else_block = f.dest_block(brif, 1);
-        let else_args = dest_args(in f, brif, 1);
-        let preds = current_preds(in f, in cfg, in redirects, block);
+        dest_args_into(in f, brif, 1, inout bw.else_args);
+        current_preds_into(in f, in cw.cfg, in redirects, block, inout bw.preds);
         // The one predecessor of each jump's block, from the graph as it is
         // before this block's edges are redirected: the rewrite below must
         // not see its own edits (`ControlFlowGraph` is recomputed once the
         // block is done).
-        let mut outers = ChunkSeq::new[u32]();
-        for pq in 0..preds.len() {
-            let pred = u32_at(in preds, pq);
+        bw.outers.clear();
+        for pq in 0..bw.preds.len() {
+            let pred = u32_at(in bw.preds, pq);
             let mut only = NONE;
             if f.op(pred) == OP_JUMP {
                 let pb = inst_block(in f, pred);
                 if pb != NONE {
-                    let outer = current_preds(in f, in cfg, in redirects, pb);
-                    if outer.len() == 1 {
-                        only = u32_at(in outer, 0);
+                    current_preds_into(in f, in cw.cfg, in redirects, pb, inout bw.outer_preds);
+                    if bw.outer_preds.len() == 1 {
+                        only = u32_at(in bw.outer_preds, 0);
                     }
                 }
             }
-            outers.push(only);
+            bw.outers.push(only);
         }
-        for pq in 0..preds.len() {
-            let pred = u32_at(in preds, pq);
+        for pq in 0..bw.preds.len() {
+            let pred = u32_at(in bw.preds, pq);
             let op = f.op(pred);
             if op != OP_JUMP && op != OP_BRIF {
                 continue;
@@ -1314,7 +1727,7 @@ pub fn thread_decided_branches(inout f: Func) {
                     continue;
                 }
                 let mut fact = edge_fact(in f, pred, k);
-                let only = u32_at(in outers, pq);
+                let only = u32_at(in bw.outers, pq);
                 if !fact.some && op == OP_JUMP {
                     let pb = inst_block(in f, pred);
                     if only != NONE {
@@ -1339,15 +1752,18 @@ pub fn thread_decided_branches(inout f: Func) {
                     continue;
                 }
                 if taken.v == 0 {
-                    f.set_dest(pred, k, else_block, in else_args);
+                    f.set_dest(pred, k, else_block, in bw.else_args);
                     redirects.add(else_block, pred);
                 } else {
-                    f.set_dest(pred, k, then_block, in then_args);
+                    f.set_dest(pred, k, then_block, in bw.then_args);
                     redirects.add(then_block, pred);
                 }
             }
         }
     }
+    swap(inout bw.red_heads, inout redirects.heads);
+    swap(inout bw.red_inst, inout redirects.inst);
+    swap(inout bw.red_next, inout redirects.next);
 }
 
 // ----- thread_constant_param_jumps -------------------------------------------
@@ -1478,19 +1894,211 @@ fn eval_const_int_op(in f: Func, i: u32, in env: Env) -> Konst {
     none()
 }
 
-// The blocks using each value: the first one, and whether there is
-// another (`val_users`).
+const DFS_UNVISITED: u8 = 0;
+const DFS_ACTIVE: u8 = 1;
+const DFS_DONE: u8 = 2;
+
+// `LoopAnalysis`: loops by number, with their headers and parents, and
+// each block's innermost loop (NONE for none).
+pub struct Loops {
+    header: ChunkSeq[u32],
+    parent: ChunkSeq[u32],
+    innermost: ChunkSeq[u32],
+}
+
+pub fn loops_empty() -> Loops {
+    Loops {
+        header: ChunkSeq::new[u32](),
+        parent: ChunkSeq::new[u32](),
+        innermost: ChunkSeq::new[u32](),
+    }
+}
+
+pub struct CycleWork {
+    state: ChunkSeq[u8],
+    stack_b: ChunkSeq[u32],
+    stack_d: ChunkSeq[u32],
+    cfg: Cfg,
+    cfg_terms: ChunkSeq[u32],
+    cfg_dst: ChunkSeq[u32],
+    cfg_inst: ChunkSeq[u32],
+    cfg_blk: ChunkSeq[u32],
+    cfg_fill: ChunkSeq[u64],
+    cfg_valid: bool,
+    dom: Dom,
+    dom_seen: ChunkSeq[u8],
+    dom_walk: ChunkSeq[Walk],
+    dom_po: ChunkSeq[u32],
+    dom_valid: bool,
+    rank: RowSlots,
+    loops: Loops,
+    loop_seen: ChunkSeq[u8],
+    loop_found: ChunkSeq[u32],
+    loop_depth: ChunkSeq[u64],
+    loop_order: ChunkSeq[u32],
+    loop_blocks: ChunkSeq[u32],
+    loop_all_blocks: ChunkSeq[u32],
+    loop_outside: ChunkSeq[u32],
+    loop_vals: ChunkSeq[u32],
+    loop_body: ChunkSeq[u32],
+}
+
+pub fn dom_empty() -> Dom {
+    Dom { post: ChunkSeq::new[u32](), idom: ChunkSeq::new[u32]() }
+}
+
+pub fn cycle_work_new() -> CycleWork {
+    CycleWork {
+        state: ChunkSeq::new[u8](),
+        stack_b: ChunkSeq::new[u32](),
+        stack_d: ChunkSeq::new[u32](),
+        cfg: cfg_empty(),
+        cfg_terms: ChunkSeq::new[u32](),
+        cfg_dst: ChunkSeq::new[u32](),
+        cfg_inst: ChunkSeq::new[u32](),
+        cfg_blk: ChunkSeq::new[u32](),
+        cfg_fill: ChunkSeq::new[u64](),
+        cfg_valid: false,
+        dom: dom_empty(),
+        dom_seen: ChunkSeq::new[u8](),
+        dom_walk: ChunkSeq::new[Walk](),
+        dom_po: ChunkSeq::new[u32](),
+        dom_valid: false,
+        rank: empty_slots(0),
+        loops: loops_empty(),
+        loop_seen: ChunkSeq::new[u8](),
+        loop_found: ChunkSeq::new[u32](),
+        loop_depth: ChunkSeq::new[u64](),
+        loop_order: ChunkSeq::new[u32](),
+        loop_blocks: ChunkSeq::new[u32](),
+        loop_all_blocks: ChunkSeq::new[u32](),
+        loop_outside: ChunkSeq::new[u32](),
+        loop_vals: ChunkSeq::new[u32](),
+        loop_body: ChunkSeq::new[u32](),
+    }
+}
+
+pub fn cycle_cfg(
+    in f: Func,
+    inout cw.{cfg, cfg_blk, cfg_dst, cfg_fill, cfg_inst, cfg_terms, cfg_valid}: CycleWork,
+) {
+    if cw.cfg_valid {
+        return;
+    }
+    cfg_of_into(
+        in f,
+        inout cw.cfg,
+        inout cw.cfg_terms,
+        inout cw.cfg_dst,
+        inout cw.cfg_inst,
+        inout cw.cfg_blk,
+        inout cw.cfg_fill,
+    );
+    cw.cfg_valid = true;
+}
+
+pub fn cycle_cfg_dom(
+    in f: Func,
+    inout cw.{
+        cfg,
+        cfg_blk,
+        cfg_dst,
+        cfg_fill,
+        cfg_inst,
+        cfg_terms,
+        cfg_valid,
+        dom,
+        dom_po,
+        dom_seen,
+        dom_valid,
+        dom_walk
+    }: CycleWork,
+) {
+    if cw.cfg_valid && cw.dom_valid {
+        return;
+    }
+    cycle_cfg(in f, inout cw);
+    let mut cfg = cfg_empty();
+    swap(inout cfg, inout cw.cfg);
+    dom_of_into(in f, in cfg, inout cw.dom, inout cw.dom_seen, inout cw.dom_walk, inout cw.dom_po);
+    swap(inout cw.cfg, inout cfg);
+    cw.dom_valid = true;
+}
+
+pub fn has_cycle_with(in f: Func, inout cw.{stack_b, stack_d, state}: CycleWork) -> bool {
+    let entry = f.first_block();
+    if entry == NONE {
+        return false;
+    }
+    let nb = f.nblocks();
+    cw.state.clear();
+    cw.state.resize(nb, DFS_UNVISITED);
+    cw.stack_b.clear();
+    cw.stack_d.clear();
+    let blks_s = f.blks.as_slice();
+    let insts_s = f.insts.as_slice();
+    let dests_s = f.dests.as_slice();
+    let _ = cw.state.try_set(w(entry), DFS_ACTIVE);
+    cw.stack_b.push(entry);
+    cw.stack_d.push(0);
+    loop {
+        let top = cw.stack_b.len();
+        if top == 0 {
+            return false;
+        }
+        let idx = top -% 1;
+        let b = u32_at(in cw.stack_b, idx);
+        let d = w(u32_at(in cw.stack_d, idx));
+        let last = match blks_s.try_get(w(b)) {
+            Option::Some(blk) => blk.last,
+            Option::None => NONE,
+        };
+        if last != NONE {
+            if let Option::Some(row) = insts_s.try_get(w(last)) {
+                if d < w(row.dn) {
+                    let _ = cw.stack_d.try_set(idx, n32(inc(d)));
+                    let next_b = match dests_s.try_get(w(row.d0) +% d) {
+                        Option::Some(dst) => dst.block,
+                        Option::None => NONE,
+                    };
+                    if next_b != NONE {
+                        let st = g8_at(in cw.state.as_slice(), w(next_b), DFS_DONE);
+                        if st == DFS_ACTIVE {
+                            return true;
+                        }
+                        if st == DFS_UNVISITED {
+                            let _ = cw.state.try_set(w(next_b), DFS_ACTIVE);
+                            cw.stack_b.push(next_b);
+                            cw.stack_d.push(0);
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+        let _ = cw.state.try_set(w(b), DFS_DONE);
+        cw.stack_b.truncate(idx);
+        cw.stack_d.truncate(idx);
+    }
+}
+
 struct Users {
     first: ChunkSeq[u32],
     many: ChunkSeq[u8],
 }
 
-fn users_of(in f: Func) -> Users {
-    let mut u = Users { first: ChunkSeq::new[u32](), many: ChunkSeq::new[u8]() };
-    u.first.resize(f.nvalues(), NONE);
-    u.many.resize(f.nvalues(), 0);
-    let blocks = layout_blocks(in f);
-    let mut vals = ChunkSeq::new[u32]();
+fn users_into(
+    in f: Func,
+    inout first: ChunkSeq[u32],
+    inout many: ChunkSeq[u8],
+    inout blocks: ChunkSeq[u32],
+    inout vals: ChunkSeq[u32],
+) {
+    first.clear();
+    first.resize(f.nvalues(), NONE);
+    many.clear();
+    many.resize(f.nvalues(), 0);
+    layout_blocks_into(in f, inout blocks);
     for q in 0..blocks.len() {
         let b = u32_at(in blocks, q);
         let mut i = f.first_inst(b);
@@ -1501,57 +2109,139 @@ fn users_of(in f: Func) -> Users {
             values_into(in f, i, inout vals);
             for k in 0..vals.len() {
                 let v = w(u32_at(in vals, k));
-                let at = match u.first.try_get(v) {
+                let at = match first.try_get(v) {
                     Option::Some(x) => x,
                     Option::None => NONE,
                 };
                 if at == NONE {
-                    let ok = u.first.try_set(v, b);
+                    let ok = first.try_set(v, b);
                 } else if at != b {
-                    let ok = u.many.try_set(v, 1);
+                    let ok = many.try_set(v, 1);
                 }
             }
             i = f.next_inst(i);
         }
     }
-    u
 }
 
 // Whether a block other than `b` uses `v`.
-fn used_outside(in u: Users, v: u32, b: u32) -> bool {
-    let at = g32_at(in u.first.as_slice(), w(v), NONE);
-    at != NONE && (at != b || g8_at(in u.many.as_slice(), w(v), 0) != 0)
+fn used_outside_slices(in first: Slice[u32], in many: Slice[u8], v: u32, b: u32) -> bool {
+    let at = g32_at(in first, w(v), NONE);
+    at != NONE && (at != b || g8_at(in many, w(v), 0) != 0)
 }
 
 // `thread_constant_param_jumps`: a jump into a block whose `brif` folds to
 // a constant under the jump's arguments (and whose parameters and values
-// are used nowhere else) goes to the chosen successor instead.
-pub fn thread_constant_param_jumps(inout f: Func) {
-    for _ in 0..MAX_PARAM_JUMP_ROUNDS {
-        let users = users_of(in f);
-        let mut sites = ChunkSeq::new[u32]();
-        let blocks = layout_blocks(in f);
-        for q in 0..blocks.len() {
-            let last = f.last_inst(u32_at(in blocks, q));
-            if last != NONE && f.op(last) == OP_JUMP {
-                sites.push(last);
+fn has_param_jump(in f: Func) -> bool {
+    let mut b = f.first_block();
+    while b != NONE {
+        let last = f.last_inst(b);
+        if last != NONE && f.op(last) == OP_JUMP && f.dest_nargs(last, 0) != 0 {
+            let target = f.dest_block(last, 0);
+            if target != b {
+                let term = f.last_inst(target);
+                if term != NONE && f.op(term) == OP_BRIF {
+                    return true;
+                }
             }
         }
+        b = f.next_block(b);
+    }
+    false
+}
+
+// are used nowhere else) goes to the chosen successor instead.
+pub fn thread_constant_param_jumps(inout f: Func) {
+    let mut bw = branch_work_new();
+    thread_constant_param_jumps_with(inout f, inout bw);
+}
+
+pub fn thread_constant_param_jumps_with(
+    inout f: Func,
+    inout bw.{
+        pj_env_keys,
+        pj_env_vals,
+        pj_local_defs,
+        pj_params,
+        pj_pv,
+        pj_sites,
+        u_blocks,
+        u_first,
+        u_many,
+        u_vals
+    }: BranchWork,
+) {
+    if !has_param_jump(in f) {
+        return;
+    }
+    let mut env = env_new();
+    swap(inout env.keys, inout bw.pj_env_keys);
+    swap(inout env.vals, inout bw.pj_env_vals);
+    for _ in 0..MAX_PARAM_JUMP_ROUNDS {
+        bw.pj_sites.clear();
+        let mut b = f.first_block();
+        while b != NONE {
+            let last = f.last_inst(b);
+            if last != NONE && f.op(last) == OP_JUMP {
+                let n = f.dest_nargs(last, 0);
+                if n != 0 {
+                    let target = f.dest_block(last, 0);
+                    if target != b && n == f.nparams(target) {
+                        let term = f.last_inst(target);
+                        if term != NONE && f.op(term) == OP_BRIF {
+                            let mut plain = true;
+                            let mut has_const = false;
+                            for j in 0..n {
+                                let a0 = f.dest_arg(last, 0, j);
+                                if a0 == NONE {
+                                    plain = false;
+                                    break;
+                                }
+                                if !has_const
+                                    && constant(in f, f.resolve(a0), PARAM_CONST_DEPTH).some
+                                {
+                                    has_const = true;
+                                }
+                            }
+                            if plain && has_const {
+                                bw.pj_sites.push(last);
+                            }
+                        }
+                    }
+                }
+            }
+            b = f.next_block(b);
+        }
+        if bw.pj_sites.is_empty() {
+            swap(inout env.keys, inout bw.pj_env_keys);
+            swap(inout env.vals, inout bw.pj_env_vals);
+            return;
+        }
+        let mut have_users = false;
         let mut changed = false;
-        for q in 0..sites.len() {
-            let jump = u32_at(in sites, q);
+        for q in 0..bw.pj_sites.len() {
+            let jump = u32_at(in bw.pj_sites, q);
             let pred_blk = inst_block(in f, jump);
             let target = f.dest_block(jump, 0);
             if target == pred_blk {
                 continue;
             }
             let n = f.dest_nargs(jump, 0);
-            let params = params_of(in f, target);
-            if n != params.len() {
+            if n == 0 || n != f.nparams(target) {
                 continue;
             }
-            let mut env = env_new();
-            let mut pv = ChunkSeq::new[u32]();
+            let term = f.last_inst(target);
+            if term == NONE || f.op(term) != OP_BRIF {
+                continue;
+            }
+            params_into(in f, target, inout bw.pj_params);
+            if n != bw.pj_params.len() {
+                continue;
+            }
+            env.keys.clear();
+            env.vals.clear();
+            bw.pj_pv.clear();
+            bw.pj_pv.reserve(n);
             let mut plain = true;
             for j in 0..n {
                 let a0 = f.dest_arg(jump, 0, j);
@@ -1560,10 +2250,10 @@ pub fn thread_constant_param_jumps(inout f: Func) {
                     break;
                 }
                 let a = f.resolve(a0);
-                pv.push(a);
+                bw.pj_pv.push(a);
                 let c = constant(in f, a, PARAM_CONST_DEPTH);
                 if c.some {
-                    env_put(inout env, u32_at(in params, j), c.v);
+                    env_put(inout env, u32_at(in bw.pj_params, j), c.v);
                 }
             }
             if !plain || env.keys.is_empty() {
@@ -1573,8 +2263,8 @@ pub fn thread_constant_param_jumps(inout f: Func) {
             if term == NONE || f.op(term) != OP_BRIF {
                 continue;
             }
-            let mut local_defs = ChunkSeq::new[u32]();
-            local_defs.extend(in params.as_slice());
+            bw.pj_local_defs.clear();
+            bw.pj_local_defs.extend(in bw.pj_params.as_slice());
             let mut local_ok = true;
             let mut i = f.first_inst(target);
             loop {
@@ -1589,7 +2279,7 @@ pub fn thread_constant_param_jumps(inout f: Func) {
                 if f.nresults(i) != 0 {
                     let r = f.result(i, 0);
                     env_put(inout env, r, c.v);
-                    local_defs.push(r);
+                    bw.pj_local_defs.push(r);
                 }
                 i = f.next_inst(i);
             }
@@ -1600,9 +2290,24 @@ pub fn thread_constant_param_jumps(inout f: Func) {
             if !cv.some {
                 continue;
             }
+            if !have_users {
+                users_into(
+                    in f,
+                    inout bw.u_first,
+                    inout bw.u_many,
+                    inout bw.u_blocks,
+                    inout bw.u_vals,
+                );
+                have_users = true;
+            }
             let mut escapes = false;
-            for k in 0..local_defs.len() {
-                if used_outside(in users, u32_at(in local_defs, k), target) {
+            for k in 0..bw.pj_local_defs.len() {
+                if used_outside_slices(
+                    in bw.u_first.as_slice(),
+                    in bw.u_many.as_slice(),
+                    u32_at(in bw.pj_local_defs, k),
+                    target,
+                ) {
                     escapes = true;
                 }
             }
@@ -1614,11 +2319,11 @@ pub fn thread_constant_param_jumps(inout f: Func) {
             if next_blk == target || next_blk == pred_blk {
                 continue;
             }
-            let args = remap_args(in f, term, chosen, in params, in pv);
+            let args = remap_args(in f, term, chosen, in bw.pj_params, in bw.pj_pv);
             let mut bad = false;
             for k in 0..args.len() {
                 let a = u32_at(in args, k);
-                if a == NONE || contains(in local_defs, f.resolve(a)) {
+                if a == NONE || contains(in bw.pj_local_defs, f.resolve(a)) {
                     bad = true;
                 }
             }
@@ -1639,6 +2344,8 @@ pub fn thread_constant_param_jumps(inout f: Func) {
         }
         remove_unreachable(inout f);
     }
+    swap(inout env.keys, inout bw.pj_env_keys);
+    swap(inout env.vals, inout bw.pj_env_vals);
 }
 
 // ----- localize_join_params ---------------------------------------------------
@@ -1751,7 +2458,12 @@ fn is_param_test(in f: Func, block: u32, in users: Users) -> bool {
             return false;
         }
         for r in 0..f.nresults(i) {
-            if used_outside(in users, f.result(i, r), block) {
+            if used_outside_slices(
+                in users.first.as_slice(),
+                in users.many.as_slice(),
+                f.result(i, r),
+                block,
+            ) {
                 return false;
             }
         }
@@ -1892,11 +2604,14 @@ pub fn localize_join_params(inout f: Func) {
     }
     let cfg = cfg_of(in f);
     let dom = dom_of(in f, in cfg);
-    let users = users_of(in f);
+    let mut users = Users { first: ChunkSeq::new[u32](), many: ChunkSeq::new[u8]() };
+    let mut blocks = ChunkSeq::new[u32]();
+    let mut vals = ChunkSeq::new[u32]();
+    users_into(in f, inout users.first, inout users.many, inout blocks, inout vals);
     let mut wanted = ChunkSeq::new[u8]();
     wanted.resize(f.nblocks(), 0);
     let mut any = false;
-    let blocks = layout_blocks(in f);
+    layout_blocks_into(in f, inout blocks);
     for q in 0..blocks.len() {
         let block = u32_at(in blocks, q);
         if constant_arrives(in f, in cfg, block) && is_param_test(in f, block, in users) {
@@ -1961,31 +2676,43 @@ copy struct Walk {
     block: u32,
 }
 
-struct PostorderWalk {
-    seen: ChunkSeq[u8],
-    work: ChunkSeq[Walk],
+pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
+    let mut d = Dom { post: ChunkSeq::new[u32](), idom: ChunkSeq::new[u32]() };
+    let mut seen = ChunkSeq::new[u8]();
+    let mut walk = ChunkSeq::new[Walk]();
+    let mut po = ChunkSeq::new[u32]();
+    dom_of_into(in f, in cfg, inout d, inout seen, inout walk, inout po);
+    d
 }
 
-pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
+pub fn dom_of_into(
+    in f: Func,
+    in cfg: Cfg,
+    inout d: Dom,
+    inout seen: ChunkSeq[u8],
+    inout walk: ChunkSeq[Walk],
+    inout po: ChunkSeq[u32],
+) {
     let nb = f.nblocks();
-    let mut d = Dom { post: ChunkSeq::with_capacity[u32](nb), idom: ChunkSeq::new[u32]() };
+    d.post.clear();
+    d.post.reserve(nb);
+    d.idom.clear();
     d.idom.resize(nb, NONE);
     let entry = f.first_block();
     if entry == NONE {
-        return d;
+        return;
     }
     let blks_s = f.blks.as_slice();
     let insts_s = f.insts.as_slice();
     let dests_s = f.dests.as_slice();
-    let mut dfs = PostorderWalk {
-        seen: ChunkSeq::new[u8](),
-        work: ChunkSeq::with_capacity[Walk](nb),
-    };
-    dfs.seen.resize(nb, 0);
+    seen.clear();
+    seen.resize(nb, 0);
+    walk.clear();
+    walk.reserve(nb);
 
-    dfs.work.push(Walk { enter: true, block: entry });
+    walk.push(Walk { enter: true, block: entry });
     loop {
-        let item = match dfs.work.pop() {
+        let item = match walk.pop() {
             Option::Some(x) => x,
             Option::None => break,
         };
@@ -1993,11 +2720,11 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
             d.post.push(item.block);
             continue;
         }
-        if g8_at(in dfs.seen.as_slice(), w(item.block), 1) != 0 {
+        if g8_at(in seen.as_slice(), w(item.block), 1) != 0 {
             continue;
         }
-        let ok = dfs.seen.try_set(w(item.block), 1);
-        dfs.work.push(Walk { enter: false, block: item.block });
+        let ok = seen.try_set(w(item.block), 1);
+        walk.push(Walk { enter: false, block: item.block });
         let last = match blks_s.try_get(w(item.block)) {
             Option::Some(blk) => blk.last,
             Option::None => NONE,
@@ -2012,8 +2739,8 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
                         Option::Some(dst) => dst.block,
                         Option::None => NONE,
                     };
-                    if g8_at(in dfs.seen.as_slice(), w(s), 1) == 0 {
-                        dfs.work.push(Walk { enter: true, block: s });
+                    if g8_at(in seen.as_slice(), w(s), 1) == 0 {
+                        walk.push(Walk { enter: true, block: s });
                     }
                 }
             }
@@ -2022,7 +2749,7 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
     // Immediate dominators by the iterative intersection over reverse
     // postorder (dominators are unique, so any exact method agrees with
     // Cranelift's Semi-NCA).
-    let mut po = ChunkSeq::with_capacity[u32](nb);
+    po.clear();
     po.resize(nb, NONE);
     for k in 0..d.post.len() {
         if let Option::Some(b) = d.post.try_get(k) {
@@ -2066,7 +2793,6 @@ pub fn dom_of(in f: Func, in cfg: Cfg) -> Dom {
             }
         }
     }
-    d
 }
 
 // The dominator tree's children of each block in reverse postorder, as
@@ -2212,32 +2938,152 @@ fn jump_instead(inout f: Func, i: u32, k: u64) {
     f.remove_inst(i);
 }
 
+pub struct BranchWork {
+    flag: ChunkSeq[u8],
+    has: ChunkSeq[u8],
+    val: ChunkSeq[u64],
+    log: ChunkSeq[Undo],
+    work: ChunkSeq[Visit],
+    facts: ChunkSeq[EdgeFact],
+    body: ChunkSeq[u32],
+    u_first: ChunkSeq[u32],
+    u_many: ChunkSeq[u8],
+    u_blocks: ChunkSeq[u32],
+    u_vals: ChunkSeq[u32],
+    vals: ChunkSeq[u32],
+    cand: ChunkSeq[u32],
+    params: ChunkSeq[u32],
+    blocks: ChunkSeq[u32],
+    pv: ChunkSeq[u32],
+    then_args: ChunkSeq[u32],
+    else_args: ChunkSeq[u32],
+    red_heads: ChunkSeq[u32],
+    red_inst: ChunkSeq[u32],
+    red_next: ChunkSeq[u32],
+    outside: ChunkSeq[u8],
+    preds: ChunkSeq[u32],
+    outers: ChunkSeq[u32],
+    outer_preds: ChunkSeq[u32],
+    pj_params: ChunkSeq[u32],
+    pj_sites: ChunkSeq[u32],
+    pj_pv: ChunkSeq[u32],
+    pj_local_defs: ChunkSeq[u32],
+    pj_env_keys: ChunkSeq[u32],
+    pj_env_vals: ChunkSeq[u64],
+}
+
+pub fn branch_work_new() -> BranchWork {
+    BranchWork {
+        flag: ChunkSeq::new[u8](),
+        has: ChunkSeq::new[u8](),
+        val: ChunkSeq::new[u64](),
+        log: ChunkSeq::new[Undo](),
+        work: ChunkSeq::new[Visit](),
+        facts: ChunkSeq::new[EdgeFact](),
+        body: ChunkSeq::new[u32](),
+        u_first: ChunkSeq::new[u32](),
+        u_many: ChunkSeq::new[u8](),
+        u_blocks: ChunkSeq::new[u32](),
+        u_vals: ChunkSeq::new[u32](),
+        vals: ChunkSeq::new[u32](),
+        cand: ChunkSeq::new[u32](),
+        params: ChunkSeq::new[u32](),
+        blocks: ChunkSeq::new[u32](),
+        pv: ChunkSeq::new[u32](),
+        then_args: ChunkSeq::new[u32](),
+        else_args: ChunkSeq::new[u32](),
+        red_heads: ChunkSeq::new[u32](),
+        red_inst: ChunkSeq::new[u32](),
+        red_next: ChunkSeq::new[u32](),
+        outside: ChunkSeq::new[u8](),
+        preds: ChunkSeq::new[u32](),
+        outers: ChunkSeq::new[u32](),
+        outer_preds: ChunkSeq::new[u32](),
+        pj_params: ChunkSeq::new[u32](),
+        pj_sites: ChunkSeq::new[u32](),
+        pj_pv: ChunkSeq::new[u32](),
+        pj_local_defs: ChunkSeq::new[u32](),
+        pj_env_keys: ChunkSeq::new[u32](),
+        pj_env_vals: ChunkSeq::new[u64](),
+    }
+}
+
 // `propagate_branch_conditions`: walking the dominator tree, a `brif` or
 // `select` on a flag a dominating branch decided (on an edge into a block
 // with one predecessor) folds, and so do comparisons of values such a
 // branch fixed.
 pub fn propagate_branch_conditions(inout f: Func) {
-    let cfg = cfg_of(in f);
-    let dom = dom_of(in f, in cfg);
+    let mut bw = branch_work_new();
+    let mut cw = cycle_work_new();
+    propagate_branch_conditions_with(inout f, inout cw, inout bw);
+}
+
+pub fn propagate_branch_conditions_with(
+    inout f: Func,
+    inout cw.{
+        cfg,
+        cfg_blk,
+        cfg_dst,
+        cfg_fill,
+        cfg_inst,
+        cfg_terms,
+        cfg_valid,
+        dom,
+        dom_po,
+        dom_seen,
+        dom_valid,
+        dom_walk
+    }: CycleWork,
+    inout bw.{body, facts, flag, has, log, val, work}: BranchWork,
+) {
     let entry = f.first_block();
     if entry == NONE {
         return;
     }
+    let mut has_brif = false;
+    let mut scan_b = f.lfirst;
+    while scan_b != NONE {
+        let last = f.last_inst(scan_b);
+        if last != NONE && f.op(last) == OP_BRIF {
+            has_brif = true;
+            break;
+        }
+        scan_b = f.next_block(scan_b);
+    }
+    if !has_brif {
+        return;
+    }
+    cycle_cfg_dom(in f, inout cw);
     let nb = f.nblocks();
-    let kids = dom_kids(in dom, nb);
+    let kids = dom_kids(in cw.dom, nb);
     let nv = f.nvalues();
     let mut known = Known {
         flag: ChunkSeq::new[u8](),
         has: ChunkSeq::new[u8](),
         val: ChunkSeq::new[u64](),
         log: ChunkSeq::new[Undo](),
-        work: ChunkSeq::with_capacity[Visit](dom.post.len()),
+        work: ChunkSeq::new[Visit](),
     };
+    swap(inout known.flag, inout bw.flag);
+    swap(inout known.has, inout bw.has);
+    swap(inout known.val, inout bw.val);
+    swap(inout known.log, inout bw.log);
+    swap(inout known.work, inout bw.work);
+    known.flag.clear();
     known.flag.resize(nv, FLAG_UNKNOWN);
+    known.has.clear();
     known.has.resize(nv, 0);
+    known.val.clear();
     known.val.resize(nv, 0);
+    known.log.clear();
+    known.work.clear();
+    known.work.reserve(cw.dom.post.len());
     let mut facts = ChunkSeq::new[EdgeFact]();
     let mut body = ChunkSeq::new[u32]();
+    swap(inout facts, inout bw.facts);
+    swap(inout body, inout bw.body);
+    facts.clear();
+    body.clear();
 
     known.work.push(Visit { visit: true, block: entry, lo: 0, hi: 0, mark: 0 });
     loop {
@@ -2337,8 +3183,8 @@ pub fn propagate_branch_conditions(inout f: Func) {
                 let t_blk = f.dest_block(last, 0);
                 let f_blk = f.dest_block(last, 1);
                 if t_blk != f_blk {
-                    let t_single = pred_count(in cfg, t_blk) == 1;
-                    let f_single = pred_count(in cfg, f_blk) == 1;
+                    let t_single = pred_count(in cw.cfg, t_blk) == 1;
+                    let f_single = pred_count(in cw.cfg, f_blk) == 1;
                     if t_single {
                         facts.push(EdgeFact {
                             block: t_blk,
@@ -2427,6 +3273,13 @@ pub fn propagate_branch_conditions(inout f: Func) {
             c = u32_at(in kids.next, w(c));
         }
     }
+    swap(inout bw.flag, inout known.flag);
+    swap(inout bw.has, inout known.has);
+    swap(inout bw.val, inout known.val);
+    swap(inout bw.log, inout known.log);
+    swap(inout bw.work, inout known.work);
+    swap(inout bw.facts, inout facts);
+    swap(inout bw.body, inout body);
 }
 
 // Writes the instructions of `b` in layout order into `r#out` after clearing it.

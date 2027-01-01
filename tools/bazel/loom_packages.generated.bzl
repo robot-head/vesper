@@ -60,6 +60,7 @@ LOOM_PACKAGE_DIRS = [
     "packages/vesper-aura-gtk",
     "packages/vesper-aura-gtk/anvil",
     "packages/vesper-aura-gtk/anvil/consumer",
+    "packages/vesper-aura-gtk/examples/guest-list",
     "packages/vesper-aura-gtk/probe",
     "packages/vesper-aura-swiftui",
     "packages/vesper-aura-swiftui/probe",

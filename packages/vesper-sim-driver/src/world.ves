@@ -4,9 +4,12 @@
 // reads it into an arena of its own because `substitute` builds types the
 // facts never wrote (an ADT's fields at the arguments of a use).
 use @vesper/tool-kit::{take_vector, return_vector};
-use @vesper/json-doc::json::{ARRAY, Doc, OBJECT, STRING};
-use @vesper/json-doc::raw::{
-    NONE,
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    Node,
+    OBJECT,
+    STRING,
     entries,
     entry_key,
     entry_value,
@@ -140,7 +143,7 @@ fn add_node(inout t.{kind, a, b, c, d}: Types, kind: u64, a: u64, b: u64, c: u64
 }
 
 // Copy the text of string node `node` into the pool; its range.
-fn add_text(inout t.{text}: Types, in doc: Doc, node: u64, inout to: u64) -> u64 {
+fn add_text(inout t.{text}: Types, in doc: Doc, node: Node, inout to: u64) -> u64 {
     let from = t.text.len();
     put_str_of(inout t.text, in doc, node);
     to = t.text.len();
@@ -148,12 +151,12 @@ fn add_text(inout t.{text}: Types, in doc: Doc, node: u64, inout to: u64) -> u64
 }
 
 // A name's range in the pool.
-pub fn add_name(inout t.{text}: Types, in doc: Doc, node: u64, inout to: u64) -> u64 {
+pub fn add_name(inout t.{text}: Types, in doc: Doc, node: Node, inout to: u64) -> u64 {
     add_text(inout t, in doc, node, inout to)
 }
 
 // The `world::Pass` a facts pass name denotes.
-pub fn pass_of(in doc: Doc, node: u64) -> u64 {
+pub fn pass_of(in doc: Doc, node: Node) -> u64 {
     if str_is(in doc, node, in PASS_INOUT_NAME.as_bytes()) {
         return PASS_INOUT;
     }
@@ -181,8 +184,8 @@ pub fn vars_push(inout vars: ChunkSeq[u64], from: u64, to: u64, ty: u64) {
     vars.push(ty);
 }
 
-// The type of the variable named by the pool range `from..to`, or NONE.
-fn var_of(in t: Types, in vars: ChunkSeq[u64], from: u64, to: u64) -> u64 {
+// The type of the variable named by the pool range `from..to`.
+fn var_of(in t: Types, in vars: ChunkSeq[u64], from: u64, to: u64) -> Option[u64] {
     let mut key: ChunkSeq[u8] = ChunkSeq::new[u8]();
     range_extend(inout key, in t.text, from, to);
     let count = vars.len() / VAR_WORDS;
@@ -191,15 +194,15 @@ fn var_of(in t: Types, in vars: ChunkSeq[u64], from: u64, to: u64) -> u64 {
         let name_from = word_of(in vars.as_slice(), at +% VAR_NAME_FROM);
         let name_to = word_of(in vars.as_slice(), at +% VAR_NAME_TO);
         if range_same(in t.text, name_from, name_to, in key.as_slice()) {
-            return word_of(in vars.as_slice(), at +% VAR_TYPE);
+            return Option::Some(word_of(in vars.as_slice(), at +% VAR_TYPE));
         }
     }
-    NONE
+    Option::None
 }
 
 // A facts type as an arena node, with `vars` substituted (`ast::substitute`:
 // only an argument-free name is replaced).
-pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) -> u64 {
+pub fn import(inout t: Types, in doc: Doc, node: Node, in vars: ChunkSeq[u64]) -> u64 {
     let mut imported = take_vector[u64](inout t.work.words);
     let result = import_with_buffers(inout t, in doc, node, in vars, inout imported);
     return_vector[u64](inout t.work.words, sink imported);
@@ -209,19 +212,19 @@ pub fn import(inout t: Types, in doc: Doc, node: u64, in vars: ChunkSeq[u64]) ->
 fn import_with_buffers(
     inout t: Types,
     in doc: Doc,
-    node: u64,
+    node: Node,
     in vars: ChunkSeq[u64],
     inout imported: ChunkSeq[u64],
 ) -> u64 {
     let named = field(in doc, node, in MEMBER_NAMED);
-    if named != NONE {
+    if named.is_some() {
         let mut to: u64 = 0;
         let from = add_text(inout t, in doc, item(in doc, named, NAMED_NAME), inout to);
         let args = item(in doc, named, NAMED_ARGS);
         let count = items(in doc, args);
         if count == 0 {
             let bound = var_of(in t, in vars, from, to);
-            if bound != NONE {
+            if let Option::Some(bound) = bound {
                 return bound;
             }
         }
@@ -236,7 +239,7 @@ fn import_with_buffers(
         return add_node(inout t, KIND_NAMED, from, to, count, start);
     }
     let tuple = field(in doc, node, in MEMBER_TUPLE);
-    if tuple != NONE {
+    if tuple.is_some() {
         let count = items(in doc, tuple);
         imported.clear();
         for i in 0..count {
@@ -249,7 +252,7 @@ fn import_with_buffers(
         return add_node(inout t, KIND_TUPLE, 0, 0, count, start);
     }
     let function = field(in doc, node, in MEMBER_FUNCTION);
-    if function != NONE {
+    if function.is_some() {
         let params = field(in doc, function, in MEMBER_PARAMS);
         let count = items(in doc, params);
         imported.clear();
@@ -268,7 +271,7 @@ fn import_with_buffers(
     let other = field(in doc, node, in MEMBER_OTHER);
     let mut to: u64 = 0;
     let mut from: u64 = t.text.len();
-    if other != NONE && kind(in doc, other) == STRING {
+    if other.is_some() && kind(in doc, other) == STRING {
         from = add_text(inout t, in doc, other, inout to);
     } else {
         to = from;
@@ -414,21 +417,21 @@ pub fn put_param_name(inout r#out: ChunkSeq[u8], pass: u64, in t: Types, i: u64)
     put_type_name(inout r#out, in t, i);
 }
 
-// The member `name` of object `node` whose key is `name`: the entry's value,
-// or NONE. (`field` takes a literal; the names here come from the scenario.)
-pub fn member(in doc: Doc, node: u64, in name: Slice[u8]) -> u64 {
+// The member `name` of object `node` whose key is `name`: the entry's value.
+// (`field` takes a literal; the names here come from the scenario.)
+pub fn member(in doc: Doc, node: Node, in name: Slice[u8]) -> Node {
     if kind(in doc, node) != OBJECT {
-        return NONE;
+        return Option::None;
     }
     for i in 0..entries(in doc, node) {
         if str_is(in doc, entry_key(in doc, node, i), in name) {
             return entry_value(in doc, node, i);
         }
     }
-    NONE
+    Option::None
 }
 
 // Whether `node` is an array.
-pub fn is_array(in doc: Doc, node: u64) -> bool {
+pub fn is_array(in doc: Doc, node: Node) -> bool {
     kind(in doc, node) == ARRAY
 }

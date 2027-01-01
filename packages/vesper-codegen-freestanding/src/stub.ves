@@ -5,14 +5,26 @@
 // The interrupt-mask immediates are those of `irq_enable_bit` in
 // `@vesper/silicon`: mstatus.MIE is bit 3 (set = enabled) and DAIF.I is bit 7
 // (set = masked), which is DAIFSet bit 1.
+//
+// The x86_64 stub is entered as PVH enters a kernel: 32-bit protected mode
+// with paging off. It identity-maps the first gigabyte with 2 MiB pages,
+// enters long mode and points every exception vector at the trap handler. Its
+// tables are at fixed addresses below the image, in memory that the image and
+// the stack do not use.
 
 use self::codes::{Absent, Em, RelType, RvOpcode};
 use self::obj::write_stub_object;
 use self::util::{add, get32, grow, push32, push64, put32};
 
+// The characters `Asm::hex` reads.
+const HEX_SPACE: u8 = 32;
+const HEX_ZERO: u8 = 48;
+const HEX_A: u8 = 97;
+
 enum Target: _ {
     Riscv64 = 0,
     Aarch64 = 1,
+    X86_64 = 2,
 }
 
 // `ExitDevice` (src/native_freestanding.rs).
@@ -20,6 +32,7 @@ enum Exit: _ {
     SifiveTest = 0,
     Semihosting = 1,
     Park = 2,
+    DebugExit = 3,
 }
 
 // `csrci mstatus, imm`: mstatus.MIE (bit 3) as a mask.
@@ -27,10 +40,86 @@ const RISCV_MIE_MASK: u32 = 8;
 // `msr daifset, #imm`: D, A, I and F (I is DAIFSet bit 1).
 const AARCH64_DAIFSET_MASK: u32 = 15;
 
+// x86_64: the fixed addresses of the boot tables, which are zeroed before use.
+// The page tables are three pages from `X86_PML4`, the GDT and IDT
+// pseudo-descriptors sit beside the GDT, and the stack the mode switch needs
+// ends at `X86_BOOT_STACK`.
+const X86_PML4: u32 = 0x1000;
+const X86_PDPT: u32 = 0x2000;
+const X86_PD: u32 = 0x3000;
+const X86_GDT: u32 = 0x4000;
+const X86_GDTR: u32 = 0x4018;
+const X86_IDTR: u32 = 0x4040;
+const X86_IDT: u32 = 0x5000;
+const X86_BOOT_STACK: u32 = 0x9000;
+const X86_TABLE_BYTES: u32 = 0x7000;
+// A page-table entry that is present and writable, and one that also maps a
+// 2 MiB page itself.
+const X86_PAGE_TABLE: u32 = 3;
+const X86_PAGE_LARGE: u32 = 0x83;
+const X86_LARGE_PAGE_BYTES: u32 = 0x200000;
+const X86_ENTRIES: u32 = 512;
+const X86_ENTRY_BYTES: u8 = 8;
+// A GDT descriptor's bytes and its high word's offset, and where a table
+// pointer's address follows its limit.
+const X86_DESCRIPTOR_BYTES: u32 = 8;
+const X86_HIGH_WORD_AT: u32 = 4;
+const X86_POINTER_BASE_AT: u32 = 2;
+// The GDT's code and data segment selectors.
+const X86_CODE_SELECTOR: u8 = 0x08;
+const X86_DATA_SELECTOR: u32 = 0x10;
+// A 64-bit interrupt gate: its bytes and the offsets of its fields. The
+// handler's address fills the first, the middle and the high offset fields.
+const X86_GATE_BYTES: u8 = 16;
+const X86_GATE_SELECTOR_AT: u8 = 2;
+const X86_GATE_TYPE_AT: u8 = 4;
+const X86_GATE_MIDDLE_AT: u8 = 6;
+const X86_GATE_HIGH_AT: u8 = 8;
+const X86_GATE_RESERVED_AT: u8 = 12;
+// Present, ring 0, interrupt gate, with no interrupt stack.
+const X86_GATE_TYPE: u16 = 0x8e00;
+// CR4's PAE, OSFXSR and OSXMMEXCPT bits.
+const X86_CR4_BITS: u32 = 0x620;
+// The EFER register and its long mode enable bit.
+const X86_MSR_EFER: u32 = 0xc0000080;
+const X86_EFER_LME: u32 = 0x100;
+// CR0 keeps every bit but EM, and sets paging and MP.
+const X86_CR0_WITHOUT_EM: u8 = 0xfb;
+const X86_CR0_PAGING_AND_MP: u32 = 0x80000002;
+// The bytes from the label the far return's address is taken at to the code
+// after it.
+const X86_FAR_RETURN_BYTES: u32 = 10;
+// Where the saved instruction pointer is above the vector and error code.
+const X86_FRAME_RIP_AT: u8 = 16;
+// The 64-bit code and the data descriptors' two words each.
+const X86_CODE_DESCRIPTOR_LOW: u32 = 0x0000ffff;
+const X86_CODE_DESCRIPTOR_HIGH: u32 = 0x00af9a00;
+const X86_DATA_DESCRIPTOR_LOW: u32 = 0x0000ffff;
+const X86_DATA_DESCRIPTOR_HIGH: u32 = 0x00cf9200;
+// The GDT's three descriptors and the IDT's 32 gates, less one.
+const X86_GDT_LIMIT: u16 = 23;
+const X86_IDT_LIMIT: u16 = 511;
+const X86_VECTORS: u64 = 32;
+// The bytes of one vector's code.
+const X86_VECTOR_BYTES: u64 = 16;
+// The exceptions that push an error code, a bit each: 8, 10 to 14, 17, 21, 29
+// and 30.
+const X86_ERROR_CODE_VECTORS: u32 = 0x60227d00;
+// The first 16550, its line status register and the bit that reports the
+// transmitter can take a byte.
+const X86_COM1: u32 = 0x3f8;
+const X86_COM1_LINE_STATUS: u32 = 0x3fd;
+const X86_COM1_CAN_SEND: u8 = 0x20;
+// The return address a call to a board routine pushes.
+const X86_RETURN_BYTES: u64 = 8;
+const X86_NOP: u8 = 0x90;
+
 // Stack bytes `vesper_board_exit` uses (`stub::exit_stack_bytes`).
 pub fn exit_stack_bytes(target: u64, exit: u64) -> u64 {
     if target == Target::Aarch64 && exit == Exit::Semihosting {
         16
+    } else if target == Target::X86_64 {
+        X86_RETURN_BYTES
     } else {
         0
     }
@@ -50,9 +139,10 @@ enum Label: _ {
     LitBssEnd = 9,
     LitExit = 10,
     Vectors = 11,
+    Putc = 12,
 }
 
-const LABELS: u64 = 12;
+const LABELS: u64 = 13;
 
 // Symbols the stub imports or defines (`names` order of `symbol_text`).
 enum Symbol: _ {
@@ -63,6 +153,7 @@ enum Symbol: _ {
     StackTop = 4,
     BssStart = 5,
     BssEnd = 6,
+    Putc = 7,
 }
 
 pub fn symbol_text(symbol: u64) -> Str {
@@ -78,6 +169,8 @@ pub fn symbol_text(symbol: u64) -> Str {
         "__stack_top"
     } else if symbol == Symbol::BssStart {
         "__bss_start"
+    } else if symbol == Symbol::Putc {
+        "vesper_board_putc"
     } else {
         "__bss_end"
     }
@@ -91,6 +184,7 @@ enum Fix: _ {
     A64Imm19 = 3,
     A64Imm26 = 4,
     A64Adr = 5,
+    X86Rel32 = 6,
 }
 
 pub copy struct Fixup {
@@ -104,6 +198,8 @@ pub copy struct Reloc {
     at: u64,
     symbol: u64,
     r_type: u32,
+    // Two's complement.
+    addend: u64,
 }
 
 pub struct Asm {
@@ -184,7 +280,7 @@ impl Asm {
     }
 
     fn reloc(inout self.{relocs}, at: u64, symbol: u64, r_type: u32) {
-        self.relocs.push(Reloc { at, symbol, r_type });
+        self.relocs.push(Reloc { at, symbol, r_type, addend: 0 });
     }
 
     fn literal(inout self.{broken, code, labels, relocs}, label: u64, symbol: u64, r_type: u32) {
@@ -215,6 +311,11 @@ impl Asm {
             let mut inst = get32(in self.code, fixup.at);
             // `off` as two's complement; `neg` when target < at.
             let off = target -% fixup.at;
+            if fixup.kind == Fix::X86Rel32 {
+                // From the end of the four displacement bytes.
+                put32(inout self.code, fixup.at, wrapping_u32(off -% 4));
+                continue;
+            }
             if fixup.kind == Fix::RvBranch {
                 if !in_range(off, 0x1000) || (off & 1) != 0 {
                     self.broken = true;
@@ -535,6 +636,252 @@ fn aarch64(inout asm: Asm, exit: u64, exit_base: u64) {
     }
 }
 
+// ----- x86_64 ------------------------------------------------------------------
+
+impl Asm {
+    // Appends the bytes that `text` spells in lowercase hexadecimal, spaces
+    // aside: x86 instructions have no fixed width.
+    fn hex(inout self.{code, broken}, in text: Str) {
+        let bytes = text.as_bytes();
+        let mut high: u8 = 0;
+        let mut half = false;
+        for i in 0..bytes.len() {
+            let c = bytes.try_get(i).unwrap_or(0);
+            if c == HEX_SPACE {
+                continue;
+            }
+            let digit = if c >= HEX_A {
+                c -% HEX_A +% 10
+            } else {
+                c -% HEX_ZERO
+            };
+            if half {
+                self.code.push(high *% 16 +% digit);
+            } else {
+                high = digit;
+            }
+            half = !half;
+        }
+        if half {
+            self.broken = true;
+        }
+    }
+
+    fn imm32(inout self.{code}, value: u32) {
+        push32(inout self.code, value);
+    }
+
+    // An instruction whose 8-bit displacement or immediate operand follows
+    // `opcode`.
+    fn op8(inout self.{code, broken}, in opcode: Str, value: u8) {
+        self.hex(in opcode);
+        self.code.push(value);
+    }
+
+    // A short jump to `target`, an offset already emitted.
+    fn x86_back(inout self.{code, broken}, in opcode: Str, target: u64) {
+        self.hex(in opcode);
+        let next = self.code.len() +% 1;
+        self.code.push(wrapping_u8(target -% next));
+    }
+
+    // `mov word [rdi + at], value`.
+    fn x86_field16(inout self.{code, broken}, at: u8, value: u16) {
+        self.op8(in "66 c7 47", at);
+        self.code.push(wrapping_u8(widen_u64(value)));
+        self.code.push(wrapping_u8(widen_u64(value) >> 8));
+    }
+
+    // An instruction whose 32-bit address or immediate operand follows
+    // `opcode`.
+    fn op32(inout self.{code, broken}, in opcode: Str, value: u32) {
+        self.hex(in opcode);
+        self.imm32(value);
+    }
+
+    // `mov dword [address], value` in 32-bit mode.
+    fn x86_store32(inout self.{code, broken}, address: u32, value: u32) {
+        self.op32(in "c7 05", address);
+        self.imm32(value);
+    }
+
+    // `movabs`, whose 64-bit operand is `symbol`'s address.
+    fn x86_address(inout self.{code, broken, relocs}, in opcode: Str, symbol: u64) {
+        self.hex(in opcode);
+        let at = self.code.len();
+        push64(inout self.code, 0);
+        self.reloc(at, symbol, RelType::X86_64Abs64);
+    }
+
+    fn x86_call(inout self.{code, broken, relocs}, symbol: u64) {
+        self.hex(in "e8");
+        let at = self.code.len();
+        push32(inout self.code, 0);
+        // The displacement is from the end of these four bytes.
+        self.relocs.push(Reloc { at, symbol, r_type: RelType::X86_64Plt32, addend: 0 -% 4 });
+    }
+
+    // A 32-bit displacement to `label`, after `opcode`.
+    fn x86_rel32(inout self.{code, broken, fixups}, in opcode: Str, label: u64) {
+        self.hex(in opcode);
+        let at = self.code.len();
+        push32(inout self.code, 0);
+        self.fix(at, label, Fix::X86Rel32);
+    }
+
+    fn x86_align(inout self.{code}) {
+        while self.code.len() % X86_VECTOR_BYTES != 0 {
+            self.code.push(X86_NOP);
+        }
+    }
+}
+
+// The 32-bit entry: page tables and a GDT, then long mode.
+fn x86_enter_long_mode(inout asm.{broken, code}: Asm) {
+    asm.hex(in "fa fc"); // cli; cld
+    asm.op32(in "bc", X86_BOOT_STACK); // mov esp
+    asm.op32(in "bf", X86_PML4); // mov edi
+    asm.op32(in "b9", X86_TABLE_BYTES / 4); // mov ecx
+    asm.hex(in "31 c0 f3 ab"); // xor eax, eax; rep stosd
+    asm.x86_store32(X86_PML4, X86_PDPT | X86_PAGE_TABLE);
+    asm.x86_store32(X86_PDPT, X86_PD | X86_PAGE_TABLE);
+    asm.op32(in "bf", X86_PD); // mov edi
+    asm.op32(in "b8", X86_PAGE_LARGE); // mov eax
+    asm.op32(in "b9", X86_ENTRIES); // mov ecx
+    // 1: mov [edi], eax; add eax, page; add edi, entry; loop 1b
+    let entry = asm.code.len();
+    asm.op32(in "89 07 05", X86_LARGE_PAGE_BYTES);
+    asm.op8(in "83 c7", X86_ENTRY_BYTES);
+    asm.x86_back(in "e2", entry);
+    // The null descriptor is zero.
+    let code_at = X86_GDT + X86_DESCRIPTOR_BYTES;
+    asm.x86_store32(code_at, X86_CODE_DESCRIPTOR_LOW);
+    asm.x86_store32(code_at + X86_HIGH_WORD_AT, X86_CODE_DESCRIPTOR_HIGH);
+    let data_at = code_at + X86_DESCRIPTOR_BYTES;
+    asm.x86_store32(data_at, X86_DATA_DESCRIPTOR_LOW);
+    asm.x86_store32(data_at + X86_HIGH_WORD_AT, X86_DATA_DESCRIPTOR_HIGH);
+    asm.op32(in "66 c7 05", X86_GDTR); // mov word [gdtr], limit
+    asm.code.push(wrapping_u8(widen_u64(X86_GDT_LIMIT)));
+    asm.code.push(0);
+    asm.x86_store32(X86_GDTR + X86_POINTER_BASE_AT, X86_GDT);
+    asm.op32(in "0f 01 15", X86_GDTR); // lgdt
+    asm.op32(in "b8", X86_CR4_BITS); // mov eax
+    asm.hex(in "0f 22 e0"); // mov cr4, eax
+    asm.op32(in "b8", X86_PML4);
+    asm.hex(in "0f 22 d8"); // mov cr3, eax
+    asm.op32(in "b9", X86_MSR_EFER); // mov ecx
+    asm.hex(in "0f 32"); // rdmsr
+    asm.op32(in "0d", X86_EFER_LME); // or eax
+    asm.hex(in "0f 30"); // wrmsr
+    asm.hex(in "0f 20 c0"); // mov eax, cr0
+    asm.op8(in "83 e0", X86_CR0_WITHOUT_EM); // and eax
+    asm.op32(in "0d", X86_CR0_PAGING_AND_MP); // or eax
+    asm.hex(in "0f 22 c0"); // mov cr0, eax
+    // call 1f; 1: pop eax; add eax, long_mode - 1b; push code; push eax; retf
+    asm.hex(in "e8 00 00 00 00 58");
+    asm.op32(in "05", X86_FAR_RETURN_BYTES);
+    asm.op8(in "6a", X86_CODE_SELECTOR);
+    asm.hex(in "50 cb");
+}
+
+// Writes `ecx` interrupt gates from `rdi`, the first entering the code at
+// `rax` and each next one `X86_VECTOR_BYTES` on.
+fn x86_write_gates(inout asm.{broken, code}: Asm) {
+    let gate = asm.code.len();
+    asm.hex(in "66 89 07"); // mov [rdi], ax
+    asm.x86_field16(X86_GATE_SELECTOR_AT, wrapping_u16(widen_u64(X86_CODE_SELECTOR)));
+    asm.x86_field16(X86_GATE_TYPE_AT, X86_GATE_TYPE);
+    asm.hex(in "48 89 c2 48 c1 ea 10"); // mov rdx, rax; shr rdx, 16
+    asm.op8(in "66 89 57", X86_GATE_MIDDLE_AT); // mov [rdi + at], dx
+    asm.hex(in "48 c1 ea 10"); // shr rdx, 16
+    asm.op8(in "89 57", X86_GATE_HIGH_AT); // mov [rdi + at], edx
+    asm.op8(in "c7 47", X86_GATE_RESERVED_AT); // mov dword [rdi + at], 0
+    asm.imm32(0);
+    asm.op8(in "48 83 c0", wrapping_u8(X86_VECTOR_BYTES)); // add rax
+    asm.op8(in "48 83 c7", X86_GATE_BYTES); // add rdi
+    asm.x86_back(in "e2", gate); // loop
+}
+
+// `x86_64(board)`: the entry, the exception vectors and the board routines.
+fn x86_64(inout asm: Asm, exit: u64, exit_base: u64) -> bool {
+    if exit != Exit::DebugExit && exit != Exit::Park {
+        return false;
+    }
+    asm.label(Label::Start);
+    x86_enter_long_mode(inout asm);
+    // Long mode: the data segments, the stack and a zeroed `.bss`.
+    asm.op32(in "b8", X86_DATA_SELECTOR); // mov eax
+    asm.hex(in "8e d8 8e c0 8e d0 8e e0 8e e8"); // mov ds, es, ss, fs, gs
+    asm.x86_address(in "48 bc", Symbol::StackTop); // movabs rsp
+    asm.x86_address(in "48 bf", Symbol::BssStart); // movabs rdi
+    asm.x86_address(in "48 b9", Symbol::BssEnd); // movabs rcx
+    asm.hex(in "48 29 f9 31 c0 f3 aa"); // sub rcx, rdi; xor eax, eax; rep stosb
+    // An interrupt gate per vector, to its code `X86_VECTOR_BYTES` apart.
+    asm.x86_rel32(in "48 8d 05", Label::Vectors); // lea rax, [rip + vectors]
+    asm.op32(in "bf", X86_IDT); // mov edi
+    asm.op32(in "b9", wrapping_u32(X86_VECTORS)); // mov ecx
+    x86_write_gates(inout asm.{broken, code});
+    asm.op32(in "66 c7 04 25", X86_IDTR); // mov word [idtr], limit
+    asm.code.push(wrapping_u8(widen_u64(X86_IDT_LIMIT)));
+    asm.code.push(wrapping_u8(widen_u64(X86_IDT_LIMIT) >> 8));
+    asm.op32(in "48 c7 04 25", X86_IDTR + X86_POINTER_BASE_AT); // mov qword, idt
+    asm.imm32(X86_IDT);
+    asm.op32(in "0f 01 1c 25", X86_IDTR); // lidt
+    asm.x86_call(Symbol::Main);
+    asm.label(Label::Park);
+    asm.hex(in "f4 eb fd"); // hlt; jmp park
+    asm.x86_align();
+    asm.label(Label::Vectors);
+    for vector in 0..X86_VECTORS {
+        // `push 0` where the processor pushes no error code, `push vector`.
+        if (wrapping_shr_u32(X86_ERROR_CODE_VECTORS, wrapping_u32(vector)) & 1) == 0 {
+            asm.hex(in "6a 00");
+        }
+        asm.hex(in "6a");
+        asm.code.push(wrapping_u8(vector));
+        asm.x86_rel32(in "e9", Label::TrapEntry);
+        asm.x86_align();
+    }
+    asm.label(Label::TrapEntry);
+    // trap(vector, rip, cr2) on an empty stack.
+    asm.hex(in "48 8b 3c 24"); // mov rdi, [rsp]
+    asm.op8(in "48 8b 74 24", X86_FRAME_RIP_AT); // mov rsi, [rsp + at]
+    asm.hex(in "0f 20 d2"); // mov rdx, cr2
+    asm.x86_address(in "48 bc", Symbol::StackTop);
+    asm.x86_call(Symbol::Trap);
+    asm.x86_rel32(in "e9", Label::Park);
+    asm.label(Label::Exit);
+    if exit == Exit::DebugExit {
+        // Success is a triple fault, which ends `qemu -no-reboot` with status
+        // 0: an empty IDT, then `int3`. A failure goes to the debug-exit
+        // device, which ends QEMU with status `code << 1 | 1`.
+        asm.hex(in "48 85 ff 75"); // test rdi, rdi; jnz failed
+        // The jump's displacement, known once the success path is emitted.
+        let jump = asm.code.len();
+        asm.code.push(0);
+        asm.op32(in "66 c7 04 25", X86_IDTR);
+        asm.hex(in "00 00");
+        asm.op32(in "0f 01 1c 25", X86_IDTR);
+        asm.hex(in "cc"); // int3
+        let skipped = asm.code.len() -% jump -% 1;
+        let _ = asm.code.try_set(jump, wrapping_u8(skipped));
+        asm.hex(in "89 f8"); // failed: mov eax, edi
+        asm.op32(in "ba", wrapping_u32(exit_base)); // mov edx
+        asm.hex(in "ef"); // out dx, eax
+    }
+    asm.x86_rel32(in "e9", Label::Park);
+    asm.label(Label::Putc);
+    asm.op32(in "ba", X86_COM1_LINE_STATUS);
+    // 1: in al, dx; test al, can send; jz 1b
+    let wait = asm.code.len();
+    asm.hex(in "ec");
+    asm.op8(in "a8", X86_COM1_CAN_SEND);
+    asm.x86_back(in "74", wait);
+    asm.op32(in "ba", X86_COM1);
+    asm.hex(in "89 f8 ee c3"); // mov eax, edi; out dx, al; ret
+    true
+}
+
 // `stub::build(target, board, e_flags)`: the stub as a relocatable ELF
 // object. Empty when the board's exit device does not exist on the target
 // (`UnsupportedTarget`).
@@ -544,23 +891,33 @@ pub fn stub_object(target: u64, exit: u64, exit_base: u64, e_flags: u32) -> Chun
         if !riscv(inout asm, exit, exit_base) {
             return ChunkSeq::new[u8]();
         }
+    } else if target == Target::X86_64 {
+        if !x86_64(inout asm, exit, exit_base) {
+            return ChunkSeq::new[u8]();
+        }
     } else {
         aarch64(inout asm, exit, exit_base);
     }
     asm.resolve();
-    // Symbols: `_start` and `vesper_board_exit`, then each relocation
-    // target in first-use order.
-    let start = asm.label_at(Label::Start);
-    let exit_offset = asm.label_at(Label::Exit);
+    // Symbols: `_start`, `vesper_board_exit` and, on x86_64,
+    // `vesper_board_putc`; then each relocation target in first-use order.
+    let mut offsets = ChunkSeq::new[u64]();
+    offsets.push(asm.label_at(Label::Start));
+    offsets.push(asm.label_at(Label::Exit));
+    let putc_offset = asm.label_at(Label::Putc);
     // All fixups are resolved. Reuse the label slots for the symbol index.
     asm.labels.clear();
     asm.labels.push(Symbol::Start);
     asm.labels.push(Symbol::Exit);
+    if target == Target::X86_64 {
+        offsets.push(putc_offset);
+        asm.labels.push(Symbol::Putc);
+    }
     let defined = asm.labels.len();
     for k in 0..asm.relocs.len() {
         let mut reloc = match asm.relocs.try_get(k) {
             Option::Some(v) => v,
-            Option::None => Reloc { at: 0, symbol: 0, r_type: 0 },
+            Option::None => Reloc { at: 0, symbol: 0, r_type: 0, addend: 0 },
         };
         let mut index = Absent::Row;
         for j in defined..asm.labels.len() {
@@ -575,21 +932,20 @@ pub fn stub_object(target: u64, exit: u64, exit_base: u64, e_flags: u32) -> Chun
         reloc.symbol = index;
         let _ = asm.relocs.try_set(k, reloc);
     }
-    let machine = if target == Target::Riscv64 {
-        Em::Riscv
+    let align: u64 = if target == Target::Aarch64 {
+        2048
+    } else if target == Target::X86_64 {
+        X86_VECTOR_BYTES
     } else {
-        Em::Aarch64
+        8
     };
-    let align: u64 = if target == Target::Aarch64 { 2048 } else { 8 };
     write_stub_object(
-        machine,
+        machine_of(target),
         e_flags,
         align,
         in asm.code,
         in asm.labels,
-        defined,
-        start,
-        exit_offset,
+        in offsets,
         in asm.relocs,
     )
 }
@@ -598,10 +954,16 @@ pub fn is_riscv(target: u64) -> bool {
     target == Target::Riscv64
 }
 
+pub fn is_x86_64(target: u64) -> bool {
+    target == Target::X86_64
+}
+
 // `e_machine` of the target.
 pub fn machine_of(target: u64) -> u16 {
     if target == Target::Riscv64 {
         Em::Riscv
+    } else if target == Target::X86_64 {
+        Em::X86_64
     } else {
         Em::Aarch64
     }

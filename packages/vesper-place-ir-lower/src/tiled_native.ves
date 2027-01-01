@@ -11,7 +11,6 @@ use @vesper/place-ir::tile_ops::{COLD_WORD_BYTES, TileLayout};
 use self::lower::NONE32;
 
 // An unsupported value: no word count.
-const UNSUPPORTED: u64 = 0xffffffffffffffff;
 
 // Deeper nesting than any cold value is taken as a type that holds itself.
 const MAX_VALUE_DEPTH: u64 = 32;
@@ -115,23 +114,23 @@ pub fn enum_row(in world: World, name: u32) -> Option[u32] {
     Option::Some(index)
 }
 
-// The words a cold value of type `ty` takes, or `UNSUPPORTED`. A number or a
+// The words a cold value of type `ty` takes, if the runtime holds it. A number or a
 // `bool` is one word, a struct is the words of its fields, and an enum is a
 // word for its variant and the words of its largest variant.
-pub fn value_words(inout ctx.{types, world}: Ctx, ty: u32) -> u64 {
+pub fn value_words(inout ctx.{types, world}: Ctx, ty: u32) -> Option[u64] {
     value_words_within(inout ctx, ty, MAX_VALUE_DEPTH)
 }
 
 // `value_words` of a type nested at most `depth` deep. A type that holds
 // itself runs out of depth.
-fn value_words_within(inout ctx.{types, world}: Ctx, ty: u32, depth: u64) -> u64 {
+fn value_words_within(inout ctx.{types, world}: Ctx, ty: u32, depth: u64) -> Option[u64] {
     if depth == 0 {
-        return UNSUPPORTED;
+        return Option::None;
     }
     let d = default_type(inout ctx.types, ty);
     let node = ctx.types.node(d);
     if node.kind != TyKind::Named {
-        return UNSUPPORTED;
+        return Option::None;
     }
     let k = ctx.world.k;
     if (k.is_integer(node.name) && !k.is_wide(node.name))
@@ -139,34 +138,34 @@ fn value_words_within(inout ctx.{types, world}: Ctx, ty: u32, depth: u64) -> u64
         || node.name == k.f64_
         || node.name == k.bool_
     {
-        return 1;
+        return Option::Some(1);
     }
     match enum_row(in ctx.world, node.name) {
         Option::Some(index) => return enum_words(inout ctx, index, d, depth -% 1),
         Option::None => {},
     }
     if node.n != 0 {
-        return UNSUPPORTED;
+        return Option::None;
     }
     let (start, count) = match struct_fields(in ctx.world, node.name) {
         Option::Some(found) => found,
-        Option::None => return UNSUPPORTED,
+        Option::None => return Option::None,
     };
     let mut words: u64 = 0;
     for i in 0..count {
-        let field = value_words_within(inout ctx, ctx.world.field(add(start, i)).ty, depth -% 1);
-        if field == UNSUPPORTED {
-            return UNSUPPORTED;
-        }
+        let found = value_words_within(inout ctx, ctx.world.field(add(start, i)).ty, depth -% 1);
+        let Option::Some(field) = found else {
+            return Option::None;
+        };
         words = add(words, field);
     }
-    words
+    Option::Some(words)
 }
 
-fn enum_words(inout ctx.{types, world}: Ctx, index: u32, ty: u32, depth: u64) -> u64 {
+fn enum_words(inout ctx.{types, world}: Ctx, index: u32, ty: u32, depth: u64) -> Option[u64] {
     let adt = ctx.world.adt(index);
     if adt.vn == 0 {
-        return UNSUPPORTED;
+        return Option::None;
     }
     let vars = ctx.world.vars_of(in ctx.types, adt, ty);
     let mut largest: u64 = 0;
@@ -176,17 +175,17 @@ fn enum_words(inout ctx.{types, world}: Ctx, index: u32, ty: u32, depth: u64) ->
         for i in 0..w(variant.fc) {
             let declared = ctx.world.field(add(w(variant.fa), i)).ty;
             let concrete = substitute(inout ctx.types, declared, in vars);
-            let field = value_words_within(inout ctx, concrete, depth);
-            if field == UNSUPPORTED {
-                return UNSUPPORTED;
-            }
+            let found = value_words_within(inout ctx, concrete, depth);
+            let Option::Some(field) = found else {
+                return Option::None;
+            };
             words = add(words, field);
         }
         if words > largest {
             largest = words;
         }
     }
-    inc(largest)
+    Option::Some(inc(largest))
 }
 
 // The layout of the tiled struct at world row `index`, or `Option::None` when
@@ -210,9 +209,12 @@ pub fn tiled_layout(inout ctx.{types, world}: Ctx, index: u32) -> Option[TiledLa
             let d = default_type(inout ctx.types, field.ty);
             hot_elem_bytes(in ctx.types, ctx.world.k, d)
         } else {
-            value_words(inout ctx, field.ty)
+            let Option::Some(words) = value_words(inout ctx, field.ty) else {
+                return Option::None;
+            };
+            words
         };
-        if size == 0 || size == UNSUPPORTED {
+        if size == 0 {
             return Option::None;
         }
         let offset = if hot {
