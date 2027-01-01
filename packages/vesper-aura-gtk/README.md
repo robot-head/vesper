@@ -18,7 +18,7 @@ GLib, GObject, GIO and libc directly through `.vsys` bindings
 | `src/atspi.ves` | Accessibility trees over GIO D-Bus (`org.a11y.atspi.Accessible`) |
 | `src/image.ves` | RGBA8 images, PNG encode and decode, and golden comparison under a `Tolerance` |
 | `goldens/` | Screenshot goldens |
-| `examples/guest-list/` | A window built from one view function |
+| `examples/guest-list/` | The guest list, one view function, in a GTK window |
 | `probe/` | The executable that runs every case against real widgets |
 | `anvil/` | The Anvil GTK activation and rendering suite |
 
@@ -47,8 +47,10 @@ The event loop applies it to the model and renders the view again.
 
 A `@view` function describes the same `View` as a tree of elements, and names
 the message of each event in place of a handler number (the manuscript, Section
-40.7). `List` builds an element for each item of a sequence. The guest list is
-written that way.
+40.7). `List` builds an element for each item of a sequence. The guest list's
+view is written that way, in
+[`@vesper-example/aura-guest-list`](../vesper-aura/examples/guest-list); this
+package's `examples/guest-list` shows it with GTK.
 
 ```sh
 vesper build packages/vesper-aura-gtk/examples/guest-list -o guest-list

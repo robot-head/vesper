@@ -38,6 +38,7 @@ let NO_EVENT: UInt64 = 0
 let WINDOW_WIDTH: CGFloat = 320
 let WINDOW_HEIGHT: CGFloat = 240
 let RUN_LOOP_SLICE: TimeInterval = 0.01
+let EVENT_WAIT_SLICE: TimeInterval = 0.05
 
 enum SlotValue: Equatable {
   case text(String)
@@ -54,6 +55,8 @@ enum SlotValue: Equatable {
   let id: UInt64
   let kind: WidgetKind
   var children: [Widget] = []
+  /// A container whose children sit side by side.
+  var across = false
   var slots: [Prop: Slot] = [:]
   var subscriptions: [EventKind: UInt64] = [:]
   @ObservationIgnored weak var parent: Widget?
@@ -99,6 +102,7 @@ struct PendingEvent {
   var current: PendingEvent?
   var window: NSWindow?
   var hosting: NSHostingView<RootView>?
+  var launched = false
 
   func emit(_ widget: Widget, _ event: EventKind, text: String = "") {
     guard let sub = widget.subscriptions[event] else { return }
@@ -124,6 +128,34 @@ struct PendingEvent {
     window.contentView = view
     self.window = window
     self.hosting = view
+  }
+
+  /// Put the window on screen as the active application's.
+  func show() {
+    present()
+    if !launched {
+      NSApp.setActivationPolicy(.regular)
+      NSApp.finishLaunching()
+      launched = true
+    }
+    window?.center()
+    window?.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+  }
+
+  /// Handle AppKit events until a gesture is queued. False once the window
+  /// is closed.
+  func wait() -> Bool {
+    while events.isEmpty {
+      guard let window, window.isVisible || window.isMiniaturized else { return false }
+      if let event = NSApp.nextEvent(
+        matching: .any, until: Date().addingTimeInterval(EVENT_WAIT_SLICE),
+        inMode: .default, dequeue: true)
+      {
+        NSApp.sendEvent(event)
+      }
+    }
+    return true
   }
 
   func settle() {
@@ -158,13 +190,19 @@ struct NodeView: View {
     }
   }
 
+  var children: some View {
+    ForEach(widget.children, id: \.id) { child in
+      NodeView(host: host, widget: child)
+    }
+  }
+
   @ViewBuilder var content: some View {
     switch widget.kind {
     case .container:
-      VStack(alignment: .leading, spacing: 0) {
-        ForEach(widget.children, id: \.id) { child in
-          NodeView(host: host, widget: child)
-        }
+      if widget.across {
+        HStack { children }
+      } else {
+        VStack(alignment: .leading, spacing: 0) { children }
       }
     case .text:
       Text(widget.text(.text))
@@ -397,6 +435,27 @@ public func aura_swift_move_child(
 @_cdecl("aura_swift_present")
 public func aura_swift_present(_ handle: UInt64) {
   MainActor.assumeIsolated { host(handle).present() }
+}
+
+@_cdecl("aura_swift_show")
+public func aura_swift_show(_ handle: UInt64) {
+  MainActor.assumeIsolated { host(handle).show() }
+}
+
+/// 1 once a gesture is queued, 0 once the window is closed.
+@_cdecl("aura_swift_wait")
+public func aura_swift_wait(_ handle: UInt64) -> UInt64 {
+  MainActor.assumeIsolated { host(handle).wait() ? 1 : 0 }
+}
+
+@_cdecl("aura_swift_set_across")
+public func aura_swift_set_across(_ handle: UInt64, _ widget: UInt64, _ across: UInt64) -> Int32 {
+  run(handle) { h in
+    guard let w = h.widgets[widget] else { return .unknownWidget }
+    guard w.kind == .container else { return .badCode }
+    if w.across != (across != 0) { w.across = across != 0 }
+    return .ok
+  }
 }
 
 @_cdecl("aura_swift_settle")

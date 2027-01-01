@@ -18,35 +18,7 @@
 // node its key, kind, property count, subscription count and child count,
 // five words per property (code, value tag, payload, text start, text
 // length), two per subscription (event, handler) and the child keys.
-use self::sys::aura_swift_host::{
-    aura_swift_activate,
-    aura_swift_bind_slot,
-    aura_swift_body_count,
-    aura_swift_child_at,
-    aura_swift_child_count,
-    aura_swift_create,
-    aura_swift_destroy,
-    aura_swift_disconnect,
-    aura_swift_event_text_copy,
-    aura_swift_event_text_len,
-    aura_swift_host_free,
-    aura_swift_host_new,
-    aura_swift_insert_child,
-    aura_swift_kind,
-    aura_swift_live_widgets,
-    aura_swift_move_child,
-    aura_swift_poll_event,
-    aura_swift_present,
-    aura_swift_remove_child,
-    aura_swift_root,
-    aura_swift_set_root,
-    aura_swift_settle,
-    aura_swift_subscribe,
-    aura_swift_unbind_slot,
-    aura_swift_write_bool_slot,
-    aura_swift_write_i64_slot,
-    aura_swift_write_utf8_slot,
-};
+use @vesper-std/sugar::guard;
 use @vesper/aura::{
     Op,
     Prepared,
@@ -91,6 +63,39 @@ use @vesper/aura::backend_words::{
     node_offsets,
     value_of,
     word,
+};
+use @vesper/aura::builder::{Role, View, encode_view};
+use self::sys::aura_swift_host::{
+    aura_swift_activate,
+    aura_swift_bind_slot,
+    aura_swift_body_count,
+    aura_swift_child_at,
+    aura_swift_child_count,
+    aura_swift_create,
+    aura_swift_destroy,
+    aura_swift_disconnect,
+    aura_swift_event_text_copy,
+    aura_swift_event_text_len,
+    aura_swift_host_free,
+    aura_swift_host_new,
+    aura_swift_insert_child,
+    aura_swift_kind,
+    aura_swift_live_widgets,
+    aura_swift_move_child,
+    aura_swift_poll_event,
+    aura_swift_present,
+    aura_swift_remove_child,
+    aura_swift_root,
+    aura_swift_set_across,
+    aura_swift_set_root,
+    aura_swift_settle,
+    aura_swift_show,
+    aura_swift_subscribe,
+    aura_swift_unbind_slot,
+    aura_swift_wait,
+    aura_swift_write_bool_slot,
+    aura_swift_write_i64_slot,
+    aura_swift_write_utf8_slot,
 };
 
 const HOST_OK: i32 = 0;
@@ -276,6 +281,43 @@ pub fn render(
     Result::Ok(next)
 }
 
+// Mount a built view, with the groups that are `across` set side by side.
+pub fn render_view(
+    inout ui.{core, host, patch, poisoned, shadow}: SwiftUi,
+    in v: View,
+) -> Result[u64, UiFault] eff [Ffi[AuraSwiftHost]] {
+    let tree = encode_view(in v);
+    let revision = render(inout ui, true, tree.words.as_slice(), tree.text.as_slice())?;
+    for i in 0..v.nodes.len() {
+        guard let Option::Some(node) = v.nodes.try_get(i) else {
+            continue;
+        };
+        if node.role != Role::Group {
+            continue;
+        }
+        guard let Option::Some(widget) = reconciler_widget(in ui.core, node.key) else {
+            continue;
+        };
+        let across = if node.across { 1 } else { 0 };
+        if aura_swift_set_across(ui.host, widget, across) != HOST_OK {
+            ui.poisoned = true;
+            return Result::Err(UiFault::Desynchronized(i));
+        }
+    }
+    Result::Ok(revision)
+}
+
+// Put the window on screen, for a program a person uses.
+pub fn show(in ui: SwiftUi) eff [Ffi[AuraSwiftHost]] {
+    aura_swift_show(ui.host);
+}
+
+// Handle the application's events until a gesture is queued. False once the
+// window is closed.
+pub fn wait(in ui: SwiftUi) -> bool eff [Ffi[AuraSwiftHost]] {
+    aura_swift_wait(ui.host) != 0
+}
+
 // The next routed gesture of a live subscription, if any. A gesture queued for
 // a subscription that has since gone is skipped. The text of the one returned
 // stays readable through `event_text` until the next call.
@@ -335,18 +377,16 @@ pub fn live_widgets(in ui: SwiftUi) -> u64 eff [Ffi[AuraSwiftHost]] {
 pub fn audit(in ui: SwiftUi, in words: Slice[u64]) -> bool eff [Ffi[AuraSwiftHost]] {
     let host = ui.host;
     let count = word(in words, TREE_COUNT);
-    let root = match reconciler_widget(in ui.core, word(in words, TREE_ROOT)) {
-        Option::Some(w) => w,
-        Option::None => return false,
+    guard let Option::Some(root) = reconciler_widget(in ui.core, word(in words, TREE_ROOT)) else {
+        return false;
     };
     if aura_swift_root(host) != (root +% ROOT_BIAS) || aura_swift_live_widgets(host) != count {
         return false;
     }
     let offsets = node_offsets(in words);
     for at in offsets.as_slice() {
-        let w = match reconciler_widget(in ui.core, word(in words, at)) {
-            Option::Some(w) => w,
-            Option::None => return false,
+        guard let Option::Some(w) = reconciler_widget(in ui.core, word(in words, at)) else {
+            return false;
         };
         let kids = word(in words, at +% NODE_KIDS);
         if aura_swift_kind(host, w) != word(in words, at +% NODE_KIND)

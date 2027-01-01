@@ -12185,7 +12185,7 @@ Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's p
 
 A `List` builds its template once for each item, with the item bound by the name between the pipes. The template's element and its children see that name, and so do their messages. `key:` is a `u64` that tells the items apart: a widget and its events follow an item with the same key as other items come and go. Two items of one list must not share a key. Without `key:`, an item's key is its place in the list. A `List` cannot be inside another `List`.
 
-`@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. `packages/vesper-aura-gtk/examples/guest-list` is such an application on GTK 4.
+`@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. The view in `packages/vesper-aura/examples/guest-list` is shown by such an application on GTK 4 and one on SwiftUI, each in its backend's `examples/guest-list`.
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
 <ch-38>

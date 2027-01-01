@@ -20,6 +20,21 @@ the views that read it; no `AnyView` tree is rebuilt.
 | Button | `Button` | label | – | Click, Focused |
 | Input | `TextField` | placeholder and accessibility label | text | Changed, Focused |
 
+`render_view` mounts a view built with `@vesper/aura::builder`, such as a
+`@view` function's, and sets its `HStack` groups side by side. `show` puts the
+window on screen, and `wait` runs the application until the next event,
+returning false once the window is closed. `examples/guest-list` is a program
+written that way. Build it on macOS with the host library:
+
+```sh
+xcrun swiftc -parse-as-library -emit-library -module-name AuraSwiftHost \
+  -swift-version 6 -O packages/vesper-aura-swiftui/swift/AuraSwiftHost.swift \
+  -o libAuraSwiftHost.dylib -Xlinker -install_name \
+  -Xlinker "$PWD/libAuraSwiftHost.dylib"
+vesper build packages/vesper-aura-swiftui/examples/guest-list -o guest-list --link-search .
+./guest-list
+```
+
 An input's `Value` is controlled: after the app receives a Changed event, the
 next render writes its `Value`, so the app can clear the field or refuse an
 edit. `next_event` takes the host `inout` to record that.
