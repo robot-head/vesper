@@ -110,6 +110,16 @@ const X86_ERROR_CODE_VECTORS: u32 = 0x60227d00;
 const X86_COM1: u32 = 0x3f8;
 const X86_COM1_LINE_STATUS: u32 = 0x3fd;
 const X86_COM1_CAN_SEND: u8 = 0x20;
+// The interval timer the cycle counter is measured against. The commands
+// select channel 0: a one-shot count, and a read of its status byte.
+const X86_PIT_COMMAND_PORT: u8 = 0x43;
+const X86_PIT_CHANNEL0_PORT: u8 = 0x40;
+const X86_PIT_ONE_SHOT: u8 = 0x30;
+const X86_PIT_READ_STATUS: u8 = 0xe2;
+const X86_PIT_OUTPUT_HIGH: u8 = 0x80;
+// 10 ms of the timer's 1193182 Hz, and how many of those make a second.
+const X86_PIT_CALIBRATION_COUNT: u64 = 11932;
+const X86_PIT_CALIBRATIONS_PER_SECOND: u8 = 100;
 // The return address a call to a board routine pushes.
 const X86_RETURN_BYTES: u64 = 8;
 const X86_NOP: u8 = 0x90;
@@ -840,17 +850,26 @@ fn x86_write_gates(inout asm.{broken, code}: Asm) {
 // whose output the status read-back reports. Interrupts are off, so its
 // interrupt does nothing.
 fn x86_frequency(inout asm.{broken, code}: Asm) {
-    // Channel 0 counts 11932 ticks of 1193182 Hz once: mov al, 0x30;
-    // out 0x43, al; then the count's low and high bytes to port 0x40.
-    asm.hex(in "b0 30 e6 43 b0 9c e6 40 b0 2e e6 40");
+    // Channel 0 counts down once. Its lobyte/hibyte count follows the command.
+    asm.op8(in "b0", X86_PIT_ONE_SHOT); // mov al, command
+    asm.op8(in "e6", X86_PIT_COMMAND_PORT); // out port, al
+    asm.op8(in "b0", wrapping_u8(X86_PIT_CALIBRATION_COUNT));
+    asm.op8(in "e6", X86_PIT_CHANNEL0_PORT);
+    asm.op8(in "b0", wrapping_u8(X86_PIT_CALIBRATION_COUNT >> 8));
+    asm.op8(in "e6", X86_PIT_CHANNEL0_PORT);
     // rdtsc; shl rdx, 32; or rax, rdx; mov rsi, rax
     asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 48 89 c6");
-    // Until the channel's output is high: mov al, 0xe2; out 0x43, al;
-    // in al, 0x40; test al, 0x80; jz back.
-    asm.hex(in "b0 e2 e6 43 e4 40 a8 80 74 f6");
-    // The cycles in 10 ms, times 100: rdtsc; shl; or; sub rax, rsi;
-    // imul rax, rax, 100; ret.
-    asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 48 29 f0 48 6b c0 64 c3");
+    // Until the channel's output is high.
+    let wait = asm.code.len();
+    asm.op8(in "b0", X86_PIT_READ_STATUS); // mov al, command
+    asm.op8(in "e6", X86_PIT_COMMAND_PORT);
+    asm.op8(in "e4", X86_PIT_CHANNEL0_PORT); // in al, port
+    asm.op8(in "a8", X86_PIT_OUTPUT_HIGH); // test al, bit
+    asm.x86_back(in "74", wait); // jz
+    // The cycles of one calibration: rdtsc; shl; or; sub rax, rsi.
+    asm.hex(in "0f 31 48 c1 e2 20 48 09 d0 48 29 f0");
+    asm.op8(in "48 6b c0", X86_PIT_CALIBRATIONS_PER_SECOND); // imul rax, rax, n
+    asm.hex(in "c3"); // ret
 }
 
 // `x86_64(board)`: the entry, the exception vectors and the board routines.
