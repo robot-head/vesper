@@ -2,14 +2,17 @@
 //! Only the region-polymorphic declarations and explicit calls share a name
 //! table. A generated body belongs to its declaration's module, including
 //! its capability ceiling, even when several packages call it.
-use @vesper/ast::{Ast, EX_NAME, ast_new, expr_at, fn_node_at, item_at, none};
-use @vesper/ast::merge::{ITEM_FUNCTION, copy_region_call, copy_region_item};
+use @vesper/ast::{Ast, EX_NAME, ast_new, expr_at, fn_node_at, item_at, list_at, list_len, none};
+use @vesper/ast::merge::{ITEM_FUNCTION, ITEM_IMPL, copy_region_call, copy_region_item};
 use @vesper/ast::region_calls::{
     apply_region_call,
     explicit,
     formals,
     passes_region_argument,
     region_argument_message,
+    region_associated_impl,
+    region_method_count,
+    region_method_key,
     region_origin,
     specialize_regions_after,
 };
@@ -28,17 +31,54 @@ struct Templates {
     first_free: u32,
 }
 
-fn collect(inout t: Templates, in a: Ast, owner: u64) {
+fn unique_associated(in modules: ChunkSeq[AssembledModule], in a: Ast, f: u32) -> bool {
+    if region_associated_impl(in a, f) == none() {
+        return false;
+    }
+    let key = region_method_key(in a, f);
+    let mut count = 0u64;
+    for i in 0..modules.len() {
+        if let Option::Some(m) = modules.try_get(i) {
+            count = count +% region_method_count(in m.ast, in key.as_str());
+            if count > 1 {
+                return false;
+            }
+        }
+    }
+    count == 1
+}
+
+fn collect_definition(inout t: Templates, in a: Ast, f: u32, owner: u64) {
+    let node = fn_node_at(in a, f);
+    if node.end >= t.first_free {
+        t.first_free = node.end +% 1;
+    }
+    if node.effects != none() && !formals(in a, node).is_empty() {
+        copy_region_item(inout t.definitions, in a, f);
+        t.owners.push(owner);
+    }
+}
+
+fn collect(inout t: Templates, in modules: ChunkSeq[AssembledModule], in a: Ast, owner: u64) {
     for i in 0..a.m_items.len() {
         let item = item_at(in a, widen_u64(a.m_items.try_get(i).unwrap_or(none())));
         if item.kind == ITEM_FUNCTION {
-            let f = fn_node_at(in a, item.node);
-            if f.end >= t.first_free {
-                t.first_free = f.end +% 1;
-            }
-            if f.effects != none() && !formals(in a, f).is_empty() {
-                copy_region_item(inout t.definitions, in a, item.node);
-                t.owners.push(owner);
+            collect_definition(inout t, in a, item.node, owner);
+        } else if item.kind == ITEM_IMPL {
+            if let Option::Some(block) = a.impls.at(widen_u64(item.node)) {
+                for j in 0..list_len(in a, block.methods) {
+                    let f = list_at(in a, block.methods, j);
+                    let node = fn_node_at(in a, f);
+                    if node.end >= t.first_free {
+                        t.first_free = node.end +% 1;
+                    }
+                    if node.effects != none()
+                        && !formals(in a, node).is_empty()
+                        && unique_associated(in modules, in a, f)
+                    {
+                        collect_definition(inout t, in a, f, owner);
+                    }
+                }
             }
         }
     }
@@ -81,7 +121,7 @@ pub fn specialize_package(
     };
     for i in 0..modules.len() {
         if let Option::Some(m) = modules.try_get(i) {
-            collect(inout t, in m.ast, i);
+            collect(inout t, in modules, in m.ast, i);
         }
     }
     let original = t.definitions.fns.len();
@@ -111,4 +151,106 @@ pub fn specialize_package(
         }
     }
     true
+}
+
+test {
+    use @vesper/ast::{is_private_method, type_at};
+    use @vesper/ast::lower::lower_package_source;
+
+    fn test_associated_region_clone_stays_with_defining_module() -> bool {
+        let decl = "copy struct Head {kind:u8} impl Head {fn used[r:Region](v:u8)->u8 eff [r:Region] {v}}";
+        let call = "fn main()->u64 {region s(cap=64) {widen_u64(Head::used[s:Region](42u8))}}";
+        let source = lower_package_source(in decl, false);
+        let client = lower_package_source(in call, false);
+        if !source.p.d.code.is_empty()
+            || source.desync != 0
+            || !client.p.d.code.is_empty()
+            || client.desync != 0
+        {
+            return false;
+        }
+        if !passes_region_argument(in client.ast) {
+            return false;
+        }
+        let original = source.ast.fns.len();
+        let caller_fns = client.ast.fns.len();
+        let mut modules = ChunkSeq::new[AssembledModule]();
+        modules.push(AssembledModule { ast: source.ast, file: 0, base: 0 });
+        modules.push(AssembledModule { ast: client.ast, file: 1, base: decl.len() });
+        let mut err = ChunkSeq::new[u8]();
+        if !specialize_package(inout modules, inout err) || !err.is_empty() {
+            return false;
+        }
+        if let Option::Some(caller) = modules.try_get(1) {
+            if caller.ast.fns.len() != caller_fns || passes_region_argument(in caller.ast) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+        if let Option::Some(owner) = modules.try_get(0) {
+            return checks_owner(in owner, original);
+        }
+        false
+    }
+
+    fn checks_owner(in owner: AssembledModule, original: u64) -> bool {
+        if owner.ast.fns.len() != original +% 1 {
+            return false;
+        }
+        let clone = wrapping_u32(original);
+        let f = fn_node_at(in owner.ast, clone);
+        let orig = region_origin(in owner.ast, f);
+        if orig == none()
+            || !is_private_method(in owner.ast, orig)
+            || !is_private_method(in owner.ast, clone)
+        {
+            return false;
+        }
+        let imp = region_associated_impl(in owner.ast, clone);
+        let Option::Some(block) = owner.ast.impls.at(widen_u64(imp)) else {
+            return false;
+        };
+        let ty = type_at(in owner.ast, block.ty);
+        let Option::Some(name) = owner.ast.names.lookup(in "Head") else {
+            return false;
+        };
+        ty.a == name.id() && list_len(in owner.ast, block.methods) == 1
+    }
+
+    fn test_associated_region_package_does_not_erase_ambiguity() -> bool {
+        let left = lower_package_source(
+            in "copy struct Head {kind:u8} impl Head {fn used[r:Region](v:u8)->u8 eff [r:Region] {v}}",
+            false,
+        );
+        let right = lower_package_source(in "impl Head {fn used(v:u8)->u8 {v}}", false);
+        let caller = lower_package_source(
+            in "fn main()->u64 {region s(cap=64) {widen_u64(Head::used[s:Region](42u8))}}",
+            false,
+        );
+        if !left.p.d.code.is_empty()
+            || left.desync != 0
+            || !right.p.d.code.is_empty()
+            || right.desync != 0
+            || !caller.p.d.code.is_empty()
+            || caller.desync != 0
+        {
+            return false;
+        }
+        if !passes_region_argument(in caller.ast) {
+            return false;
+        }
+        let mut modules = ChunkSeq::new[AssembledModule]();
+        modules.push(AssembledModule { ast: left.ast, file: 0, base: 0 });
+        modules.push(AssembledModule { ast: right.ast, file: 1, base: 100 });
+        modules.push(AssembledModule { ast: caller.ast, file: 2, base: 200 });
+        let mut err = ChunkSeq::new[u8]();
+        if !specialize_package(inout modules, inout err) || !err.is_empty() {
+            return false;
+        }
+        if let Option::Some(caller) = modules.try_get(2) {
+            return passes_region_argument(in caller.ast);
+        }
+        false
+    }
 }

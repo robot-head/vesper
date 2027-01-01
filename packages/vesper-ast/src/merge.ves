@@ -86,7 +86,17 @@ use self::{
     type_at,
 };
 use self::generators::rebase_generator_shell;
-use self::region_calls::{RegionCall, Rename, captures, hide, identity, rename_receiver, renamed};
+use self::region_calls::{
+    RegionCall,
+    Rename,
+    captures,
+    hide,
+    identity,
+    region_associated_impl,
+    region_bound_owner,
+    rename_receiver,
+    renamed,
+};
 
 // Lists of pairs (constructor pattern and struct expression fields, match
 // arms) hold two words per element.
@@ -1281,10 +1291,24 @@ pub fn copy_region_item(inout ast: Ast, in from: Ast, f: u32) {
     m.ast = replace(inout ast, sink ast_new());
     begin_module(inout m, in from);
     let copied = copy_function(inout m, in from, f);
-    let id = m.ast.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: copied }).raw();
+    let impl_id = region_associated_impl(in from, f);
+    let item = if let Option::Some(block) = from.impls.at(widen_u64(impl_id)) {
+        // A template and its redistributed clone retain the inherent owner.
+        // The implementation is concrete, so no outer binders are dropped.
+        let ty = copy_type(inout m, in from, block.ty);
+        let mark = m.ast.list_mark();
+        m.ast.list_word(copied);
+        let methods = m.ast.finish_list(mark);
+        let node = m.ast.impls.alloc(ImplNode { ty, generics: 0, methods }).raw();
+        ItemNode { kind: ITEM_IMPL, node }
+    } else {
+        ItemNode { kind: ITEM_FUNCTION, node: copied }
+    };
+    let id = m.ast.items.alloc(item).raw();
     m.ast.m_items.push(id);
-    if let Option::Some(original) = from.fns.at(widen_u64(f)) {
-        merge_selected_bounds(inout m, in from, original.name);
+    let owner = region_bound_owner(in from, f);
+    if owner != none() {
+        merge_selected_bounds(inout m, in from, owner);
     }
     ast = m.ast;
 }
@@ -1322,6 +1346,9 @@ pub fn copy_region_function(
     in from: Ast,
     f: u32,
     instance: u32,
+    qualified_instance: u32,
+    original_name: u32,
+    impl_id: u32,
     scope: Rename,
     shift: u32,
     inout work: ChunkSeq[RegionCall],
@@ -1338,16 +1365,30 @@ pub fn copy_region_function(
             let mut clone = v;
             clone.name = instance;
             m.ast.fns.set(idx_from_raw[FnNode](copied), clone);
-            let item = m.ast.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: copied }).raw();
-            m.ast.m_items.push(item);
+            if let Option::Some(block) = m.ast.impls.at(widen_u64(impl_id)) {
+                // The destination began as an AST clone. The original impl
+                // id still identifies the method's owner; append the clone.
+                let mark = m.ast.list_mark();
+                for i in 0..list_len(in m.ast, block.methods) {
+                    let method = list_at(in m.ast, block.methods, i);
+                    m.ast.list_word(method);
+                }
+                m.ast.list_word(copied);
+                let mut updated = block;
+                updated.methods = m.ast.finish_list(mark);
+                m.ast.impls.set(idx_from_raw[ImplNode](impl_id), updated);
+            } else {
+                let item = m.ast.items.alloc(ItemNode { kind: ITEM_FUNCTION, node: copied }).raw();
+                m.ast.m_items.push(item);
+            }
             for i in 0..from.m_bounds.len() {
                 let b = from.bounds.get_or(
                     idx_from_raw[BoundNode](from.m_bounds.try_get(i).unwrap_or(none())),
                     BoundNode { param: none(), trait_ref: none(), start: 0, end: 0, owner: none() },
                 );
-                if b.owner == v.name {
+                if b.owner == original_name {
                     let mut bound = b;
-                    bound.owner = instance;
+                    bound.owner = qualified_instance;
                     let id = m.ast.bounds.alloc(bound).raw();
                     m.ast.m_bounds.push(id);
                 }

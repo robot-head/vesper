@@ -15,7 +15,9 @@ use self::{
     ExprNode,
     FnNode,
     GenericNode,
+    ImplNode,
     ItemNode,
+    TYPE_NAMED,
     TYPE_ROW,
     arg_at,
     ast_clone_in_heap,
@@ -32,6 +34,9 @@ const REGION: Str = "Region";
 const INSTANCE: Str = "$region$";
 const SEPARATOR: Str = ".";
 const FUNCTION_ITEM: u8 = 2;
+const IMPL_ITEM: u8 = 4;
+const MEMBER_SEPARATOR: Str = "::";
+const SELF_PARAM: Str = "self";
 pub const MAX_INSTANCES: u64 = 4096;
 pub const BAD_ARITY: u8 = 1;
 pub const REPEATED: u8 = 2;
@@ -228,6 +233,214 @@ pub fn passes_region_argument(in a: Ast) -> bool {
     false
 }
 
+// Only concrete inherent associated functions are admitted here. In
+// particular, a receiver method or an impl with outer type binders needs
+// ordinary method resolution before a region can specialize it.
+fn associated_owner(in a: Ast, block: ImplNode, f: FnNode) -> u32 {
+    let ty = type_at(in a, block.ty);
+    if ty.kind != TYPE_NAMED || list_len(in a, ty.b) != 0 || list_len(in a, block.generics) != 0 {
+        return none();
+    }
+    if list_len(in a, f.params) != 0 {
+        let Option::Some(p) = a.params.at(widen_u64(list_at(in a, f.params, 0))) else {
+            return none();
+        };
+        if a.names.symbol_eq(symbol_from_id(p.name), in SELF_PARAM) {
+            return none();
+        }
+    }
+    ty.a
+}
+
+pub fn region_associated_impl(in a: Ast, f: u32) -> u32 {
+    let Option::Some(node) = a.fns.at(widen_u64(f)) else {
+        return none();
+    };
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != IMPL_ITEM {
+            continue;
+        }
+        let Option::Some(block) = a.impls.at(widen_u64(item.node)) else {
+            continue;
+        };
+        if associated_owner(in a, block, node) != none() {
+            for j in 0..list_len(in a, block.methods) {
+                if list_at(in a, block.methods, j) == f {
+                    return item.node;
+                }
+            }
+        }
+    }
+    none()
+}
+
+// Match the complete resolved owner and method, never just a suffix. If
+// an owner has multiple same-named methods, ordinary resolution must decide.
+fn conformance_method_count(in a: Ast, owner: u32, method: u32) -> u64 {
+    let mut count = 0u64;
+    for i in 0..a.confs.len() {
+        if let Option::Some(conf) = a.confs.at(i) {
+            let ty = type_at(in a, conf.self_ty);
+            if ty.kind == TYPE_NAMED && ty.a == owner {
+                for j in 0..list_len(in a, conf.methods) {
+                    if let Option::Some(f) = a.fns.at(widen_u64(list_at(in a, conf.methods, j))) {
+                        if f.name == method {
+                            count = count +% 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+fn associated_function(in a: Ast, owner: u32, method: u32) -> u32 {
+    if conformance_method_count(in a, owner, method) != 0 {
+        return none();
+    }
+    let mut found = none();
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind != IMPL_ITEM {
+            continue;
+        }
+        let Option::Some(block) = a.impls.at(widen_u64(item.node)) else {
+            continue;
+        };
+        let ty = type_at(in a, block.ty);
+        if ty.kind != TYPE_NAMED || ty.a != owner {
+            continue;
+        }
+        for j in 0..list_len(in a, block.methods) {
+            let id = list_at(in a, block.methods, j);
+            if let Option::Some(f) = a.fns.at(widen_u64(id)) {
+                if f.name == method {
+                    if found != none() || associated_owner(in a, block, f) != owner {
+                        return none();
+                    }
+                    found = id;
+                }
+            }
+        }
+    }
+    found
+}
+
+fn qualified_function(in a: Ast, sym: u32) -> u32 {
+    let (start, end) = a.names.span(symbol_from_id(sym));
+    let text = a.names.text.as_bytes();
+    let colon = MEMBER_SEPARATOR.as_bytes().try_get(0);
+    let mut split = end;
+    for i in start..end {
+        if i +% 1 < end && text.try_get(i) == colon && text.try_get(i +% 1) == colon {
+            split = i;
+        }
+    }
+    if split == start || split == end || split +% 2 >= end {
+        return none();
+    }
+    let Option::Some(owner) = a.names.lookup_span(symbol_from_id(sym), 0, split -% start) else {
+        return none();
+    };
+    let Option::Some(method) = a.names.lookup_span(
+        symbol_from_id(sym),
+        split +% 2 -% start,
+        end -% start,
+    ) else {
+        return none();
+    };
+    associated_function(in a, owner.id(), method.id())
+}
+
+// The selected bound owner of a concrete associated function is its
+// complete qualified spelling. It may not have been interned if it had no
+// bounds or callers in this source module.
+pub fn region_method_key(in a: Ast, f: u32) -> String {
+    let mut qualified = String::new();
+    let Option::Some(node) = a.fns.at(widen_u64(f)) else {
+        return qualified;
+    };
+    let id = region_associated_impl(in a, f);
+    if let Option::Some(block) = a.impls.at(widen_u64(id)) {
+        append_symbol(inout qualified, in a, type_at(in a, block.ty).a);
+        qualified.push_str(in MEMBER_SEPARATOR);
+        append_symbol(inout qualified, in a, node.name);
+    }
+    qualified
+}
+
+// Count all inherent declarations with this complete name, even those
+// that specialization cannot handle. Shared package templates must not
+// erase ambiguity by retaining only region-polymorphic methods.
+pub fn region_method_count(in a: Ast, in qualified: Str) -> u64 {
+    let bytes = qualified.as_bytes();
+    let colon = MEMBER_SEPARATOR.as_bytes().try_get(0);
+    let mut split = bytes.len();
+    for i in 0..bytes.len() {
+        if i +% 1 < bytes.len() && bytes.try_get(i) == colon && bytes.try_get(i +% 1) == colon {
+            split = i;
+        }
+    }
+    if split == 0 || split +% 2 >= bytes.len() {
+        return 0;
+    }
+    let Option::Some(owner) = a.names.lookup_view(in bytes[0..split]) else {
+        return 0;
+    };
+    let Option::Some(method) = a.names.lookup_view(in bytes[(split +% 2)..bytes.len()]) else {
+        return 0;
+    };
+    let mut count = conformance_method_count(in a, owner.id(), method.id());
+    for i in 0..a.m_items.len() {
+        let item = a.items.get_or(
+            idx_from_raw[ItemNode](a.m_items.try_get(i).unwrap_or(none())),
+            ItemNode { kind: 0, node: none() },
+        );
+        if item.kind == IMPL_ITEM {
+            if let Option::Some(block) = a.impls.at(widen_u64(item.node)) {
+                let ty = type_at(in a, block.ty);
+                if ty.kind == TYPE_NAMED && ty.a == owner.id() {
+                    for j in 0..list_len(in a, block.methods) {
+                        if let Option::Some(f) = a.fns.at(widen_u64(list_at(
+                            in a,
+                            block.methods,
+                            j,
+                        ))) {
+                            if f.name == method.id() {
+                                count = count +% 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    count
+}
+
+pub fn region_bound_owner(in a: Ast, f: u32) -> u32 {
+    let Option::Some(node) = a.fns.at(widen_u64(f)) else {
+        return none();
+    };
+    let id = region_associated_impl(in a, f);
+    if id == none() {
+        return node.name;
+    }
+    let qualified = region_method_key(in a, f);
+    match a.names.lookup(in qualified.as_str()) {
+        Option::Some(sym) => sym.id(),
+        Option::None => none(),
+    }
+}
+
 fn function(in a: Ast, sym: u32) -> u32 {
     for i in 0..a.m_items.len() {
         let item = a.items.get_or(
@@ -245,7 +458,7 @@ fn function(in a: Ast, sym: u32) -> u32 {
             }
         }
     }
-    none()
+    qualified_function(in a, sym)
 }
 
 // The region parameters of `f`, in the order a call passes their arguments.
@@ -365,7 +578,7 @@ fn rewrite(
         }
     }
     if changed {
-        let name = instance_name(inout a, f.name, in targets.as_slice());
+        let name = instance_name(inout a, callee.a, in targets.as_slice());
         if function(in a, name) == none() {
             if (a.fns.len() -% original.fns.len()) >= MAX_INSTANCES {
                 error.kind = TOO_MANY;
@@ -385,11 +598,20 @@ fn rewrite(
                 }
             }
             let shift = next -% f.start;
+            let impl_id = region_associated_impl(in original, id);
+            let local_name = if impl_id == none() {
+                name
+            } else {
+                instance_name(inout a, f.name, in targets.as_slice())
+            };
             let captured = copy_region_function(
                 inout a,
                 in original,
                 id,
+                local_name,
                 name,
+                callee.a,
+                impl_id,
                 r,
                 shift,
                 inout work,
@@ -427,6 +649,26 @@ pub fn region_origin(in a: Ast, f: FnNode) -> u32 {
         }
         if same {
             if let Option::Some(origin) = a.names.lookup_span(sym, 0, j -% start) {
+                // For a clone inside an inherent impl, the origin has the
+                // same receiver owner and its original short method name.
+                for i in 0..a.fns.len() {
+                    if let Option::Some(candidate) = a.fns.at(i) {
+                        if candidate.name == f.name
+                            && candidate.start == f.start
+                            && candidate.end == f.end
+                        {
+                            let id = region_associated_impl(in a, wrapping_u32(i));
+                            if let Option::Some(block) = a.impls.at(widen_u64(id)) {
+                                return associated_function(
+                                    in a,
+                                    type_at(in a, block.ty).a,
+                                    origin.id(),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                }
                 return function(in a, origin.id());
             }
         }
@@ -554,4 +796,139 @@ pub fn specialize_regions_after(inout a: Ast, first_free: u32) -> Option[RegionE
     }
     a = result;
     Option::None
+}
+
+test {
+    use self::lower::{lower_source, lower_package_source};
+    use self::is_private_method;
+
+    fn test_associated_region_keeps_exact_owner() -> bool {
+        let source = "copy struct Head { kind:u8 } copy struct Other { kind:u8 } impl Head { fn used[r:Region](value:u8)->u8 eff [r:Region] {let b=r.box(value);r.get(b)} } impl Other { fn used[r:Region](value:u8)->u8 eff [r:Region] {value} } fn used[r:Region](value:u8)->u8 eff [r:Region] {value} fn main()->u64 {region s(cap=64) {widen_u64(Head::used[s:Region](20u8)) +% widen_u64(Other::used[s:Region](21u8)) +% widen_u64(used[s:Region](1u8))}}";
+        let mut lowered = lower_package_source(in source, false);
+        if !lowered.p.d.code.is_empty() || lowered.desync != 0 {
+            return false;
+        }
+        let original_fns = lowered.ast.fns.len();
+        let original_items = lowered.ast.m_items.len();
+        if !passes_region_argument(in lowered.ast) {
+            return false;
+        }
+        if let Option::Some(_) = specialize_regions(inout lowered.ast) {
+            return false;
+        }
+        if passes_region_argument(in lowered.ast) {
+            return false;
+        }
+        if !check_associated_instances(in lowered.ast, original_fns, original_items) {
+            return false;
+        }
+        // Standalone lowering already runs the specialization pass.
+        let standalone = lower_source(in source);
+        standalone.p.d.code.is_empty()
+            && standalone.desync == 0
+            && !passes_region_argument(in standalone.ast)
+            && check_associated_instances(in standalone.ast, original_fns, original_items)
+    }
+
+    fn body_region_call(in a: Ast, f: FnNode, in label: Str, in operation: Str) -> bool {
+        for i in 0..a.exprs.len() {
+            let call = expr_at(in a, wrapping_u32(i));
+            if call.kind == EX_CALL && call.start >= f.start && call.end <= f.end {
+                let callee = expr_at(in a, call.a);
+                if callee.kind == EX_FIELD
+                    && a.names.symbol_eq(symbol_from_id(callee.b), in operation)
+                {
+                    let recv = expr_at(in a, callee.a);
+                    if recv.kind == EX_NAME && a.names.symbol_eq(symbol_from_id(recv.a), in label) {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn check_associated_instances(in a: Ast, original_fns: u64, original_items: u64) -> bool {
+        if a.fns.len() != original_fns +% 3 || a.m_items.len() != original_items +% 1 {
+            return false;
+        }
+        for name in ["Head::used$region$s", "Other::used$region$s", "used$region$s"] {
+            let Option::Some(sym) = a.names.lookup(in name) else {
+                return false;
+            };
+            let clone = function(in a, sym.id());
+            let Option::Some(f) = a.fns.at(widen_u64(clone)) else {
+                return false;
+            };
+            let origin = region_origin(in a, f);
+            if origin == none() || clone == origin || region_instance_shift(in a, f) == 0 {
+                return false;
+            }
+            let impl_id = region_associated_impl(in a, clone);
+            if impl_id != region_associated_impl(in a, origin)
+                || is_private_method(in a, clone) != is_private_method(in a, origin)
+            {
+                return false;
+            }
+            if name == "Head::used$region$s"
+                && (!body_region_call(in a, f, in "s", in "box")
+                    || !body_region_call(in a, f, in "s", in "get")
+                    || body_region_call(in a, f, in "r", in "box"))
+            {
+                return false;
+            }
+            let labels = formals(in a, f);
+            if labels.len() != 1
+                || !a.names.symbol_eq(symbol_from_id(labels.try_get(0).unwrap_or(none())), in "s")
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_associated_region_repeated_and_capture() -> bool {
+        let repeated = "copy struct Head {kind:u8} impl Head {fn both[r:Region, spare:Region]()->u64 eff [r:Region, spare:Region] {42}} fn main()->u64 {region s(cap=64) {Head::both[s:Region,s:Region]()}}";
+        let capture = "copy struct Head {kind:u8} impl Head {fn both[r:Region, spare:Region]()->u64 eff [r:Region, spare:Region] {42}} fn main()->u64 {region spare(cap=64) {Head::both[spare:Region]()}}";
+        let mut a = lower_package_source(in repeated, false);
+        let mut b = lower_package_source(in capture, false);
+        if !a.p.d.code.is_empty() || a.desync != 0 || !b.p.d.code.is_empty() || b.desync != 0 {
+            return false;
+        }
+        if !passes_region_argument(in a.ast) || !passes_region_argument(in b.ast) {
+            return false;
+        }
+        let Option::Some(first) = specialize_regions(inout a.ast) else {
+            return false;
+        };
+        let Option::Some(second) = specialize_regions(inout b.ast) else {
+            return false;
+        };
+        first.kind == REPEATED
+            && second.kind == CAPTURE
+            && passes_region_argument(in a.ast)
+            && passes_region_argument(in b.ast)
+    }
+
+    fn test_region_receiver_and_ambiguous_methods_unchanged() -> bool {
+        let receiver = "copy struct Head {kind:u8} impl Head {fn used[r:Region](in self)->u8 eff [r:Region] {self.kind}} fn main()->u64 {region s(cap=64) {let h=Head{kind:42};widen_u64(Head::used[s:Region](in h))}}";
+        let duplicate = "copy struct Head {kind:u8} impl Head {fn used[r:Region](v:u8)->u8 eff [r:Region] {v}} impl Head {fn used(v:u8)->u8 {v}} fn main()->u64 {region s(cap=64) {widen_u64(Head::used[s:Region](42u8))}}";
+        let mut a = lower_package_source(in receiver, false);
+        let mut b = lower_package_source(in duplicate, false);
+        if !a.p.d.code.is_empty() || a.desync != 0 || !b.p.d.code.is_empty() || b.desync != 0 {
+            return false;
+        }
+        let ac = a.ast.fns.len();
+        let bc = b.ast.fns.len();
+        if let Option::Some(_) = specialize_regions(inout a.ast) {
+            return false;
+        }
+        if let Option::Some(_) = specialize_regions(inout b.ast) {
+            return false;
+        }
+        a.ast.fns.len() == ac
+            && b.ast.fns.len() == bc
+            && passes_region_argument(in a.ast)
+            && passes_region_argument(in b.ast)
+    }
 }
