@@ -15,6 +15,7 @@ Paths below are relative to the Vesper repository root. Select a feature because
 | Owned or borrowed streams | `gen fn`, `linear gen fn`, owned iteration vs `inout` partial iteration and explicit `drain` | `tests/vesper/for_sequences/linear_generator_discharges_linear_captures_and_locals.ves`; `tests/vesper/loops/for_inout_stream_preserves_the_tail_after_break.ves` |
 | Cancellation and async resource custody | Lexical effects, continuation modes, `escrow`/`reap` with scoped grades and actual completion protocol | `examples/continuation_fission.ves`; `examples/continuation_fission_batch.ves`; `tests/vesper/clause_handlers/` |
 | Wire bytes or native layout | `wire struct`, endian field types, views and exact byte layout; preserve validation and failure | `tests/vesper/wire_structs/values.ves`; `tests/vesper/wire_views/own_decoder.ves` |
+| Boundary tables and test selection | `test` blocks, named `// @case` rows, exact modes in case arguments; inspect executed and not-run counts | [Parameterized test recipe](testing-cases.md); `packages/vesper-std/core/src/option.ves`; `packages/vesper-prism-h3/src/varint.ves` |
 | Checked properties, resource and effect budgets | Refined types, ghost state, contracts and grades; use supported verification and explicit negative controls | `tests/vesper/refinement_ranges/`; `tests/vesper/ghost_state_return/`; `docs/proof-audits.md`; `docs/manuscript/VALIDATION.md` |
 
 ## Example: projection-aware update
