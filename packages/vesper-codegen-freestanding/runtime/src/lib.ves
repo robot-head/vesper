@@ -80,6 +80,7 @@ use @vesper/cranelift-native::api::{
     vals1,
     vals2,
 };
+use self::heap::{HEAP_FUNCTIONS, build_heap};
 // @vesper/codegen-freestanding-runtime: the freestanding runtime
 // object of a bare-metal image, emitted in Vesper through
 // @vesper/cranelift.
@@ -87,7 +88,8 @@ use @vesper/cranelift-native::api::{
 // The object (`runtime.o`) holds `vesper_rt_putc`, `vesper_rt_puts`,
 // `vesper_rt_put_udec`, `vesper_rt_put_hex`, `vesper_freestanding_main`
 // (calls the entry and prints `vesper: <entry>() = <value>`), the trap
-// table and `vesper_freestanding_trap`. The functions, data and
+// table, `vesper_freestanding_trap`, and the heap and C library routines of
+// `heap.ves`. The functions, data and
 // declarations are emitted in one fixed order into an object module
 // of the shim, so the object bytes, the CLIF text of each function
 // and its trap records are the same for the same request and
@@ -121,7 +123,9 @@ const UART_NS16550: u64 = 0;
 // Targets: 0 is riscv64imac, 1 is aarch64.
 const TARGET_RISCV: u64 = 0;
 const TARGET_X86_64: u64 = 2;
-const RUNTIME_FUNCTIONS: u64 = 6;
+// The functions before the heap's (`heap.ves`).
+const CONSOLE_FUNCTIONS: u64 = 6;
+const RUNTIME_FUNCTIONS: u64 = CONSOLE_FUNCTIONS + HEAP_FUNCTIONS;
 const REQUEST_CLIF: u64 = 1;
 const TRAP_DEFINITION_READBACK: Str = ";vesper_definition_readback=traps";
 
@@ -208,6 +212,8 @@ struct Spec {
     target: u64,
     uart: u64,
     uart_base: u64,
+    // The address past the last byte of RAM, where the heap ends.
+    heap_end: u64,
     entry: Span,
     entry_func_id: u64,
     kind: u64,
@@ -225,6 +231,7 @@ fn read_spec(in req: Slice[u8], inout cursor: Reader) -> Spec {
     let target = cursor.word(in req);
     let uart = cursor.word(in req);
     let uart_base = cursor.word(in req);
+    let heap_end = cursor.word(in req);
     let entry = cursor.span(in req);
     let entry_func_id = cursor.word(in req);
     let kind = cursor.word(in req);
@@ -252,6 +259,7 @@ fn read_spec(in req: Slice[u8], inout cursor: Reader) -> Spec {
         target,
         uart,
         uart_base,
+        heap_end,
         entry,
         entry_func_id,
         kind,
@@ -362,7 +370,7 @@ impl Strings {
 // ---------------------------------------------------------------------------
 // Emission helpers.
 
-fn sig(
+pub fn sig(
     inout module.{config.cc, raw.error, raw.signatures, raw.sigs}: Module,
     params: u64,
     returns: u64,
@@ -379,7 +387,7 @@ fn sig(
 
 // `Gen::define`'s start: the function named `u0:<id>`, its entry block with
 // the parameters, current.
-fn start(inout builder.{raw}: Builder, id: FuncId) -> Block {
+pub fn start(inout builder.{raw}: Builder, id: FuncId) -> Block {
     set_func_name(inout builder, 0, id.id);
     let entry = create_block(inout builder);
     append_block_params_for_function_params(inout builder, entry);
@@ -388,13 +396,13 @@ fn start(inout builder.{raw}: Builder, id: FuncId) -> Block {
 }
 
 // `call(builder, module, id, args)`: a fresh import of `id` and a call.
-fn call(inout builder.{raw}: Builder, in module: Module, id: FuncId, in args: Slice[u32]) {
+pub fn call(inout builder.{raw}: Builder, in module: Module, id: FuncId, in args: Slice[u32]) {
     let func_ref = import_function(inout builder, in module, id);
     ins_call(inout builder, func_ref, in args);
 }
 
 // `data_address`: the data's address through a non-colocated import.
-fn data_address(inout builder.{raw}: Builder, in module: Module, data: DataId) -> Value {
+pub fn data_address(inout builder.{raw}: Builder, in module: Module, data: DataId) -> Value {
     let global_value = import_data_colocated(inout builder, in module, data, false);
     ins_symbol_value(inout builder, ty_i64(), global_value)
 }
@@ -420,7 +428,7 @@ fn ret(inout builder.{raw}: Builder) {
 
 // Seal, define, and record the function's trap records in `traps`:
 // `(offset, TrapCode::as_raw)` pairs after its object symbol. False if it failed.
-fn finish_runtime_function(
+pub fn finish_runtime_function(
     inout module: Module,
     sink builder: Builder,
     id: FuncId,
@@ -1057,6 +1065,7 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
     }
     let trap_strings = TrapStrings { table, abort, unexpected, pc, cause, tval, newline };
     build_trap(inout module, ids, trap_strings, inout traps)
+        && build_heap(inout module, ids.puts, ids.exit, spec.heap_end, inout traps)
 }
 
 fn isa_flags(target: u64) -> ChunkSeq[u8] {
@@ -1168,6 +1177,7 @@ test {
         push64(inout req, target);
         push64(inout req, uart);
         push64(inout req, 0x10000000);
+        push64(inout req, 0x90000000);
         put_str(inout req, in "entry".as_bytes());
         push64(inout req, 0);
         push64(inout req, KIND_SIGNED);
