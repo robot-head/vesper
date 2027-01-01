@@ -482,14 +482,16 @@ copy struct ConditionalBinding {
 }
 
 // How a binding holds its value: its own, or through a borrow (§4.3).
-const LOAN_NONE: u8 = 0;
-const LOAN_SHARED: u8 = 1;
-const LOAN_EXCLUSIVE: u8 = 2;
+copy enum Loan {
+    LoanOwned,
+    LoanShared,
+    LoanExclusive,
+}
 
 pub copy struct ValueBinding {
     name: u32,
     borrowed: bool,
-    loan: u8,
+    loan: Loan,
     ty: u32,
     mutable: bool,
     initializer: u32,
@@ -981,12 +983,16 @@ fn val_declare(
     }
     let c = u32_at(in l.vals, i);
     l.vals.try_set(i, c +% 1);
-    let loan = if borrowed { LOAN_SHARED } else { LOAN_NONE };
+    let loan = if borrowed {
+        Loan::LoanShared
+    } else {
+        Loan::LoanOwned
+    };
     l.vals_trail.push(ValueBinding { name: sym, ty, mutable, initializer, borrowed, loan });
 }
 
 // Marks the names bound since `mark` as borrows of kind `loan`.
-fn lend_since(inout l.{vals_trail}: L, mark: u64, loan: u8) {
+fn lend_since(inout l.{vals_trail}: L, mark: u64, loan: Loan) {
     for i in mark..l.vals_trail.len() {
         if let Option::Some(binding) = l.vals_trail.try_get(i) {
             let _ = l.vals_trail.try_set(i, ValueBinding { loan, ..binding });
@@ -994,19 +1000,19 @@ fn lend_since(inout l.{vals_trail}: L, mark: u64, loan: u8) {
     }
 }
 
-fn param_loan(param: ParamNode) -> u8 {
+fn param_loan(param: ParamNode) -> Loan {
     if param.pass == TyPass::In {
-        LOAN_SHARED
+        Loan::LoanShared
     } else if param.pass == TyPass::Inout {
-        LOAN_EXCLUSIVE
+        Loan::LoanExclusive
     } else {
-        LOAN_NONE
+        Loan::LoanOwned
     }
 }
 
 // The loan of the binding at the root of `e`, when `e` is a name or a field
 // path, which is a place a `match` can force where it is.
-fn place_loan(in l: L, e: u32) -> Option[u8] {
+fn place_loan(in l: L, e: u32) -> Option[Loan] {
     let mut node = ex(in l, e);
     loop {
         if node.kind != EX_FIELD {
@@ -5126,6 +5132,10 @@ fn repr_holds(width: u64, signed: bool, neg: bool, bits: u64, high: u64) -> bool
 // `@sentinel(value) Name`.
 const DISCRIMINANT_VARIANT: u8 = 0;
 const PAYLOAD_VARIANT: u8 = 1;
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "the form of an `@sentinel` variant, not a number standing for none"
+)
 const SENTINEL_VARIANT: u8 = 2;
 
 // One variant of a closed enum: its form, its name and the span of the name,
@@ -8259,9 +8269,9 @@ fn match_expr(inout l: L) -> u32 {
         let outer = vals_mark(in l);
         bind_pattern(inout l, arm);
         if writable || box_arm {
-            lend_since(inout l, outer, LOAN_EXCLUSIVE);
-        } else if root.is_some() && root != Option::Some(LOAN_NONE) {
-            lend_since(inout l, outer, LOAN_SHARED);
+            lend_since(inout l, outer, Loan::LoanExclusive);
+        } else if root.is_some() && root != Option::Some(Loan::LoanOwned) {
+            lend_since(inout l, outer, Loan::LoanShared);
         }
         let guard = if eat(inout l, k_if()) {
             restricted(inout l)
@@ -8323,7 +8333,7 @@ fn lazy_scrutinee(
     inout l: L,
     value: u32,
     arm: u32,
-    root: Option[u8],
+    root: Option[Loan],
     writable: bool,
     start: u64,
 ) -> Scrutinee {
@@ -8337,13 +8347,13 @@ fn lazy_scrutinee(
     };
     let copied = forces_a_copy(in l, found);
     let exclusive = match root {
-        Option::Some(loan) => writable || loan == LOAN_EXCLUSIVE,
+        Option::Some(loan) => writable || loan == Loan::LoanExclusive,
         Option::None => false,
     };
     if exclusive && !copied {
         scrutinee.in_place = true;
     } else {
-        if root == Option::Some(LOAN_SHARED) && !copied {
+        if root == Option::Some(Loan::LoanShared) && !copied {
             let end = w(ex(in l, value).end);
             declaration_error(
                 inout l,
@@ -8801,7 +8811,6 @@ const UNIT_GIB: Str = "gib";
 const KIB_SHIFT: u32 = 10;
 const MIB_SHIFT: u32 = 20;
 const GIB_SHIFT: u32 = 30;
-const NO_UNIT: u32 = 64;
 const CLOSURE_EXPR_KIND: u8 = 15;
 const DECIMAL_ZERO_BYTE: u8 = 48;
 const DECIMAL_NINE_BYTE: u8 = 57;
@@ -8911,16 +8920,16 @@ fn scoped_body(inout l: L, start: u64, end: u64, capacity: u64, closure_arg: u32
     Option::Some(region_handler(inout l, start, end, param.name, marker, body))
 }
 
-// The shift of a byte unit, or `NO_UNIT`.
-fn unit_shift(in name: Slice[u8]) -> u32 {
+// The shift of a byte unit.
+fn unit_shift(in name: Slice[u8]) -> Option[u32] {
     if name.eq(in UNIT_KIB.as_bytes()) {
-        KIB_SHIFT
+        Option::Some(KIB_SHIFT)
     } else if name.eq(in UNIT_MIB.as_bytes()) {
-        MIB_SHIFT
+        Option::Some(MIB_SHIFT)
     } else if name.eq(in UNIT_GIB.as_bytes()) {
-        GIB_SHIFT
+        Option::Some(GIB_SHIFT)
     } else {
-        NO_UNIT
+        Option::None
     }
 }
 
@@ -8999,10 +9008,9 @@ fn capacity_expr(in l: L, expr: u32) -> u64 {
         }
         let mut unit = String::new();
         let _ = l.ast.names.resolve_into(symbol_from_id(callee.b), inout unit);
-        let shift = unit_shift(in unit.as_bytes());
-        if shift == NO_UNIT {
+        let Option::Some(shift) = unit_shift(in unit.as_bytes()) else {
             return 0;
-        }
+        };
         return scaled_capacity(literal_capacity(in l, ex(in l, callee.a)), shift);
     }
     scaled_capacity(literal_capacity(in l, e), 0)
@@ -9204,6 +9212,7 @@ fn cast_operand(inout l: L, k: u8, lhs: u32) -> u32 {
     mk(inout l, EX_UNARY, start, l.last, op, lhs, none())
 }
 
+@allow(adhoc_sentinel_protocol, reason = "binding power 0 is the level below every operator")
 const BIND_NONE: u8 = 0;
 const BIND_ASSIGNMENT: u8 = 1;
 const BIND_OR: u8 = 2;
