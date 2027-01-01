@@ -9805,7 +9805,39 @@ The Linux kernel eBPF verifier requires explicit `pkt_ptr + offset <= data_end` 
 
 Kernel eBPF enforces a 512-byte total call-stack ceiling and forbids unbounded loops. Vesper eBPF reuses #link(<ch-24-5>)[Section 27.5]'s static call-graph stack analyzer (`@stack_limit(bytes = 512)`) with no heap allocation. A `for` loop over a range with constant bounds compiles to one `bpf_loop` call, which the verifier checks as a callback rather than once per iteration; such a loop runs at most 8,388,607 times. Every other loop (`while`, `loop`, a range with a computed bound, or tail self-recursion) keeps its back edge, and the program loads only when the verifier can bound it.
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@btf_core` emits Compile-Once-Run-Everywhere (CO-RE) BTF field relocations without `bindgen` or host `clang`. Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
+`@xdp_prog` marks the function an XDP program runs, which takes exactly `in pkt: XdpPacketCtx`. `section` names its ELF section: `xdp` (the default), `xdp.frags`, `xdp/devmap`, `xdp/cpumap`, `xdp.frags/devmap` or `xdp.frags/cpumap`. `stack_budget_bytes`, from 1 to the kernel's 512, bounds the stack of its call chain. A module with no `main` and one `@xdp_prog` function builds that function; otherwise `--entry` names it.
+
+A `@btf_core` struct reads a kernel struct whose layout differs between kernel versions (Compile-Once-Run-Everywhere, CO-RE), with no `bindgen` or host `clang`. It names the kernel struct that is its own name in snake case (`ThreadInfo` is `thread_info`) unless `@btf_core(name = "...")` says otherwise, and declares only the members it reads: `u8`, `u16`, `u32`, `u64`, `i64`, or another `@btf_core` struct embedded at that member. CO-RE matches a member only with a member of its kind, so a field the kernel declares as a pointer is a `u64` that `pointers = "..."` names, as in `@btf_core(name = "task_struct", pointers = "real_parent, mm")`. Another `view_kernel` reads through its address. `W::view_kernel(address)` returns `Option[W]`, `None` for a null address. `vesper check` accepts the call, and only `vesper build --target bpf` compiles it. Each field read calls `bpf_probe_read_kernel`, which yields zero for an address it cannot read, and the object carries a CO-RE relocation for each member's offset that the loader resolves against the running kernel's BTF. `Bpf::get_current_task()` is the address of the current task's `task_struct`. Loading a program that calls either helper also needs `CAP_PERFMON`.
+
+```
+copy enum XdpAction { Aborted, Drop, Pass, Tx, Redirect }
+
+effect Bpf {
+    fn get_current_task() -> u64;
+}
+
+@btf_core(name = "task_struct")
+struct Task {
+    pid: u32,
+    tgid: u32,
+}
+
+@xdp_prog(section = "xdp", stack_budget_bytes = 256)
+fn pass_group_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => {
+            if task.pid == task.tgid {
+                XdpAction::Pass
+            } else {
+                XdpAction::Drop
+            }
+        },
+        Option::None => XdpAction::Pass,
+    }
+}
+```
+
+Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
 Stage 5 (`packages/vesper-ebpf`) runs a pre-flight abstract interpreter over emitted eBPF bytecode to track scalar intervals, `PTR_TO_PACKET` validated byte ranges, call-graph depth, and live reference IDs before ELF emission; user-space loading invokes `bpf()` directly through `.vsys`. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) maps `@xdp_prog` and `@lsm_prog` functions to `BitVec` specifications to check filter accuracy and absence of false-positive drops.
 

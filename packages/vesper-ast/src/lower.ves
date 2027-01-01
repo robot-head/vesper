@@ -169,6 +169,7 @@ use @vesper/front::lex::{
     trivia_kind,
 };
 use @vesper/front::parse::{
+    BTF_ATTRIBUTE,
     BracketType,
     LINT_ALLOW,
     LINT_DENY,
@@ -181,6 +182,7 @@ use @vesper/front::parse::{
     SENTINEL_PACKED_ATTRIBUTE,
     STACK_LIMIT_ATTRIBUTE,
     TRUSTED_ATTRIBUTE,
+    XDP_ATTRIBUTE,
     block_arm_ends,
     bracket_member_at,
     bracket_type_at,
@@ -365,6 +367,7 @@ use self::{
     type_name,
 };
 use self::benchmark::{BENCH_MARK, lower_aligned_input, region_loans};
+use self::ebpf_attrs::{attribute_problem, bad_attribute_text, pointer_names};
 use self::effect_aliases::expand_effect_aliases;
 use self::generator_graph::{branch_name_has_prefix, name_at_least};
 use self::generators::{
@@ -429,7 +432,7 @@ use self::simd::{
 };
 use self::text::{decode_string, float_literal};
 use self::wire_consts::WIRE_CONST;
-use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD};
+use self::wire_views::{WIRE_VIEW_CHECKED_METHOD, WIRE_VIEW_METHOD, XDP_CONTEXT_NAME};
 
 // Symbols the lowering writes itself.
 pub copy struct Syms {
@@ -2598,6 +2601,102 @@ fn lint_attr(inout l: L) -> bool {
     true
 }
 
+fn at_ebpf_attr(in l: L, offset: u64, in name: Str) -> bool {
+    nth(in l, offset) == k_at() && at_text(in l, inc(offset), in name)
+}
+
+// `@xdp_prog(...)` or `@btf_core(...)`, its arguments checked.
+fn ebpf_attr(inout l: L, in name: Str) -> bool {
+    if !at_ebpf_attr(in l, 0, in name) {
+        return false;
+    }
+    let start = cur_start(in l);
+    bump(inout l);
+    bump(inout l);
+    if at(in l, k_l_paren()) {
+        attr_paren_args(inout l);
+    }
+    let end = l.last;
+    let text = l.p.src.as_slice();
+    if let Option::Some(bad) = attribute_problem(in text[start..end]) {
+        let message = bad_attribute_text(bad);
+        declaration_error(inout l, start, end, in message);
+    }
+    true
+}
+
+// `@btf_core` views a kernel struct: a struct with no type parameters.
+fn check_btf_item(inout l: L, start: u64) {
+    let copied = if at(in l, k_copy()) { 1 } else { 0 };
+    let generic = nth(in l, copied +% 2) == k_l_bracket();
+    if nth(in l, copied) != k_struct() || generic {
+        declaration_error(
+            inout l,
+            start,
+            l.last,
+            in "`@btf_core` marks a `struct` with no type parameters",
+        );
+    }
+}
+
+// The fields `@btf_core` says are pointers are `u64` fields of its struct.
+fn check_btf_pointers(inout l.{ast, p.d, p.src}: L, fields: u32, start: u64, end: u64) {
+    let text = l.p.src.as_slice();
+    let attribute = text[start..end];
+    let names = pointer_names(in attribute);
+    if names.is_empty() {
+        return;
+    }
+    let long = l.ast.names.intern(in "u64").id();
+    let mut wrong = false;
+    for k in 0..names.len() {
+        let Option::Some(span) = names.try_get(k) else {
+            continue;
+        };
+        let mut name = String::new();
+        let text = l.p.src.as_slice();
+        let spelled = text[start..end][span.start..span.end];
+        for byte in spelled {
+            name.push_char(widen_u32(byte));
+        }
+        let wanted = l.ast.names.intern(in name.as_str()).id();
+        let mut found = false;
+        for i in 0..list_len(in l.ast, fields) {
+            if let Option::Some(field) = l.ast.fields.at(w(list_at(in l.ast, fields, i))) {
+                let ty = type_at(in l.ast, field.ty);
+                if field.name == wanted && ty.kind == TYPE_NAMED && ty.a == long {
+                    found = true;
+                }
+            }
+        }
+        wrong = wrong || !found;
+    }
+    if wrong {
+        declaration_error(inout l, start, end, in "`pointers` names `u64` fields of the struct");
+    }
+}
+
+// An XDP program is a function whose one parameter is `in pkt: XdpPacketCtx`.
+fn check_xdp_function(inout l: L, f: u32, start: u64) {
+    let function = fn_at(in l, f);
+    let context = l.ast.names.intern(in XDP_CONTEXT_NAME).id();
+    let mut takes_context = false;
+    if list_len(in l.ast, function.params) == 1 {
+        if let Option::Some(param) = l.ast.params.at(w(list_at(in l.ast, function.params, 0))) {
+            let ty = type_at(in l.ast, param.ty);
+            takes_context = param.pass == TyPass::In && ty.kind == TYPE_NAMED && ty.a == context;
+        }
+    }
+    if !takes_context {
+        declaration_error(
+            inout l,
+            start,
+            l.last,
+            in "an `@xdp_prog` function takes one parameter, `in pkt: XdpPacketCtx`",
+        );
+    }
+}
+
 // Test and benchmark attributes stay in the declaration's source span.
 fn consume_run_attr(inout l: L) -> bool {
     if at(in l, k_at())
@@ -2697,6 +2796,8 @@ fn pub_item_follows(in l: L) -> bool {
         || at_inspect(in l, 1)
         || at_realtime(in l, 1)
         || at_stack_limit(in l, 1)
+        || at_ebpf_attr(in l, 1, in XDP_ATTRIBUTE)
+        || at_ebpf_attr(in l, 1, in BTF_ATTRIBUTE)
         || (nth(in l, 1) == k_at() && at_text(in l, 2, in BENCH_ATTRIBUTE))
         || at_sentinel_packed(in l, 1)
         || (nth(in l, 1) == k_at()
@@ -2935,6 +3036,10 @@ fn declaration(inout l: L) -> u32 {
     let mut exported = false;
     let mut inspect = false;
     let mut packed = false;
+    let mut xdp = false;
+    let mut btf = false;
+    let mut btf_start: u64 = 0;
+    let mut btf_end: u64 = 0;
     let mut derive_requests = take_vector[u32](inout l.scratch.ids);
     let mut seen: u8 = 0;
     let mut public = false;
@@ -2952,6 +3057,17 @@ fn declaration(inout l: L) -> u32 {
         }
         if stack_limit_attr(inout l) {
             limited = true;
+            continue;
+        }
+        if ebpf_attr(inout l, in XDP_ATTRIBUTE) {
+            xdp = true;
+            continue;
+        }
+        let attribute_start = cur_start(in l);
+        if ebpf_attr(inout l, in BTF_ATTRIBUTE) {
+            btf = true;
+            btf_start = attribute_start;
+            btf_end = l.last;
             continue;
         }
         if at_inspect(in l, 0) {
@@ -2994,6 +3110,12 @@ fn declaration(inout l: L) -> u32 {
         break;
     }
     l.decl_public = public;
+    if btf {
+        check_btf_item(inout l, start);
+    }
+    if xdp && kind(in l) != k_fn() {
+        declaration_error(inout l, start, l.last, in "`@xdp_prog` marks a function");
+    }
     if at_word(in l, 0, w_const()) && nth(in l, 1) == k_upper() {
         let c = const_item(inout l, start, exported);
         return item_node(inout l, ITEM_CONSTANT, c);
@@ -3107,6 +3229,9 @@ fn declaration(inout l: L) -> u32 {
         let gs = adt_generics(inout l);
         own_type_bounds(inout l, name);
         let fs = fields(inout l, cli, name, gs, wire);
+        if btf {
+            check_btf_pointers(inout l, fs, btf_start, btf_end);
+        }
         let v = l.ast.variants.alloc(VariantNode { name, fields: fs, named: true });
         let m = mark(in l);
         push(inout l, v.raw());
@@ -3268,9 +3393,12 @@ fn declaration(inout l: L) -> u32 {
         if benchmark {
             lower_aligned_input(inout l, f, first);
         }
+        if xdp {
+            check_xdp_function(inout l, f, start);
+        }
         if realtime {
             realtime_callback(inout l, f, start);
-        } else if public || fip || has_run_attr || inspect || limited {
+        } else if public || fip || has_run_attr || inspect || limited || xdp {
             set_fn_start(inout l, f, start);
         }
         item_node(inout l, 2, f)
