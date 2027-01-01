@@ -35,6 +35,8 @@ const MAX_HINT_TEXT: u64 = 4096;
 const OPTION_PREFIX: u8 = 45;
 const LINT_SCHEMA_VERSION: u64 = 1;
 const RULE_CODE_BYTES: u64 = 5;
+const RULE_CODE_RADIX: u64 = 256;
+const CANDIDATE_RADIX: u64 = 2;
 const MAX_RANK: u64 = 2;
 const STATUS_CHECKED: Str = "checked";
 const STATUS_PASSED: Str = "passed";
@@ -88,6 +90,27 @@ fn checked(in doc: Doc, report: Node) -> bool {
         && kind(in doc, field(in doc, report, in "diagnostics")) == ARRAY
 }
 
+// Only exact, supported five-byte rule codes reach this helper. Preserve
+// distinct reported candidate statuses for a rule so manual findings do
+// not disappear behind a checked rewrite example.
+fn shown_key(in code: Slice[u8], fixable: bool) -> u64 {
+    let mut key: u64 = 0;
+    for byte in code {
+        key = key *% RULE_CODE_RADIX +% (byte :> u64);
+    }
+    let candidate: u64 = if fixable { 1 } else { 0 };
+    key *% CANDIDATE_RADIX +% candidate
+}
+
+fn already_shown(in keys: Slice[u64], key: u64) -> bool {
+    for prior in keys {
+        if prior == key {
+            return true;
+        }
+    }
+    false
+}
+
 fn visit(
     in doc: Doc,
     report: Node,
@@ -95,6 +118,7 @@ fn visit(
     rank: u64,
     inout totals: Totals,
     inout advice: ChunkSeq[u8],
+    inout shown: ChunkSeq[u64],
 ) {
     if !checked(in doc, report) {
         if rank == 0 {
@@ -151,10 +175,16 @@ fn visit(
         if totals.shown >= MAX_HINTS {
             continue;
         }
-        let Option::Some(hint) = coach_hint(in code.as_slice(), is_true(in doc, fix)) else {
+        let fixable = is_true(in doc, fix);
+        let key = shown_key(in code.as_slice(), fixable);
+        if already_shown(in shown.as_slice(), key) {
+            continue;
+        }
+        let Option::Some(hint) = coach_hint(in code.as_slice(), fixable) else {
             totals.withheld = totals.withheld +% 1;
             continue;
         };
+        shown.push(key);
         put_string(inout advice, in path);
         put(inout advice, in ":");
         put_u64(inout advice, from.unwrap_or(0));
@@ -267,12 +297,17 @@ pub fn render_coaching(in report: Slice[u8], in requested: Slice[u8]) -> Coachin
         return Coaching { valid: true, text };
     }
     put(inout text, in "Coach: advice from checked lint findings, not proof or applied edits.\n");
+    put(
+        inout text,
+        in "One example per rule and reported candidate status; see lint --json for all finding locations and statuses.\n",
+    );
     if status(in doc, top, in STATUS_PARTIAL) || status(in doc, top, in STATUS_DENIED) {
         put(
             inout text,
             in "Lint overall is partial or denied; only individually checked files can support advice.\n",
         );
     }
+    let mut shown = ChunkSeq::new[u64]();
     for rank in 0..MAX_RANK {
         if kind(in doc, files) == ARRAY {
             for i in 0..items(in doc, files) {
@@ -288,10 +323,18 @@ pub fn render_coaching(in report: Slice[u8], in requested: Slice[u8]) -> Coachin
                     continue;
                 }
                 let name = file_name(in doc, field(in doc, top, in "root"), path);
-                visit(in doc, child, in name.as_slice(), rank, inout totals, inout text);
+                visit(
+                    in doc,
+                    child,
+                    in name.as_slice(),
+                    rank,
+                    inout totals,
+                    inout text,
+                    inout shown,
+                );
             }
         } else {
-            visit(in doc, top, in requested, rank, inout totals, inout text);
+            visit(in doc, top, in requested, rank, inout totals, inout text, inout shown);
         }
     }
     put(inout text, in "Coach: ");
@@ -434,6 +477,57 @@ test {
 
     const ONE_FILE: Str = "\"root\":\"pkg\",\"files\":[{\"path\":\"main.ves\",\"report\":{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"projection\"}]}}]}";
 
+    fn test_coach_keeps_both_reported_candidate_statuses() -> bool {
+        let answer = render_coaching(
+            in "{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0101\",\"span\":{\"start\":2,\"end\":3},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0101\",\"span\":{\"start\":3,\"end\":4},\"fixable\":false,\"message\":\"finding\"},{\"code\":\"L0101\",\"span\":{\"start\":4,\"end\":5},\"fixable\":false,\"message\":\"finding\"},{\"code\":\"L0301\",\"span\":{\"start\":5,\"end\":6},\"fixable\":false,\"message\":\"finding\"}]}"
+                .as_bytes(),
+            in "input.ves".as_bytes(),
+        );
+        let text = answer.text.as_slice();
+        answer.valid
+            && contains(in text, in "2 shown, 2 additional eligible, 1 without coaching guidance")
+            && contains(in text, in "\"input.ves\":1..2 L0101")
+            && contains(in text, in "\"input.ves\":3..4 L0101")
+            && !contains(in text, in "\"input.ves\":2..3 L0101")
+            && !contains(in text, in "\"input.ves\":4..5 L0101")
+            && contains(in text, in "Lint reports a rewrite candidate")
+            && contains(in text, in "No checked rewrite candidate reported")
+            && !contains(in text, in "L0301")
+    }
+
+    fn test_coach_still_caps_distinct_examples_in_rank_order() -> bool {
+        let answer = render_coaching(
+            in "{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0302\",\"span\":{\"start\":10,\"end\":11},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0615\",\"span\":{\"start\":11,\"end\":12},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0621\",\"span\":{\"start\":12,\"end\":13},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0622\",\"span\":{\"start\":13,\"end\":14},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0101\",\"span\":{\"start\":14,\"end\":15},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0102\",\"span\":{\"start\":15,\"end\":16},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0501\",\"span\":{\"start\":16,\"end\":17},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0502\",\"span\":{\"start\":17,\"end\":18},\"fixable\":true,\"message\":\"finding\"},{\"code\":\"L0503\",\"span\":{\"start\":18,\"end\":19},\"fixable\":true,\"message\":\"finding\"}]}"
+                .as_bytes(),
+            in "input.ves".as_bytes(),
+        );
+        let text = answer.text.as_slice();
+        answer.valid
+            && contains(in text, in "6 shown, 3 additional eligible")
+            && contains(in text, in "L0101")
+            && contains(in text, in "L0102")
+            && contains(in text, in "L0501")
+            && contains(in text, in "L0502")
+            && contains(in text, in "L0503")
+            && contains(in text, in "L0302")
+            && !contains(in text, in "L0615")
+            && !contains(in text, in "L0621")
+            && !contains(in text, in "L0622")
+    }
+
+    fn test_coach_keeps_one_example_across_checked_files() -> bool {
+        let answer = render_coaching(
+            in "{\"schema_version\":1,\"status\":\"passed\",\"root\":\"pkg\",\"files\":[{\"path\":\"first.ves\",\"report\":{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":1,\"end\":2},\"fixable\":true,\"message\":\"projection\"}]}},{\"path\":\"second.ves\",\"report\":{\"schema_version\":1,\"status\":\"checked\",\"skipped\":[],\"diagnostics\":[{\"code\":\"L0101\",\"span\":{\"start\":2,\"end\":3},\"fixable\":true,\"message\":\"projection\"}]}}]}"
+                .as_bytes(),
+            in "pkg".as_bytes(),
+        );
+        let text = answer.text.as_slice();
+        answer.valid
+            && contains(in text, in "1 shown, 1 additional eligible")
+            && contains(in text, in "\"pkg/first.ves\":1..2 L0101")
+            && !contains(in text, in "\"pkg/second.ves\":2..3 L0101")
+    }
+
     fn batch(in head: Str) -> Coaching {
         let mut report = ChunkSeq::new[u8]();
         put(inout report, in head);
@@ -474,8 +568,9 @@ test {
         );
         let answer = render_coaching(in report.as_slice(), in "input.ves".as_bytes());
         answer.valid
-            && contains(in answer.text.as_slice(), in "6 shown, 2 additional eligible")
+            && contains(in answer.text.as_slice(), in "2 shown, 6 additional eligible")
             && contains(in answer.text.as_slice(), in "L0101")
+            && contains(in answer.text.as_slice(), in "L0302")
             && contains(in answer.text.as_slice(), in "No checked rewrite candidate reported")
     }
 }
