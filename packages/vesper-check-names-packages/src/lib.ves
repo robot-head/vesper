@@ -53,9 +53,14 @@ use self::state::{
     at32,
     at64,
     at8,
+    domain_binding,
+    has_domain_binding,
     intern_str,
     join_path,
+    kind_both,
     kind_model,
+    kind_type,
+    kind_trait,
     kind_value,
     emit,
     err,
@@ -104,6 +109,7 @@ use self::rename::{
     type_alias,
 };
 use self::resolve::{
+    ItemKey,
     absent_rest,
     ambiguous,
     collect_module_aliases,
@@ -111,12 +117,14 @@ use self::resolve::{
     enum_source,
     excluded_import,
     group,
+    has_rest_row,
     imported_module,
     invalid_rest,
     is_builtin_name,
     is_core_name,
     is_foreign,
     is_generated,
+    kind_group,
     local_of,
     lookup,
     name_of,
@@ -124,6 +132,8 @@ use self::resolve::{
     package_name_prefix,
     prelude_declares,
     prepare_rest,
+    public_candidates,
+    public_rest_allowed,
     reexports,
     rest_import,
     rest_lookup,
@@ -642,8 +652,8 @@ test {
             && excluded_local(in assembly.loader, in "_")
     }
 
-    fn test_private_rest_rejects_unimplemented_public_and_bad_placement() -> bool {
-        if !exclusion_error(in "pub use self::b::..;", 114) {
+    fn test_private_rest_rejects_external_public_and_bad_placement() -> bool {
+        if !exclusion_error(in "pub use @fixture/missing::..;", 114) {
             return false;
         }
         let misplaced = exclusion_graph(in "use self::b::{.., f};");
@@ -906,6 +916,420 @@ test {
             && exclusion_error(in "pub use self::b::Color::Red;", 114)
     }
 
+    fn public_rest_graph(in root: Str, in b: Str, in c: Str, in d: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 4);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 256);
+        fixture_string(inout graph, in "c.ves");
+        fixture_word(inout graph, 512);
+        fixture_string(inout graph, in "d.ves");
+        fixture_word(inout graph, 768);
+        fixture_word(inout graph, 4);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(inout graph, 1, in "b", in b);
+        fixture_module(inout graph, 2, in "c", in c);
+        fixture_module(inout graph, 3, in "d", in d);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        graph
+    }
+
+    fn public_codes(in graph: Slice[u8], expected: u64) -> bool {
+        let mut assembly = assembly_begin_bytes(in graph);
+        if assembly_parse_errors(in assembly) != 0 {
+            return false;
+        }
+        for i in 0..assembly.loader.mod_pkg.len() {
+            if !exclusion_advance(inout assembly, in graph) {
+                return false;
+            }
+        }
+        let meta = assembly_metadata(sink assembly);
+        if expected == 0 {
+            return meta.diagnostic_rows.is_empty();
+        }
+        if meta.diagnostic_rows.is_empty() {
+            return false;
+        }
+        let mut row = 0u64;
+        while row < meta.diagnostic_rows.len() {
+            if at64(in meta.diagnostic_rows, row +% 1) != expected {
+                return false;
+            }
+            row = row +% 6;
+        }
+        true
+    }
+
+    fn test_public_rest_delayed_diamond_and_distinct_late_conflict() -> bool {
+        let ok = rest_diamond_graph(
+            in "pub use self::b::{f as _, ..}; pub use self::c::..; fn main() -> u64 { g() }"
+        );
+        let ok_reverse = rest_diamond_graph(
+            in "pub use self::c::..; pub use self::b::{f as _, ..}; fn main() -> u64 { g() }"
+        );
+        let bad = rest_diamond_graph(
+            in "pub use self::b::..; pub use self::c::..; fn main() -> u64 { 42 }"
+        );
+        let bad_reverse = rest_diamond_graph(
+            in "pub use self::c::..; pub use self::b::..; fn main() -> u64 { 42 }"
+        );
+        public_codes(in ok.as_slice(), 0)
+            && public_codes(in ok_reverse.as_slice(), 0)
+            && public_codes(in bad.as_slice(), 113)
+            && public_codes(in bad_reverse.as_slice(), 113)
+    }
+
+    fn test_public_rest_cycles_and_named_forwarding() -> bool {
+        let graph = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::..; fn main() -> u64 { f() +% g() }",
+            in "pub use super::c::..; pub fn f() -> u64 { 40 }",
+            in "pub use super::b::..; pub fn g() -> u64 { 2 }",
+            in "use super::{f,g}; pub fn check() -> u64 { f() +% g() }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        // The two-node cycle forwards only the two canonical declarations.
+        let f = intern_str(inout assembly.loader, in "f");
+        let g = intern_str(inout assembly.loader, in "g");
+        if assembly.loader.reexport_key.get(pair(0, f)) != Option::Some(pair(1, f))
+            || assembly.loader.reexport_key.get(pair(0, g)) != Option::Some(pair(2, g))
+            || assembly.loader.public_claims.len() > 8
+        {
+            return false;
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph.as_slice()) {
+                return false;
+            }
+        }
+        !assembly_has_diagnostics(in assembly)
+    }
+
+    fn test_public_rest_private_name_shadow_and_public_collisions() -> bool {
+        let private = public_rest_graph(
+            in "pub use self::b::..; fn f() -> u64 { 1 } fn main() -> u64 { f() }",
+            in "pub fn f() -> u64 { 42 }",
+            in "use super::f; pub fn check() -> u64 { f() }",
+            in "",
+        );
+        let mut assembly = assembly_begin_bytes(in private.as_slice());
+        let f = intern_str(inout assembly.loader, in "f");
+        let local = name_of(inout assembly.loader, pair(0, f));
+        let public = name_of(inout assembly.loader, pair(1, f));
+        if local == public || public != f {
+            return false;
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in private.as_slice()) {
+                return false;
+            }
+            if i == 0 || i == 2 {
+                let Option::Some(binding) = domain_binding(
+                    in assembly.loader,
+                    f,
+                    kind_value(),
+                ) else {
+                    return false;
+                };
+                if i == 0 && (binding.definition != pair(0, f) || binding.lowered != local) {
+                    return false;
+                }
+                if i == 2 && (binding.definition != pair(1, f) || binding.lowered != public) {
+                    return false;
+                }
+            }
+        }
+        let collision = public_rest_graph(
+            in "pub use self::b::..; pub fn f() -> u64 { 1 }",
+            in "pub fn f() -> u64 { 42 }",
+            in "",
+            in "",
+        );
+        let named = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::f;",
+            in "pub fn f() -> u64 { 1 }",
+            in "pub fn f() -> u64 { 42 }",
+            in "",
+        );
+        !assembly_has_diagnostics(in assembly)
+            && public_codes(in collision.as_slice(), 113)
+            && public_codes(in named.as_slice(), 113)
+    }
+
+    fn test_public_rest_disjoint_domains_remain_visible() -> bool {
+        let graph = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::..; fn main(x: X) -> u64 { X }",
+            in "pub type X = u64;",
+            in "pub const X: u64 = 42;",
+            in "use super::X; pub fn check(x: X) -> u64 { X } pub fn qualified(x: self::X) -> u64 { self::X }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let x = intern_str(inout assembly.loader, in "X");
+        let candidates = public_candidates(in assembly.loader, 0, x);
+        if candidates.len() != 2 {
+            return false;
+        }
+        let mut value = false;
+        let mut ty = false;
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                value = value || (hi(item.key) == 2 && kind_has(item.kind, kind_value()));
+                ty = ty || (hi(item.key) == 1 && !kind_has(item.kind, kind_value()));
+            }
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph.as_slice()) {
+                return false;
+            }
+        }
+        if !value || !ty || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let Option::Some(value_binding) = domain_binding(in assembly.loader, x, kind_value()) else {
+            return false;
+        };
+        let Option::Some(type_binding) = domain_binding(in assembly.loader, x, kind_type()) else {
+            return false;
+        };
+        if hi(value_binding.definition) != 2
+            || hi(type_binding.definition) != 1
+            || value_binding.lowered == type_binding.lowered
+        {
+            return false;
+        }
+        let mut names = ChunkSeq::new[u32]();
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                names.push(name_of(inout assembly.loader, item.key));
+            }
+        }
+        if names.len() != 2 || at32(in names, 0) == at32(in names, 1) {
+            return false;
+        }
+        let displayed = intern_str(inout assembly.loader, in "@fixture/pkg::X");
+        if assembly.loader.qualified.get(value_binding.lowered) != Option::Some(displayed) {
+            return false;
+        }
+        let metadata = assembly_metadata(sink assembly);
+        let mut seen = 0u64;
+        for i in 0..2 {
+            for j in 0..metadata.root_public_items.len() {
+                if at32(in names, i) == at32(in metadata.root_public_items, j) {
+                    seen = seen +% 1;
+                    break;
+                }
+            }
+        }
+        seen == 2
+    }
+
+    fn test_public_rest_value_enum_groups() -> bool {
+        let ok = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::..; fn main() -> u64 { E::A }",
+            in "pub enum E: _ { A = 42, B = 7 }",
+            in "pub use super::b::E;",
+            in "use super::E; pub fn check() -> u64 { E::A }",
+        );
+        let bad = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::..; fn main() -> u64 { 42 }",
+            in "pub enum E: _ { A = 1 }",
+            in "pub enum E: _ { B = 2 }",
+            in "",
+        );
+        public_codes(in ok.as_slice(), 0) && public_codes(in bad.as_slice(), 113)
+    }
+
+    fn test_public_rest_external_and_sys_roots_fail_closed() -> bool {
+        exclusion_error(in "pub use @fixture/missing::..;", 114)
+            && exclusion_error(in "pub use sys::os::..;", 114)
+            && exclusion_error(in "pub use self::sys::os::..;", 114)
+    }
+
+    fn has_public_symbol(in names: ChunkSeq[u32], name: u32) -> bool {
+        for i in 0..names.len() {
+            if at32(in names, i) == name {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn public_type_trait_identity(in graph: Slice[u8]) -> bool {
+        let mut assembly = assembly_begin_bytes(in graph);
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let x = intern_str(inout assembly.loader, in "X");
+        let display = intern_str(inout assembly.loader, in "@fixture/pkg::X");
+        let candidates = public_candidates(in assembly.loader, 0, x);
+        if candidates.len() != 2 {
+            return false;
+        }
+        let mut ty = none();
+        let mut rule = none();
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                let lowered = name_of(inout assembly.loader, item.key);
+                if kind_has(item.kind, kind_type()) {
+                    ty = lowered;
+                }
+                if kind_has(item.kind, kind_trait()) {
+                    rule = lowered;
+                }
+            }
+        }
+        if ty != x
+            || rule == none()
+            || rule == x
+            || assembly.loader.qualified.get(rule) != Option::Some(display)
+        {
+            // A public trait declared in the root is mapped when its own
+            // canonical binding is assembled, below.
+            if ty != x || rule == none() || rule == x {
+                return false;
+            }
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph) {
+                return false;
+            }
+        }
+        if assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let meta = assembly_metadata(sink assembly);
+        meta.qualified.get(rule) == Option::Some(display)
+            && has_public_symbol(in meta.root_public_items, ty)
+            && has_public_symbol(in meta.root_public_items, rule)
+    }
+
+    fn test_public_rest_type_trait_domains_at_resolver_boundary() -> bool {
+        let graph = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::..;",
+            in "pub type X = u64;",
+            in "pub trait X { fn get(in self: Self) -> u64; }",
+            in "",
+        );
+        let reverse = public_rest_graph(
+            in "pub use self::c::..; pub use self::b::..;",
+            in "pub type X = u64;",
+            in "pub trait X { fn get(in self: Self) -> u64; }",
+            in "",
+        );
+        let own = public_rest_graph(
+            in "pub trait X { fn get(in self: Self) -> u64; } pub use self::b::..;",
+            in "pub type X = u64;",
+            in "",
+            in "",
+        );
+        public_type_trait_identity(in graph.as_slice())
+            && public_type_trait_identity(in reverse.as_slice())
+            && public_type_trait_identity(in own.as_slice())
+    }
+
+    fn test_public_rest_private_alias_cannot_enter_public_trait_marks() -> bool {
+        let graph = public_rest_graph(
+            in "type X = u64; pub use self::c::..; fn f(x: X) -> u64 { x }",
+            in "",
+            in "pub trait X { fn get(in self: Self) -> u64; }",
+            in "",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let x = intern_str(inout assembly.loader, in "X");
+        let hidden = name_of(inout assembly.loader, pair(0, x));
+        let exposed = name_of(inout assembly.loader, pair(2, x));
+        if hidden == exposed || exposed != x {
+            return false;
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph.as_slice()) {
+                return false;
+            }
+        }
+        if assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let meta = assembly_metadata(sink assembly);
+        has_public_symbol(in meta.root_public_items, exposed)
+            && !has_public_symbol(in meta.root_public_items, hidden)
+            && !has_public_symbol(in meta.public_items, hidden)
+    }
+
+    fn test_public_rest_keeps_value_abi_spelling_across_type_domain() -> bool {
+        let graph = public_rest_graph(
+            in "pub use self::b::..; pub use self::c::{x as X, ..};",
+            in "pub type X = u64;",
+            in "pub fn x() -> u64 { 42 }",
+            in "",
+        );
+        let own = public_rest_graph(
+            in "pub type X = u64; pub use self::c::{x as X, ..};",
+            in "",
+            in "pub fn x() -> u64 { 42 }",
+            in "",
+        );
+        public_value_type_identity(in graph.as_slice())
+            && public_value_type_identity(in own.as_slice())
+    }
+
+    fn public_value_type_identity(in graph: Slice[u8]) -> bool {
+        let mut assembly = assembly_begin_bytes(in graph);
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let x = intern_str(inout assembly.loader, in "X");
+        let display = intern_str(inout assembly.loader, in "@fixture/pkg::X");
+        let candidates = public_candidates(in assembly.loader, 0, x);
+        if candidates.len() != 2 {
+            return false;
+        }
+        let mut ty = none();
+        let mut value = none();
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                let lowered = name_of(inout assembly.loader, item.key);
+                if kind_has(item.kind, kind_type()) {
+                    ty = lowered;
+                }
+                if kind_has(item.kind, kind_value()) {
+                    value = lowered;
+                }
+            }
+        }
+        if value != x || ty == x || ty == none() {
+            return false;
+        }
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph) {
+                return false;
+            }
+        }
+        if assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let meta = assembly_metadata(sink assembly);
+        has_public_symbol(in meta.root_public_items, value)
+            && has_public_symbol(in meta.root_public_items, ty)
+            && meta.qualified.get(ty) == Option::Some(display)
+    }
+
     fn test_graph_keys_compare_full_paths_and_preserve_first_row() -> bool {
         let mut keys = graph_keys();
         keys.insert_hash(in "a".as_bytes(), 0, 0);
@@ -926,6 +1350,19 @@ fn text_range(in loader: St, module: u64) -> (u64, u64) {
 // Root-module names other modules must not reach unimported, and the enums
 // that declare each variant name. A root item that gives its plain name up
 // to a built-in is not one: there the name means the built-in.
+fn mark_hidden(inout loader.{hidden, hidden_domains, public_claims}: St, name: u32, kind: u8) {
+    loader.hidden.insert(name, kind);
+    if loader.public_claims.is_empty() {
+        return;
+    }
+    for raw in 1..8 {
+        let ns = wrapping_u8(raw);
+        if kind_has(kind, ns) {
+            loader.hidden_domains.insert(pair(name, widen_u32(ns)), 1);
+        }
+    }
+}
+
 fn hidden_and_variants(inout loader: St) {
     let root = loader.root_mod;
     if root != none() {
@@ -938,7 +1375,7 @@ fn hidden_and_variants(inout loader: St) {
                     if (!is_builtin_name(in loader, name) && !is_core_name(in loader, name))
                         || name_of(inout loader, pair(root, name)) == name
                     {
-                        loader.hidden.insert(name, kind);
+                        mark_hidden(inout loader, name, kind);
                     }
                 },
                 Option::None => {},
@@ -957,13 +1394,20 @@ fn hidden_and_variants(inout loader: St) {
                     if !is_foreign(in loader, target) {
                         match loader.reexport_kind.get(key) {
                             Option::Some(kind) => {
-                                loader.hidden.insert(name, kind);
+                                mark_hidden(inout loader, name, kind);
                             },
                             Option::None => {},
                         }
                     }
                 },
                 Option::None => {},
+            }
+        }
+        for i in 0..loader.public_claims.len() {
+            if let Option::Some(claim) = loader.public_claims.try_get(i) {
+                if claim.module == root && claim.kind != kind_group() {
+                    mark_hidden(inout loader, claim.local, claim.kind);
+                }
             }
         }
     }
@@ -1270,9 +1714,83 @@ fn bind_enum_members(
     }
 }
 
+fn append_export(inout exported: ChunkSeq[u32], name: u32) {
+    for i in 0..exported.len() {
+        if at32(in exported, i) == name {
+            return;
+        }
+    }
+    exported.push(name);
+}
+
+// Only the new domain-stratified facade path uses these additional slots.
+// A later ordinary explicit import of an occupied domain must still check
+// the canonical winner, regardless of which spelling entered first.
+fn bind_domain_item(
+    inout loader: St,
+    module: u32,
+    local: u32,
+    item: ItemKey,
+    public: bool,
+    start: u32,
+    end: u32,
+    file: u32,
+    inout exported: ChunkSeq[u32],
+) {
+    for raw in 1..7 {
+        let ns = wrapping_u8(raw);
+        if ns == kind_both() || !kind_has(item.kind, ns) {
+            continue;
+        }
+        if let Option::Some(binding) = domain_binding(in loader, local, ns) {
+            if binding.definition != item.key {
+                ambiguous_name(
+                    inout loader,
+                    local,
+                    start,
+                    end,
+                    in "' is imported twice from different items",
+                    file,
+                );
+                return;
+            }
+        }
+        if ns == kind_value() && loader.constant_items.contains_key(pair(module, local)) {
+            let own = pair(module, loader.constant_items.get(pair(module, local)).unwrap_or(local));
+            if own != item.key {
+                ambiguous_name(
+                    inout loader,
+                    local,
+                    start,
+                    end,
+                    in "' is both declared in this module and imported",
+                    file,
+                );
+                return;
+            }
+        }
+    }
+    let lowered = name_of(inout loader, item.key);
+    let binding = Binding { definition: item.key, lowered, kind: item.kind };
+    for raw in 1..7 {
+        let ns = wrapping_u8(raw);
+        if ns != kind_both() && kind_has(item.kind, ns) {
+            loader.domain_names.insert(pair(local, widen_u32(ns)), binding);
+        }
+    }
+    if !loader.names.contains_key(local) {
+        loader.names.insert(local, binding);
+    }
+    loader.targets.insert(item.key, 1);
+    if public && item.kind != kind_sugar() && !is_foreign(in loader, item.key) {
+        append_export(inout exported, lowered);
+    }
+}
+
 pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     loader.names.clear();
     loader.enum_names.clear();
+    loader.domain_names.clear();
     loader.targets.clear();
     loader.groups.clear();
     loader.group_pool.clear();
@@ -1296,8 +1814,33 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     let mut module_shown = String::new();
     for use_index in 0..use_count {
         let use_row = use_first +% use_index;
+        let public_rest = at8(in loader.use_public, use_row) != 0
+            && has_rest_row(in loader, use_row);
+        if public_rest && !public_rest_allowed(in loader, module, use_row, none()) {
+            err(
+                inout loader,
+                invalid_rest(),
+                at32(in loader.use_start, use_row),
+                at32(in loader.use_end, use_row),
+            );
+            loader.err_msg
+                .push_str(in "public rest imports require an intra-package self or super module");
+            binding_error(inout loader, file);
+            continue;
+        }
         let target_module = use_module(inout loader, module, n32(use_row), inout module_shown);
         if target_module == none() {
+            binding_error(inout loader, file);
+            continue;
+        }
+        if public_rest && !public_rest_allowed(in loader, module, use_row, target_module) {
+            err(
+                inout loader,
+                invalid_rest(),
+                at32(in loader.use_start, use_row),
+                at32(in loader.use_end, use_row),
+            );
+            loader.err_msg.push_str(in "public rest imports cannot forward a sys module");
             binding_error(inout loader, file);
             continue;
         }
@@ -1317,12 +1860,6 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
             let start = at32(in loader.import_start, name_row);
             let end = at32(in loader.import_end, name_row);
             if rest_import(in loader, name_row) {
-                if public {
-                    err(inout loader, invalid_rest(), start, end);
-                    loader.err_msg
-                        .push_str(in "public rest imports are not supported by this resolver yet");
-                    binding_error(inout loader, file);
-                }
                 continue;
             }
             // A value enum imports each member `E::M` as a constant.
@@ -1339,13 +1876,42 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 binding_error(inout loader, file);
                 continue;
             }
+            let source = at32(in loader.import_name, name_row);
+            let local = local_of(in loader, name_row);
+            let facade = loader.public_claim_head.contains_key(pair(target_module, source));
             if group_status == 1 {
                 if excluded_import(in loader, name_row) {
                     continue;
                 }
-                let local = local_of(in loader, name_row);
                 bind_group(inout loader, module, local, public, start, end, file, inout exported);
-                continue;
+                if !facade || same {
+                    continue;
+                }
+            }
+            if facade && !same {
+                let candidates = public_candidates(in loader, target_module, source);
+                if !candidates.is_empty() {
+                    if !excluded_import(in loader, name_row) {
+                        for i in 0..candidates.len() {
+                            if let Option::Some(item) = candidates.try_get(i) {
+                                if item.kind != kind_group() {
+                                    bind_domain_item(
+                                        inout loader,
+                                        module,
+                                        local,
+                                        item,
+                                        public,
+                                        start,
+                                        end,
+                                        file,
+                                        inout exported,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
             }
             let found = lookup(
                 inout loader,
@@ -1370,6 +1936,24 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 }
             };
             if excluded_import(in loader, name_row) {
+                continue;
+            }
+            if has_domain_binding(in loader, local)
+                || (public
+                    && (has_rest_row(in loader, use_row)
+                        || loader.public_claim_head.contains_key(pair(module, local))))
+            {
+                bind_domain_item(
+                    inout loader,
+                    module,
+                    local,
+                    found,
+                    public,
+                    start,
+                    end,
+                    file,
+                    inout exported,
+                );
                 continue;
             }
             let key = found.key;
@@ -1414,6 +1998,18 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 }
                 loader.names.insert(local, Binding { definition: key, lowered: target, kind });
                 loader.targets.insert(key, 1);
+            }
+        }
+    }
+    for i in 0..loader.public_claims.len() {
+        if let Option::Some(claim) = loader.public_claims.try_get(i) {
+            if claim.module == module
+                && claim.kind != kind_group()
+                && claim.kind != kind_sugar()
+                && !is_foreign(in loader, claim.definition)
+            {
+                let lowered = name_of(inout loader, claim.definition);
+                append_export(inout exported, lowered);
             }
         }
     }
@@ -2119,10 +2715,10 @@ fn assembly_begin_with(
     loader.lowered_asts = given;
     loader.tests_package = n32(tests_package);
     collect_all_bytes(inout loader, in input);
+    prepare_rest(inout loader);
     reexports(inout loader);
     overrides(inout loader);
     collect_module_aliases(inout loader);
-    prepare_rest(inout loader);
     hidden_and_variants(inout loader);
     literals(inout loader);
     fold_package_constants(inout loader);

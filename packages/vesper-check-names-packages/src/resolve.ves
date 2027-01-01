@@ -15,6 +15,7 @@ use @vesper/check-data::names::{
 use @vesper/check-data::util::{return_vector, take_vector};
 use self::state::{
     CONST_FLAG_FUNCTION,
+    PublicClaim,
     St,
     at32,
     at64,
@@ -24,10 +25,13 @@ use self::state::{
     const_prefix,
     intern_buf,
     intern_str,
+    is_const_function,
     join_path,
     kind_associated,
     kind_both,
     kind_has,
+    kind_model,
+    kind_type,
     kind_sugar,
     kind_value,
     emit,
@@ -336,8 +340,68 @@ fn has_other_module(in loader: St) -> bool {
     authored > 1
 }
 
+// The public source spelling can denote disjoint domains, but the merged
+// checker and visibility marks require an injective internal identity.
+// Keep the value-domain ABI spelling for actual functions/constructors,
+// then the type/model spelling, then traits. Constants have a separate
+// internal const$ name. Equal priority implies overlapping domains, which
+// claim_public has already rejected.
+fn root_domain_priority(in loader: St, key: u64, kind: u8) -> u8 {
+    if kind == kind_group() || is_const_function(in loader, lo(key)) {
+        0
+    } else if kind_has(kind, kind_value()) {
+        3
+    } else if kind_has(kind, kind_type()) || kind_has(kind, kind_model()) {
+        2
+    } else if kind_has(kind, kind_trait()) {
+        1
+    } else {
+        0
+    }
+}
+
+fn root_domain_needs_mangle(in loader: St, key: u64, local: u32, kind: u8) -> bool {
+    if !loader.public_claim_head.contains_key(pair(loader.root_mod, local)) {
+        return false;
+    }
+    let priority = root_domain_priority(in loader, key, kind);
+    if priority == 0 {
+        return false;
+    }
+    let candidates = public_candidates(in loader, loader.root_mod, local);
+    for i in 0..candidates.len() {
+        if let Option::Some(other) = candidates.try_get(i) {
+            if other.key != key
+                && root_domain_priority(in loader, other.key, other.kind) > priority
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn keeps_root_name(in loader: St, key: u64) -> bool {
     let item = lo(key);
+    // A private root declaration still wins lexical lookup, but must not
+    // occupy the exported spelling of a different public rest definition.
+    if !loader.public.contains_key(key)
+        && loader.public_claim_head.contains_key(pair(hi(key), item))
+    {
+        let candidates = public_candidates(in loader, hi(key), item);
+        for i in 0..candidates.len() {
+            if let Option::Some(candidate) = candidates.try_get(i) {
+                if candidate.key != key && candidate.kind != kind_group() {
+                    return false;
+                }
+            }
+        }
+    }
+    if loader.public.contains_key(key)
+        && root_domain_needs_mangle(in loader, key, item, loader.item_kind.get(key).unwrap_or(0))
+    {
+        return false;
+    }
     // A root item with a core name gives it up wherever another module, or a
     // prelude, can mean the built-in by it.
     if is_core_name(in loader, item) {
@@ -691,6 +755,16 @@ pub fn lookup(
     end: u32,
 ) -> Option[ItemKey] {
     let declared = pair(target_module, name);
+    if !same && loader.public_claim_head.contains_key(declared) {
+        let candidates = public_candidates(in loader, target_module, name);
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                if item.kind != kind_group() {
+                    return Option::Some(item);
+                }
+            }
+        }
+    }
     let item = if loader.item_kind.contains_key(declared) {
         name
     } else {
@@ -752,6 +826,59 @@ pub fn lookup(
 }
 
 // `as _` checks the source item but does not introduce a local name.
+pub fn lookup_domain(
+    inout loader: St,
+    target: u32,
+    name: u32,
+    same: bool,
+    ns: u8,
+    in display: String,
+    start: u32,
+    end: u32,
+) -> Option[ItemKey] {
+    let local = pair(target, name);
+    if ns == 0 || !loader.public_claim_head.contains_key(local) {
+        return lookup(inout loader, target, name, same, in display, start, end);
+    }
+    if same {
+        let own = loader.item_kind.get(local).unwrap_or(0);
+        if kind_has(own, ns) {
+            return Option::Some(ItemKey { key: local, kind: own });
+        }
+        if let Option::Some(symbol) = loader.constant_items.get(local) {
+            let canonical = pair(target, symbol);
+            let kind = loader.item_kind.get(canonical).unwrap_or(0);
+            if kind_has(kind, ns) {
+                return Option::Some(ItemKey { key: canonical, kind });
+            }
+        }
+    }
+    let candidates = public_candidates(in loader, target, name);
+    let mut found: Option[ItemKey] = Option::None;
+    for i in 0..candidates.len() {
+        let Option::Some(item) = candidates.try_get(i) else {
+            continue;
+        };
+        if item.kind == kind_group() || !kind_has(item.kind, ns) {
+            continue;
+        }
+        if let Option::Some(previous) = found {
+            if previous.key != item.key {
+                err(inout loader, ambiguous(), start, end);
+                loader.err_msg.push_str(in "ambiguous public export in the requested namespace");
+                return Option::None;
+            }
+        } else {
+            found = Option::Some(item);
+        }
+    }
+    if found.is_none() {
+        err(inout loader, unknown_import(), start, end);
+        loader.err_msg.push_str(in "public facade has no item in the requested namespace");
+    }
+    found
+}
+
 // Rest occupies a reserved pseudo-name in the existing UseName arena.
 pub fn rest_import(in loader: St, name_row: u64) -> bool {
     let name = at32(in loader.import_name, name_row);
@@ -895,6 +1022,412 @@ fn reexp_add(inout loader: St, module: u32, local: u32, target: u64, kind: u8) {
 // `Resolver::reexports`: every module's `pub use` names, resolved to the
 // items they re-export, following chains to a fixed point. Names that do
 // not resolve are reported when the module's imports are bound.
+// A value-enum head contributes a qualified-member group, not a type or
+// a callable value. Its public spelling occupies the value domain for
+// eager export collision purposes; members retain their real ItemKeys.
+pub fn kind_group() -> u8 { 8 }
+
+pub fn kinds_overlap(a: u8, b: u8) -> bool {
+    let ka = if a == kind_group() { kind_value() } else { a };
+    let kb = if b == kind_group() { kind_value() } else { b };
+    (kind_has(ka, kind_value()) && kind_has(kb, kind_value()))
+        || (kind_has(ka, kind_type()) && kind_has(kb, kind_type()))
+        || (kind_has(ka, kind_trait()) && kind_has(kb, kind_trait()))
+        || (kind_has(ka, kind_model()) && kind_has(kb, kind_model()))
+        || (kind_has(ka, kind_sugar()) && kind_has(kb, kind_sugar()))
+}
+
+fn candidate_add(inout candidates: ChunkSeq[ItemKey], key: u64, kind: u8) {
+    for i in 0..candidates.len() {
+        if let Option::Some(old) = candidates.try_get(i) {
+            if old.key == key && old.kind == kind {
+                return;
+            }
+        }
+    }
+    candidates.push(ItemKey { key, kind });
+}
+
+// Public views never select a private declaration in lieu of a public
+// reexport. The ordinary lookup path still admits own private items.
+pub fn public_candidates(in loader: St, module: u32, local: u32) -> ChunkSeq[ItemKey] {
+    let mut candidates = ChunkSeq::new[ItemKey]();
+    let direct = pair(module, local);
+    if loader.public.contains_key(direct) {
+        if let Option::Some(kind) = loader.item_kind.get(direct) {
+            candidate_add(inout candidates, direct, kind);
+        }
+    }
+    if let Option::Some(symbol) = loader.constant_items.get(direct) {
+        let key = pair(module, symbol);
+        if loader.public.contains_key(key) {
+            if let Option::Some(kind) = loader.item_kind.get(key) {
+                candidate_add(inout candidates, key, kind);
+            }
+        }
+    }
+    if let Option::Some(first) = loader.group_head.get(direct) {
+        let mut row = first;
+        let mut visible = true;
+        while row != none() {
+            let item = at32(in loader.group_const, w(row));
+            if !loader.public.contains_key(pair(module, item)) {
+                visible = false;
+                break;
+            }
+            row = at32(in loader.group_next, w(row));
+        }
+        if visible {
+            candidate_add(inout candidates, direct, kind_group());
+        }
+    }
+    if let Option::Some(owner) = loader.group_export_owner.get(direct) {
+        candidate_add(inout candidates, owner, kind_group());
+    }
+    if let Option::Some(key) = loader.reexport_key.get(direct) {
+        let kind = loader.reexport_kind.get(direct).unwrap_or(0);
+        candidate_add(inout candidates, key, kind);
+    }
+    let mut row = loader.public_claim_head.get(direct).unwrap_or(none());
+    while row != none() {
+        let Option::Some(claim) = loader.public_claims.try_get(w(row)) else {
+            break;
+        };
+        candidate_add(inout candidates, claim.definition, claim.kind);
+        row = claim.next;
+    }
+    candidates
+}
+
+fn public_conflict(inout loader: St, module: u32, name: u32, first: u64, second: u64, origin: u64) {
+    let local = pair(module, name);
+    if loader.public_claim_conflicts.contains_key(local) {
+        return;
+    }
+    loader.public_claim_conflicts.insert(local, 1);
+    let start = at32(in loader.import_start, origin);
+    let end = at32(in loader.import_end, origin);
+    err(inout loader, ambiguous(), start, end);
+    let mut msg = String::new();
+    msg.push_str(in "ambiguous public rest export '");
+    push_sym(in loader, name, inout msg);
+    msg.push_str(in "': ");
+    push_shown(in loader, first, inout msg);
+    msg.push_str(in " and ");
+    push_shown(in loader, second, inout msg);
+    loader.err_msg.push_str(in msg);
+    emit(inout loader, at32(in loader.mod_file, w(module)));
+}
+
+// A successful addition is monotonic. Existing canonical rows deduplicate,
+// and an overlapping distinct late claim is diagnosed even if a primary
+// legacy slot was populated in an earlier fixed-point round.
+pub fn claim_public(
+    inout loader: St,
+    module: u32,
+    local: u32,
+    definition: u64,
+    kind: u8,
+    origin: u64,
+) -> bool {
+    let key = pair(module, local);
+    if kind == kind_group() && key == definition && loader.group_head.contains_key(key) {
+        return false;
+    }
+    if loader.public.contains_key(definition)
+        && hi(definition) == module
+        && (key == definition || loader.constant_items.get(key) == Option::Some(lo(definition)))
+    {
+        return false;
+    }
+    let head = loader.public_claim_head.get(key).unwrap_or(none());
+    let mut row = head;
+    while row != none() {
+        let Option::Some(claim) = loader.public_claims.try_get(w(row)) else {
+            break;
+        };
+        if claim.definition == definition && claim.kind == kind {
+            return false;
+        }
+        row = claim.next;
+    }
+    let existing = public_candidates(in loader, module, local);
+    for i in 0..existing.len() {
+        let Option::Some(old) = existing.try_get(i) else {
+            continue;
+        };
+        if old.key != definition && kinds_overlap(old.kind, kind) {
+            public_conflict(inout loader, module, local, old.key, definition, origin);
+            return false;
+        }
+    }
+    let new_row = n32(loader.public_claims.len());
+    loader.public_claims.push(PublicClaim { module, local, definition, kind, origin, next: head });
+    loader.public_claim_head.insert(key, new_row);
+    // Keep the legacy path-member list and primary export view for clients
+    // that still require one unique spelling. Additional disjoint rows
+    // remain in public_claims and must be consumed domain-wise.
+    if kind == kind_group() {
+        if !loader.group_export_owner.contains_key(key) {
+            loader.group_export_owner.insert(key, definition);
+        }
+    } else if !loader.reexport_key.contains_key(key) {
+        reexp_add(inout loader, module, local, definition, kind);
+    }
+    true
+}
+
+pub fn has_rest_row(in loader: St, row: u64) -> bool {
+    let len = w(at32(in loader.use_names_len, row));
+    if len == 0 {
+        return false;
+    }
+    let first = w(at32(in loader.use_names_first, row));
+    rest_import(in loader, first +% len -% 1)
+}
+
+pub fn public_rest_allowed(in loader: St, module: u32, row: u64, target: u32) -> bool {
+    if at32(in loader.use_package, row) != none() || at32(in loader.use_enum_owner, row) != none() {
+        return false;
+    }
+    let first = w(at32(in loader.use_path_first, row));
+    if at32(in loader.use_path_len, row) != 0 && at32(in loader.segments, first) == loader.sys_sym {
+        return false;
+    }
+    if target == none() {
+        return true;
+    }
+    at32(in loader.mod_pkg, w(module)) == at32(in loader.mod_pkg, w(target))
+        && (mod_path_len(in loader, target) == 0 || mod_seg(in loader, target, 0) != loader.sys_sym)
+}
+
+fn rest_eligible(in loader: St, item: ItemKey) -> bool {
+    item.kind != 0
+        && item.kind != kind_sugar()
+        && !loader.capabilities.contains_key(item.key)
+        && !is_foreign(in loader, item.key)
+}
+
+fn group_source_owner(inout loader: St, module: u32, head: u32, member: u64) -> u64 {
+    if let Option::Some(owner) = loader.group_export_owner.get(pair(module, head)) {
+        return owner;
+    }
+    let text = lo(member);
+    let start = if sym_starts(in loader, text, in const_prefix()) {
+        const_prefix().len()
+    } else {
+        0
+    };
+    let source = sym_slice(inout loader, text, start, sym_len(in loader, text));
+    let cut = sym_path_split(in loader, source);
+    if cut < sym_len(in loader, source) {
+        let owner = sym_slice(inout loader, source, 0, cut);
+        return pair(hi(member), owner);
+    }
+    pair(module, head)
+}
+
+fn expand_public_source(inout loader: St, module: u32, row: u64, target: u32) -> bool {
+    let first_name = w(at32(in loader.use_names_first, row));
+    let origin = first_name +% w(at32(in loader.use_names_len, row)) -% 1;
+    // Snapshot source exports before adding to the global table. Self and
+    // cyclic edges may append to that same table during this pass.
+    let mut offered = ChunkSeq::new[PublicClaim]();
+    let first = w(at32(in loader.mod_items_first, w(target)));
+    let count = w(at32(in loader.mod_items_len, w(target)));
+    for i in first..(first +% count) {
+        let written = at32(in loader.item_list, i);
+        let key = pair(target, written);
+        let kind = loader.item_kind.get(key).unwrap_or(0);
+        if !loader.public.contains_key(key) || !rest_eligible(in loader, ItemKey { key, kind }) {
+            continue;
+        }
+        let local = if sym_starts(in loader, written, in const_prefix()) {
+            sym_slice(inout loader, written, const_prefix().len(), sym_len(in loader, written))
+        } else {
+            written
+        };
+        offered.push(PublicClaim { module, local, definition: key, kind, origin, next: none() });
+    }
+    for i in 0..loader.reexport_key.len() {
+        if let Option::Some((exposed, key)) = loader.reexport_key.entry_at(i) {
+            if hi(exposed) == target {
+                let kind = loader.reexport_kind.get(exposed).unwrap_or(0);
+                if rest_eligible(in loader, ItemKey { key, kind }) {
+                    offered.push(PublicClaim {
+                        module,
+                        local: lo(exposed),
+                        definition: key,
+                        kind,
+                        origin,
+                        next: none(),
+                    });
+                }
+            }
+        }
+    }
+    for i in 0..loader.public_claims.len() {
+        if let Option::Some(claim) = loader.public_claims.try_get(i) {
+            if claim.module == target
+                && rest_eligible(in loader, ItemKey { key: claim.definition, kind: claim.kind })
+            {
+                offered.push(PublicClaim {
+                    module,
+                    local: claim.local,
+                    definition: claim.definition,
+                    kind: claim.kind,
+                    origin,
+                    next: none(),
+                });
+            }
+        }
+    }
+    let mut changed = false;
+    for i in 0..offered.len() {
+        let Option::Some(claim) = offered.try_get(i) else {
+            continue;
+        };
+        let local = claim.local;
+        let cut = sym_path_split(in loader, local);
+        let name = if cut < sym_len(in loader, local) {
+            sym_slice(inout loader, local, 0, cut)
+        } else {
+            local
+        };
+        if rest_suppressed(in loader, module, target, none(), name) {
+            continue;
+        }
+        if cut < sym_len(in loader, local) {
+            let owner = group_source_owner(inout loader, target, name, claim.definition);
+            if claim_public(inout loader, module, name, owner, kind_group(), origin) {
+                changed = true;
+            }
+        }
+        if claim_public(inout loader, module, local, claim.definition, claim.kind, origin) {
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn expand_public_rests(inout loader: St) -> bool {
+    if loader.rest_target.is_empty() {
+        return false;
+    }
+    let mut changed = false;
+    for module in 0..loader.mod_pkg.len() {
+        if !loader.rest_scopes.contains_key(n32(module)) {
+            continue;
+        }
+        let first = w(at32(in loader.mod_use_first, module));
+        let count = w(at32(in loader.mod_use_len, module));
+        for row in first..(first +% count) {
+            if at8(in loader.use_public, row) == 0 || !has_rest_row(in loader, row) {
+                continue;
+            }
+            let target = at32(in loader.rest_target, row);
+            if target == none() || !public_rest_allowed(in loader, n32(module), row, target) {
+                continue;
+            }
+            if expand_public_source(inout loader, n32(module), row, target) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+fn forward_public_name(
+    inout loader: St,
+    module: u32,
+    target: u32,
+    row: u64,
+    grouped_rest: bool,
+    in display: String,
+) -> bool {
+    let source = at32(in loader.import_name, row);
+    let local = local_of(in loader, row);
+    let key = pair(module, local);
+    let source_key = pair(target, source);
+    let domain_aware = grouped_rest
+        || loader.public_claim_head.contains_key(key)
+        || loader.public_claim_head.contains_key(source_key);
+    if !domain_aware && loader.reexport_key.contains_key(key) {
+        return false;
+    }
+    let start = at32(in loader.import_start, row);
+    let end = at32(in loader.import_end, row);
+    let group_status = group(
+        inout loader,
+        target,
+        source,
+        target == module,
+        in display,
+        start,
+        end,
+    );
+    loader.err_code = 0;
+    let mut changed = false;
+    if group_status == 1 {
+        if !loader.result_keys.is_empty() {
+            let first = at64(in loader.result_keys, 0);
+            let owner = group_source_owner(inout loader, target, source, first);
+            if domain_aware {
+                if claim_public(inout loader, module, local, owner, kind_group(), row) {
+                    changed = true;
+                }
+            } else if !loader.group_export_owner.contains_key(key) {
+                loader.group_export_owner.insert(key, owner);
+            }
+        }
+        for i in 0..loader.result_members.len() {
+            let member = at32(in loader.result_members, i);
+            let canonical = at64(in loader.result_keys, i);
+            let local_member = join_path(inout loader, local, member);
+            if domain_aware {
+                if claim_public(inout loader, module, local_member, canonical, kind_value(), row) {
+                    changed = true;
+                }
+            } else if !loader.reexport_key.contains_key(pair(module, local_member)) {
+                reexp_add(inout loader, module, local_member, canonical, kind_value());
+                changed = true;
+            }
+        }
+        if !domain_aware {
+            return changed;
+        }
+    }
+    if domain_aware {
+        let candidates = public_candidates(in loader, target, source);
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                if item.kind != kind_group()
+                    && claim_public(inout loader, module, local, item.key, item.kind, row)
+                {
+                    changed = true;
+                }
+            }
+        }
+        // A same-module explicit import may still select a private item
+        // under the preexisting named reexport rule.
+        if !candidates.is_empty() || group_status == 1 {
+            return changed;
+        }
+    }
+    let found = lookup(inout loader, target, source, target == module, in display, start, end);
+    loader.err_code = 0;
+    if let Option::Some(item) = found {
+        if domain_aware {
+            changed = claim_public(inout loader, module, local, item.key, item.kind, row)
+                || changed;
+        } else if !loader.reexport_key.contains_key(key) {
+            reexp_add(inout loader, module, local, item.key, item.kind);
+            changed = true;
+        }
+    }
+    changed
+}
+
 pub fn reexports(inout loader: St) {
     let mut shown = String::new();
     loop {
@@ -904,89 +1437,40 @@ pub fn reexports(inout loader: St) {
             let use_count = w(at32(in loader.mod_use_len, module));
             for use_index in 0..use_count {
                 let use_row = use_first +% use_index;
-                let public = match loader.use_public.try_get(use_row) {
-                    Option::Some(byte) => byte != 0,
-                    Option::None => false,
-                };
-                if public && at32(in loader.use_enum_owner, use_row) == none() {
-                    let target_module = use_module(
+                if at8(in loader.use_public, use_row) == 0
+                    || at32(in loader.use_enum_owner, use_row) != none()
+                {
+                    continue;
+                }
+                let target = use_module(inout loader, n32(module), n32(use_row), inout shown);
+                loader.err_code = 0;
+                if target == none()
+                    || (has_rest_row(in loader, use_row)
+                        && !public_rest_allowed(in loader, n32(module), use_row, target))
+                {
+                    continue;
+                }
+                let first = w(at32(in loader.use_names_first, use_row));
+                let count = w(at32(in loader.use_names_len, use_row));
+                for row in first..(first +% count) {
+                    if excluded_import(in loader, row) || rest_import(in loader, row) {
+                        continue;
+                    }
+                    if forward_public_name(
                         inout loader,
                         n32(module),
-                        n32(use_row),
-                        inout shown,
-                    );
-                    loader.err_code = 0;
-                    if target_module != none() {
-                        let same = target_module == n32(module);
-                        let names_first = w(at32(in loader.use_names_first, use_row));
-                        let name_count = w(at32(in loader.use_names_len, use_row));
-                        for k in 0..name_count {
-                            let name_row = names_first +% k;
-                            if excluded_import(in loader, name_row)
-                                || rest_import(in loader, name_row)
-                            {
-                                continue;
-                            }
-                            let local = local_of(in loader, name_row);
-                            let key = pair(n32(module), local);
-                            if !loader.reexport_key.contains_key(key) {
-                                let group_status = group(
-                                    inout loader,
-                                    target_module,
-                                    at32(in loader.import_name, name_row),
-                                    same,
-                                    in shown,
-                                    at32(in loader.import_start, name_row),
-                                    at32(in loader.import_end, name_row),
-                                );
-                                loader.err_code = 0;
-                                if group_status == 1 {
-                                    // A value enum re-exports each member
-                                    // `E::M`.
-                                    for i in 0..loader.result_members.len() {
-                                        let member = at32(in loader.result_members, i);
-                                        let target = at64(in loader.result_keys, i);
-                                        let local_member = join_path(inout loader, local, member);
-                                        if !loader.reexport_key
-                                            .contains_key(pair(n32(module), local_member))
-                                        {
-                                            reexp_add(
-                                                inout loader,
-                                                n32(module),
-                                                local_member,
-                                                target,
-                                                kind_value(),
-                                            );
-                                            changed = true;
-                                        }
-                                    }
-                                } else {
-                                    let found = lookup(
-                                        inout loader,
-                                        target_module,
-                                        at32(in loader.import_name, name_row),
-                                        same,
-                                        in shown,
-                                        at32(in loader.import_start, name_row),
-                                        at32(in loader.import_end, name_row),
-                                    );
-                                    loader.err_code = 0;
-                                    if let Option::Some(item) = found {
-                                        reexp_add(
-                                            inout loader,
-                                            n32(module),
-                                            local,
-                                            item.key,
-                                            item.kind,
-                                        );
-                                        changed = true;
-                                    }
-                                }
-                            }
-                        }
+                        target,
+                        row,
+                        has_rest_row(in loader, use_row),
+                        in shown,
+                    ) {
+                        changed = true;
                     }
                 }
             }
+        }
+        if expand_public_rests(inout loader) {
+            changed = true;
         }
         if !changed {
             break;
@@ -1002,6 +1486,40 @@ pub fn overrides(inout loader: St) {
     let mut order = take_vector[u32](inout loader.work.ids);
     overrides_with_buffers(inout loader, inout order);
     return_vector[u32](inout loader.work.ids, sink order);
+}
+
+fn root_alias_symbol(inout loader: St, key: u64, local: u32) -> u32 {
+    // Constants use their normal internal const$ symbol when a disjoint
+    // public type/trait/model shares the exported source spelling. This
+    // avoids marking that other namespace's symbol as a constant.
+    if loader.public_claim_head.contains_key(pair(loader.root_mod, local)) {
+        let before = name_of(inout loader, key);
+        if (const_flags(inout loader, before) & CONST_FLAG_FUNCTION) != 0 {
+            let candidates = public_candidates(in loader, loader.root_mod, local);
+            for i in 0..candidates.len() {
+                if let Option::Some(item) = candidates.try_get(i) {
+                    if item.key != key && item.kind != kind_group() {
+                        return const_of(inout loader, local);
+                    }
+                }
+            }
+        }
+        let kind = loader.item_kind.get(key).unwrap_or(0);
+        if root_domain_needs_mangle(in loader, key, local, kind) {
+            return mangle(inout loader, hi(key), lo(key));
+        }
+    }
+    local
+}
+
+// The existing interface writer uses qualified lower->source pairs after
+// filtering by actual internal public names. A secondary root alias keeps
+// its root logical spelling, not the original source module's path.
+fn root_alias_mapping(inout loader: St, lowered: u32, local: u32) {
+    if lowered != local {
+        let display = shown(inout loader, pair(loader.root_mod, local));
+        loader.qualified.insert(lowered, display);
+    }
 }
 
 fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
@@ -1088,11 +1606,46 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
                 // A constant's new name stays one: a use of an untyped value
                 // enum member is its literal, whichever module renames first.
                 let before = name_of(inout loader, item);
+                let lowered = root_alias_symbol(inout loader, item, local);
                 if (const_flags(inout loader, before) & CONST_FLAG_FUNCTION) != 0 {
-                    mark_const_symbol(inout loader, local);
+                    mark_const_symbol(inout loader, lowered);
                 }
-                loader.renamed.insert(item, local);
+                loader.renamed.insert(item, lowered);
+                root_alias_mapping(inout loader, lowered, local);
             },
+        }
+    }
+    // Secondary disjoint-domain exports do not overwrite the primary
+    // legacy slot. Give them their own actual root names and metadata.
+    for i in 0..loader.public_claims.len() {
+        let Option::Some(claim) = loader.public_claims.try_get(i) else {
+            continue;
+        };
+        if claim.module != root
+            || claim.kind == kind_group()
+            || loader.reexport_key.get(pair(root, claim.local)) == Option::Some(claim.definition)
+        {
+            continue;
+        }
+        let lowered = root_alias_symbol(inout loader, claim.definition, claim.local);
+        if let Option::Some(old) = loader.renamed.get(claim.definition) {
+            if old != lowered {
+                public_conflict(
+                    inout loader,
+                    root,
+                    claim.local,
+                    claim.definition,
+                    claim.definition,
+                    claim.origin,
+                );
+            }
+        } else {
+            let before = name_of(inout loader, claim.definition);
+            if (const_flags(inout loader, before) & CONST_FLAG_FUNCTION) != 0 {
+                mark_const_symbol(inout loader, lowered);
+            }
+            loader.renamed.insert(claim.definition, lowered);
+            root_alias_mapping(inout loader, lowered, claim.local);
         }
     }
 }
@@ -1102,11 +1655,22 @@ fn overrides_with_buffers(inout loader: St, inout order: ChunkSeq[u32]) {
 // module path that leaves an item, the item, then any `::rest`, as the
 // item's internal name followed by `::rest`. Returns `none()` on error.
 pub fn qualified(inout loader: St, cur_module: u32, path: u32, start: u32, end: u32) -> u32 {
-    qualified_name(inout loader, cur_module, path, start, end, false)
+    qualified_name(inout loader, cur_module, path, start, end, false, 0)
 }
 
 pub fn qualified_sugar_identity(inout loader: St, module: u32, path: u32) -> u32 {
-    qualified_name(inout loader, module, path, 0, 0, true)
+    qualified_name(inout loader, module, path, 0, 0, true, 0)
+}
+
+pub fn qualified_domain(
+    inout loader: St,
+    module: u32,
+    path: u32,
+    start: u32,
+    end: u32,
+    ns: u8,
+) -> u32 {
+    qualified_name(inout loader, module, path, start, end, false, ns)
 }
 
 fn qualified_name(
@@ -1116,6 +1680,7 @@ fn qualified_name(
     start: u32,
     end: u32,
     definition_path: bool,
+    ns: u8,
 ) -> u32 {
     let mut segs = take_vector[u32](inout loader.work.ids);
     let mut base = take_vector[u32](inout loader.work.ids);
@@ -1127,6 +1692,7 @@ fn qualified_name(
         start,
         end,
         definition_path,
+        ns,
         inout segs,
         inout base,
         inout probe,
@@ -1144,6 +1710,7 @@ fn qualified_name_with_buffers(
     start: u32,
     end: u32,
     definition_path: bool,
+    ns: u8,
     inout segs: ChunkSeq[u32],
     inout base: ChunkSeq[u32],
     inout probe: ChunkSeq[u32],
@@ -1285,7 +1852,21 @@ fn qualified_name_with_buffers(
             return none();
         }
     }
-    let key = match lookup(inout loader, module, item, same, in shown, start, end) {
+    let lookup_ns = if ns != 0 && inc(module_len) < rest {
+        kind_associated()
+    } else {
+        ns
+    };
+    let key = match lookup_domain(
+        inout loader,
+        module,
+        item,
+        same,
+        lookup_ns,
+        in shown,
+        start,
+        end,
+    ) {
         Option::Some(found) => found.key,
         Option::None => {
             let first_byte = sym_byte(in loader, item, 0);
@@ -1376,7 +1957,16 @@ pub fn enum_source(
     if group_status == 1 {
         return Option::Some(EnumSource { owner: pair(target, name), kind: 2 });
     }
-    let owner = lookup(inout loader, target, name, same, in display, start, end);
+    let owner = lookup_domain(
+        inout loader,
+        target,
+        name,
+        same,
+        kind_type(),
+        in display,
+        start,
+        end,
+    );
     if let Option::Some(item) = owner {
         if loader.enum_index.contains_key(item.key) {
             return Option::Some(EnumSource { owner: item.key, kind: 1 });
@@ -1484,16 +2074,40 @@ fn rest_suppressed(in loader: St, scope: u32, target: u32, owner: u32, name: u32
 }
 
 fn rest_row(in loader: St, row: u64) -> bool {
-    let len = w(at32(in loader.use_names_len, row));
-    if len == 0 || at8(in loader.use_public, row) != 0 {
+    if !has_rest_row(in loader, row) {
         return false;
     }
-    let first = w(at32(in loader.use_names_first, row));
-    rest_import(in loader, first +% len -% 1)
+    // Public rest rows are visible at rest precedence in their own scope.
+    // Invalid roots never contributed claims and must never affect lookup.
+    at8(in loader.use_public, row) == 0
+        || (
+            at32(in loader.use_package, row) == none()
+                && at32(in loader.use_enum_owner, row) == none()
+                && {
+                let target = at32(in loader.rest_target, row);
+                target != none()
+                    && (mod_path_len(in loader, target) == 0
+                        || mod_seg(in loader, target, 0) != loader.sys_sym)
+            }
+        )
 }
 
 fn rest_item(in loader: St, target: u32, name: u32, ns: u8) -> Option[u64] {
     let local = pair(target, name);
+    if loader.public_claim_head.contains_key(local) {
+        let candidates = public_candidates(in loader, target, name);
+        for i in 0..candidates.len() {
+            if let Option::Some(item) = candidates.try_get(i) {
+                if item.kind != kind_group()
+                    && kind_has(item.kind, ns)
+                    && rest_eligible(in loader, item)
+                {
+                    return Option::Some(item.key);
+                }
+            }
+        }
+        return Option::None;
+    }
     let item = if loader.item_kind.contains_key(local) {
         name
     } else {
@@ -1581,7 +2195,19 @@ pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch
             continue;
         }
         if owner == none() {
-            if let Option::Some(key) = rest_item(in loader, target, source, ns) {
+            if loader.public_claim_head.contains_key(pair(target, source)) {
+                let items = public_candidates(in loader, target, source);
+                for i in 0..items.len() {
+                    if let Option::Some(item) = items.try_get(i) {
+                        if item.kind != kind_group()
+                            && kind_has(item.kind, ns)
+                            && rest_eligible(in loader, item)
+                        {
+                            rest_add(inout found, item.key);
+                        }
+                    }
+                }
+            } else if let Option::Some(key) = rest_item(in loader, target, source, ns) {
                 rest_add(inout found, key);
             }
         } else if ns == kind_value() {
@@ -1833,11 +2459,12 @@ pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64]
                 }
                 return Option::None;
             }
-            let found = lookup(
+            let found = lookup_domain(
                 inout loader,
                 target,
                 at32(in loader.import_name, name_row),
                 target == scope,
+                ns,
                 in shown,
                 at32(in loader.import_start, name_row),
                 at32(in loader.import_end, name_row),
