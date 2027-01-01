@@ -4,9 +4,18 @@
 // `workspace/symbol` (`Session::request`). The loop answers these requests
 // for checked documents itself; the results over a rejected document are
 // this module's errors, and anything else it declines.
-use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::decoded;
 use @vesper/lsp-features::{definition_error, workspace_symbol_query_ok};
-use @vesper/lsp::commands::{bounded_u64, get, kind_is, method_is, token};
+use @vesper/lsp::commands::{
+    bounded_u64,
+    child,
+    decoded_value,
+    get,
+    kind_is,
+    method_is,
+    token,
+    value_is,
+};
 use @vesper/serde::{Doc, Kind};
 use self::answer::{
     Answer,
@@ -49,36 +58,50 @@ fn empty_array(in doc: Doc, at: u64) -> bool {
 // A bounded subset of vesper_doc::Query. Check every key and value before
 // looking at documents. Unknown shapes must decline the entire session.
 fn pure_signature(in doc: Doc, in body: Slice[u8], query: u64) -> bool {
-    if member_count(in doc, query) != QUERY_FIELDS
-        || !empty_array(in doc, get(in doc, in body, query, in "parameters"))
-    {
+    if member_count(in doc, query) != QUERY_FIELDS {
+        return false;
+    }
+    let Option::Some(parameters) = get(in doc, in body, query, in "parameters") else {
+        return false;
+    };
+    if !empty_array(in doc, parameters) {
         return false;
     }
     let mode_at = get(in doc, in body, query, in "result_max_mode");
-    if !kind_is(in doc, mode_at, Kind::String) {
+    if !value_is(in doc, mode_at, Kind::String) {
         return false;
     }
     let mut mode = ChunkSeq::new[u8]();
-    decoded(in doc, in body, mode_at, inout mode);
+    decoded_value(in doc, in body, mode_at, inout mode);
     if !method_is(in mode.as_slice(), in "Copy")
         && !method_is(in mode.as_slice(), in "Affine")
         && !method_is(in mode.as_slice(), in "Linear")
     {
         return false;
     }
-    let ceiling = get(in doc, in body, query, in "effect_ceiling");
-    if !kind_is(in doc, ceiling, Kind::Object)
-        || member_count(in doc, ceiling) != EFFECT_FIELDS
-        || !empty_array(in doc, get(in doc, in body, ceiling, in "instances"))
-        || !kind_is(in doc, get(in doc, in body, ceiling, in "tail"), Kind::Null)
+    let Option::Some(ceiling) = get(in doc, in body, query, in "effect_ceiling") else {
+        return false;
+    };
+    if !kind_is(in doc, ceiling, Kind::Object) || member_count(in doc, ceiling) != EFFECT_FIELDS {
+        return false;
+    }
+    let Option::Some(instances) = get(in doc, in body, ceiling, in "instances") else {
+        return false;
+    };
+    if !empty_array(in doc, instances)
+        || !value_is(in doc, get(in doc, in body, ceiling, in "tail"), Kind::Null)
     {
         return false;
     }
-    let ty = get(in doc, in body, query, in "result");
+    let Option::Some(ty) = get(in doc, in body, query, in "result") else {
+        return false;
+    };
     if !kind_is(in doc, ty, Kind::Object) || member_count(in doc, ty) != 1 {
         return false;
     }
-    let named = get(in doc, in body, ty, in "Named");
+    let Option::Some(named) = get(in doc, in body, ty, in "Named") else {
+        return false;
+    };
     if !kind_is(in doc, named, Kind::Array) {
         return false;
     }
@@ -98,14 +121,13 @@ fn pure_signature(in doc: Doc, in body: Slice[u8], query: u64) -> bool {
 pub fn signature_answer(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in docs: Slice[u8],
     inout result: ChunkSeq[u8],
 ) -> u64 {
-    let query = get(in doc, in body, params, in "query");
-    if query == NO_TOKEN {
+    let Option::Some(query) = child(in doc, in body, params, in "query") else {
         return invalid_params(inout result, in "missing query".as_bytes());
-    }
+    };
     if !kind_is(in doc, query, Kind::Object) {
         return invalid_params(inout result, in "query must be an object".as_bytes());
     }
@@ -115,19 +137,19 @@ pub fn signature_answer(
     if !pure_signature(in doc, in body, query) {
         return Answer::AnsDeclined;
     }
-    let at = get(in doc, in body, params, in "uri");
-    if at == NO_TOKEN {
+    let at = child(in doc, in body, params, in "uri");
+    if at.is_none() {
         if open_count(in docs) == 0 {
             result.extend(in EMPTY_SEARCH.as_bytes());
             return Answer::AnsResult;
         }
         return open_error(in docs, inout result);
     }
-    if !kind_is(in doc, at, Kind::String) {
+    if !value_is(in doc, at, Kind::String) {
         return invalid_params(inout result, in "uri must be a string".as_bytes());
     }
     let mut uri = ChunkSeq::new[u8]();
-    decoded(in doc, in body, at, inout uri);
+    decoded_value(in doc, in body, at, inout uri);
     let found = find_document(in docs, in uri.as_slice());
     if !found.ok {
         return invalid_params(inout result, in "document URI is not open".as_bytes());
@@ -140,20 +162,20 @@ pub fn signature_answer(
 fn position_refused(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout result: ChunkSeq[u8],
 ) -> bool {
-    let p = get(in doc, in body, params, in "position");
-    if p == NO_TOKEN {
+    let p = child(in doc, in body, params, in "position");
+    if p.is_none() {
         invalid_params(inout result, in "missing position".as_bytes());
         return true;
     }
-    if !kind_is(in doc, p, Kind::Object) {
+    if !value_is(in doc, p, Kind::Object) {
         invalid_params(inout result, in "parameters must be an object".as_bytes());
         return true;
     }
-    let line = get(in doc, in body, p, in "line");
-    if line == NO_TOKEN {
+    let line = child(in doc, in body, p, in "line");
+    if line.is_none() {
         invalid_params(inout result, in "missing line".as_bytes());
         return true;
     }
@@ -161,8 +183,8 @@ fn position_refused(
         invalid_params(inout result, in "line must be a u32".as_bytes());
         return true;
     }
-    let character = get(in doc, in body, p, in "character");
-    if character == NO_TOKEN {
+    let character = child(in doc, in body, p, in "character");
+    if character.is_none() {
         invalid_params(inout result, in "missing character".as_bytes());
         return true;
     }
@@ -200,7 +222,7 @@ pub fn snapshot_error(
 pub fn document_error(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in docs: Slice[u8],
     with_position: bool,
     inout result: ChunkSeq[u8],
@@ -223,9 +245,14 @@ pub fn document_error(
     // A checked document is the loop's, except for the error of a
     // documentation link its analysis refuses.
     let text_end = found.text_at +% found.text_len;
-    let p = get(in doc, in body, params, in "position");
-    let line = bounded_u64(in doc, in body, get(in doc, in body, p, in "line"), U32_MAX);
-    let character = bounded_u64(in doc, in body, get(in doc, in body, p, in "character"), U32_MAX);
+    let p = child(in doc, in body, params, in "position");
+    let line = bounded_u64(in doc, in body, child(in doc, in body, p, in "line"), U32_MAX);
+    let character = bounded_u64(
+        in doc,
+        in body,
+        child(in doc, in body, p, in "character"),
+        U32_MAX,
+    );
     if line == Option::None || character == Option::None {
         return Answer::AnsDeclined;
     }
@@ -246,20 +273,20 @@ pub fn document_error(
 pub fn workspace_query(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout query: ChunkSeq[u8],
     inout result: ChunkSeq[u8],
 ) -> bool {
-    let q = get(in doc, in body, params, in "query");
-    if q == NO_TOKEN {
+    let q = child(in doc, in body, params, in "query");
+    if q.is_none() {
         invalid_params(inout result, in "missing query".as_bytes());
         return false;
     }
-    if !kind_is(in doc, q, Kind::String) {
+    if !value_is(in doc, q, Kind::String) {
         invalid_params(inout result, in "query must be a string".as_bytes());
         return false;
     }
-    decoded(in doc, in body, q, inout query);
+    decoded_value(in doc, in body, q, inout query);
     if !workspace_symbol_query_ok(in query.as_slice()) {
         invalid_params(inout result, in "workspace symbol query is too long".as_bytes());
         return false;
@@ -272,7 +299,7 @@ pub fn workspace_query(
 pub fn workspace_error(
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     in docs: Slice[u8],
     inout result: ChunkSeq[u8],
 ) -> u64 {
