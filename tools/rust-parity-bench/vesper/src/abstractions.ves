@@ -1,0 +1,224 @@
+// Domain 5: Closures, Traits, Named Models & Streams.
+// Workloads: closures_higher_order, traits_named_models, stream_transducers.
+use @vesper-std/stream::{
+    Counter,
+    Emit,
+    Source,
+    StepBy,
+    Stream,
+    Take,
+    counter,
+    range_source,
+    step_by,
+    take,
+};
+use self::common::{mix_checksum, mix_word, next_u64};
+
+const CLOSURE_ITEMS: u64 = 4096;
+const CLOSURE_PASSES: u64 = 4;
+const CLOSURE_BIAS_STEP: u64 = 0x9e3779b9;
+
+const MODEL_VECTORS: u64 = 4096;
+const COORD_MASK: u64 = 0x7fff;
+const COORD_CENTER: i64 = 16384;
+const WEIGHT_EUCLID_SQ: i64 = 3;
+const WEIGHT_MANHATTAN: i64 = 5;
+const WEIGHT_CHEBYSHEV: i64 = 7;
+
+const STREAM_COUNT: u64 = 4096;
+const STREAM_STRIDE: u64 = 2;
+const STREAM_PAIR_LIMIT: u64 = 1024;
+const STREAM_EMIT_COUNT: u64 = 1024;
+const VOUCHER_FACTOR: u64 = 13;
+const EVEN_MASK: u64 = 1;
+
+fn fold_with_combinators(
+    in items: Slice[u64],
+    map_fn: fn(u64, u64) -> u64,
+    keep_fn: fn(u64) -> bool,
+    fold_fn: fn(inout u64, u64),
+) -> u64 {
+    let mut acc: u64 = 0;
+    for idx in 0..items.len() {
+        let raw = items.try_get(idx).unwrap_or(0);
+        let mapped = map_fn(raw, idx);
+        if keep_fn(mapped) {
+            fold_fn(inout acc, mapped);
+        }
+    }
+    acc
+}
+
+pub fn bench_closures_higher_order(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut values = ChunkSeq::with_capacity[u64](CLOSURE_ITEMS);
+    for _ in 0..CLOSURE_ITEMS {
+        values.push(next_u64(inout rng));
+    }
+
+    let mut total: u64 = 0;
+    let slice = values.as_slice();
+    for pass in 0..CLOSURE_PASSES {
+        let salt = seed ^ (pass *% CLOSURE_BIAS_STEP);
+        let gate_bit = pass & EVEN_MASK;
+        let round_out = fold_with_combinators(
+            in slice,
+            |v: u64, idx: u64| -> u64 {
+                mix_word((v +% salt) ^ idx)
+            },
+            |candidate: u64| -> bool {
+                (candidate & EVEN_MASK) == gate_bit
+            },
+            |inout running: u64, accepted: u64| {
+                running = mix_checksum(running, accepted ^ salt);
+            },
+        );
+        total = mix_checksum(total, round_out);
+    }
+    total
+}
+
+copy struct Vec3i {
+    x: i64,
+    y: i64,
+    z: i64,
+}
+
+trait Metric {
+    type Out: mod copy;
+    fn evaluate(in self) -> Self::Out;
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 { wrapping_sub(0, v) } else { v }
+}
+
+fn max_i64(a: i64, b: i64) -> i64 {
+    if a > b { a } else { b }
+}
+
+impl Metric for Vec3i {
+    type Out = i64;
+    fn evaluate(in self) -> i64 {
+        let xx = wrapping_mul(self.x, self.x);
+        let yy = wrapping_mul(self.y, self.y);
+        let zz = wrapping_mul(self.z, self.z);
+        wrapping_add(wrapping_add(xx, yy), zz)
+    }
+}
+
+model ManhattanMetric: Metric for Vec3i {
+    type Out = i64;
+    fn evaluate(in self) -> i64 {
+        wrapping_add(wrapping_add(abs_i64(self.x), abs_i64(self.y)), abs_i64(self.z))
+    }
+}
+
+model ChebyshevMetric: Metric for Vec3i {
+    type Out = i64;
+    fn evaluate(in self) -> Self::Out {
+        max_i64(max_i64(abs_i64(self.x), abs_i64(self.y)), abs_i64(self.z))
+    }
+}
+
+fn score_vector(in v: Vec3i) -> i64 {
+    let euclid_sq = v.evaluate();
+    let manhattan = {
+        use model ManhattanMetric;
+        v.evaluate()
+    };
+    let chebyshev = {
+        use model ChebyshevMetric;
+        v.evaluate()
+    };
+    let term_a = wrapping_mul(euclid_sq, WEIGHT_EUCLID_SQ);
+    let term_b = wrapping_mul(manhattan, WEIGHT_MANHATTAN);
+    let term_c = wrapping_mul(chebyshev, WEIGHT_CHEBYSHEV);
+    wrapping_add(wrapping_add(term_a, term_b), term_c)
+}
+
+pub fn bench_traits_named_models(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut acc: u64 = 0;
+    for _ in 0..MODEL_VECTORS {
+        let rx = wrapping_sub(wrapping_i64(next_u64(inout rng) & COORD_MASK), COORD_CENTER);
+        let ry = wrapping_sub(wrapping_i64(next_u64(inout rng) & COORD_MASK), COORD_CENTER);
+        let rz = wrapping_sub(wrapping_i64(next_u64(inout rng) & COORD_MASK), COORD_CENTER);
+        let pt = Vec3i { x: rx, y: ry, z: rz };
+        let combined = wrapping_u64(score_vector(in pt));
+        acc = mix_checksum(acc, combined);
+    }
+    acc
+}
+
+linear struct LinearVoucher {
+    points: u64,
+}
+
+fn transduce_vouchers(seed: u64, inout kept: u64) eff [Emit[LinearVoucher]] {
+    let mut src = range_source(0, STREAM_COUNT);
+    loop {
+        match src.next() {
+            Option::Some(idx) => {
+                let val = mix_word(seed +% idx);
+                if (val & EVEN_MASK) != 0 {
+                    kept = kept +% 1;
+                    Emit::emit(LinearVoucher { points: val *% VOUCHER_FACTOR });
+                }
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn emit_mixed_words(seed: u64) eff [Emit[u64]] {
+    for k in 0..STREAM_EMIT_COUNT {
+        Emit::emit(mix_word((seed ^ k) +% VOUCHER_FACTOR));
+    }
+}
+
+pub fn bench_stream_transducers(seed: u64) -> u64 {
+    // Part 1: Pull RangeSource -> push Emit[LinearVoucher] transducer folded in place.
+    let mut kept: u64 = 0;
+    let fused_acc = handle Emit[LinearVoucher] state running = 0u64 in {
+        transduce_vouchers(seed, inout kept);
+    } with {
+        return (_, final_acc) => final_acc,
+        emit(item, cur_acc, resume) => {
+            let LinearVoucher { points } = item;
+            resume((), mix_checksum(cur_acc, points))
+        },
+    };
+    let skipped = STREAM_COUNT -% kept;
+
+    // Part 2: Pull stream adapters (counter -> step_by -> take) with adjacent pair window.
+    let start_i64 = wrapping_i64(seed & COORD_MASK);
+    let stepped = step_by[i64, Counter](counter(start_i64), STREAM_STRIDE);
+    let mut bounded = take[i64, StepBy[i64, Counter]](sink stepped, STREAM_PAIR_LIMIT);
+    let mut pair_acc: u64 = 0;
+    match bounded.next() {
+        Option::Some(first) => {
+            let mut prev = first;
+            loop {
+                match bounded.next() {
+                    Option::Some(cur) => {
+                        pair_acc = mix_checksum(pair_acc, wrapping_u64(wrapping_mul(prev, cur)));
+                        prev = cur;
+                    },
+                    Option::None => break,
+                }
+            }
+        },
+        Option::None => {},
+    }
+
+    // Part 3: Direct push Emit[u64] stream folded without intermediate collection.
+    let emitted_acc = handle Emit[u64] state running = 0u64 in {
+        emit_mixed_words(seed);
+    } with {
+        return (_, final_acc) => final_acc,
+        emit(v, cur_acc, resume) => resume((), mix_checksum(cur_acc, v)),
+    };
+
+    mix_checksum(mix_checksum(fused_acc, skipped ^ pair_acc), emitted_acc)
+}

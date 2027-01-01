@@ -51,6 +51,45 @@ fn locate(in h: Runtime, id: u64) -> u64 eff [Fail[u64]] {
     Fail::raise(FINISHED)
 }
 
+// Runtime admits at most MAX_JOBS live guests (currently 256). Keep the
+// common duplicate-position check allocation-free and constant-time,
+// independently of the input order. Positions outside these four words
+// retain the original scan, should the runtime's capacity grow.
+struct SeenPositions {
+    first: u64,
+    second: u64,
+    third: u64,
+    fourth: u64,
+}
+
+fn no_positions_seen() -> SeenPositions {
+    SeenPositions { first: 0, second: 0, third: 0, fourth: 0 }
+}
+
+fn mark_position(inout word: u64, bit: u64) -> bool {
+    let duplicate = (word & bit) != 0;
+    word = word | bit;
+    duplicate
+}
+
+fn duplicate_position(inout seen: SeenPositions, in positions: Slice[u64], position: u64) -> bool {
+    let bit = wrapping_shl_u64(1, wrapping_u32(position & 63));
+    match wrapping_shr_u64(position, 6) {
+        0 => mark_position(inout seen.first, bit),
+        1 => mark_position(inout seen.second, bit),
+        2 => mark_position(inout seen.third, bit),
+        3 => mark_position(inout seen.fourth, bit),
+        _ => {
+            for j in 0..positions.len() {
+                if positions.try_get(j).unwrap_or(position) == position {
+                    return true;
+                }
+            }
+            false
+        },
+    }
+}
+
 fn validated_positions(in h: Runtime, in requests: Slice[PluginRequest]) -> ChunkSeq[u64]
     eff [Fail[u64]] {
     let n = requests.len();
@@ -58,16 +97,15 @@ fn validated_positions(in h: Runtime, in requests: Slice[PluginRequest]) -> Chun
         return Fail::raise(CONFIG);
     }
     let mut positions = ChunkSeq::with_capacity[u64](n);
+    let mut seen = no_positions_seen();
     for i in 0..n {
         if let Option::Some(request) = requests.try_get(i) {
             if request.quantum == 0 || request.scenario > U32_MAX_U64 {
                 return Fail::raise(CONFIG);
             }
             let pos = locate(in h, request.id);
-            for j in 0..positions.len() {
-                if positions.try_get(j).unwrap_or(pos) == pos {
-                    return Fail::raise(CONFIG);
-                }
+            if duplicate_position(inout seen, in positions.as_slice(), pos) {
+                return Fail::raise(CONFIG);
             }
             positions.push(pos);
         }
@@ -171,7 +209,8 @@ fn wrap(index: u64, n: u64) -> u64 {
 }
 
 fn enqueue(inout q.{jobs, length}: RoundRobin, head: u64, job: u64) {
-    if q.length == q.jobs.len() {
+    let n = q.jobs.len();
+    if q.length == n {
         // The wrapped prefix is still live. Move it behind the suffix
         // before growing the ring so the new job follows every older one.
         for i in 0..head {
@@ -180,7 +219,7 @@ fn enqueue(inout q.{jobs, length}: RoundRobin, head: u64, job: u64) {
         }
         q.jobs.push(job);
     } else {
-        let at = wrap(head +% q.length, q.jobs.len());
+        let at = wrap(head +% q.length, n);
         q.jobs.try_set(at, job);
     }
     q.length = q.length +% 1;
@@ -196,7 +235,7 @@ impl QuantumScheduler[u64] for RoundRobin {
         if self.length == 0 {
             return Option::None;
         }
-        let job = self.jobs.try_get(self.head).unwrap_or(MAX_JOBS);
+        let job = self.jobs.as_slice().try_get(self.head).unwrap_or(MAX_JOBS);
         self.length = self.length -% 1;
         self.head = wrap(self.head +% 1, self.jobs.len());
         Option::Some(Selection { job, token: job })
@@ -486,4 +525,36 @@ pub fn replay(
         return Fail::raise(REPLAY_MISMATCH);
     }
     choices.len()
+}
+
+test {
+    @test
+    fn test_duplicate_positions_across_cached_words_and_fallback() -> bool {
+        let mut seen = no_positions_seen();
+        let mut positions = ChunkSeq::new[u64]();
+        // Odd stride visits each of the 256 bit positions exactly once.
+        for i in 0..256u64 {
+            let position = (i *% 73) & 255;
+            if duplicate_position(inout seen, in positions.as_slice(), position) {
+                return false;
+            }
+            positions.push(position);
+        }
+        for i in 0..256u64 {
+            if !duplicate_position(inout seen, in positions.as_slice(), i) {
+                return false;
+            }
+        }
+        // Adjacent overflow words must not alias cached positions or each other.
+        for position in [256u64, 320u64, 512u64] {
+            if duplicate_position(inout seen, in positions.as_slice(), position) {
+                return false;
+            }
+            positions.push(position);
+            if !duplicate_position(inout seen, in positions.as_slice(), position) {
+                return false;
+            }
+        }
+        true
+    }
 }
