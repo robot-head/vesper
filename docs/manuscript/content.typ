@@ -10690,17 +10690,19 @@ fn main() -> u64 {
     if !header.serialize_canonical(in body[0..2], inout bytes) {
         return 1;
     }
-    match Handshake::parse_canonical(in bytes.as_slice()) {
-        Result::Ok(parsed) => {
-            let (_, start, end) = parsed;
-            if start == 4 && end == 6 { 0 } else { 2 }
-        },
-        Result::Err(_) => 3,
+    region scratch(cap = 64) {
+        match Handshake::parse_canonical_in[scratch: Region](in bytes.as_slice()) {
+            Result::Ok(Option::Some(message)) => {
+                let (_, payload, end) = message;
+                if payload.len() == 2 && end == 6 { 0 } else { 2 }
+            },
+            _ => 3,
+        }
     }
 }
 ```
 
-The compiler generates this code beside the view decoders. A payload is a pair of offsets into the input, so no node carries a slice lifetime. Parsed views bound to a lexical `r: Region` (#link(<ch-12-2>)[Section 13.2]) are proposed and not built (#link("https://github.com/robot-head/vesper/issues/12205")[issue 12205]). Parser termination and the elimination of redundant bounds checks are separate proof obligations.
+The compiler generates this code beside the view decoders. A payload is a pair of offsets into the input, so no node carries a slice lifetime. To keep a payload past its input, each struct with one also has `parse_canonical_in[r: Region](in bytes)`, which parses as `parse_canonical` does and copies the payload into the lexical region `r` (#link(<ch-12-2>)[Section 13.2]), so the message cannot leave the region and takes no lifetime. It answers `Ok(None)` when the region has no room for the payload. Parser termination and the elimination of redundant bounds checks are separate proof obligations.
 
 Unverified binary parsers (`prost`, `der`, `serde_cbor`) often accept multiple distinct byte sequences for one logical value, including overlong LEB128 varints (`0x81 0x00` vs. `0x01`), non-minimal ASN.1 DER lengths, or unsorted map keys. When hashed or signed, those ambiguities open signature-verification bypasses and transaction-malleability bugs. The goal for every `@wire_grammar(canonical = true)` format is *Strong Non-Malleability*: `parse(b1) == Ok(v)` and `parse(b2) == Ok(v)` imply `b1 == b2` bit-for-bit over the bytes parsed. The generated parser refuses every byte of a layout and its length that the value and the payload's length do not determine.
 

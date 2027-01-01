@@ -34,6 +34,8 @@ const CHECK_DER_WRITE: u64 = 13;
 const CHECK_DER_PARSE: u64 = 14;
 const CHECK_DER_REFUSED: u64 = 15;
 const CHECK_NESTED: u64 = 16;
+const CHECK_REGION: u64 = 17;
+const CHECK_REGION_FULL: u64 = 18;
 
 // `count` bytes counting up from zero.
 fn payload(count: u64) -> ChunkSeq[u8] {
@@ -212,6 +214,54 @@ fn check_nested() -> u64 {
     0
 }
 
+// A handshake with `count` bytes of payload.
+fn framed_message(count: u64) -> ChunkSeq[u8] {
+    let body = payload(count);
+    let mut sent = ChunkSeq::new[u8]();
+    let header = Handshake { kind: 1, length: (0, 0, 0) };
+    if !header.serialize_canonical(in body.as_slice(), inout sent) {
+        sent.truncate(0);
+    }
+    sent
+}
+
+// The second byte of a payload parsed into a region, read after the buffer it
+// came from is gone, or the check that does not hold.
+fn kept(count: u64) -> u64 {
+    region scratch(cap = 64) {
+        let parsed = {
+            let sent = framed_message(count);
+            Handshake::parse_canonical_in[scratch: Region](in sent.as_slice())
+        };
+        match parsed {
+            Result::Ok(found) => match found {
+                Option::Some(message) => {
+                    let (got, held, end) = message;
+                    if got.kind != 1 || held.len() != count || end != count +% 4 {
+                        CHECK_REGION
+                    } else {
+                        let view = held.as_slice();
+                        widen_u64(view.try_get(1).unwrap_or(0))
+                    }
+                },
+                // The region has no room for the payload.
+                Option::None => CHECK_REGION_FULL,
+            },
+            Result::Err(_) => CHECK_REGION,
+        }
+    }
+}
+
+fn check_region() -> u64 {
+    if kept(3) != 1 {
+        return CHECK_REGION;
+    }
+    if kept(200) != CHECK_REGION_FULL {
+        return CHECK_REGION_FULL;
+    }
+    0
+}
+
 // The number of the first check that does not hold, or 0.
 pub fn check_framed() -> u64 {
     let u24 = check_u24();
@@ -226,5 +276,9 @@ pub fn check_framed() -> u64 {
     if der != 0 {
         return der;
     }
-    check_nested()
+    let nested = check_nested();
+    if nested != 0 {
+        return nested;
+    }
+    check_region()
 }
