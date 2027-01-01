@@ -193,7 +193,9 @@ pub fn create_effect(
 }
 
 // Reuses an existing Link at the cursor when dep_id matches in-order, or links
-// a new/recycled slot from the free list (zero allocation in steady state).
+// a new/recycled slot from the free list at the cursor (zero allocation in steady
+// state). The dependencies after the cursor are the ones this evaluation has not
+// read yet, which `purge_trailing_deps` unlinks.
 pub fn link_dep(
     inout g.{free_links, last_error, links, nodes}: SignalGraph,
     dep: SignalId,
@@ -250,7 +252,7 @@ pub fn link_dep(
         },
     };
 
-    let prev_dep = sub_node.last_dep;
+    let prev_dep = sub_node.deps_tail;
     let prev_sub = dep_node.last_sub;
     let _ = g.links.try_set(
         widen_u64(link_idx),
@@ -258,7 +260,7 @@ pub fn link_dep(
             dep_id: dep_idx,
             sub_id: sub_idx,
             prev_dep,
-            next_dep: LINK_NONE,
+            next_dep: next_expected,
             prev_sub,
             next_sub: LINK_NONE,
             active: true,
@@ -272,6 +274,13 @@ pub fn link_dep(
             let _ = g.links.try_set(widen_u64(prev_dep), pd);
         }
     }
+    if next_expected != LINK_NONE {
+        if let Option::Some(found_nd) = g.links.try_get(widen_u64(next_expected)) {
+            let mut nd = found_nd;
+            nd.prev_dep = link_idx;
+            let _ = g.links.try_set(widen_u64(next_expected), nd);
+        }
+    }
     if prev_sub != LINK_NONE {
         if let Option::Some(found_ps) = g.links.try_get(widen_u64(prev_sub)) {
             let mut ps = found_ps;
@@ -281,10 +290,12 @@ pub fn link_dep(
     }
 
     let mut new_sub = sub_node;
-    if new_sub.first_dep == LINK_NONE {
+    if prev_dep == LINK_NONE {
         new_sub.first_dep = link_idx;
     }
-    new_sub.last_dep = link_idx;
+    if next_expected == LINK_NONE {
+        new_sub.last_dep = link_idx;
+    }
     new_sub.deps_tail = link_idx;
     let _ = g.nodes.try_set(widen_u64(sub_idx), new_sub);
 
@@ -668,6 +679,46 @@ test {
         };
 
         after_even == 0 && evals_after_cutoff == 1 && after_odd == 2 && evals_after_odd == 2
+    }
+
+    @test
+    fn branch_switch_drops_the_dependency_no_longer_read() -> bool {
+        let mut g = graph_new();
+        let Option::Some(left) = create_state(inout g, 1) else {
+            return false;
+        };
+        let Option::Some(right) = create_state(inout g, 2) else {
+            return false;
+        };
+        let Option::Some(memo) = create_memo(inout g, COMBINE_SUM, 1) else {
+            return false;
+        };
+        let _ = link_dep(inout g, left, memo);
+
+        // The next evaluation reads `right` where the last one read `left`.
+        let Option::Some(found) = g.nodes.try_get(widen_u64(memo.index)) else {
+            return false;
+        };
+        let mut node = found;
+        node.deps_tail = LINK_NONE;
+        let _ = g.nodes.try_set(widen_u64(memo.index), node);
+        let _ = link_dep(inout g, right, memo);
+        purge_trailing_deps(inout g, memo);
+
+        let Option::Some(after) = g.nodes.try_get(widen_u64(memo.index)) else {
+            return false;
+        };
+        let Option::Some(left_after) = g.nodes.try_get(widen_u64(left.index)) else {
+            return false;
+        };
+        let Option::Some(kept) = g.links.try_get(widen_u64(after.first_dep)) else {
+            return false;
+        };
+        left_after.first_sub == LINK_NONE
+            && left_after.last_sub == LINK_NONE
+            && after.first_dep == after.last_dep
+            && kept.dep_id == right.index
+            && kept.next_dep == LINK_NONE
     }
 
     @test

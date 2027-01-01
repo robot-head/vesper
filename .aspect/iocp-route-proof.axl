@@ -1,0 +1,240 @@
+"""Replay exact IOCP dispatch and scheduler wake source with supplied host observations."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_SOURCE = "packages/vesper-pulse/src-windows/lib.ves"
+_PROOF = "packages/vesper-pulse/IocpRouteProof.lean"
+_USAGE = "aspect manuscript iocp-route-replay -- LEAN VESPER"
+_TOOLS = ["LEAN", "VESPER"]
+_SUCCESS = 42
+_AXIOM_REPORTS = 49
+_MUTANT_REPORTS = 2
+_ALLOWED_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_DEFS_START = "def replayFuel :"
+_DEFS_END = "theorem first_control"
+_ROUTE = [
+    "pub copy enum IocpEventError",
+    "pub copy enum IocpDispatchError",
+    "copy struct IocpRoute",
+    "pub struct IocpDispatcher",
+    "pub fn iocp_dispatcher_new(",
+    "pub fn iocp_dispatcher_port(",
+    "fn iocp_route_index(",
+    "pub fn iocp_dispatch_register(",
+    "fn iocp_remove_route(",
+    "pub fn iocp_dispatch_forget(",
+    "pub fn iocp_dispatch_poll(",
+    "pub fn iocp_dispatch_poll_next(",
+]
+_SCHEDULER = [
+    "pub copy enum FiberEvent",
+    "pub copy enum StepKind",
+    "pub copy struct ReadyEntry",
+    "pub struct SchedulerState",
+    "pub fn scheduler_new(",
+    "pub fn scheduler_ready_count(",
+    "pub fn scheduler_apply_step(",
+    "pub fn scheduler_enqueue_io(",
+    "pub fn scheduler_cancel_io_wait(",
+    "pub fn scheduler_poll_iocp(",
+]
+_HARNESS = """
+fn packet(ok: bool, fired: bool, key: u64, token: u64, bytes: u32, error: u32) -> IocpPollResult {
+    IocpPollResult { ok, fired, bytes, key, overlapped: token, win32_err: error }
+}
+fn port(p: IocpPollResult) -> IocpPort { IocpPort { port: 1, observation: p } }
+fn code(r: Result[Option[IocpPollResult], IocpDispatchError]) -> u64 {
+    match r {
+        Ok(Some(_)) => 1,
+        Ok(None) => 0,
+        Err(IocpDispatchError::UnknownRoute) => 2,
+        Err(IocpDispatchError::UnexpectedPacket) => 3,
+        Err(IocpDispatchError::PortFailure(e)) => 1000 +% widen_u64(e),
+        _ => 4,
+    }
+}
+fn reg(r: Result[Unit, IocpDispatchError]) -> u64 {
+    match r {
+        Ok(_) => 0,
+        Err(IocpDispatchError::DuplicateRoute) => 1,
+        Err(IocpDispatchError::DispatchFull) => 2,
+        _ => 3,
+    }
+}
+fn main() -> u64 {
+    let timeout = packet(true, false, 0, 0, 0, 0);
+    let mut d = iocp_dispatcher_new(port(timeout), 3);
+    if reg(iocp_dispatch_register(inout d, 5, 11)) != 0 { return 1; }
+    if reg(iocp_dispatch_register(inout d, 5, 12)) != 0 { return 2; }
+    if reg(iocp_dispatch_register(inout d, 6, 11)) != 0 { return 3; }
+    if reg(iocp_dispatch_register(inout d, 5, 11)) != 1 || reg(iocp_dispatch_register(inout d, 6, 13)) != 2 { return 4; }
+    if iocp_route_index(in d, 5, 12).unwrap_or(99) != 1 || iocp_route_index(in d, 6, 11).unwrap_or(99) != 2 { return 5; }
+    if code(iocp_dispatch_poll(inout d, 5, 13, 0)) != 2 || d.routes.len() != 3 { return 6; }
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 0 || d.routes.len() != 3 { return 7; }
+    d.port.observation = packet(false, false, 0, 0, 0, 87);
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 1087 || d.routes.len() != 3 { return 8; }
+    d.port.observation = packet(true, true, 5, 13, 1, 0);
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 3 || d.routes.len() != 3 { return 9; }
+    d.port.observation = packet(false, true, 5, 12, 0, 99);
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 0 || d.routes.len() != 3 { return 10; }
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 3 { return 11; }
+    d.port.observation = packet(true, true, 5, 11, 23, 0);
+    let mut s = scheduler_new();
+    scheduler_apply_step(inout s, StepKind::Io(11));
+    scheduler_apply_step(inout s, StepKind::Io(12));
+    if scheduler_poll_iocp(inout s, inout d, 5, 12, 27, 0) != Ok(true) { return 12; }
+    if s.in_flight != 1 || scheduler_ready_count(in s) != 1 || d.routes.len() != 2 { return 13; }
+    if let Some(entry) = s.ready.try_get(0) {
+        if entry.fiber_id != 27 { return 14; }
+        match entry.event { FiberEvent::IoErr(e) => if e != 99 { return 15; }, _ => return 16, };
+    } else { return 16; }
+    if iocp_route_index(in d, 6, 11).unwrap_or(99) != 1 { return 17; }
+    if scheduler_poll_iocp(inout s, inout d, 5, 11, 28, 0) != Ok(true) || s.in_flight != 0 { return 18; }
+    if let Some(entry) = s.ready.try_get(1) {
+        if entry.fiber_id != 28 { return 19; }
+        match entry.event { FiberEvent::IoOk(n) => if n != 23 { return 20; }, _ => return 20, };
+    } else { return 20; }
+    if code(iocp_dispatch_poll(inout d, 5, 11, 0)) != 2 { return 21; }
+    if iocp_dispatch_forget(inout d, 6, 11) || !d.routes.is_empty() { return 22; }
+    if reg(iocp_dispatch_register(inout d, 5, 14)) != 0 || reg(iocp_dispatch_register(inout d, 5, 15)) != 0 { return 23; }
+    d.port.observation = packet(true, true, 5, 15, 0, 0);
+    if code(iocp_dispatch_poll(inout d, 5, 14, 0)) != 0 { return 24; }
+    d.port.observation = packet(true, true, 5, 14, 42, 0);
+    match iocp_dispatch_poll_next(inout d, 0) {
+        Ok(Some(p)) => if p.overlapped != 15 || p.bytes != 0 { return 25; },
+        _ => return 25,
+    };
+    match iocp_dispatch_poll_next(inout d, 0) {
+        Ok(Some(p)) => if p.overlapped != 14 || p.bytes != 42 { return 26; },
+        _ => return 26,
+    };
+    if !d.routes.is_empty() { return 27; }
+    if reg(iocp_dispatch_register(inout d, 7, 1)) != 0 || reg(iocp_dispatch_register(inout d, 7, 2)) != 0 { return 28; }
+    d.port.observation = packet(false, true, 7, 2, 0, 88);
+    if code(iocp_dispatch_poll(inout d, 7, 1, 0)) != 0 { return 29; }
+    if !iocp_dispatch_forget(inout d, 7, 2) || d.routes.len() != 1 { return 30; }
+    scheduler_cancel_io_wait(inout s, 99);
+    if s.in_flight != 0 || scheduler_ready_count(in s) != 3 { return 31; }
+    if let Some(entry) = s.ready.try_get(2) {
+        match entry.event { FiberEvent::Cancelled => if entry.fiber_id != 99 { return 32; }, _ => return 32, };
+    } else { return 32; }
+    d.port.observation = timeout;
+    if scheduler_poll_iocp(inout s, inout d, 7, 1, 100, 0) != Ok(false) || scheduler_ready_count(in s) != 3 { return 33; }
+    42
+}
+"""
+# Exact source substitution, kernel observation, baseline and changed value,
+# first Linux native fixture rejection.
+_MUTANTS = [
+    ("token", "route.key == key && route.token == token", "route.key == key", "d2.map keys", "some [(5,11,false),(5,12,false)]", "some [(5,11,false)]", 2),
+    ("capacity", "dispatcher.routes.len() >= dispatcher.capacity", "dispatcher.routes.len() > dispatcher.capacity", "full.map (fun t => regCode t.1)", "some 2", "some 0", 4),
+    ("foreign", "if target == wanted {", "if target != wanted {", "bufferedOther.map (fun t => pollCode t.1)", "some 0", "some 1", 10),
+    ("duplicate", "Option::Some(_) => return Result::Err(IocpDispatchError::UnexpectedPacket),", "Option::Some(_) => {},", "repeatedOther.map (fun t => pollCode t.1)", "some 3", "some 0", 11),
+    ("swap", "dispatcher.routes.try_set(at, route);", "// omit replacement row", "wokeFirst.map (fun t => keys t.2.2)", "some [(5,11,false),(6,11,false)]", "some [(5,11,false),(5,12,true)]", 17),
+    ("counter", "s.in_flight = s.in_flight -% 1;", "s.in_flight = s.in_flight +% 1;", "wokeFirst.map (fun t => t.2.1.in_flight)", "some 1", "some 3", 13),
+    ("fiber", "                fiber_id,\n                packet.ok,", "                packet.key,\n                packet.ok,", "wokeFirst.map (fun t => readyRow t.2.1)", "some [(27,2,99)]", "some [(5,2,99)]", 14),
+    ("forget", "Option::Some(_) => true,\n            Option::None => false", "Option::Some(_) => false,\n            Option::None => false", "forgetBuffer.map (fun t => t.1)", "some true", "some false", 30),
+    ("next", "iocp_remove_route(inout dispatcher, i);\n                return Result::Ok(Option::Some(packet));", "iocp_remove_route(inout dispatcher, i);\n                return Result::Ok(Option::Some(IocpPollResult { ok: packet.ok, fired: packet.fired, bytes: packet.bytes +% 1, key: packet.key, overlapped: packet.overlapped, win32_err: packet.win32_err }));", "(nextFirst >>= fun t => nextTokens t.1)", "some (15,0)", "some (15,1)", 25),
+]
+
+def _require(ok, message):
+    if not ok:
+        fail(message)
+
+def _function(text, start):
+    _require(text.count(start) == 1, "Missing or ambiguous source definition: " + start)
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition("\n}")
+    _require(stop, "Unterminated source definition: " + start)
+    return start + body + stop
+
+def _between(text, start, end):
+    _require(text.count(start) == 1 and text.count(end) == 1, "Missing or ambiguous proof boundary")
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition(end)
+    _require(stop, "Reversed proof boundary")
+    return start + body
+
+def _project(text):
+    # The only external observation is the packet returned by iocp_poll_one.
+    # Supply it as a field of the projected port; no OS behavior is modeled.
+    original_port = _function(text, "pub copy struct IocpPort")
+    _require(original_port.count("    pub port: u64,") == 1, "Unexpected IOCP port layout")
+    port = original_port.replace("    pub port: u64,", "    pub port: u64,\n    observation: IocpPollResult,")
+    parts = [
+        _function(text, "pub copy struct IocpPollResult"),
+        port,
+        "fn iocp_poll_one(in port: IocpPort, timeout_ms: u32) -> IocpPollResult { port.observation }",
+    ]
+    parts.extend([_function(text, name) for name in _ROUTE + _SCHEDULER])
+    source = "\n\n".join(parts)
+    # Poll bodies stay unchanged; the projected host observation is pure.
+    return source.replace(" eff [Ffi[PulseSys]]", "") + "\n"
+
+def _audit(text, expected):
+    count = 0
+    for line in text.splitlines():
+        if "does not depend on any axioms" in line:
+            count += 1
+        elif "depends on axioms:" in line:
+            count += 1
+            _, _, tail = line.partition("depends on axioms:")
+            ax = tail.strip()
+            _require(ax.startswith("[") and ax.endswith("]"), "Malformed axiom report")
+            _require(all([a.strip() in _ALLOWED_AXIOMS for a in ax[1:-1].split(",")]), "Unexpected axiom: " + line)
+    _require(count == expected, "Incomplete axiom audit: %s" % count)
+
+def _extract(ctx, vesper, lean, work, source):
+    ctx.std.fs.write(work + "/unit.ves", source)
+    _require(capture(ctx, vesper, ["check", "unit.ves", "--json"], work).strip() == "[]", "Unexpected projection diagnostics")
+    check(ctx, vesper, ["emit", "unit.ves", "--emit", "lean", "-o", "IocpExtract.lean"], work)
+    check(ctx, lean, ["-o", "IocpExtract.olean", "IocpExtract.lean"], work)
+
+def _native(ctx, vesper, work, source, expected, baseline):
+    ctx.std.fs.write(work + "/native.ves", source + _HARNESS)
+    _require(capture(ctx, vesper, ["check", "native.ves", "--json"], work).strip() == "[]", "Unexpected fixture diagnostics")
+    if baseline:
+        for verb in ["run", "jit"]:
+            _require(capture(ctx, vesper, [verb, "native.ves"], work).strip() == str(expected), verb + " failed")
+    check(ctx, vesper, ["build", "native.ves", "-o", "native.bin"], work)
+    _require(command(ctx, work + "/native.bin", [], work).status().code == expected, "Unexpected native fixture exit: " + work)
+
+def _run(ctx):
+    raw = ctx.args.tool_args
+    _require(len(raw) == len(_TOOLS), _USAGE)
+    _require(ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64", "Expected Linux x86-64 for native fixture")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    lean, vesper = [root_path(cwd, path) if "/" in path or "\\" in path else path for path in raw]
+    source = _project(ctx.std.fs.read_to_string(root + "/" + _SOURCE))
+    proof = ctx.std.fs.read_to_string(root + "/" + _PROOF)
+    work = scratch_dir(ctx, "iocp-route-baseline-")
+    _extract(ctx, vesper, lean, work, source)
+    ctx.std.fs.write(work + "/IocpRouteProof.lean", proof)
+    _audit(capture(ctx, lean, ["IocpRouteProof.lean"], work, {"LEAN_PATH": work}), _AXIOM_REPORTS)
+    _native(ctx, vesper, work, source, _SUCCESS, True)
+    definitions = _between(proof, _DEFS_START, _DEFS_END)
+    for name, old, new, expr, expected, changed, exit_code in _MUTANTS:
+        _require(source.count(old) == 1, "Mutation is not one exact source occurrence: " + name)
+        mutant = source.replace(old, new)
+        work = scratch_dir(ctx, "iocp-route-mutant-" + name + "-")
+        _extract(ctx, vesper, lean, work, mutant)
+        ctx.std.fs.write(work + "/MutantProof.lean", """import IocpExtract
+open Vesper
+namespace Mutant
+%s
+theorem rejected : %s ≠ %s := by decide +kernel
+theorem changed : %s = %s := by decide +kernel
+#print axioms rejected
+#print axioms changed
+end Mutant
+""" % (definitions, expr, expected, expr, changed))
+        _audit(capture(ctx, lean, ["MutantProof.lean"], work, {"LEAN_PATH": work}), _MUTANT_REPORTS)
+        _native(ctx, vesper, work, mutant, exit_code, False)
+    return 0
+
+iocp_route_replay = task(
+    kind = "iocp-route-replay", group = ["manuscript"],
+    summary = "Kernel-check actual IOCP packet routing and scheduler wake with supplied host observations",
+    implementation = _run, args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)

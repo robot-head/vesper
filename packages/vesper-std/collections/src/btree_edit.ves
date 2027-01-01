@@ -604,8 +604,51 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let value = self.take_value(id, k);
         if n == 1 && self.height > 0 {
             self.drop_leaf(leaf, k);
+        } else if self.height > 0 {
+            self.merge_underfull_leaf(leaf, k);
         }
         value
+    }
+
+    // Coalesce a short leaf with the same-parent neighbour that will
+    // inherit its range when drop_leaf removes the child. The first
+    // child gives its range to the right sibling; every other child
+    // gives it to the left. Values stay in their dense arena.
+    fn merge_underfull_leaf(inout self, leaf: u64, k: K) {
+        let n = self.leaf_count(leaf);
+        if self.height == 0 || n == 0 || n >= LEAF_SPLIT_AT {
+            return;
+        }
+        let mut parent = self.root;
+        let mut h = self.height;
+        while h > 1 {
+            parent = self.kid(parent, self.child_slot(parent, k));
+            h = h -% 1;
+        }
+        let slot = self.child_slot(parent, k);
+        let separators = at(in self.icount.as_slice(), parent, 0);
+        if separators == 0 || slot > separators || self.kid(parent, slot) != leaf {
+            return;
+        }
+        let sibling_slot = if slot == 0 { 1 } else { slot -% 1 };
+        let sibling = self.kid(parent, sibling_slot);
+        let m = self.leaf_count(sibling);
+        if m == 0 || m > LEAF_WIDTH -% n {
+            return;
+        }
+        let from = leaf *% LEAF_WIDTH;
+        let to = sibling *% LEAF_WIDTH;
+        if slot == 0 {
+            // The right sibling's entries shift up before prepending
+            // the left entries. The existing copy helper handles overlap.
+            copy_leaf_entries(inout self.lkeys, inout self.lvids, to, to +% n, m, k, none_id());
+            copy_leaf_entries(inout self.lkeys, inout self.lvids, from, to, n, k, none_id());
+        } else {
+            copy_leaf_entries(inout self.lkeys, inout self.lvids, from, to +% m, n, k, none_id());
+        }
+        self.lcount.try_set(sibling, m +% n);
+        self.lcount.try_set(leaf, 0);
+        self.drop_leaf(leaf, k);
     }
 
     // Take the emptied `leaf`, whose range holds `k`, out of the tree, with
@@ -1002,5 +1045,177 @@ test {
             }
         }
         tree.is_empty() && tree.len() == 0 && tree.remove(0) == Option::None
+    }
+
+    // A split 17-key tree can coalesce from either side. The left-child
+    // case also relocates the last leaf into the emptied arena slot.
+    @test
+    fn test_merge_underfull_leaf_collapses_root() -> bool {
+        for right in [false, true] {
+            let mut tree = btree_new[u64, u64]();
+            for k in 0..17u64 {
+                if tree.insert(k, k) != Option::None {
+                    return false;
+                }
+            }
+            if tree.height != 1 || tree.lcount.len() != 2 {
+                return false;
+            }
+            if right {
+                if tree.remove(16) != Option::Some(16) || tree.remove(15) != Option::Some(15) {
+                    return false;
+                }
+            } else if tree.remove(0) != Option::Some(0) {
+                return false;
+            }
+            if tree.height != 0 || tree.lcount.len() != 1 || !tree.icount.is_empty() {
+                return false;
+            }
+            let mut cursor = tree.cursor_first();
+            for k in 0..17u64 {
+                let present = if right { k < 15 } else { k != 0 };
+                if present {
+                    if tree.entry(cursor) != Option::Some((k, k))
+                        || tree.get(k) != Option::Some(k)
+                    {
+                        return false;
+                    }
+                    cursor = tree.advance(cursor);
+                } else if tree.get(k).is_some() {
+                    return false;
+                }
+            }
+            if tree.entry(cursor).is_some() {
+                return false;
+            }
+        }
+        true
+    }
+
+    @test
+    fn test_merge_interior_leaf_retains_dense_ids() -> bool {
+        let mut tree = btree_new[u64, u64]();
+        for k in 0..64u64 {
+            tree.insert(k, k +% 100);
+        }
+        let before = tree.lcount.len();
+        if before < 3 || tree.remove(16) != Option::Some(116) || tree.lcount.len() +% 1 != before {
+            return false;
+        }
+        let mut cursor = tree.cursor_first();
+        for k in 0..64u64 {
+            if k != 16 {
+                if tree.entry(cursor) != Option::Some((k, k +% 100))
+                    || tree.get(k) != Option::Some(k +% 100)
+                {
+                    return false;
+                }
+                cursor = tree.advance(cursor);
+            } else if tree.get(k).is_some() {
+                return false;
+            }
+        }
+        if tree.entry(cursor).is_some() || tree.vals.len() != 63 || tree.vkeys.len() != 63 {
+            return false;
+        }
+        for i in 0..tree.vkeys.len() {
+            if let Option::Some(k) = tree.vkeys.try_get(i) {
+                if tree.position(k) != i {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    @test
+    fn test_merge_preserves_owned_value_positions() -> bool {
+        let mut tree = btree_new[u64, ChunkSeq[u64]]();
+        for k in 0..17u64 {
+            let mut value = ChunkSeq::new[u64]();
+            value.push(k);
+            value.push(k +% 100);
+            if let Option::Some(_) = tree.insert(k, sink value) {
+                return false;
+            }
+        }
+        match tree.remove(0) {
+            Option::Some(value) => {
+                if value.try_get(0) != Option::Some(0) || value.try_get(1) != Option::Some(100) {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+        if tree.lcount.len() != 1 || tree.height != 0 {
+            return false;
+        }
+        for k in 1..17u64 {
+            match tree.remove(k) {
+                Option::Some(value) => {
+                    if value.len() != 2
+                        || value.try_get(0) != Option::Some(k)
+                        || value.try_get(1) != Option::Some(k +% 100)
+                    {
+                        return false;
+                    }
+                },
+                Option::None => return false,
+            }
+        }
+        tree.is_empty()
+    }
+
+    // Every four-action sequence that removes/replaces either boundary
+    // key of an initially split leaf pair. Check operation answers, lookup
+    // and the cursor's sorted walk against a dense independent model.
+    @test
+    fn test_merge_differential_boundary_actions() -> bool {
+        for raw in 0..256u64 {
+            let mut sequence = raw;
+            let mut tree = btree_new[u64, u64]();
+            let mut model = ChunkSeq::new[Option[u64]]();
+            for k in 0..17u64 {
+                tree.insert(k, k);
+                model.push(Option::Some(k));
+            }
+            for step in 0..4u64 {
+                let action = sequence & 3;
+                sequence = sequence >> 2;
+                let key: u64 = if action < 2 { 0 } else { 16 };
+                let expected = model.try_get(key).unwrap_or(Option::None);
+                if action & 1 == 0 {
+                    if tree.remove(key) != expected {
+                        return false;
+                    }
+                    model.try_set(key, Option::None);
+                } else {
+                    let next = key +% 100 +% step;
+                    if tree.insert(key, next) != expected {
+                        return false;
+                    }
+                    model.try_set(key, Option::Some(next));
+                }
+                let mut cursor = tree.cursor_first();
+                let mut count: u64 = 0;
+                for k in 0..17u64 {
+                    let want = model.try_get(k).unwrap_or(Option::None);
+                    if tree.get(k) != want {
+                        return false;
+                    }
+                    if let Option::Some(value) = want {
+                        if tree.entry(cursor) != Option::Some((k, value)) {
+                            return false;
+                        }
+                        cursor = tree.advance(cursor);
+                        count = count +% 1;
+                    }
+                }
+                if tree.entry(cursor).is_some() || tree.len() != count {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }

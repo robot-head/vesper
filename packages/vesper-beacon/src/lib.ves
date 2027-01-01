@@ -877,3 +877,76 @@ pub fn ring_drain(
     ring_pop_front(inout ring, capacity, n);
     n
 }
+
+// One finished span as a row of the column ring (§34.3): 16 to a tile, with a
+// column per hot field. `schema_and_status` holds the call site's schema id
+// (`@span_schema`) above the status byte.
+pub tiled(16) copy struct SpanTileRow {
+    hot trace_id_hi: u64,
+    hot trace_id_lo: u64,
+    hot span_id: u64,
+    hot parent_span_id: u64,
+    hot start_unix_ns: u64,
+    hot duration_ns: u64,
+    hot schema_and_status: u64,
+    hot primary_attr_u64: u64,
+    cold trace_flags: u8,
+}
+
+const TILE_STATUS_BITS: u64 = 8;
+const TILE_STATUS_MASK: u64 = 255;
+
+pub fn schema_and_status(schema_id: u32, status: u8) -> u64 {
+    (widen_u64(schema_id) << TILE_STATUS_BITS) | widen_u64(status)
+}
+
+pub fn tile_schema_id(word: u64) -> u32 {
+    wrapping_u32(word >> TILE_STATUS_BITS)
+}
+
+pub fn tile_status(word: u64) -> u8 {
+    wrapping_u8(word & TILE_STATUS_MASK)
+}
+
+// Writes `row` into the columns after the newest record, or fails with the
+// ring unchanged. The caller sizes `rows` once: its length is the capacity,
+// and recording a span allocates nothing. `ring` is used as for `span_finish`,
+// and `ring_pop_front` removes what has been read.
+pub fn tile_ring_push(
+    inout rows: TiledSeq[SpanTileRow],
+    inout ring.{len, head}: RingState,
+    in row: SpanTileRow,
+) eff [Fail[FinishError]] {
+    let capacity = rows.len();
+    if ring.len == capacity {
+        Fail::raise(FinishError::QueueFull);
+    }
+    let at = ring_index(ring.head, ring.len, capacity);
+    rows.set(at, row);
+    ring.len = ring.len +% 1;
+}
+
+// The record `offset` places after the head (`offset < len`).
+pub fn tile_ring_row(
+    in rows: TiledSeq[SpanTileRow],
+    in ring: RingState,
+    offset: u64,
+) -> Option[SpanTileRow] {
+    if offset >= ring.len {
+        return Option::None;
+    }
+    Option::Some(rows.get(ring_index(ring.head, offset, rows.len())))
+}
+
+test {
+    fn test_call_sites_have_their_own_schema_ids() -> bool {
+        let first: u32 = @span_schema;
+        let second: u32 = @span_schema;
+        first != second && first != 0 && second != 0
+    }
+
+    fn test_a_schema_id_and_status_share_a_column() -> bool {
+        let word = schema_and_status(4294967295, 7);
+        tile_schema_id(word) == 4294967295 && tile_status(word) == 7
+    }
+}

@@ -166,7 +166,12 @@ use self::declare::{
     param_load_ty,
     param_load_width,
 };
-use self::freestanding::{FreestandingLog, freestanding_log_definition, freestanding_log_new};
+use self::freestanding::{
+    FreestandingLog,
+    freestanding_log_definition,
+    freestanding_log_new,
+    unmeasured_limit,
+};
 pub use self::freestanding::{FreestandingEntry, freestanding_entry};
 use self::generic::{
     HOMES_ENTRY,
@@ -189,7 +194,13 @@ use self::generic::{
 };
 use self::jit_exports::linked_text;
 use self::scope_threads::define_scope_runtime;
-use self::verification::{VERIFY_SOURCE, finish_audit, prepare_audit};
+use self::verification::{
+    VERIFY_SOURCE,
+    drop_stack_limits,
+    finish_audit,
+    freestanding_limits,
+    prepare_audit,
+};
 use self::wcsd::observe_body;
 // @vesper/native-lib: a library's native object built in Vesper over
 // @vesper/cranelift.
@@ -283,6 +294,7 @@ pub const MALFORMED: Str = "malformed native-lib request";
 // for another target is refused.
 const PHASED_AUDIT: Str = "capability verification of a library this large, which is built in phases, is not supported";
 const NO_AUDIT: Str = "`ConstTime`, `Realtime` and `DetFloat` code is checked in its machine code, which supports x86_64 and aarch64 targets only";
+const UNMEASURED_LIMIT: Str = "` cannot be checked: the function has no code of its own, only copies in its callers";
 pub const UNKNOWN_FUNCTION: Str = "a definition names an unknown function";
 const NOT_PLAIN: Str = "the body hook's plain gate refuses a definition: ";
 const NO_WALK_PROGRAM: Str = "the library IR pipeline refused the program: status ";
@@ -2384,6 +2396,17 @@ pub fn freestanding_object(in req: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[CodegenPr
         inout stats,
     );
     let mut r#out = ChunkSeq::new[u8]();
+    if ok {
+        if let Option::Some(limit) = unmeasured_limit(in fs_log) {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "@stack_limit on `".as_bytes());
+            message.extend(in fs_log.limit_names[limit.name_start..limit.name_end]);
+            message.extend(in UNMEASURED_LIMIT.as_bytes());
+            push64(inout r#out, FAILED);
+            put_str(inout r#out, in message.as_slice());
+            return r#out;
+        }
+    }
     push64(inout r#out, if ok { OK } else { FAILED });
     put_str(inout r#out, in bytes.as_slice());
     if ok {
@@ -3897,11 +3920,24 @@ pub fn define_into(
     let mut batch_big: u64 = 0;
     let arch = isa_triple_arch(in m);
     let mut log = clif_log_new(keep);
-    let checking = if executable {
+    let mut checking = if executable {
         r.pos < req.len()
     } else {
         !library_source.is_empty()
     };
+    // A freestanding image measures `@stack_limit` on its linked objects,
+    // and needs the audit only for what else the program declares.
+    if executable && checking && fs_log.keep {
+        let mut section = Reader { pos: r.pos, bad: false };
+        let (first, last) = section.span(in req);
+        if section.bad || last != req.len() {
+            return malformed();
+        }
+        match freestanding_limits(in m, in req[first..last], inout fs_log) {
+            Option::Some(audited) => checking = audited,
+            Option::None => return malformed(),
+        }
+    }
     match stats.coverage_arity {
         Option::Some(n) => {
             if !executable
@@ -3929,7 +3965,13 @@ pub fn define_into(
             library_source[0..library_source.len()]
         };
         match prepare_audit(in m, in d, in calls, in metadata, in provenance, executable) {
-            Option::Some(audit) => log.audits.push(sink audit),
+            Option::Some(audit) => {
+                let mut audit = audit;
+                if fs_log.keep {
+                    drop_stack_limits(inout audit);
+                }
+                log.audits.push(sink audit);
+            },
             Option::None => return malformed(),
         }
     }

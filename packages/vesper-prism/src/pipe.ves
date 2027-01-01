@@ -1,0 +1,120 @@
+// The bytes of a connection that a layer above the socket carries, as TLS
+// does. The server reads and writes what it always does; on a carried
+// connection the bytes go through here, and `server_pump` lends the program
+// each connection's pipe to turn one side into the other.
+use @vesper/tcp::{NetError, socket_shutdown_send, socket_transmit};
+
+// The most plaintext a connection holds for its layer to encode. What does not
+// fit stays in the server, which holds it to its own limits.
+const QUEUE_BYTES: u64 = 65536;
+// A connection whose layer has this much that the socket has not taken is not
+// read: what it reads could be answered with more.
+const WIRE_BYTES: u64 = 131072;
+
+pub struct Pipe {
+    // Whether a layer carries the connection. The rest is used only if so.
+    pub carried: bool,
+    // From the socket, for the layer to decode and clear.
+    pub received: ChunkSeq[u8],
+    // What the layer decoded, which the server takes.
+    pub decoded: ChunkSeq[u8],
+    // What the server has to send, for the layer to encode and clear.
+    pub queued: ChunkSeq[u8],
+    // What the layer encoded, for the socket.
+    pub wire: ChunkSeq[u8],
+    // How much of `wire` has left.
+    sent: u64,
+    // The layer sets this once it has set itself up, as TLS has by the end of
+    // its handshake. Until then the connection has `request_ms`.
+    pub ready: bool,
+    // The layer holds part of something it cannot decode yet, which counts as
+    // a request that is arriving.
+    pub partial: bool,
+    // The server has nothing more to queue: the layer says so to its peer.
+    pub ending: bool,
+    // The layer heard its peer say so.
+    pub heard_end: bool,
+    // The layer gave up. What is in `wire` says why.
+    pub failed: bool,
+    // Sending has been shut.
+    shut: bool,
+}
+
+pub fn pipe_new(carried: bool) -> Pipe {
+    Pipe {
+        carried,
+        received: ChunkSeq::new[u8](),
+        decoded: ChunkSeq::new[u8](),
+        queued: ChunkSeq::new[u8](),
+        wire: ChunkSeq::new[u8](),
+        sent: 0,
+        ready: false,
+        partial: false,
+        ending: false,
+        heard_end: false,
+        failed: false,
+        shut: false,
+    }
+}
+
+// Whether the layer has sent all it encoded.
+pub fn pipe_drained(in pipe: Pipe) -> bool {
+    pipe.sent == pipe.wire.len()
+}
+
+// Whether something queued or encoded has yet to reach the socket.
+pub fn pipe_waiting(in pipe: Pipe) -> bool {
+    !pipe.queued.is_empty() || !pipe_drained(in pipe)
+}
+
+// Whether the connection has room for what reading more may make it send.
+pub fn pipe_reads(in pipe: Pipe) -> bool {
+    pipe.wire.len() -% pipe.sent < WIRE_BYTES
+}
+
+// `socket_transmit` for either kind of connection: a carried one queues what
+// it has room for.
+pub fn pipe_transmit(
+    inout pipe.{carried, queued, sent, wire}: Pipe,
+    fd: i32,
+    in bytes: Slice[u8],
+    inout taken: u64,
+) -> Result[(), NetError] eff [Ffi[TcpNet]] {
+    if !pipe.carried {
+        return socket_transmit(fd, in bytes, inout taken);
+    }
+    let held = pipe.queued.len() +% (pipe.wire.len() -% pipe.sent);
+    if held < QUEUE_BYTES && taken < bytes.len() {
+        let room = QUEUE_BYTES -% held;
+        let left = bytes.len() -% taken;
+        let take = if left < room { left } else { room };
+        pipe.queued.extend(in bytes[taken..taken +% take]);
+        taken = taken +% take;
+    }
+    Result::Ok(())
+}
+
+// Send what the socket will take of what the layer encoded, and shut sending
+// once the last of an ending connection has left. True if bytes moved.
+pub fn pipe_flush(
+    inout pipe.{ending, queued, sent, shut, wire}: Pipe,
+    fd: i32,
+) -> Result[bool, NetError] eff [Ffi[TcpNet]] {
+    let before = pipe.sent;
+    if before < pipe.wire.len() {
+        match socket_transmit(fd, in pipe.wire.as_slice(), inout pipe.sent) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+    let moved = pipe.sent != before;
+    if pipe.sent == pipe.wire.len() {
+        pipe.wire.clear();
+        pipe.sent = 0;
+        if pipe.ending && pipe.queued.is_empty() && !pipe.shut {
+            socket_shutdown_send(fd);
+            pipe.shut = true;
+        }
+    }
+    Result::Ok(moved)
+}

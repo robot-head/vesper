@@ -1,0 +1,86 @@
+use @vesper/beacon::{
+    FinishError,
+    RingState,
+    SpanTileRow,
+    ring_new,
+    ring_pop_front,
+    schema_and_status,
+    tile_ring_push,
+    tile_ring_row,
+    tile_schema_id,
+};
+
+// More than one tile, so the ring ends inside a tile.
+const CAPACITY: u64 = 17;
+const SPANS: u64 = 40;
+const SCHEMA: u32 = 4294967295;
+const CHECK_PUSH: u64 = 1;
+const CHECK_ORDER: u64 = 2;
+const CHECK_LEFT: u64 = 3;
+const CHECK_FULL: u64 = 4;
+
+fn row(span_id: u64) -> SpanTileRow {
+    SpanTileRow {
+        trace_id_hi: 1,
+        trace_id_lo: 2,
+        span_id,
+        parent_span_id: 0,
+        start_unix_ns: 3,
+        duration_ns: 4,
+        schema_and_status: schema_and_status(SCHEMA, 0),
+        primary_attr_u64: span_id,
+        trace_flags: 1,
+    }
+}
+
+fn columns(capacity: u64) -> TiledSeq[SpanTileRow] {
+    let mut rows = TiledSeq::new[SpanTileRow]();
+    for _ in 0..capacity {
+        rows.push(row(0));
+    }
+    rows
+}
+
+// Whether the oldest record is span `span_id`.
+fn oldest_is(in rows: TiledSeq[SpanTileRow], in ring: RingState, span_id: u64) -> bool {
+    match tile_ring_row(in rows, ring, 0) {
+        Option::Some(got) =>
+            got.span_id == span_id
+                && got.primary_attr_u64 == span_id
+                && tile_schema_id(got.schema_and_status) == SCHEMA,
+        Option::None => false,
+    }
+}
+
+fn push(inout rows: TiledSeq[SpanTileRow], inout ring: RingState, span_id: u64) -> bool {
+    handle Fail[FinishError] in {
+        tile_ring_push(inout rows, inout ring, row(span_id));
+        true
+    } with {
+        return value => value,
+        raise(_, _) => false,
+    }
+}
+
+fn main() -> u64 {
+    let mut rows = columns(CAPACITY);
+    let mut ring = ring_new();
+    for i in 0..SPANS {
+        if !push(inout rows, inout ring, i) {
+            return CHECK_PUSH;
+        }
+        if ring.len == CAPACITY {
+            if !oldest_is(in rows, ring, i +% 1 -% CAPACITY) {
+                return CHECK_ORDER;
+            }
+            ring_pop_front(inout ring, CAPACITY, 1);
+        }
+    }
+    if ring.len != CAPACITY -% 1 || !oldest_is(in rows, ring, SPANS +% 1 -% CAPACITY) {
+        return CHECK_LEFT;
+    }
+    if !push(inout rows, inout ring, SPANS) || push(inout rows, inout ring, SPANS +% 1) {
+        return CHECK_FULL;
+    }
+    0
+}
