@@ -46,6 +46,20 @@ const ALERT_RECORD: u8 = 21;
 const VERSION_BYTE: u8 = 3;
 const FATAL: u8 = 2;
 const UNRECOGNIZED_NAME: u8 = 112;
+const HANDSHAKE_FAILURE: u8 = 40;
+const APPLICATION_RECORD: u8 = 23;
+const HANDSHAKE_RECORD: u8 = 22;
+const SERVER_HELLO: u8 = 2;
+// In a ClientHello record: the session id's length, after the record header,
+// the message header, the version and the random.
+const SESSION_ID_AT: u64 = 43;
+// In a ServerHello record: the random, and its first two bytes when the hello
+// asks for a retry (RFC 8446 section 4.1.3).
+const RANDOM_AT: u64 = 11;
+const RETRY_FIRST: u8 = 207;
+const RETRY_SECOND: u8 = 33;
+const KEY_SHARE: u64 = 51;
+const MESSAGE_LENGTH_AT: u64 = 6;
 
 // What a failed run of the two ends stopped on.
 const DONE: u64 = 0;
@@ -53,6 +67,7 @@ const SERVER_FAILED: u64 = 1;
 const CLIENT_FAILED: u64 = 2;
 const STALLED: u64 = 3;
 const NOT_ALERTED: u64 = 25;
+const NOT_RETRIED: u64 = 26;
 // A handshake raised where no check expects one.
 const FAULT: u64 = 30;
 // The server refused the client's certificate.
@@ -464,9 +479,8 @@ fn hex(value: u8) -> u64 {
     }
 }
 
-// Feed one recorded hello. `answered` is whether the server takes it.
-fn recorded(in line: Slice[u8], in identity: ServerIdentity, answered: bool) -> u64
-    eff [Ffi[Crypto]] {
+// Feed one recorded hello. `retry` is whether the server asks for another.
+fn recorded(in line: Slice[u8], in identity: ServerIdentity, retry: bool) -> u64 eff [Ffi[Crypto]] {
     let mut hello = ChunkSeq::new[u8]();
     let mut at: u64 = 0;
     while at +% 1 < line.len() {
@@ -478,29 +492,12 @@ fn recorded(in line: Slice[u8], in identity: ServerIdentity, answered: bool) -> 
         at = at +% 2;
     }
     let mut server = tls_server(NOW);
-    let outcome: Result[(), TlsError] = handle Fail[TlsError] in {
-        let _ = tls_server_feed(
-            inout server,
-            in identity,
-            in "h2".as_bytes(),
-            in hello.as_slice(),
-        );
-    } with {
-        return value => Result::Ok(value),
-        raise(error, _) => Result::Err(error),
-    };
-    let flight = tls_server_drain(inout server);
-    let taken = match outcome {
-        Result::Ok(_) => true,
-        Result::Err(error) => {
-            if error != TlsError::BadHandshake {
-                return 1;
-            }
-            false
-        },
-    };
-    if taken != answered || taken == tls_server_closed(in server) || flight.is_empty() {
-        return 2;
+    let flight = answer_to(inout server, in identity, in hello.as_slice());
+    if tls_server_closed(in server)
+        || !is_server_hello(in flight.as_slice())
+        || asks_retry(in flight.as_slice()) != retry
+    {
+        return 1;
     }
     0
 }
@@ -521,10 +518,10 @@ fn hellos() -> u64 eff [Ffi[Crypto]] {
         while end < text.len() && text.try_get(end) != Option::Some(10) {
             end = end +% 1;
         }
-        // `H` is a hello the server answers, `R` one it refuses.
+        // `H` is a hello the server answers, `A` one it asks to retry.
         let kind = text.try_get(start).unwrap_or(0);
-        if kind == 72 || kind == 82 {
-            if recorded(in text[(start +% 2)..end], in identity, kind == 72) != 0 {
+        if kind == 72 || kind == 65 {
+            if recorded(in text[(start +% 2)..end], in identity, kind == 65) != 0 {
                 return 2;
             }
             seen = seen +% 1;
@@ -533,6 +530,126 @@ fn hellos() -> u64 eff [Ffi[Crypto]] {
     }
     if seen != 2 {
         return 3;
+    }
+    0
+}
+
+// The big-endian number of `width` bytes at `at`.
+fn number_at(in bytes: Slice[u8], at: u64, width: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..width {
+        value = (value << OCTET_BITS) | widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+    }
+    value
+}
+
+fn put_at(inout bytes: ChunkSeq[u8], at: u64, width: u64, value: u64) {
+    for i in 0..width {
+        let shift = (width -% 1 -% i) *% OCTET_BITS;
+        let _ = bytes.try_set(at +% i, wrapping_u8(wrapping_shr_u64(value, wrapping_u32(shift))));
+    }
+}
+
+// The ClientHello record `hello` with no key share in its key share extension.
+fn without_share(in hello: Slice[u8]) -> ChunkSeq[u8] {
+    let mut at = SESSION_ID_AT +% 1 +% number_at(in hello, SESSION_ID_AT, 1);
+    at = at +% 2 +% number_at(in hello, at, 2);
+    at = at +% 1 +% number_at(in hello, at, 1);
+    let extensions_at = at;
+    at = at +% 2;
+    let mut cut = ChunkSeq::new[u8]();
+    while at < hello.len() {
+        let kind = number_at(in hello, at, 2);
+        let size = number_at(in hello, at +% 2, 2);
+        let next = at +% 4 +% size;
+        if kind == KEY_SHARE {
+            cut.extend(in hello[0..at]);
+            // An empty list of shares.
+            let mut empty = ChunkSeq::new[u8]();
+            empty.resize(6, 0);
+            put_at(inout empty, 0, 2, KEY_SHARE);
+            put_at(inout empty, 2, 2, 2);
+            cut.extend(in empty.as_slice());
+            let end = hello.len();
+            cut.extend(in hello[next..end]);
+            let removed = hello.len() -% cut.len();
+            let extensions = number_at(in hello, extensions_at, 2) -% removed;
+            put_at(inout cut, extensions_at, 2, extensions);
+            let message = number_at(in hello, MESSAGE_LENGTH_AT, 3) -% removed;
+            put_at(inout cut, MESSAGE_LENGTH_AT, 3, message);
+            let record = number_at(in hello, LENGTH_AT, 2) -% removed;
+            put_at(inout cut, LENGTH_AT, 2, record);
+            return cut;
+        }
+        at = next;
+    }
+    cut
+}
+
+fn is_server_hello(in records: Slice[u8]) -> bool {
+    records.try_get(0) == Option::Some(HANDSHAKE_RECORD)
+        && records.try_get(RECORD_HEADER) == Option::Some(SERVER_HELLO)
+}
+
+fn asks_retry(in records: Slice[u8]) -> bool {
+    records.try_get(RANDOM_AT) == Option::Some(RETRY_FIRST)
+        && records.try_get(RANDOM_AT +% 1) == Option::Some(RETRY_SECOND)
+}
+
+// What the server sends for `bytes`, or nothing if it refuses them.
+fn answer_to(
+    inout server: TlsServer,
+    in identity: ServerIdentity,
+    in bytes: Slice[u8],
+) -> ChunkSeq[u8] eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        let _ = tls_server_feed(inout server, in identity, in "h2".as_bytes(), in bytes);
+    } with {
+        return value => value,
+        raise(_, _) => {},
+    };
+    tls_server_drain(inout server)
+}
+
+// A client that can use x25519 but sent no share for it is asked once for one.
+fn retried() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
+    let Option::Some(identity) = server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) else {
+        return 1;
+    };
+    let mut run = open(
+        in "localhost".as_bytes(),
+        in "h2".as_bytes(),
+        in include_str("data/ca.pem").as_bytes(),
+        NOW,
+        NOW,
+    );
+    let shared = tls_drain(inout run.client);
+    let bare = without_share(in shared.as_slice());
+    let retry = answer_to(inout run.server, in identity, in bare.as_slice());
+    if !is_server_hello(in retry.as_slice()) || !asks_retry(in retry.as_slice()) {
+        return 2;
+    }
+    // The second hello is answered with a ServerHello and, under the new keys,
+    // the server's flight.
+    let flight = answer_to(inout run.server, in identity, in shared.as_slice());
+    let first = RECORD_HEADER +% number_at(in flight.as_slice(), LENGTH_AT, 2);
+    if !is_server_hello(in flight.as_slice())
+        || asks_retry(in flight.as_slice())
+        || flight.as_slice().try_get(first) != Option::Some(APPLICATION_RECORD)
+    {
+        return 3;
+    }
+    let mut stubborn = tls_server(NOW);
+    let _ = answer_to(inout stubborn, in identity, in bare.as_slice());
+    let alert = answer_to(inout stubborn, in identity, in bare.as_slice());
+    if alert.as_slice().try_get(0) != Option::Some(ALERT_RECORD)
+        || alert.as_slice().try_get(RECORD_HEADER +% 1) != Option::Some(HANDSHAKE_FAILURE)
+        || !tls_server_closed(in stubborn)
+    {
+        return 4;
     }
     0
 }
@@ -619,6 +736,9 @@ fn checks() -> u64 eff [Ffi[Crypto], Fail[TlsError]] {
     }
     if alerted() != 0 {
         return NOT_ALERTED;
+    }
+    if retried() != 0 {
+        return NOT_RETRIED;
     }
     let mutual_result = client_certificates();
     if mutual_result != 0 {

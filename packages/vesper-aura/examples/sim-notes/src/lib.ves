@@ -1,0 +1,200 @@
+// A notes application and its simulated UI tests (manuscript §40.6):
+// keyboard navigation across two windows, a race between two searches and a
+// close that must not lose a bookmark. Run them with
+// `vesper test --sim-ui packages/vesper-aura/examples/sim-notes`.
+use @vesper/aura::sim_ui::{
+    CloseDecision,
+    Key,
+    Role,
+    SimAura,
+    UiBackend,
+    UiEvent,
+    UiEventKind,
+    UiThread,
+    View,
+    accessibility,
+    active_window,
+    audit,
+    button,
+    close_window,
+    find,
+    focused_key,
+    is_open,
+    label,
+    open_window,
+    press,
+    sim_aura,
+    text_input,
+    type_text,
+    value,
+    view,
+};
+
+linear effect Storage {
+    fn write(address: u64, value: u64) -> u64;
+    fn read(address: u64) -> u64;
+    fn flush() -> u64;
+    fn crash();
+}
+
+// Node keys within a window.
+const QUERY: u64 = 1;
+const SEARCH: u64 = 2;
+const RESULTS: u64 = 3;
+const BOOKMARK: u64 = 4;
+
+// Handlers the views and requests name.
+const ON_QUERY: u64 = 1;
+const ON_SEARCH: u64 = 2;
+const ON_RESULTS: u64 = 3;
+const ON_BOOKMARK: u64 = 4;
+
+// Where the bookmark and its commit record are stored.
+const BOOKMARK_SLOT: u64 = 1;
+const COMMIT_SLOT: u64 = 2;
+// Wide enough that a torn write of its low half is not the whole value.
+const BOOKMARK_VALUE: u64 = 0x0000_0007_0000_0009;
+const COMMITTED: u64 = 1;
+
+pub struct Notes {
+    query: ChunkSeq[u8],
+    // The request whose answer the window shows next, and the one it shows.
+    requested: u64,
+    shown: u64,
+    bookmarked: bool,
+}
+
+pub fn notes() -> Notes {
+    Notes { query: ChunkSeq::new[u8](), requested: 0, shown: 0, bookmarked: false }
+}
+
+fn editor(in app: Notes) -> View {
+    let mut v = view();
+    text_input(inout v, 0, QUERY, in "Query", in app.query.as_slice(), ON_QUERY);
+    button(inout v, 0, SEARCH, in "Search", ON_SEARCH);
+    button(inout v, 0, BOOKMARK, in "Bookmark", ON_BOOKMARK);
+    label(inout v, 0, RESULTS, in "Results");
+    v
+}
+
+// The application, over any backend.
+pub fn update[B: UiBackend](
+    inout ui: B,
+    inout app.{bookmarked, requested, shown}: Notes,
+    event: UiEvent,
+) {
+    if event.kind == UiEventKind::Click && event.handler == ON_SEARCH {
+        app.requested = app.requested +% 1;
+        ui.request(event.window, ON_RESULTS, app.requested);
+    } else if event.kind == UiEventKind::Click && event.handler == ON_BOOKMARK {
+        app.bookmarked = true;
+    } else if event.kind == UiEventKind::Completed
+        && event.handler == ON_RESULTS
+        && event.value == app.requested
+    {
+        // A slower answer to an earlier search must not replace a newer one.
+        app.shown = event.value;
+    }
+}
+
+// Stores the bookmark, then the record that says it is whole.
+fn save_bookmark() -> bool eff [Storage] {
+    let _ = Storage::write(BOOKMARK_SLOT, BOOKMARK_VALUE);
+    if Storage::flush() != 1 {
+        return false;
+    }
+    let _ = Storage::write(COMMIT_SLOT, COMMITTED);
+    Storage::flush() == 1
+}
+
+// Answers a close request: a window with an unsaved bookmark closes only once
+// the bookmark is on the disk.
+pub fn close[B: UiBackend](
+    inout ui: B,
+    inout app.{bookmarked}: Notes,
+    sink decision: CloseDecision,
+) eff [Storage] {
+    if !app.bookmarked {
+        ui.allow_close(sink decision);
+    } else if save_bookmark() {
+        app.bookmarked = false;
+        ui.allow_close(sink decision);
+    } else {
+        ui.veto(sink decision);
+    }
+}
+
+fn open_notes(inout ui: SimAura, in app: Notes) -> u64 {
+    let window = ui.open_window(in "Notes");
+    let _ = ui.render(window, in editor(in app));
+    window
+}
+
+@test
+fn keyboard_reaches_both_windows() -> bool eff [UiThread] {
+    let app = notes();
+    let mut ui = sim_aura();
+    let first = open_notes(inout ui, in app);
+    let second = ui.open_window(in "Preferences");
+    let mut preferences = view();
+    button(inout preferences, 0, SEARCH, in "Reset", ON_SEARCH);
+    let _ = ui.render(second, in preferences);
+    press(inout ui, Key::Tab);
+    let in_second = active_window(in ui) == second && focused_key(in ui) == Option::Some(SEARCH);
+    press(inout ui, Key::NextWindow);
+    press(inout ui, Key::Tab);
+    press(inout ui, Key::Tab);
+    press(inout ui, Key::ShiftTab);
+    let typed = type_text(inout ui, in "raft");
+    in_second
+        && typed
+        && active_window(in ui) == first
+        && focused_key(in ui) == Option::Some(QUERY)
+        && value(in ui, first, QUERY).as_slice().eq(in "raft".as_bytes())
+        && find(in ui, first, Role::Button, in "Search") == Option::Some(SEARCH)
+        && accessibility(in ui, first).len() == 5
+        && audit(in ui) == 0
+}
+
+// Two searches are in flight at once, so their answers arrive in either
+// order. The window must end on the second.
+@test
+fn a_slow_search_never_replaces_a_newer_one() -> bool eff [UiThread] {
+    let mut app = notes();
+    let mut ui = sim_aura();
+    let window = open_notes(inout ui, in app);
+    press(inout ui, Key::Tab);
+    press(inout ui, Key::Tab);
+    press(inout ui, Key::Enter);
+    press(inout ui, Key::Enter);
+    loop {
+        match ui.next_event() {
+            Option::Some(event) => update(inout ui, inout app, event),
+            Option::None => break,
+        }
+    }
+    app.requested == 2 && app.shown == 2 && is_open(in ui, window)
+}
+
+// Closing with an unsaved bookmark, with the power failing at any flush: a
+// closed window means the bookmark survived.
+@test(fault_profile = TornWalSector)
+fn a_closed_window_keeps_its_bookmark() -> bool eff [UiThread, Storage] {
+    let mut app = notes();
+    app.bookmarked = true;
+    let mut ui = sim_aura();
+    let window = open_notes(inout ui, in app);
+    let asked = match ui.request_close(window) {
+        Option::Some(decision) => {
+            let belongs = close_window(in decision) == window;
+            close(inout ui, inout app, sink decision);
+            belongs
+        },
+        Option::None => false,
+    };
+    let closed = !is_open(in ui, window);
+    Storage::crash();
+    let durable = Storage::read(COMMIT_SLOT) == COMMITTED
+        && Storage::read(BOOKMARK_SLOT) == BOOKMARK_VALUE;
+    asked && (!closed || durable)
+}

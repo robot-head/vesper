@@ -436,17 +436,17 @@ pub unsafe extern "C" fn vcr_hmac(
         // HMAC accepts keys of every length.
         match alg {
             hash::SHA256 => {
-                let mut m = <Hmac<Sha256> as Mac>::new_from_slice(key).expect("any key length");
+                let mut m = <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("any key length");
                 m.update(data);
                 out.copy_from_slice(&m.finalize().into_bytes());
             }
             hash::SHA384 => {
-                let mut m = <Hmac<Sha384> as Mac>::new_from_slice(key).expect("any key length");
+                let mut m = <Hmac<Sha384> as KeyInit>::new_from_slice(key).expect("any key length");
                 m.update(data);
                 out.copy_from_slice(&m.finalize().into_bytes());
             }
             _ => {
-                let mut m = <Hmac<Sha512> as Mac>::new_from_slice(key).expect("any key length");
+                let mut m = <Hmac<Sha512> as KeyInit>::new_from_slice(key).expect("any key length");
                 m.update(data);
                 out.copy_from_slice(&m.finalize().into_bytes());
             }

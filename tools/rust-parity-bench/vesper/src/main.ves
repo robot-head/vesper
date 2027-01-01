@@ -1,0 +1,213 @@
+// Entry point for the Vesper vs. Rust parity benchmark binary.
+//
+// Usage:
+//   vesper-parity-bench list
+//   vesper-parity-bench <workload> <iterations> <seed>
+//
+// Prints `<elapsed_ns> <checksum_u64>` to stdout using the platform monotonic
+// clock around the timed workload loop.
+use @vesper-std/env::{arg_bytes, arg_count};
+use @vesper-std/fmt::{parse_u64, write_str, write_u64};
+use @vesper-std/fs::{IoError, write_stderr, write_stdout};
+use @vesper-std/process::monotonic_nanos;
+
+use self::abstractions::{
+    bench_closures_higher_order,
+    bench_stream_transducers,
+    bench_traits_named_models,
+};
+use self::common::{SPLITMIX_GAMMA, mix_checksum};
+use self::effects::{
+    bench_continuation_fission,
+    bench_effect_fail_shortcircuit,
+    bench_effect_state_fold,
+};
+use self::memory::{bench_region_arena_table, bench_tiled_columnar_scan};
+use self::numeric::{bench_f64_matmul_fma, bench_f64_nbody, bench_jacobi_stencil_1d};
+use self::ownership::{
+    bench_disjoint_projections,
+    bench_fip_tree_rewrite,
+    bench_linear_raii_guards,
+};
+use self::parallel::{bench_parallel_pulse_reduce, bench_simd_lanes_scan};
+use self::scalar::{bench_branch_recursion, bench_checked_arith, bench_modular_bitmix};
+use self::stdlib::{
+    bench_cache_btree_ordered,
+    bench_crypto_hashing,
+    bench_flat_table_map,
+    bench_intern_and_codec,
+    bench_persistent_sek,
+    bench_slice_introsort,
+};
+
+const EXIT_OK: i32 = 0;
+const EXIT_USAGE: i32 = 2;
+const EXIT_UNKNOWN_WORKLOAD: i32 = 3;
+const EXIT_CLOCK_UNAVAILABLE: i32 = 4;
+const EXIT_IO_FAILURE: i32 = 5;
+
+const ARG_CMD: u64 = 1;
+const ARG_ITERS: u64 = 2;
+const ARG_SEED: u64 = 3;
+const MIN_LIST_ARGC: u64 = 2;
+const RUN_ARGC: u64 = 4;
+const OUT_LINE_CAP: u64 = 48;
+
+const WORKLOAD_LIST_TEXT: Str = "checked_arith\nmodular_bitmix\nbranch_recursion\nf64_nbody\nf64_matmul_fma\njacobi_stencil_1d\ndisjoint_projections\nfip_tree_rewrite\nlinear_raii_guards\neffect_state_fold\neffect_fail_shortcircuit\ncontinuation_fission\nclosures_higher_order\ntraits_named_models\nstream_transducers\nregion_arena_table\ntiled_columnar_scan\nslice_introsort\nflat_table_map\ncache_btree_ordered\npersistent_sek\nintern_and_codec\ncrypto_hashing\nsimd_lanes_scan\nparallel_pulse_reduce\n";
+const USAGE_TEXT: Str = "usage: vesper-parity-bench <list | workload iterations seed>\n";
+
+fn eq_str(in bytes: Slice[u8], in target: Str) -> bool {
+    bytes.eq(in target.as_bytes())
+}
+
+fn run_single(in name: Slice[u8], seed: u64) -> Option[u64] eff [IoReap @<= 1, EscrowMem @<= 8] {
+    if eq_str(in name, in "checked_arith") {
+        Option::Some(bench_checked_arith(seed))
+    } else if eq_str(in name, in "modular_bitmix") {
+        Option::Some(bench_modular_bitmix(seed))
+    } else if eq_str(in name, in "branch_recursion") {
+        Option::Some(bench_branch_recursion(seed))
+    } else if eq_str(in name, in "f64_nbody") {
+        Option::Some(bench_f64_nbody(seed))
+    } else if eq_str(in name, in "f64_matmul_fma") {
+        Option::Some(bench_f64_matmul_fma(seed))
+    } else if eq_str(in name, in "jacobi_stencil_1d") {
+        Option::Some(bench_jacobi_stencil_1d(seed))
+    } else if eq_str(in name, in "disjoint_projections") {
+        Option::Some(bench_disjoint_projections(seed))
+    } else if eq_str(in name, in "fip_tree_rewrite") {
+        Option::Some(bench_fip_tree_rewrite(seed))
+    } else if eq_str(in name, in "linear_raii_guards") {
+        Option::Some(bench_linear_raii_guards(seed))
+    } else if eq_str(in name, in "effect_state_fold") {
+        Option::Some(bench_effect_state_fold(seed))
+    } else if eq_str(in name, in "effect_fail_shortcircuit") {
+        Option::Some(bench_effect_fail_shortcircuit(seed))
+    } else if eq_str(in name, in "continuation_fission") {
+        Option::Some(bench_continuation_fission(seed))
+    } else if eq_str(in name, in "closures_higher_order") {
+        Option::Some(bench_closures_higher_order(seed))
+    } else if eq_str(in name, in "traits_named_models") {
+        Option::Some(bench_traits_named_models(seed))
+    } else if eq_str(in name, in "stream_transducers") {
+        Option::Some(bench_stream_transducers(seed))
+    } else if eq_str(in name, in "region_arena_table") {
+        Option::Some(bench_region_arena_table(seed))
+    } else if eq_str(in name, in "tiled_columnar_scan") {
+        Option::Some(bench_tiled_columnar_scan(seed))
+    } else if eq_str(in name, in "slice_introsort") {
+        Option::Some(bench_slice_introsort(seed))
+    } else if eq_str(in name, in "flat_table_map") {
+        Option::Some(bench_flat_table_map(seed))
+    } else if eq_str(in name, in "cache_btree_ordered") {
+        Option::Some(bench_cache_btree_ordered(seed))
+    } else if eq_str(in name, in "persistent_sek") {
+        Option::Some(bench_persistent_sek(seed))
+    } else if eq_str(in name, in "intern_and_codec") {
+        Option::Some(bench_intern_and_codec(seed))
+    } else if eq_str(in name, in "crypto_hashing") {
+        Option::Some(bench_crypto_hashing(seed))
+    } else if eq_str(in name, in "simd_lanes_scan") {
+        Option::Some(bench_simd_lanes_scan(seed))
+    } else if eq_str(in name, in "parallel_pulse_reduce") {
+        Option::Some(bench_parallel_pulse_reduce(seed))
+    } else {
+        Option::None
+    }
+}
+
+fn cli_main() -> i32
+    eff [IoReap @<= 1, EscrowMem @<= 8, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Fail[IoError]] {
+    let argc = arg_count();
+    if argc < MIN_LIST_ARGC {
+        write_stderr(in USAGE_TEXT.as_bytes());
+        return EXIT_USAGE;
+    }
+    let cmd = match arg_bytes(ARG_CMD) {
+        Option::Some(b) => b,
+        Option::None => {
+            write_stderr(in USAGE_TEXT.as_bytes());
+            return EXIT_USAGE;
+        },
+    };
+    if eq_str(in cmd.as_slice(), in "list") {
+        write_stdout(in WORKLOAD_LIST_TEXT.as_bytes());
+        return EXIT_OK;
+    }
+    if argc != RUN_ARGC {
+        write_stderr(in USAGE_TEXT.as_bytes());
+        return EXIT_USAGE;
+    }
+    let iters_raw = match arg_bytes(ARG_ITERS) {
+        Option::Some(b) => b,
+        Option::None => return EXIT_USAGE,
+    };
+    let seed_raw = match arg_bytes(ARG_SEED) {
+        Option::Some(b) => b,
+        Option::None => return EXIT_USAGE,
+    };
+    let iterations = match parse_u64(in iters_raw.as_slice()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => {
+            write_stderr(in USAGE_TEXT.as_bytes());
+            return EXIT_USAGE;
+        },
+    };
+    let base_seed = match parse_u64(in seed_raw.as_slice()) {
+        Result::Ok(n) => n,
+        Result::Err(_) => {
+            write_stderr(in USAGE_TEXT.as_bytes());
+            return EXIT_USAGE;
+        },
+    };
+    if iterations == 0 {
+        write_stderr(in USAGE_TEXT.as_bytes());
+        return EXIT_USAGE;
+    }
+
+    let start_ns = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => return EXIT_CLOCK_UNAVAILABLE,
+    };
+
+    let mut total_checksum: u64 = 0;
+    for iter in 0..iterations {
+        let iter_seed = base_seed +% (iter *% SPLITMIX_GAMMA);
+        match run_single(in cmd.as_slice(), iter_seed) {
+            Option::Some(digest) => {
+                total_checksum = mix_checksum(total_checksum, digest);
+            },
+            Option::None => {
+                write_stderr(in "unknown workload\n".as_bytes());
+                return EXIT_UNKNOWN_WORKLOAD;
+            },
+        }
+    }
+
+    let end_ns = match monotonic_nanos() {
+        Option::Some(t) => t,
+        Option::None => return EXIT_CLOCK_UNAVAILABLE,
+    };
+    let elapsed_ns = if end_ns >= start_ns {
+        end_ns -% start_ns
+    } else {
+        0
+    };
+
+    let mut out_line = ChunkSeq::with_capacity[u8](OUT_LINE_CAP);
+    write_u64(inout out_line, elapsed_ns);
+    write_str(inout out_line, in " ");
+    write_u64(inout out_line, total_checksum);
+    write_str(inout out_line, in "\n");
+    write_stdout(in out_line.as_slice());
+    EXIT_OK
+}
+
+pub fn main() -> i32 eff [IoReap @<= 1, EscrowMem @<= 8, Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess]] {
+    handle Fail[IoError] in {
+        cli_main()
+    } with {
+        return code => code,
+        raise(_, _) => EXIT_IO_FAILURE,
+    }
+}

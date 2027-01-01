@@ -16,6 +16,7 @@
 // and `{"o":DISPLAY}`. This module writes them; the caller reads the ones it
 // receives and builds the values with `make_tuple` and `make_data`.
 
+use @vesper-std/sugar::guard;
 use @vesper/check-data::names::PULSE_SCHEDULER;
 use @vesper/check-data::util::{add, inc, n32, push_decimal, u32_at, u64_at};
 use @vesper/check-data::world::{Variant, constructor};
@@ -24,7 +25,6 @@ use self::machine::{
     Agg,
     M,
     NONE32,
-    NONE64,
     PASS_INOUT,
     T_BOOL,
     T_DATA,
@@ -37,7 +37,9 @@ use self::machine::{
     boxed_object,
     display,
     field_order,
+    find_constructor,
     kid,
+    lends_no_element,
     make,
     ordered_field,
     push_kid,
@@ -155,13 +157,15 @@ pub fn make_data(
     in names: ChunkSeq[u32],
     in values: ChunkSeq[Val],
 ) -> Option[Val] {
-    let mut found = constructor(in machine.ctx.world, named, ctor);
-    if found == NONE64 {
-        found = constructor(in machine.ctx.world, NONE32, ctor);
-    }
-    if found == NONE64 {
+    let qualified = find_constructor(in machine.ctx.world, named, ctor);
+    let fallback = if qualified.is_some() {
+        qualified
+    } else {
+        find_constructor(in machine.ctx.world, NONE32, ctor)
+    };
+    guard let Option::Some(found) = fallback else {
         return Option::None;
-    }
+    };
     let variant = machine.ctx.world.variant(found & VARIANT_MASK);
     let field_count = widen_u64(variant.fc);
     if names.len() != field_count {
@@ -170,15 +174,15 @@ pub fn make_data(
     let mut ordered: ChunkSeq[Val] = ChunkSeq::new[Val]();
     for f in 0..field_count {
         let field = machine.ctx.world.field(add(widen_u64(variant.fa), f));
-        let mut at = NONE64;
+        let mut at: Option[u64] = Option::None;
         for j in 0..names.len() {
             if u32_at(in names, j) == field.name {
-                at = j;
+                at = Option::Some(j);
             }
         }
-        if at == NONE64 {
+        guard let Option::Some(at) = at else {
             return Option::None;
-        }
+        };
         ordered.push(self::machine::val_at(in values, at));
     }
     let start = machine.kids.len();
@@ -270,7 +274,7 @@ pub fn write_argument(inout machine: M, index: u64, updated: Val) -> u64 {
     if index >= machine.arg_vals.len() || u64_at(in machine.arg_passes, index) != PASS_INOUT {
         return WRITE_NOT_MUTABLE;
     }
-    if u64_at(in machine.arg_roots, index) == 0 && u64_at(in machine.arg_elems, index) == 0 {
+    if u64_at(in machine.arg_roots, index) == 0 && lends_no_element(in machine.arg_elems, index) {
         return WRITE_NO_PLACE;
     }
     self::machine::write_arg_place(inout machine, index, updated);
@@ -377,18 +381,18 @@ fn bits_of(kind: u8) -> u64 {
 // The constructor a data value was made with. A value does not carry its
 // type, so this is the first variant of its name that has its fields, or the
 // first of its name when none does.
-fn constructor_of(in machine: M, aggregate: Agg) -> u64 {
+fn constructor_of(in machine: M, aggregate: Agg) -> Option[u64] {
     for i in 0..machine.ctx.world.adts.len() {
         let adt = machine.ctx.world.adt(n32(i));
         for j in 0..widen_u64(adt.vn) {
             let at = add(widen_u64(adt.va), j);
             let variant = machine.ctx.world.variant(at);
             if variant.name == aggregate.ctor && has_fields(in machine, variant, aggregate) {
-                return (i *% ADT_SHIFT) +% at;
+                return Option::Some((i *% ADT_SHIFT) +% at);
             }
         }
     }
-    constructor(in machine.ctx.world, NONE32, aggregate.ctor)
+    find_constructor(in machine.ctx.world, NONE32, aggregate.ctor)
 }
 
 // Whether the fields of `aggregate` are exactly those of `variant`.
@@ -416,11 +420,11 @@ fn put_data(in machine: M, value: Val, inout r#out: ChunkSeq[u8], depth: u64) {
     let aggregate = agg(in machine, value);
     put(inout r#out, "{\"d\":[");
     let found = constructor_of(in machine, aggregate);
-    if found == NONE64 {
-        put_json_string(inout r#out, in "".as_bytes());
-    } else {
+    if let Option::Some(found) = found {
         let adt = machine.ctx.world.adt(n32(found / ADT_SHIFT));
         put_json_name(in machine, adt.name, inout r#out);
+    } else {
+        put_json_string(inout r#out, in "".as_bytes());
     }
     r#out.push(COMMA);
     put_json_name(in machine, aggregate.ctor, inout r#out);

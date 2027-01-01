@@ -273,25 +273,33 @@ pub fn hostc_new(sink host: SimHost, fuel: u64) -> Hostc {
 // step can publish its result and wake that waiter. Named entries have
 // no result to deliver, while a typed callback retains even a false value.
 copy struct Child {
-    parent: u64,
+    parent: Option[u64],
     pinned: bool,
     joined: bool,
-    waiter: u64,
+    waiter: Option[u64],
     // A receive and a join on this child can be pending together.
     slot: u64,
-    delivery: u64,
+    delivery: Option[u64],
     expected: u64,
     answer: Option[u64],
 }
 
+// Whether `child` was spawned by the instance `i`.
+fn child_of(child: Child, i: u64) -> bool {
+    match child.parent {
+        Option::Some(parent) => parent == i,
+        Option::None => false,
+    }
+}
+
 fn unscoped() -> Child {
     Child {
-        parent: NONE,
+        parent: Option::None,
         pinned: false,
         joined: false,
-        waiter: NONE,
+        waiter: Option::None,
         slot: 0,
-        delivery: NONE,
+        delivery: Option::None,
         expected: EXPECT_UNSUPPORTED,
         answer: Option::None,
     }
@@ -360,7 +368,7 @@ pub struct Run {
     // requested.
     spawned: u64,
     spawn_action: u64,
-    pending_machine: u64,
+    pending_machine: Option[u64],
     pending_result: u64,
     child_entry: ChunkSeq[u8],
     child_arguments: ChunkSeq[u8],
@@ -423,7 +431,7 @@ pub fn run_new(max_fibers: u64, seed: u64) -> Run {
         fail_text: ChunkSeq::new[ChunkSeq[u8]](),
         spawned: 0,
         spawn_action: ACTION_SPAWN,
-        pending_machine: NONE,
+        pending_machine: Option::None,
         pending_result: EXPECT_UNSUPPORTED,
         child_entry: ChunkSeq::new[u8](),
         child_arguments: ChunkSeq::new[u8](),
@@ -677,9 +685,9 @@ pub fn run_add(
 
 // The host machines the execution still holds are dropped.
 pub fn run_drop(inout z.{live, machine, pending_machine}: Run, inout h.{host}: Hostc) {
-    if z.pending_machine != NONE {
-        drop_machine(inout h, z.pending_machine);
-        z.pending_machine = NONE;
+    if let Option::Some(pending) = z.pending_machine {
+        drop_machine(inout h, pending);
+        z.pending_machine = Option::None;
     }
     for i in 0..z.live.len() {
         if flag(in z.live.as_slice(), i) {
@@ -895,7 +903,7 @@ fn run_execute_with_buffers(
     if proc_is_io(p) {
         let task = proc_io_task(p);
         let seq = proc_io_seq(p);
-        let mut at: u64 = NONE;
+        let mut at = z.ext_word.len();
         for k in 0..z.ext_word.len() {
             if get(in z.ext_word.as_slice(), k) == proc_io(task, seq, 0) {
                 at = k;
@@ -998,6 +1006,10 @@ fn deliver_messages(
 ) -> u64 {
     for i in 0..z.children.len() {
         let mut reader = z.children.try_get(i).unwrap_or(unscoped());
+        // A reader waiting on a slot has a parked delivery.
+        let Option::Some(delivery) = reader.delivery else {
+            continue;
+        };
         if reader.slot == 0 {
             continue;
         }
@@ -1005,12 +1017,12 @@ fn deliver_messages(
         if !channel_ready(in host, id, reader.slot) && !contains(in z.cancels.as_slice(), i) {
             continue;
         }
-        let r = kernel_complete_io(inout z.kernel, reader.delivery, RESULT_SUCCESS, 0);
+        let r = kernel_complete_io(inout z.kernel, delivery, RESULT_SUCCESS, 0);
         if r.code != KERNEL_OK {
             return kernel_fault(inout z.error, r.code);
         }
         reader.slot = 0;
-        reader.delivery = NONE;
+        reader.delivery = Option::None;
         z.children.try_set(i, reader);
         set(inout z.wake_kind, i, WAKE_SCHEDULED_IO);
         set(inout z.wake_seq, i, 0);
@@ -1132,7 +1144,7 @@ fn step_task(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: 
         set_completion(inout z, parked.value, 0, false);
         let mut reader = z.children.try_get(i).unwrap_or(unscoped());
         reader.slot = slot;
-        reader.delivery = parked.value;
+        reader.delivery = Option::Some(parked.value);
         z.children.try_set(i, reader);
     } else if next.code == ADVANCE_YIELD {
         set(inout z.wake_kind, i, WAKE_YIELD);
@@ -1147,26 +1159,26 @@ fn step_task(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: 
         }
         set_completion(inout z, parked.value, 0, false);
         let mut child = z.children.try_get(next.a).unwrap_or(unscoped());
-        child.waiter = parked.value;
+        child.waiter = Option::Some(parked.value);
         z.children.try_set(next.a, child);
     } else if next.code == ADVANCE_DONE {
         if advanced.code != ADVANCE_FAILED {
             // If spawn is the last expression, the parent returns in the
             // dispatch that reserves the child. Installation in the kernel
             // follows this transition, after the parent's yield or exit.
-            let mut open = if z.spawned > 0 && z.spawn_action != ACTION_SPAWN {
-                z.ids.len()
+            let mut open: Option[u64] = if z.spawned > 0 && z.spawn_action != ACTION_SPAWN {
+                Option::Some(z.ids.len())
             } else {
-                NONE
+                Option::None
             };
             for index in 0..z.children.len() {
                 let child = z.children.try_get(index).unwrap_or(unscoped());
-                if child.parent == i && !child.joined {
-                    open = index;
+                if child_of(child, i) && !child.joined {
+                    open = Option::Some(index);
                     break;
                 }
             }
-            if open != NONE {
+            if let Option::Some(open) = open {
                 put_text(inout z.detail, in DETAIL_OPEN_SCOPE);
                 push_decimal(inout z.detail, open);
                 record_failure(inout z, i);
@@ -1177,15 +1189,18 @@ fn step_task(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: 
             status = kernel_fault(inout z.error, r.code);
         } else {
             let child = z.children.try_get(i).unwrap_or(unscoped());
-            if child.waiter != NONE {
-                let ready = kernel_complete_io(inout z.kernel, child.waiter, RESULT_SUCCESS, 0);
+            if let Option::Some(waiter) = child.waiter {
+                let ready = kernel_complete_io(inout z.kernel, waiter, RESULT_SUCCESS, 0);
                 if ready.code != KERNEL_OK {
                     return kernel_fault(inout z.error, ready.code);
                 }
-                set(inout z.wake_kind, child.parent, WAKE_SCHEDULED_IO);
-                set(inout z.wake_seq, child.parent, 0);
-                set(inout z.wake_rk, child.parent, RESULT_SUCCESS);
-                set(inout z.wake_rv, child.parent, 0);
+                // Only a child has a waiter, so it has a parent.
+                if let Option::Some(parent) = child.parent {
+                    set(inout z.wake_kind, parent, WAKE_SCHEDULED_IO);
+                    set(inout z.wake_seq, parent, 0);
+                    set(inout z.wake_rk, parent, RESULT_SUCCESS);
+                    set(inout z.wake_rv, parent, 0);
+                }
             }
         }
     } else if (next.code == ADVANCE_SLEEP || next.code == ADVANCE_IO_SCHEDULED) && next.a == 0 {
@@ -1261,22 +1276,22 @@ fn step_task(inout z: Run, inout h.{fuel, host, next}: Hostc, in facts: Doc, p: 
         }
         if z.spawn_action != ACTION_SPAWN {
             let child = Child {
-                parent: i,
+                parent: Option::Some(i),
                 pinned: z.spawn_action == ACTION_LOCAL,
                 joined: false,
-                waiter: NONE,
+                waiter: Option::None,
                 slot: 0,
-                delivery: NONE,
+                delivery: Option::None,
                 expected: z.pending_result,
                 answer: Option::None,
             };
             let index = z.children.len() -% 1;
             z.children.try_set(index, child);
-            if z.pending_machine != NONE {
-                set(inout z.machine, index, z.pending_machine);
+            if let Option::Some(pending) = z.pending_machine {
+                set(inout z.machine, index, pending);
                 set(inout z.action, index, ACTION_CHILD);
                 set_flag(inout z.live, index, true);
-                z.pending_machine = NONE;
+                z.pending_machine = Option::None;
                 z.pending_result = EXPECT_UNSUPPORTED;
             }
         }
@@ -1817,7 +1832,7 @@ fn advance_with_buffers(
     let failed_step = Advance { code: ADVANCE_FAILED, a: 0, b: 0 };
     let mut request: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let mut machine = get(in z.machine.as_slice(), i);
-    let mut result_machine = NONE;
+    let mut result_machine: Option[u64] = Option::None;
     if action == ACTION_CHILD {
         // The child frame was prepared while the parent was suspended.
         // Dispatch its first instruction only when the kernel selects it.
@@ -1848,7 +1863,7 @@ fn advance_with_buffers(
                     return failed_step;
                 }
                 z.sharing = z.sharing || shared_activation(in h.host, h.next);
-                z.pending_machine = h.next;
+                z.pending_machine = Option::Some(h.next);
                 h.next = h.next +% 1;
                 z.pending_result = a;
                 z.child_entry.clear();
@@ -1880,7 +1895,7 @@ fn advance_with_buffers(
         } else if action == ACTION_JOIN || action == ACTION_RESULT {
             let mut child = z.children.try_get(a).unwrap_or(unscoped());
             if action == ACTION_JOIN {
-                if child.parent != i || child.joined {
+                if !child_of(child, i) || child.joined {
                     put_text(inout z.detail, in DETAIL_BAD_JOIN);
                     return failed_step;
                 }
@@ -1891,7 +1906,7 @@ fn advance_with_buffers(
                     return Advance { code: ADVANCE_JOIN, a, b: 0 };
                 }
             } else if reason_kind != WAKE_SCHEDULED_IO
-                || child.parent != i
+                || !child_of(child, i)
                 || !child.joined
                 || !run_finished(in z, a)
             {
@@ -1899,7 +1914,7 @@ fn advance_with_buffers(
                 return failed_step;
             }
             if child.expected == EXPECT_PACKAGE && flag(in z.live.as_slice(), a) {
-                result_machine = get(in z.machine.as_slice(), a);
+                result_machine = Option::Some(get(in z.machine.as_slice(), a));
             } else if !put_joined(inout value, child) {
                 put_text(inout z.detail, in DETAIL_NO_RESULT);
                 return failed_step;
@@ -1943,7 +1958,7 @@ fn advance_with_buffers(
         }
         // The host consumes the continuation whatever the outcome.
         set_flag(inout z.live, i, false);
-        if result_machine == NONE {
+        if result_machine.is_none() {
             put_text(inout request, in RESUME_OPEN);
             put_u64(inout request, machine);
             put_text(inout request, in RESUME_VALUE);
@@ -1954,7 +1969,7 @@ fn advance_with_buffers(
     let mut reply: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let response = if action == ACTION_CHILD {
         start_child(inout h.host, machine)
-    } else if result_machine != NONE {
+    } else if let Option::Some(result_machine) = result_machine {
         set_flag(inout z.live, a, false);
         join_child(inout h.host, machine, result_machine, a)
     } else {
