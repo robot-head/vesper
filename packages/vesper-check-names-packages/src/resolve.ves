@@ -1187,7 +1187,7 @@ pub fn has_rest_row(in loader: St, row: u64) -> bool {
 }
 
 pub fn public_rest_allowed(in loader: St, module: u32, row: u64, target: u32) -> bool {
-    if at32(in loader.use_package, row) != none() || at32(in loader.use_enum_owner, row) != none() {
+    if at32(in loader.use_package, row) != none() {
         return false;
     }
     let first = w(at32(in loader.use_path_first, row));
@@ -1310,6 +1310,149 @@ fn expand_public_source(inout loader: St, module: u32, row: u64, target: u32) ->
     changed
 }
 
+// Public direct member selection currently supports value enums, whose
+// canonical members are ordinary scalar constants. ADT constructor aliases
+// require a separate exported constructor identity, not an owner rename.
+fn forward_public_members(inout loader: St, module: u32, row: u64, target: u32) -> bool {
+    let display = String::new();
+    let owner = at32(in loader.use_enum_owner, row);
+    let selected = enum_source(inout loader, target, owner, false, in display, 0, 0);
+    loader.err_code = 0;
+    let Option::Some(source) = selected else {
+        return false;
+    };
+    if source.kind != 2 {
+        return false;
+    }
+    let mut changed = false;
+    let first = w(at32(in loader.use_names_first, row));
+    let count = w(at32(in loader.use_names_len, row));
+    for n in first..(first +% count) {
+        if excluded_import(in loader, n) || rest_import(in loader, n) {
+            continue;
+        }
+        if let Option::Some(key) = enum_member_key(
+            inout loader,
+            source,
+            at32(in loader.import_name, n),
+        ) {
+            if claim_public(inout loader, module, local_of(in loader, n), key, kind_value(), n) {
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
+// Aliased heads of the same canonical owner suppress the same source
+// member. Resolving another head mutates the group scratch arrays; the
+// caller snapshots its offered keys before asking this question.
+fn member_suppressed(inout loader: St, module: u32, source: EnumSource, member: u32) -> bool {
+    let first = w(at32(in loader.mod_use_first, w(module)));
+    let count = w(at32(in loader.mod_use_len, w(module)));
+    let mut display = String::new();
+    for row in first..(first +% count) {
+        let owner = at32(in loader.use_enum_owner, row);
+        if owner == none() {
+            continue;
+        }
+        let names = w(at32(in loader.use_names_first, row));
+        let len = w(at32(in loader.use_names_len, row));
+        let mut listed = false;
+        for n in names..(names +% len) {
+            if !rest_import(in loader, n) && at32(in loader.import_name, n) == member {
+                listed = true;
+            }
+        }
+        if !listed {
+            continue;
+        }
+        let target = use_module(inout loader, module, n32(row), inout display);
+        loader.err_code = 0;
+        if target == none() {
+            continue;
+        }
+        let selected = enum_source(inout loader, target, owner, target == module, in display, 0, 0);
+        loader.err_code = 0;
+        if let Option::Some(other) = selected {
+            if source.owner == other.owner && source.kind == other.kind {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Do not publish a member-rest claim while a named enum-head import
+// in the same scope has yet to resolve. A later canonical alias could
+// otherwise suppress an already published claim, defeating monotonicity.
+fn member_mentions_pending(inout loader: St, module: u32) -> bool {
+    let first = w(at32(in loader.mod_use_first, w(module)));
+    let count = w(at32(in loader.mod_use_len, w(module)));
+    let mut display = String::new();
+    for row in first..(first +% count) {
+        let owner = at32(in loader.use_enum_owner, row);
+        if owner == none() {
+            continue;
+        }
+        let names = w(at32(in loader.use_names_first, row));
+        let len = w(at32(in loader.use_names_len, row));
+        let mut listed = false;
+        for n in names..(names +% len) {
+            if !rest_import(in loader, n) {
+                listed = true;
+            }
+        }
+        if !listed {
+            continue;
+        }
+        let target = use_module(inout loader, module, n32(row), inout display);
+        loader.err_code = 0;
+        if target == none() {
+            return true;
+        }
+        let selected = enum_source(inout loader, target, owner, target == module, in display, 0, 0);
+        loader.err_code = 0;
+        if selected.is_none() {
+            return true;
+        }
+    }
+    false
+}
+
+fn expand_public_members(inout loader: St, module: u32, row: u64, target: u32) -> bool {
+    if member_mentions_pending(inout loader, module) {
+        return false;
+    }
+    let display = String::new();
+    let owner = at32(in loader.use_enum_owner, row);
+    let selected = enum_source(inout loader, target, owner, false, in display, 0, 0);
+    loader.err_code = 0;
+    let Option::Some(source) = selected else {
+        return false;
+    };
+    if source.kind != 2 {
+        return false;
+    }
+    let mut members = ChunkSeq::new[u32]();
+    members.extend(in loader.result_members.as_slice());
+    let mut keys = ChunkSeq::new[u64]();
+    keys.extend(in loader.result_keys.as_slice());
+    let origin = w(at32(in loader.use_names_first, row))
+        +% w(at32(in loader.use_names_len, row))
+        -% 1;
+    let mut changed = false;
+    for i in 0..members.len() {
+        let member = at32(in members, i);
+        if !member_suppressed(inout loader, module, source, member)
+            && claim_public(inout loader, module, member, at64(in keys, i), kind_value(), origin)
+        {
+            changed = true;
+        }
+    }
+    changed
+}
+
 fn expand_public_rests(inout loader: St) -> bool {
     if loader.rest_target.is_empty() {
         return false;
@@ -1327,6 +1470,12 @@ fn expand_public_rests(inout loader: St) -> bool {
             }
             let target = at32(in loader.rest_target, row);
             if target == none() || !public_rest_allowed(in loader, n32(module), row, target) {
+                continue;
+            }
+            if at32(in loader.use_enum_owner, row) != none() {
+                if expand_public_members(inout loader, n32(module), row, target) {
+                    changed = true;
+                }
                 continue;
             }
             if expand_public_source(inout loader, n32(module), row, target) {
@@ -1437,17 +1586,22 @@ pub fn reexports(inout loader: St) {
             let use_count = w(at32(in loader.mod_use_len, module));
             for use_index in 0..use_count {
                 let use_row = use_first +% use_index;
-                if at8(in loader.use_public, use_row) == 0
-                    || at32(in loader.use_enum_owner, use_row) != none()
-                {
+                if at8(in loader.use_public, use_row) == 0 {
                     continue;
                 }
                 let target = use_module(inout loader, n32(module), n32(use_row), inout shown);
                 loader.err_code = 0;
                 if target == none()
-                    || (has_rest_row(in loader, use_row)
+                    || ((has_rest_row(in loader, use_row)
+                        || at32(in loader.use_enum_owner, use_row) != none())
                         && !public_rest_allowed(in loader, n32(module), use_row, target))
                 {
+                    continue;
+                }
+                if at32(in loader.use_enum_owner, use_row) != none() {
+                    if forward_public_members(inout loader, n32(module), use_row, target) {
+                        changed = true;
+                    }
                     continue;
                 }
                 let first = w(at32(in loader.use_names_first, use_row));
@@ -1955,7 +2109,12 @@ pub fn enum_source(
         return Option::None;
     }
     if group_status == 1 {
-        return Option::Some(EnumSource { owner: pair(target, name), kind: 2 });
+        let owner = if loader.result_keys.is_empty() {
+            pair(target, name)
+        } else {
+            group_source_owner(inout loader, target, name, at64(in loader.result_keys, 0))
+        };
+        return Option::Some(EnumSource { owner, kind: 2 });
     }
     let owner = lookup_domain(
         inout loader,
@@ -2081,9 +2240,7 @@ fn rest_row(in loader: St, row: u64) -> bool {
     // Invalid roots never contributed claims and must never affect lookup.
     at8(in loader.use_public, row) == 0
         || (
-            at32(in loader.use_package, row) == none()
-                && at32(in loader.use_enum_owner, row) == none()
-                && {
+            at32(in loader.use_package, row) == none() && {
                 let target = at32(in loader.rest_target, row);
                 target != none()
                     && (mod_path_len(in loader, target) == 0
@@ -2216,7 +2373,7 @@ pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch
                 inout loader,
                 target,
                 owner,
-                target == scope,
+                target == scope && at8(in loader.use_public, row) == 0,
                 in display,
                 0,
                 0,
@@ -2224,7 +2381,12 @@ pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch
             loader.err_code = 0;
             if let Option::Some(selected) = selected {
                 if let Option::Some(key) = enum_member_key(inout loader, selected, source) {
-                    rest_add(inout found, key);
+                    if at8(in loader.use_public, row) != 0 && selected.kind != 2 {
+                        continue;
+                    }
+                    if !member_suppressed(inout loader, scope, selected, source) {
+                        rest_add(inout found, key);
+                    }
                 }
             }
         }
