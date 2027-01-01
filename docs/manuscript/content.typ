@@ -12178,7 +12178,7 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
     [`Text`], [a string], [a label],
     [`Button`], [a label, `on_press:` a message], [a button],
     [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
-    [`List`], [the items, an optional `key:` and `label:`, then an item template `|in item|` and one element], [the element once for each item, one above another],
+    [`List`], [the items, optional `key:`, `label:`, `selected:` and `on_select:`, then an item template `|in item|` and one element], [the element once for each item, one above another],
     [`AppShell`], [`title:` a string; elements in braces], [the title, then its elements one above another],
     [`Toolbar`], [elements in braces], [its elements side by side],
     [`SearchField`], [`placeholder:` a string, `value:` and `on_change:` as for `TextField`], [a one-line text input],
@@ -12189,6 +12189,8 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
 Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
 
 A `List` builds its template once for each item, with the item bound by the name between the pipes. The template's element and its children see that name, and so do their messages. `key:` is a `u64` that tells the items apart: a widget and its events follow an item with the same key as other items come and go. Two items of one list must not share a key. Without `key:`, an item's key is its place in the list. A `List` cannot be inside another `List`.
+
+A `List` whose template is a `NavRow` can let its rows be chosen. `on_select:` is a function from an item's key to a message, and each row's title is then a button that sends it. `selected:` is the key of the chosen item, a `u64`, whose button the backend marks; it needs `on_select:`.
 
 `@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. The view in `packages/vesper-aura/examples/guest-list` is shown by such an application on GTK 4 and one on SwiftUI, each in its backend's `examples/guest-list`.
 

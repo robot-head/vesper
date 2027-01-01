@@ -19,7 +19,7 @@ import SwiftUI
 
 // Codes shared with @vesper/aura (packages/vesper-aura/src/codes.ves).
 enum WidgetKind: UInt64 { case container, text, button, input }
-enum Prop: UInt64 { case text, value, enabled, visible, width }
+enum Prop: UInt64 { case text, value, enabled, visible, width, selected }
 enum EventKind: UInt64 { case click, changed, focused }
 
 enum HostStatus: Int32 {
@@ -35,6 +35,7 @@ enum HostStatus: Int32 {
 }
 
 let NO_EVENT: UInt64 = 0
+let SELECTED_OPACITY = 0.2
 let WINDOW_WIDTH: CGFloat = 320
 let WINDOW_HEIGHT: CGFloat = 240
 let RUN_LOOP_SLICE: TimeInterval = 0.01
@@ -76,6 +77,12 @@ enum SlotValue: Equatable {
   func flag(_ prop: Prop) -> Bool {
     if case .bool(let b)? = slots[prop]?.value { return b }
     return true
+  }
+
+  // Unlike the other flags, a widget with no `selected` slot is not selected.
+  func selected() -> Bool {
+    if case .bool(let b)? = slots[.selected]?.value { return b }
+    return false
   }
 
   func width() -> CGFloat? {
@@ -210,6 +217,8 @@ struct NodeView: View {
       Button(widget.text(.text)) { host.emit(widget, .click) }
         .focused($focused)
         .onChange(of: focused) { _, now in if now { host.emit(widget, .focused) } }
+        .background(widget.selected() ? Color.accentColor.opacity(SELECTED_OPACITY) : Color.clear)
+        .accessibilityAddTraits(widget.selected() ? .isSelected : [])
     case .input:
       TextField(
         widget.text(.text),
@@ -314,6 +323,7 @@ public func aura_swift_bind_slot(
       case .text, .value: .text("")
       case .enabled, .visible: .bool(true)
       case .width: .int(0)
+      case .selected: .bool(false)
       }
     let s = Slot(initial)
     h.slots[slot] = (w, p, s)

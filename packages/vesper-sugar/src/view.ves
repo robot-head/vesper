@@ -38,7 +38,7 @@ use self::template::push_decimal;
 const MESSAGE_SUFFIX: Str = "_msg";
 
 // The builder names the expansion imports, each under the fresh prefix.
-const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label number row text_input view";
+const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label mark_selected number row text_input view";
 const SPACE: u8 = 32;
 // In a piece of generated text, the place of the fresh prefix.
 const MARK: u8 = 126;
@@ -386,9 +386,19 @@ copy struct Arguments {
     on_change: Option[Span],
     enabled: Option[Span],
     hidden: Option[Span],
-    // A `List`'s item key and the name of its group.
+    // A `List`'s item key, the name of its group, the key of the chosen
+    // item and the message that chooses one.
     key: Option[Span],
     label: Option[Span],
+    selected: Option[Span],
+    on_select: Option[Span],
+}
+
+// What makes the rows of a `List` with `on_select:` choose their items.
+copy struct Chooser {
+    given: Arguments,
+    // The site of the `List`, whose counter numbers items without a `key:`.
+    list: u64,
 }
 
 // An element's key in the generated code: its place in the source, plus the
@@ -406,6 +416,8 @@ struct Emitter {
     site: u64,
     // Inside a `List`'s item template.
     in_item: bool,
+    // The `List` whose item template is being built, if its rows choose.
+    chooser: Option[Chooser],
     failure: Dg,
 }
 
@@ -462,6 +474,8 @@ fn read_arguments(
         hidden: Option::None,
         key: Option::None,
         label: Option::None,
+        selected: Option::None,
+        on_select: Option::None,
     };
     let leaves = leaves_of(in cst, n);
     let given = children(in cst, n, N_ARGUMENT);
@@ -525,6 +539,14 @@ fn read_arguments(
             if slot_free(inout failure, in src.as_slice(), r#out.label, label) {
                 r#out.label = Option::Some(span);
             }
+        } else if is_list && leaf_is(in cst, in src, word, in "selected") {
+            if slot_free(inout failure, in src.as_slice(), r#out.selected, label) {
+                r#out.selected = Option::Some(span);
+            }
+        } else if is_list && leaf_is(in cst, in src, word, in "on_select") {
+            if slot_free(inout failure, in src.as_slice(), r#out.on_select, label) {
+                r#out.on_select = Option::Some(span);
+            }
         } else if leaf_is(in cst, in src, word, in "enabled") {
             if slot_free(inout failure, in src.as_slice(), r#out.enabled, label) {
                 r#out.enabled = Option::Some(span);
@@ -569,6 +591,11 @@ fn read_arguments(
         fail_named(inout failure, in src.as_slice(), name, in wanted);
     }
     match widget {
+        Widget::List => {
+            if r#out.selected.is_some() && r#out.on_select.is_none() {
+                fail_named(inout failure, in src.as_slice(), name, in "needs `on_select:`");
+            }
+        },
         Widget::Button => {
             if r#out.on_press.is_none() {
                 fail_named(inout failure, in src.as_slice(), name, in "needs `on_press:`");
@@ -670,6 +697,51 @@ fn put_message(
         put_copy(inout o, in src, message);
         put(inout o, in ");\n    }\n");
     }
+}
+
+// The key of the item being built: its `key:`, or its place in the list.
+fn put_item(inout o: Out, in mark: ChunkSeq[u8], in src: Slice[u8], chooser: Chooser) {
+    match chooser.given.key {
+        Option::Some(found) => put_copy(inout o, in src, found),
+        Option::None => put_index(inout o, in mark, chooser.list),
+    }
+}
+
+// The message and the mark of a row that chooses its item; `key` is the
+// row's button.
+fn put_choice(
+    inout body: Out,
+    inout messages: Out,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    chooser: Chooser,
+    key: Key,
+) {
+    guard let Option::Some(message) = chooser.given.on_select else {
+        return;
+    };
+    put_marked(inout messages, in mark, in "    if ~handler == ");
+    put_key(inout messages, in mark, key);
+    put(inout messages, in " {\n        return Option::Some(");
+    put_copy(inout messages, in src, message);
+    put(inout messages, in "(");
+    put_item(inout messages, in mark, in src, chooser);
+    put(inout messages, in "));\n    }\n");
+    guard let Option::Some(selected) = chooser.given.selected else {
+        return;
+    };
+    // Bound first, so that a `selected:` of another type is reported there.
+    put_marked(inout body, in mark, in "    let ~chosen");
+    put_number(inout body, key.site);
+    put(inout body, in ": u64 = ");
+    put_copy(inout body, in src, selected);
+    put_marked(inout body, in mark, in ";\n    if ~chosen");
+    put_number(inout body, key.site);
+    put(inout body, in " == (");
+    put_item(inout body, in mark, in src, chooser);
+    put_marked(inout body, in mark, in ") {\n        ~mark_selected(inout ~tree, ");
+    put_key(inout body, in mark, key);
+    put(inout body, in ");\n    }\n");
 }
 
 // The builder function that adds `widget`.
@@ -785,6 +857,12 @@ fn emit_list(
         fail_named(inout e.failure, in src.as_slice(), name, in "cannot be inside another `List`");
         return;
     }
+    let row = template.try_get(0).unwrap_or(0);
+    let row_leaf = at_leaf(in leaves_of(in cst, row).as_slice(), 0);
+    if given.on_select.is_some() && !leaf_is(in cst, in src, row_leaf, in "NavRow") {
+        fail_named(inout e.failure, in src.as_slice(), name, in "needs a `NavRow` item to select");
+        return;
+    }
     let mut word = at_leaf(in leaves.as_slice(), pipe +% 1);
     if leaf_k(in cst, word) == k_in() {
         word = at_leaf(in leaves.as_slice(), pipe +% 2);
@@ -798,14 +876,19 @@ fn emit_list(
     put(inout e.body, in ");\n");
     put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
     // The message function walks the items only for a template with events.
-    let events = find_word(in cst, in src, in leaves, pipe, in "on_press") < leaves.len()
+    let events = given.on_select.is_some()
+        || find_word(in cst, in src, in leaves, pipe, in "on_press") < leaves.len()
         || find_word(in cst, in src, in leaves, pipe, in "on_change") < leaves.len();
     put_loop(inout e.body, in e.mark, in src.as_slice(), given, binding, site);
     if events {
         put_loop(inout e.messages, in e.mark, in src.as_slice(), given, binding, site);
     }
     e.in_item = true;
-    emit_node(inout e, in cst, in src, template.try_get(0).unwrap_or(0), key);
+    if given.on_select.is_some() {
+        e.chooser = Option::Some(Chooser { given, list: site });
+    }
+    emit_node(inout e, in cst, in src, row, key);
+    e.chooser = Option::None;
     e.in_item = false;
     put_loop_end(inout e.body, in e.mark, given, site);
     if events {
@@ -881,9 +964,26 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     if titled {
         e.site = e.site +% 1;
         let title = Key { site: e.site, in_item: e.in_item };
-        put_call(inout e.body, in e.mark, in "label", key, title);
+        let chooser = match widget {
+            Widget::NavRow => e.chooser,
+            _ => Option::None,
+        };
+        put_call(
+            inout e.body,
+            in e.mark,
+            in if chooser.is_some() { "button" } else { "label" },
+            key,
+            title,
+        );
         put_borrowed(inout e.body, in src.as_slice(), given.content);
+        if chooser.is_some() {
+            put(inout e.body, in ", ");
+            put_key(inout e.body, in e.mark, title);
+        }
         put(inout e.body, in ");\n");
+        if let Option::Some(found) = chooser {
+            put_choice(inout e.body, inout e.messages, in e.mark, in src.as_slice(), found, title);
+        }
     }
     when let Widget::NavRow = widget {
         if let Option::Some(badge) = given.value {
@@ -1055,6 +1155,7 @@ pub fn expand_view(
         messages: new_out(),
         site: 0,
         in_item: false,
+        chooser: Option::None,
         failure: dg_ok(),
     };
     e.mark.extend(in mark.as_slice());
@@ -1063,7 +1164,7 @@ pub fn expand_view(
         let window = Key { site: 0, in_item: false };
         emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), window);
     }
-    let Emitter { mark: _, body: calls, messages, site: _, in_item: _, failure } = e;
+    let Emitter { mark: _, body: calls, messages, site: _, in_item: _, chooser: _, failure } = e;
     if failure.failed {
         return refused(sink failure);
     }
@@ -1149,6 +1250,19 @@ test {
                     && holds(in text, in "item = ((item.id) +% 1) *% 65536;")
                     && holds(in text, in "item +% 2, in item.name, ")
                     && holds(in text, in "return Option::Some(Msg::Drop(item.id));"),
+            Option::None => false,
+        }
+    }
+
+    fn test_a_selectable_list_marks_and_chooses_its_rows() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    List(in m.topics, key: topic.id, selected: m.current, on_select: Msg::Pick) |in topic| NavRow(title: in topic.name)\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "button(inout ")
+                    && holds(in text, in ": u64 = m.current;")
+                    && holds(in text, in " == (topic.id) {")
+                    && holds(in text, in "mark_selected(inout ")
+                    && holds(in text, in "return Option::Some(Msg::Pick(topic.id));"),
             Option::None => false,
         }
     }
