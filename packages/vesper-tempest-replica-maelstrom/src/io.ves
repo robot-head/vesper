@@ -1,0 +1,112 @@
+// Lines on standard input, waited for with a deadline, and lines on standard
+// output.
+use @vesper/ffi::OsError;
+use @vesper-test/tempest-replica::fail::{WorkerError, failed};
+use self::sys::maelstrom_os::{EINTR, POLLIN, PollItem, STDIN, STDOUT, poll, read, write};
+
+const LINE_FEED: u8 = 10;
+const READ_BYTES: u64 = 65536;
+const ONE_ITEM: u64 = 1;
+
+// What a wait ended with.
+pub copy enum Waited {
+    Line,
+    TimedOut,
+    Closed,
+}
+
+// The bytes read and not yet handed out.
+pub affine struct Input {
+    pending: ChunkSeq[u8],
+}
+
+pub fn input() -> Input {
+    Input { pending: ChunkSeq::new[u8]() }
+}
+
+fn errno_of(in failure: OsError) -> u32 {
+    wrapping_u32(widen_i64(failure.code))
+}
+
+// Moves the first complete line out of `pending` into `line`.
+fn take_line(inout s.{pending}: Input, inout line: ChunkSeq[u8]) -> bool {
+    let mut end: u64 = 0;
+    loop {
+        if end >= s.pending.len() {
+            return false;
+        }
+        if s.pending.try_get(end).unwrap_or(0) == LINE_FEED {
+            break;
+        }
+        end = end +% 1;
+    }
+    line.clear();
+    line.extend(in s.pending.as_slice()[0..end]);
+    let mut rest = ChunkSeq::new[u8]();
+    let start = end +% 1;
+    let length = s.pending.len();
+    rest.extend(in s.pending.as_slice()[start..length]);
+    s.pending = rest;
+    true
+}
+
+// Puts the next line in `line`, waiting at most `timeout_ms` for more input.
+pub fn wait(
+    inout s: Input,
+    timeout_ms: u64,
+    inout line: ChunkSeq[u8],
+) -> Result[Waited, WorkerError] eff [Ffi[maelstrom_os]] {
+    loop {
+        if take_line(inout s, inout line) {
+            return Result::Ok(Waited::Line);
+        }
+        let mut item = PollItem { fd: STDIN, events: POLLIN, returned: 0 };
+        match poll(inout item, ONE_ITEM, wrapping_i32(wrapping_i64(timeout_ms))) {
+            Result::Ok(ready) => if ready == 0 {
+                return Result::Ok(Waited::TimedOut);
+            },
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(failed(in "poll", code));
+                }
+                continue;
+            },
+        }
+        let mut block = ChunkSeq::new[u8]();
+        block.resize(READ_BYTES, 0);
+        match read(STDIN, inout block[0..READ_BYTES]) {
+            Result::Ok(count) => {
+                if count == 0 {
+                    return Result::Ok(Waited::Closed);
+                }
+                s.pending.extend(in block.as_slice()[0..wrapping_u64(count)]);
+            },
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(failed(in "read", code));
+                }
+            },
+        }
+    }
+}
+
+// Writes all of `data` to standard output.
+pub fn emit(in data: Slice[u8]) -> Result[bool, WorkerError] eff [Ffi[maelstrom_os]] {
+    let mut sent: u64 = 0;
+    while sent < data.len() {
+        match write(STDOUT, in data[sent..data.len()]) {
+            Result::Ok(count) => {
+                sent = sent +% wrapping_u64(count);
+            },
+            Result::Err(failure) => {
+                let code = errno_of(in failure);
+                if code != EINTR {
+                    return Result::Err(failed(in "write", code));
+                }
+            },
+        }
+    }
+    Result::Ok(true)
+}

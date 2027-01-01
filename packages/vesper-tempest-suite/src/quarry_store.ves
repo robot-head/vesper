@@ -1,0 +1,153 @@
+// The Quarry store on a Nightmare device: its own commit and recovery run
+// while the log's sync fails, and every row it acknowledged has to come back.
+use @vesper-std/sugar::guard;
+use @vesper/nightmare::{FsyncEioPolicy, new};
+use @vesper/quarry-device::{
+    Device,
+    FileId,
+    device_of_nightmare,
+    nightmare_fail_sync,
+    nightmare_open,
+    nightmare_power_cut,
+    nightmare_reopen,
+};
+use @vesper/quarry-store::{
+    Isolation,
+    Store,
+    StoreLimits,
+    limits_default,
+    store_begin_with,
+    store_commit,
+    store_execute_ddl,
+    store_insert,
+    store_into_device,
+    store_open,
+    store_scan,
+};
+use @vesper/quarry-txn::{Cell, TAG_U64};
+
+const MAX_PAGES: u64 = 512;
+const MAX_INODES: u64 = 2;
+const STORE_ID: u64 = 1;
+const TABLE: Str = "appends";
+const CREATE: Str = "CREATE TABLE appends (item U64)";
+// The rows committed before the fault. One keeps each run within the
+// evaluator's fuel.
+const COMMITTED: u64 = 1;
+// Limits small enough for the evaluator.
+const POOL_FRAMES: u64 = 8;
+const STORE_PAGES: u64 = 64;
+const LOG_REGION_BYTES: u64 = 65536;
+const GROUP_PAGES: u64 = 8;
+
+fn small_limits() -> StoreLimits {
+    let mut limits = limits_default();
+    limits.pool_frames = POOL_FRAMES;
+    limits.max_pages = STORE_PAGES;
+    limits.log_region_bytes = LOG_REGION_BYTES;
+    limits.max_group_pages = GROUP_PAGES;
+    limits
+}
+
+fn open_on(sink dev: Device) -> Option[Store] eff [Ffi[QuarryOs]] {
+    let opened = store_open(sink dev, small_limits(), STORE_ID);
+    let ok = opened.ok;
+    if ok {
+        Option::Some(opened.store)
+    } else {
+        Option::None
+    }
+}
+
+// Inserts `value` in a transaction of its own. True when the commit is
+// acknowledged as durable.
+fn put(inout store: Store, value: u64) -> bool eff [Ffi[QuarryOs]] {
+    let Result::Ok(started) = store_begin_with(inout store, Isolation::Serializable) else {
+        return false;
+    };
+    let mut txn = started;
+    let mut cells = ChunkSeq::new[Cell]();
+    cells.push(Cell { tag: TAG_U64, word: value, off: 0, len: 0 });
+    let bytes = ChunkSeq::new[u8]();
+    if let Result::Err(_) = store_insert(
+        inout store,
+        in txn,
+        in TABLE,
+        in cells.as_slice(),
+        in bytes.as_slice(),
+    ) {
+        return false;
+    }
+    match store_commit(inout store, inout txn) {
+        Result::Ok(done) => done.durable,
+        Result::Err(_) => false,
+    }
+}
+
+fn rows(inout store: Store) -> Option[u64] eff [Ffi[QuarryOs]] {
+    let Result::Ok(started) = store_begin_with(inout store, Isolation::Serializable) else {
+        return Option::None;
+    };
+    let mut txn = started;
+    let count = match store_scan(inout store, in txn, in TABLE) {
+        Result::Ok(found) => found.ids.len(),
+        Result::Err(_) => return Option::None,
+    };
+    match store_commit(inout store, inout txn) {
+        Result::Ok(_) => Option::Some(count),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn keeps_acknowledged_rows(policy: FsyncEioPolicy) -> bool eff [Ffi[QuarryOs]] {
+    let fs = new(MAX_PAGES, MAX_INODES, policy);
+    let (files, names) = nightmare_open(sink fs, false);
+    if let Result::Err(_) = names {
+        return false;
+    }
+    let dev = device_of_nightmare(sink files);
+    guard let Option::Some(opened) = open_on(sink dev) else {
+        return false;
+    };
+    let mut store = opened;
+    if let Result::Err(_) = store_execute_ddl(inout store, in CREATE.as_bytes()) {
+        return false;
+    }
+    for value in 0..COMMITTED {
+        if !put(inout store, value) {
+            return false;
+        }
+    }
+    nightmare_fail_sync(inout store.core.dev.nightmare, FileId::Wal);
+    // The commit that meets the failed sync is not acknowledged, and the store
+    // takes no further writes.
+    if put(inout store, COMMITTED) || put(inout store, COMMITTED +% 1) {
+        return false;
+    }
+    let mut down = store_into_device(sink store);
+    nightmare_power_cut(inout down.nightmare);
+    if !nightmare_reopen(inout down.nightmare) {
+        return false;
+    }
+    guard let Option::Some(recovered) = open_on(sink down) else {
+        return false;
+    };
+    let mut last = recovered;
+    match rows(inout last) {
+        Option::Some(count) => count >= COMMITTED && count <= COMMITTED +% 1,
+        Option::None => false,
+    }
+}
+
+test {
+    @test(tempest = Nightmare)
+    fn test_quarry_store_keeps_rows_when_a_failed_sync_leaves_pages_clean() -> bool
+        eff [Ffi[QuarryOs]] {
+        keeps_acknowledged_rows(FsyncEioPolicy::KeepClean)
+    }
+
+    @test(tempest = Nightmare)
+    fn test_quarry_store_keeps_rows_when_a_failed_sync_reverts_pages() -> bool eff [Ffi[QuarryOs]] {
+        keeps_acknowledged_rows(FsyncEioPolicy::RevertClean)
+    }
+}
