@@ -12179,6 +12179,11 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
     [`Button`], [a label, `on_press:` a message], [a button],
     [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
     [`List`], [the items, an optional `key:` and `label:`, then an item template `|in item|` and one element], [the element once for each item, one above another],
+    [`AppShell`], [`title:` a string; elements in braces], [the title, then its elements one above another],
+    [`Toolbar`], [elements in braces], [its elements side by side],
+    [`SearchField`], [`placeholder:` a string, `value:` and `on_change:` as for `TextField`], [a one-line text input],
+    [`NavigationSplit`], [`sidebar:` an element, `detail:` an element], [the sidebar and the detail side by side],
+    [`NavRow`], [`title:` a string, an optional `badge:` a `u64`], [the title and the number side by side],
 )
 
 Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.

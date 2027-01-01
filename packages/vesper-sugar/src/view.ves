@@ -38,7 +38,7 @@ use self::template::push_decimal;
 const MESSAGE_SUFFIX: Str = "_msg";
 
 // The builder names the expansion imports, each under the fresh prefix.
-const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label row text_input view";
+const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label number row text_input view";
 const SPACE: u8 = 32;
 // In a piece of generated text, the place of the fresh prefix.
 const MARK: u8 = 126;
@@ -312,6 +312,11 @@ copy enum Widget {
     Button,
     TextField,
     List,
+    AppShell,
+    Toolbar,
+    SearchField,
+    NavigationSplit,
+    NavRow,
 }
 
 fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
@@ -327,6 +332,16 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
         Option::Some(Widget::TextField)
     } else if leaf_is(in cst, in src, leaf, in "List") {
         Option::Some(Widget::List)
+    } else if leaf_is(in cst, in src, leaf, in "AppShell") {
+        Option::Some(Widget::AppShell)
+    } else if leaf_is(in cst, in src, leaf, in "Toolbar") {
+        Option::Some(Widget::Toolbar)
+    } else if leaf_is(in cst, in src, leaf, in "SearchField") {
+        Option::Some(Widget::SearchField)
+    } else if leaf_is(in cst, in src, leaf, in "NavigationSplit") {
+        Option::Some(Widget::NavigationSplit)
+    } else if leaf_is(in cst, in src, leaf, in "NavRow") {
+        Option::Some(Widget::NavRow)
     } else {
         Option::None
     }
@@ -334,8 +349,32 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
 
 fn is_stack(widget: Widget) -> bool {
     match widget {
-        Widget::VStack | Widget::HStack => true,
-        Widget::Text | Widget::Button | Widget::TextField | Widget::List => false,
+        Widget::VStack | Widget::HStack | Widget::AppShell | Widget::Toolbar => true,
+        Widget::Text
+        | Widget::Button
+        | Widget::TextField
+        | Widget::List
+        | Widget::SearchField
+        | Widget::NavigationSplit
+        | Widget::NavRow => false,
+    }
+}
+
+// The name of the argument that holds what the element shows, for the
+// elements that name it; the others take it unnamed.
+fn content_label(widget: Widget) -> Str {
+    match widget {
+        Widget::AppShell | Widget::NavRow => "title",
+        Widget::SearchField => "placeholder",
+        _ => "",
+    }
+}
+
+// Whether the element is a text input, with `value:` and `on_change:`.
+fn is_field(widget: Widget) -> bool {
+    match widget {
+        Widget::TextField | Widget::SearchField => true,
+        _ => false,
     }
 }
 
@@ -438,6 +477,9 @@ fn read_arguments(
         let labelled = at >= 2
             && leaf_k(in cst, at_leaf(in leaves.as_slice(), at -% 1)) == k_colon();
         if !labelled {
+            if !content_label(widget).is_empty() {
+                fail_named(inout failure, in src.as_slice(), name, in "takes named arguments only");
+            }
             if r#out.content.is_some() {
                 fail_named(
                     inout failure,
@@ -458,15 +500,24 @@ fn read_arguments(
             Widget::Button => true,
             _ => false,
         };
-        let is_field = match widget {
-            Widget::TextField => true,
+        let named = content_label(widget);
+        let badged = match widget {
+            Widget::NavRow => true,
             _ => false,
         };
         let is_list = match widget {
             Widget::List => true,
             _ => false,
         };
-        if is_list && leaf_is(in cst, in src, word, in "key") {
+        if !named.is_empty() && leaf_is(in cst, in src, word, in named) {
+            if slot_free(inout failure, in src.as_slice(), r#out.content, label) {
+                r#out.content = Option::Some(span);
+            }
+        } else if badged && leaf_is(in cst, in src, word, in "badge") {
+            if slot_free(inout failure, in src.as_slice(), r#out.value, label) {
+                r#out.value = Option::Some(span);
+            }
+        } else if is_list && leaf_is(in cst, in src, word, in "key") {
             if slot_free(inout failure, in src.as_slice(), r#out.key, label) {
                 r#out.key = Option::Some(span);
             }
@@ -486,11 +537,11 @@ fn read_arguments(
             if slot_free(inout failure, in src.as_slice(), r#out.on_press, label) {
                 r#out.on_press = Option::Some(span);
             }
-        } else if typed && is_field && leaf_is(in cst, in src, word, in "value") {
+        } else if typed && is_field(widget) && leaf_is(in cst, in src, word, in "value") {
             if slot_free(inout failure, in src.as_slice(), r#out.value, label) {
                 r#out.value = Option::Some(span);
             }
-        } else if typed && is_field {
+        } else if typed && is_field(widget) {
             if slot_free(inout failure, in src.as_slice(), r#out.on_change, label) {
                 r#out.on_change = Option::Some(span);
             }
@@ -506,9 +557,15 @@ fn read_arguments(
     let wanted = match widget {
         Widget::Text => "needs the text to show",
         Widget::List => "needs the items to show",
+        Widget::AppShell | Widget::NavRow => "needs `title:`",
+        Widget::SearchField => "needs `placeholder:`",
         _ => "needs a label",
     };
-    if r#out.content.is_none() && !is_stack(widget) {
+    let optional = match widget {
+        Widget::VStack | Widget::HStack | Widget::Toolbar | Widget::NavigationSplit => true,
+        _ => false,
+    };
+    if r#out.content.is_none() && !optional {
         fail_named(inout failure, in src.as_slice(), name, in wanted);
     }
     match widget {
@@ -517,7 +574,7 @@ fn read_arguments(
                 fail_named(inout failure, in src.as_slice(), name, in "needs `on_press:`");
             }
         },
-        Widget::TextField => {
+        Widget::TextField | Widget::SearchField => {
             if r#out.value.is_none() {
                 fail_named(inout failure, in src.as_slice(), name, in "needs `value:`");
             }
@@ -618,11 +675,11 @@ fn put_message(
 // The builder function that adds `widget`.
 fn builder_of(widget: Widget) -> Str {
     match widget {
-        Widget::VStack => "group",
-        Widget::HStack => "row",
+        Widget::VStack | Widget::AppShell => "group",
+        Widget::HStack | Widget::Toolbar | Widget::NavigationSplit | Widget::NavRow => "row",
         Widget::Text => "label",
         Widget::Button => "button",
-        Widget::TextField => "text_input",
+        Widget::TextField | Widget::SearchField => "text_input",
         Widget::List => "group",
     }
 }
@@ -767,7 +824,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 inout e.failure,
                 in src.as_slice(),
                 name,
-                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField and List",
+                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField, List, AppShell, Toolbar, SearchField, NavigationSplit and NavRow",
             );
             return;
         },
@@ -787,9 +844,17 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     e.site = e.site +% 1;
     let key = Key { site: e.site, in_item: e.in_item };
     put_call(inout e.body, in e.mark, in builder_of(widget), parent, key);
-    put_borrowed(inout e.body, in src.as_slice(), given.content);
+    // An app shell and a nav row show their titles in labels of their own.
+    let titled = match widget {
+        Widget::AppShell | Widget::NavRow | Widget::NavigationSplit => true,
+        _ => false,
+    };
+    put_borrowed(
+        inout e.body,
+        in src.as_slice(),
+        if titled { Option::None } else { given.content },
+    );
     match widget {
-        Widget::VStack | Widget::HStack | Widget::Text | Widget::List => {},
         Widget::Button => {
             put(inout e.body, in ", ");
             put_key(inout e.body, in e.mark, key);
@@ -797,7 +862,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, false);
             }
         },
-        Widget::TextField => {
+        Widget::TextField | Widget::SearchField => {
             put_borrowed(inout e.body, in src.as_slice(), given.value);
             put(inout e.body, in ", ");
             put_key(inout e.body, in e.mark, key);
@@ -805,9 +870,34 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, true);
             }
         },
+        _ => {},
     }
     put(inout e.body, in ");\n");
     put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
+    when let Widget::NavigationSplit = widget {
+        emit_split(inout e, in cst, in src, n, name, key);
+        return;
+    }
+    if titled {
+        e.site = e.site +% 1;
+        let title = Key { site: e.site, in_item: e.in_item };
+        put_call(inout e.body, in e.mark, in "label", key, title);
+        put_borrowed(inout e.body, in src.as_slice(), given.content);
+        put(inout e.body, in ");\n");
+    }
+    when let Widget::NavRow = widget {
+        if let Option::Some(badge) = given.value {
+            e.site = e.site +% 1;
+            let count = Key {
+                site: e.site,
+                in_item: e.in_item
+            };
+            put_call(inout e.body, in e.mark, in "number", key, count);
+            put(inout e.body, in ", ");
+            put_copy(inout e.body, in src.as_slice(), badge);
+            put(inout e.body, in ");\n");
+        }
+    }
     let open = find_word(in cst, in src, in leaves, 1, in "{");
     let inner = children(in cst, n, N_VIEW_ELEMENT);
     if !is_stack(widget) && !inner.is_empty() {
@@ -820,6 +910,41 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     }
     for i in 0..inner.len() {
         emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), key);
+    }
+}
+
+// The `sidebar:` element of a split view, then its `detail:`, side by side.
+fn emit_split(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, name: Span, key: Key) {
+    let leaves = leaves_of(in cst, n);
+    let inner = children(in cst, n, N_VIEW_ELEMENT);
+    let mut sidebar: Option[u64] = Option::None;
+    let mut detail: Option[u64] = Option::None;
+    let mut at: u64 = 0;
+    for i in 0..inner.len() {
+        let child = inner.try_get(i).unwrap_or(0);
+        let start = node_span(in cst, child).start;
+        while at < leaves.len() && leaf_s(in cst, at_leaf(in leaves.as_slice(), at)) < start {
+            at = at +% 1;
+        }
+        let word = at_leaf(in leaves.as_slice(), at -% 2);
+        if leaf_is(in cst, in src, word, in "sidebar") && sidebar.is_none() {
+            sidebar = Option::Some(child);
+        } else if leaf_is(in cst, in src, word, in "detail") && detail.is_none() {
+            detail = Option::Some(child);
+        }
+    }
+    match (sidebar, detail) {
+        (Option::Some(first), Option::Some(second)) if inner.len() == 2 => {
+            for side in [first, second] {
+                emit_node(inout e, in cst, in src, side, key);
+            }
+        },
+        _ => fail_named(
+            inout e.failure,
+            in src.as_slice(),
+            name,
+            in "takes one `sidebar:` element and one `detail:` element",
+        ),
     }
 }
 
@@ -1030,6 +1155,28 @@ test {
 
     fn test_a_list_without_a_template_is_refused() -> bool {
         let source = "@view\nfn page(m: M) -> View[Msg] {\n    List(in m.items)\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    // A split view holds its two elements, and a nav row its title and badge.
+    fn test_the_layout_elements_build_their_parts() -> bool {
+        let source = "@view\nfn page(n: u64) -> View[Msg] {\n    AppShell(title: \"Topics\") {\n        NavigationSplit(sidebar: NavRow(title: \"a\", badge: n), detail: Toolbar {\n            SearchField(placeholder: \"Find\", value: q, on_change: Msg::Find)\n        })\n    }\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "1, 2, in \"Topics\");")
+                    && holds(in text, in "row(inout ")
+                    && holds(in text, in "4, 6, n);")
+                    && holds(in text, in "7, 8, in \"Find\", in q, 8);")
+                    && holds(in text, in "return Option::Some(Msg::Find("),
+            Option::None => false,
+        }
+    }
+
+    fn test_a_split_view_needs_both_sides() -> bool {
+        let source = "@view\nfn page() -> View[Msg] {\n    NavigationSplit(sidebar: Text(\"a\"))\n}\n";
         match expanded(in source) {
             Option::Some(_) => false,
             Option::None => true,
