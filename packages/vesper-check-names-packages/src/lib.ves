@@ -106,6 +106,7 @@ use self::rename::{
 use self::resolve::{
     ambiguous,
     collect_module_aliases,
+    excluded_import,
     group,
     imported_module,
     is_builtin_name,
@@ -428,6 +429,125 @@ test {
         let plain = assembled_frame(in "use self::frame::{f};");
         let exported = assembled_frame(in "use self::frame::{f}; pub use self::limits::{E};");
         !plain.is_empty() && plain.as_slice().eq(in exported.as_slice())
+    }
+
+    // Exclusions validate the real source item at the import's span but
+    // must not become local names, targets, groups or public exports.
+    fn exclusion_graph(in root: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 3);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 256);
+        fixture_string(inout graph, in "c.ves");
+        fixture_word(inout graph, 512);
+        fixture_word(inout graph, 3);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(
+            inout graph,
+            1,
+            in "b",
+            in "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 } fn hidden() {} pub enum E: _ { A = 1 }",
+        );
+        fixture_module(inout graph, 2, in "c", in "pub fn f() -> u64 { 42 }");
+        fixture_word(inout graph, 0);
+        // An actual import-only sugar declaration in module b.
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "inc");
+        fixture_word(inout graph, 1);
+        graph
+    }
+
+    fn excluded_local(in loader: St, in text: Str) -> bool {
+        match loader.interner.lookup(in text) {
+            Option::Some(sym) =>
+                !loader.names.contains_key(sym.id())
+                    && !loader.groups.contains_key(sym.id())
+                    && !loader.reexport_key.contains_key(pair(0, sym.id()))
+                    && !loader.module_aliases.contains_key(pair(0, sym.id())),
+            Option::None => true,
+        }
+    }
+
+    fn exclusion_advance(inout assembly: Assembly, in graph: Slice[u8]) -> bool {
+        match assemble_next_bytes(inout assembly, in graph) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_exclusions_are_checked_without_binding_or_reexporting() -> bool {
+        let graph = exclusion_graph(
+            in "use self::b::{f as _, g as _, E as _, inc as _}; pub use self::c::f as _; fn main() -> u64 { 42 }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        let Option::Some(f) = assembly.loader.interner.lookup(in "f") else {
+            return false;
+        };
+        let Option::Some(g) = assembly.loader.interner.lookup(in "g") else {
+            return false;
+        };
+        !assembly.loader.targets.contains_key(pair(1, f.id()))
+            && !assembly.loader.targets.contains_key(pair(1, g.id()))
+            && !assembly.loader.targets.contains_key(pair(2, f.id()))
+            && excluded_local(in assembly.loader, in "_")
+            && excluded_local(in assembly.loader, in "f")
+            && excluded_local(in assembly.loader, in "g")
+            && excluded_local(in assembly.loader, in "E")
+            && excluded_local(in assembly.loader, in "inc")
+            && resolve_sugar_imports_bytes(in graph.as_slice()).is_empty()
+    }
+
+    fn exclusion_error(in root: Str, expected: u64) -> bool {
+        let graph = exclusion_graph(in root);
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+        {
+            return false;
+        }
+        let metadata = assembly_metadata(sink assembly);
+        metadata.diagnostic_rows.len() == 6
+            && metadata.diagnostic_rows.try_get(1) == Option::Some(expected)
+    }
+
+    fn test_exclusions_refuse_missing_private_and_module_aliases() -> bool {
+        exclusion_error(in "use self::b::missing as _;", 111)
+            && exclusion_error(in "use self::b::hidden as _;", 112)
+            && exclusion_error(in "pub use self::b::missing as _;", 111)
+            && exclusion_error(in "use self::b as _;", 111)
+    }
+
+    fn test_exclusions_leave_a_real_explicit_binding() -> bool {
+        let graph = exclusion_graph(
+            in "use self::b::f as _; use self::c::f; fn main() -> u64 { f() }"
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0
+            || !exclusion_advance(inout assembly, in graph.as_slice())
+            || assembly_has_diagnostics(in assembly)
+        {
+            return false;
+        }
+        let Option::Some(name) = assembly.loader.interner.lookup(in "f") else {
+            return false;
+        };
+        let Option::Some(bound) = assembly.loader.names.get(name.id()) else {
+            return false;
+        };
+        hi(bound.definition) == 2 && excluded_local(in assembly.loader, in "_")
     }
 
     fn test_graph_keys_compare_full_paths_and_preserve_first_row() -> bool {
@@ -758,6 +878,9 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                 continue;
             }
             if group_status == 1 {
+                if excluded_import(in loader, name_row) {
+                    continue;
+                }
                 let local = local_of(in loader, name_row);
                 bind_group(inout loader, module, local, public, start, end, file, inout exported);
                 continue;
@@ -784,6 +907,9 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
                     continue;
                 }
             };
+            if excluded_import(in loader, name_row) {
+                continue;
+            }
             let key = found.key;
             let kind = found.kind;
             let target = name_of(inout loader, key);
@@ -1383,6 +1509,9 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
             let names_count = w(at32(in loader.use_names_len, use_row));
             for index in 0..names_count {
                 let name_row = names_first +% index;
+                if excluded_import(in loader, name_row) {
+                    continue;
+                }
                 // The import-only graph has empty shells for most modules.
                 // Avoid formatting and discarding an unknown-item diagnostic
                 // for every ordinary import missing from those shells.
