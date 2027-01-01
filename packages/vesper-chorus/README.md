@@ -47,7 +47,9 @@ The module `replica` is one node's replicated-log endpoint for a transport the
 caller supplies. It campaigns, votes, counts an election, proposes, prepares a
 batch for a peer, applies a batch and processes the reply, all on encoded
 frames. The caller persists each changed term, vote or log before it releases
-the reply. The modules `raft`, `wire` and `replog` hold the Raft state
+the reply. A node wins an election only as the candidate of its current term:
+grants that arrive after it has voted for another node or moved to a later term
+do not elect it. The modules `raft`, `wire` and `replog` hold the Raft state
 machine, wire codecs, quorum rules and invariant checker.
 
 ## Multi-Paxos

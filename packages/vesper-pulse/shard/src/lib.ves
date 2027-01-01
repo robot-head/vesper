@@ -21,16 +21,17 @@ pub copy struct FiberHeader {
 pub struct PulseWorkerShard {
     worker: u64,
     active: Option[FiberHeader],
-    record: u64,
+    record: Option[u64],
     flights: ChunkSeq[Flight],
-    free: u64,
+    // Flight slots count from one, as the driver's user data does.
+    free: Option[u64],
     pub timers: TimerWheel,
 }
 
 copy struct Flight {
-    record: u64,
+    record: Option[u64],
     request: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 impl PulseWorkerShard {
@@ -38,9 +39,9 @@ impl PulseWorkerShard {
         PulseWorkerShard {
             worker,
             active: Option::None,
-            record: NONE,
+            record: Option::None,
             flights: ChunkSeq::new[Flight](),
-            free: NONE,
+            free: Option::None,
             timers: TimerWheel::new(),
         }
     }
@@ -51,17 +52,18 @@ impl PulseWorkerShard {
 
     /// Where the running fiber's record is. A turn number, not this, settles
     /// the fiber.
-    pub fn running_slot(in self) -> u64 {
+    pub fn running_slot(in self) -> Option[u64] {
         self.record
     }
 
     // Keep the record private. The resumer takes only a fresh turn number,
     // which cannot alias a future allocation at the same address.
     pub fn dispatch(inout self.{active, record, worker}, id: u64, record: u64, turn: u64) -> bool {
-        if self.record != NONE || record == NONE || turn == NONE {
+        // Address zero is no record, and turns count from one.
+        if self.record.is_some() || record == 0 || turn == 0 {
             return false;
         }
-        self.record = record;
+        self.record = Option::Some(record);
         self.active = Option::Some(FiberHeader {
             id,
             worker: self.worker,
@@ -80,45 +82,45 @@ impl PulseWorkerShard {
         }
         self.active = Option::None;
         let record = self.record;
-        self.record = NONE;
-        Option::Some(record)
+        self.record = Option::None;
+        record
     }
 
     // User data is a one-based slot, never a record address. The driver's
     // request identifier disambiguates later uses of the same slot.
     pub fn next_slot(in self) -> u64 {
-        if self.free == NONE {
-            self.flights.len() +% 1
-        } else {
-            self.free
+        match self.free {
+            Option::Some(slot) => slot,
+            Option::None => self.flights.len() +% 1,
         }
     }
 
     pub fn park_io(inout self.{flights, free}, record: u64, request: u64) {
-        let flight = Flight { record, request, next: NONE };
-        if self.free == NONE {
-            self.flights.push(flight);
-        } else {
-            let index = self.free -% 1;
-            self.free = self.flights.try_get(index).unwrap_or(flight).next;
-            self.flights.try_set(index, flight);
+        let flight = Flight { record: Option::Some(record), request, next: Option::None };
+        match self.free {
+            Option::None => {
+                self.flights.push(flight);
+            },
+            Option::Some(slot) => {
+                let index = slot -% 1;
+                self.free = self.flights.try_get(index).unwrap_or(flight).next;
+                self.flights.try_set(index, flight);
+            },
         }
     }
 
     pub fn complete_io(inout self.{flights, free}, slot: u64, request: u64) -> Option[u64] {
-        if slot == NONE {
-            return Option::None;
-        }
+        // A token of zero names no slot: its index is past the end.
         let index = slot -% 1;
         let Option::Some(flight) = self.flights.try_get(index) else {
             return Option::None;
         };
-        if flight.record == NONE || flight.request != request {
+        if flight.record.is_none() || flight.request != request {
             return Option::None;
         }
-        self.flights.try_set(index, Flight { record: NONE, request: NONE, next: self.free });
-        self.free = slot;
-        Option::Some(flight.record)
+        self.flights.try_set(index, Flight { record: Option::None, request: 0, next: self.free });
+        self.free = Option::Some(slot);
+        flight.record
     }
 
     /// The owning worker can take a snapshot without consuming the requests.
@@ -129,7 +131,7 @@ impl PulseWorkerShard {
     /// Only after the driver has closed and returned its last buffer.
     pub fn drain_io(inout self.{flights, free}) -> ChunkSeq[u64] {
         let records = outstanding(in self.flights.as_slice());
-        self.free = NONE;
+        self.free = Option::None;
         self.flights.truncate(0);
         records
     }
@@ -139,8 +141,8 @@ fn outstanding(in flights: Slice[Flight]) -> ChunkSeq[u64] {
     let mut records = ChunkSeq::new[u64]();
     for i in 0..flights.len() {
         if let Option::Some(flight) = flights.try_get(i) {
-            if flight.record != NONE {
-                records.push(flight.record);
+            if let Option::Some(record) = flight.record {
+                records.push(record);
             }
         }
     }
@@ -152,33 +154,36 @@ fn outstanding(in flights: Slice[Flight]) -> ChunkSeq[u64] {
 // clock by days therefore costs no more than advancing by one slot.
 const BUCKETS: u64 = 64;
 const BAND_NS: u64 = 1_000_000;
-const NONE: u64 = 0;
 const LAST: u64 = 18_446_744_073_709_551_615;
 
 copy struct Timer {
     task: u64,
     deadline: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 pub struct TimerWheel {
-    heads: ChunkSeq[u64],
-    tails: ChunkSeq[u64],
-    // Slot zero is the null link. Retired slots form a free list.
+    heads: ChunkSeq[Option[u64]],
+    tails: ChunkSeq[Option[u64]],
+    // Retired slots form a free list.
     slots: ChunkSeq[Timer],
-    free: u64,
-    first: u64,
+    free: Option[u64],
+    first: Option[u64],
     count: u64,
 }
 
 fn empty_timer() -> Timer {
-    Timer { task: NONE, deadline: LAST, next: NONE }
+    Timer { task: 0, deadline: LAST, next: Option::None }
 }
 
 fn bucket(at: u64) -> u64 {
     (at / BAND_NS) % BUCKETS
 }
 
+@allow(
+    adhoc_sentinel_protocol,
+    reason = "a deadline past the clock's range stays at its last instant"
+)
 pub fn deadline_after(now_ns: u64, duration_ns: u64) -> u64 {
     if duration_ns > LAST -% now_ns {
         LAST
@@ -191,11 +196,11 @@ impl TimerWheel {
     pub fn new() -> TimerWheel {
         // A worker that never sleeps needs no timer storage.
         TimerWheel {
-            heads: ChunkSeq::new[u64](),
-            tails: ChunkSeq::new[u64](),
+            heads: ChunkSeq::new[Option[u64]](),
+            tails: ChunkSeq::new[Option[u64]](),
             slots: ChunkSeq::new[Timer](),
-            free: NONE,
-            first: NONE,
+            free: Option::None,
+            first: Option::None,
             count: 0,
         }
     }
@@ -209,54 +214,73 @@ impl TimerWheel {
     }
 
     pub fn deadline(in self) -> Option[u64] {
-        if self.first == NONE {
-            Option::None
-        } else {
-            Option::Some(self.at(self.first).deadline)
+        match self.first {
+            Option::Some(slot) => Option::Some(self.at(slot).deadline),
+            Option::None => Option::None,
         }
     }
 
     pub fn schedule(inout self, task: u64, deadline: u64) {
         if self.slots.is_empty() {
-            self.heads.resize(BUCKETS, NONE);
-            self.tails.resize(BUCKETS, NONE);
-            self.slots.push(empty_timer());
+            self.heads.resize(BUCKETS, Option::None);
+            self.tails.resize(BUCKETS, Option::None);
         }
-        let slot = if self.free == NONE {
-            let index = self.slots.len();
-            self.slots.push(empty_timer());
-            index
-        } else {
-            let index = self.free;
-            self.free = self.at(index).next;
-            index
+        let slot = match self.free {
+            Option::None => {
+                let index = self.slots.len();
+                self.slots.push(empty_timer());
+                index
+            },
+            Option::Some(index) => {
+                self.free = self.at(index).next;
+                index
+            },
         };
         let band = bucket(deadline);
-        let tail = self.tails.try_get(band).unwrap_or(NONE);
-        let mut before = NONE;
-        let mut after = self.heads.try_get(band).unwrap_or(NONE);
-        if tail != NONE && self.at(tail).deadline <= deadline {
+        let tail = self.tails.try_get(band).unwrap_or(Option::None);
+        let append = match tail {
+            Option::Some(last) => self.at(last).deadline <= deadline,
+            Option::None => false,
+        };
+        let mut before: Option[u64] = Option::None;
+        let mut after = self.heads.try_get(band).unwrap_or(Option::None);
+        if append {
             before = tail;
-            after = NONE;
+            after = Option::None;
         } else {
-            while after != NONE && self.at(after).deadline <= deadline {
-                before = after;
-                after = self.at(after).next;
+            let mut scanning = true;
+            while scanning {
+                scanning = false;
+                if let Option::Some(link) = after {
+                    let timer = self.at(link);
+                    if timer.deadline <= deadline {
+                        before = after;
+                        after = timer.next;
+                        scanning = true;
+                    }
+                }
             }
         }
         self.slots.try_set(slot, Timer { task, deadline, next: after });
-        if before == NONE {
-            self.heads.try_set(band, slot);
-        } else {
-            let mut link = self.at(before);
-            link.next = slot;
-            self.slots.try_set(before, link);
+        match before {
+            Option::None => {
+                self.heads.try_set(band, Option::Some(slot));
+            },
+            Option::Some(previous) => {
+                let mut link = self.at(previous);
+                link.next = Option::Some(slot);
+                self.slots.try_set(previous, link);
+            },
         }
-        if after == NONE {
-            self.tails.try_set(band, slot);
+        if after.is_none() {
+            self.tails.try_set(band, Option::Some(slot));
         }
-        if self.first == NONE || deadline < self.at(self.first).deadline {
-            self.first = slot;
+        let earliest = match self.first {
+            Option::Some(first) => deadline < self.at(first).deadline,
+            Option::None => true,
+        };
+        if earliest {
+            self.first = Option::Some(slot);
         }
         self.count = self.count +% 1;
     }
@@ -264,11 +288,13 @@ impl TimerWheel {
     pub fn parked(in self) -> ChunkSeq[u64] {
         let mut records = ChunkSeq::with_capacity[u64](self.count);
         for band in 0..self.heads.len() {
-            let mut link = self.heads.try_get(band).unwrap_or(NONE);
-            while link != NONE {
-                let timer = self.at(link);
-                records.push(timer.task);
-                link = timer.next;
+            let mut link = self.heads.try_get(band).unwrap_or(Option::None);
+            while link.is_some() {
+                if let Option::Some(slot) = link {
+                    let timer = self.at(slot);
+                    records.push(timer.task);
+                    link = timer.next;
+                }
             }
         }
         records
@@ -277,33 +303,34 @@ impl TimerWheel {
     // No early firing, including sub-millisecond deadlines. Equal deadlines
     // occupy the same bucket and leave in submission order.
     pub fn pop_due(inout self, now_ns: u64) -> Option[u64] {
-        let slot = self.first;
-        if slot == NONE {
+        let Option::Some(slot) = self.first else {
             return Option::None;
-        }
+        };
         let timer = self.at(slot);
         if timer.deadline > now_ns {
             return Option::None;
         }
         let band = bucket(timer.deadline);
         self.heads.try_set(band, timer.next);
-        if timer.next == NONE {
-            self.tails.try_set(band, NONE);
+        if timer.next.is_none() {
+            self.tails.try_set(band, Option::None);
         }
         self.count = self.count -% 1;
-        self.slots.try_set(slot, Timer { task: NONE, deadline: LAST, next: self.free });
-        self.free = slot;
+        self.slots.try_set(slot, Timer { task: 0, deadline: LAST, next: self.free });
+        self.free = Option::Some(slot);
         self.first = timer.next;
-        if self.count > 0
-            && (timer.next == NONE || self.at(timer.next).deadline != timer.deadline)
-        {
+        // The next timer is first only if it shares this deadline.
+        let settled = match timer.next {
+            Option::Some(next) => self.at(next).deadline == timer.deadline,
+            Option::None => false,
+        };
+        if self.count > 0 && !settled {
             let mut next = LAST;
             for i in 0..BUCKETS {
-                let candidate = self.heads.try_get(i).unwrap_or(NONE);
-                if candidate != NONE {
+                if let Option::Some(candidate) = self.heads.try_get(i).unwrap_or(Option::None) {
                     let at = self.at(candidate).deadline;
-                    if self.first == NONE || at < next {
-                        self.first = candidate;
+                    if self.first.is_none() || at < next {
+                        self.first = Option::Some(candidate);
                         next = at;
                     }
                 }

@@ -22,6 +22,7 @@ use self::codes::{
     AURA_OP_SET_ROOT,
     AURA_OP_SET_SLOT,
     AURA_OP_SUBSCRIBE,
+    AURA_OP_UNBIND_SLOT,
     AURA_PROP_ENABLED,
     AURA_PROP_TEXT,
     AURA_PROP_VALUE,
@@ -31,6 +32,7 @@ use self::codes::{
     BATCH_FLAG_IS_RESUME,
     BATCH_FLAG_NONE,
     CMD_FLAG_BOOL_TRUE,
+    CMD_FLAG_KEEP_BINDING,
     CMD_FLAG_NONE,
     CMD_FLAG_TEXT_INPUT_SYNC,
     DISPATCH_HAS_BATCH,
@@ -53,6 +55,7 @@ use self::codes::{
     OP_CREATE_ELEM,
     OP_MOVE_BEFORE,
     OP_NAV_CURSOR,
+    OP_REMOVE_ATTR,
     OP_REMOVE_NODE,
     OP_SELECT_PARENT,
     OP_SET_ATTR,
@@ -607,11 +610,8 @@ pub fn sync_controlled_value(
     if !meta.edited_by_user && meta.last_value_hash == next_hash {
         return Result::Ok(false);
     }
-    let mut updated = meta;
-    updated.edited_by_user = false;
-    updated.last_value_hash = next_hash;
-    let _ = sess.slots.try_set(widen_u64(h.slot), updated);
-
+    // The slot records the value only once its patch is in the batch, so a call
+    // the budget refuses can be made again.
     let str_idx = match intern_batch_str(inout sess.writer, in desired_value) {
         Result::Ok(idx) => idx,
         Result::Err(e) => return Result::Err(e),
@@ -627,9 +627,14 @@ pub fn sync_controlled_value(
             aux_word: str_idx,
         },
     ) {
-        Result::Ok(_) => Result::Ok(true),
-        Result::Err(e) => Result::Err(e),
+        Result::Ok(_) => (),
+        Result::Err(e) => return Result::Err(e),
     }
+    let mut updated = meta;
+    updated.edited_by_user = false;
+    updated.last_value_hash = next_hash;
+    let _ = sess.slots.try_set(widen_u64(h.slot), updated);
+    Result::Ok(true)
 }
 
 pub fn set_event_subscriptions(
@@ -774,6 +779,20 @@ fn lookup_aura_slot(in sess: WebDomSession, aura_slot: u64) -> Option[AuraSlotBi
     Option::None
 }
 
+fn remove_aura_slot(inout sess.{aura_slots}: WebDomSession, aura_slot: u64) {
+    for i in 0..sess.aura_slots.len() {
+        if let Option::Some(b) = sess.aura_slots.try_get(i) {
+            if b.aura_slot == aura_slot {
+                // The last binding takes the place of the removed one.
+                if let Option::Some(last) = sess.aura_slots.pop() {
+                    let _ = sess.aura_slots.try_set(i, last);
+                }
+                return;
+            }
+        }
+    }
+}
+
 fn upsert_aura_slot(
     inout sess.{aura_slots}: WebDomSession,
     aura_slot: u64,
@@ -845,8 +864,14 @@ fn emit_aura_prop_patch(
         if end > prepared.m.text.len() {
             return Result::Err(WebFault::TruncatedWire);
         }
-        let _ = sync_controlled_value(inout sess, h, in prepared.m.text[mprop_val.tstart..end]);
-        return Result::Ok(());
+        return match sync_controlled_value(
+            inout sess,
+            h,
+            in prepared.m.text[mprop_val.tstart..end],
+        ) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(e) => Result::Err(e),
+        };
     }
     if prop_code == AURA_PROP_ENABLED {
         let disabled_flag = if mprop_val.payload == 0 {
@@ -894,6 +919,62 @@ fn emit_aura_prop_patch(
             h.slot,
             h.generation,
             in width_txt.as_slice(),
+        );
+    }
+    Result::Ok(())
+}
+
+// Puts the DOM property `prop_code` drives back to the browser's default.
+fn restore_aura_prop(
+    inout sess: WebDomSession,
+    h: DomHandle,
+    tag_code: u16,
+    prop_code: u64,
+) -> Result[(), WebFault] {
+    if prop_code == AURA_PROP_TEXT {
+        if tag_code == TAG_INPUT {
+            return push_checked_attr_cmd(
+                inout sess.writer,
+                OP_REMOVE_ATTR,
+                ATTR_PLACEHOLDER,
+                h.slot,
+                h.generation,
+                in "".as_bytes(),
+            );
+        }
+        return set_text(inout sess, h, in "".as_bytes());
+    }
+    if prop_code == AURA_PROP_VALUE {
+        return match sync_controlled_value(inout sess, h, in "".as_bytes()) {
+            Result::Ok(_) => Result::Ok(()),
+            Result::Err(e) => Result::Err(e),
+        };
+    }
+    if prop_code == AURA_PROP_ENABLED || prop_code == AURA_PROP_VISIBLE {
+        return push_raw_cmd(
+            inout sess.writer,
+            WebPatchCmd {
+                opcode: OP_SET_BOOL_PROP,
+                cmd_flags: CMD_FLAG_NONE,
+                code: if prop_code == AURA_PROP_ENABLED {
+                    PROP_DISABLED
+                } else {
+                    PROP_HIDDEN
+                },
+                target_slot: h.slot,
+                target_gen: h.generation,
+                aux_word: 0,
+            },
+        );
+    }
+    if prop_code == AURA_PROP_WIDTH {
+        return push_checked_attr_cmd(
+            inout sess.writer,
+            OP_REMOVE_ATTR,
+            ATTR_STYLE_WIDTH_PX,
+            h.slot,
+            h.generation,
+            in "".as_bytes(),
         );
     }
     Result::Ok(())
@@ -1024,6 +1105,18 @@ pub fn project_aura_prepared(
                         }
                     }
                 }
+            } else if op_val.tag == AURA_OP_UNBIND_SLOT {
+                if let Option::Some(sb) = lookup_aura_slot(in sess, op_val.c) {
+                    if let Option::Some(meta) = sess.slots.try_get(widen_u64(sb.dom_slot)) {
+                        let h = DomHandle { slot: sb.dom_slot, generation: meta.generation };
+                        match restore_aura_prop(inout sess, h, meta.tag_code, op_val.b) {
+                            Result::Ok(_) => (),
+                            Result::Err(e) => return Result::Err(e),
+                        }
+                        emitted = emitted +% 1;
+                    }
+                    remove_aura_slot(inout sess, op_val.c);
+                }
             } else if op_val.tag == AURA_OP_SUBSCRIBE {
                 if let Option::Some(h) = lookup_aura_widget(in sess, op_val.a) {
                     let add_bit = if op_val.b == AURA_EVT_CLICK {
@@ -1064,17 +1157,22 @@ pub fn project_aura_prepared(
             } else if op_val.tag == AURA_OP_REMOVE_CHILD {
                 if let Option::Some(child_h) = lookup_aura_widget(in sess, op_val.b) {
                     unlink_slot(inout sess.slots, child_h.slot);
-                    let _ = push_raw_cmd(
+                    // The child keeps its slot: it may be inserted under another
+                    // parent, and a `Destroy` releases one that is not.
+                    match push_raw_cmd(
                         inout sess.writer,
                         WebPatchCmd {
                             opcode: OP_REMOVE_NODE,
-                            cmd_flags: CMD_FLAG_NONE,
+                            cmd_flags: CMD_FLAG_KEEP_BINDING,
                             code: 0,
                             target_slot: child_h.slot,
                             target_gen: child_h.generation,
                             aux_word: 0,
                         },
-                    );
+                    ) {
+                        Result::Ok(_) => (),
+                        Result::Err(e) => return Result::Err(e),
+                    }
                     emitted = emitted +% 1;
                 }
             } else if op_val.tag == AURA_OP_SET_ROOT && op_val.a != 0 {
@@ -1184,13 +1282,200 @@ pub fn replay_early_events(
 }
 
 test {
-    use @vesper/aura::{reconciler_adopt, reconciler_new, reconciler_prepare, reconciler_reserve};
+    use @vesper/aura::{
+        Reconciler,
+        reconciler_adopt,
+        reconciler_new,
+        reconciler_prepare,
+        reconciler_reserve,
+    };
 
     const TEST_SESSION_ID: u64 = 11;
     const TEST_LIMIT_COUNT: u64 = 8;
     const TEST_LIMIT_VAL: u64 = 32;
     const TEST_BUTTON_KEY: u64 = 101;
     const TEST_HANDLER_ID: u64 = 5;
+    const TEST_PAGE_KEY: u64 = 1;
+    const TEST_LEFT_KEY: u64 = 2;
+    const TEST_RIGHT_KEY: u64 = 3;
+    const TEST_BOOL_VALUE_TAG: u64 = 1;
+
+    fn session_limits() -> ChunkSeq[u64] {
+        let mut limits = ChunkSeq::new[u64]();
+        for _i in 0..TEST_LIMIT_COUNT {
+            limits.push(TEST_LIMIT_VAL);
+        }
+        limits
+    }
+
+    // One encoded node: key, kind, property, subscription and child counts.
+    fn push_node(inout words: ChunkSeq[u64], key: u64, kind: u64, props: u64, children: u64) {
+        words.push(key);
+        words.push(kind);
+        words.push(props);
+        words.push(0);
+        words.push(children);
+    }
+
+    // A page of two containers, with the button under one of them.
+    fn two_column_page(button_on_right: bool) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(TEST_PAGE_KEY);
+        words.push(4);
+        push_node(inout words, TEST_PAGE_KEY, AURA_KIND_CONTAINER, 0, 2);
+        words.push(TEST_LEFT_KEY);
+        words.push(TEST_RIGHT_KEY);
+        push_node(
+            inout words,
+            TEST_LEFT_KEY,
+            AURA_KIND_CONTAINER,
+            0,
+            if button_on_right { 0 } else { 1 },
+        );
+        if !button_on_right {
+            words.push(TEST_BUTTON_KEY);
+        }
+        push_node(
+            inout words,
+            TEST_RIGHT_KEY,
+            AURA_KIND_CONTAINER,
+            0,
+            if button_on_right { 1 } else { 0 },
+        );
+        if button_on_right {
+            words.push(TEST_BUTTON_KEY);
+        }
+        push_node(inout words, TEST_BUTTON_KEY, AURA_KIND_BUTTON, 0, 0);
+        words
+    }
+
+    // A lone button, disabled by `Enabled = false` or with no property at all.
+    fn lone_button(disabled: bool) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(TEST_BUTTON_KEY);
+        words.push(1);
+        push_node(inout words, TEST_BUTTON_KEY, AURA_KIND_BUTTON, if disabled { 1 } else { 0 }, 0);
+        if disabled {
+            words.push(AURA_PROP_ENABLED);
+            words.push(TEST_BOOL_VALUE_TAG);
+            words.push(0);
+            words.push(0);
+            words.push(0);
+        }
+        words
+    }
+
+    fn project_frame(
+        inout rec: Reconciler,
+        inout web: WebDomSession,
+        in words: ChunkSeq[u64],
+    ) -> bool {
+        let text = ChunkSeq::new[u8]();
+        let prep = reconciler_prepare(in rec, true, in words.as_slice(), in text.as_slice());
+        begin_frame(inout web, false);
+        let Result::Ok(_) = project_aura_prepared(inout web, in prep) else {
+            return false;
+        };
+        reconciler_reserve(inout rec, in prep);
+        reconciler_adopt(inout rec, in prep);
+        true
+    }
+
+    fn slot_with_tag(in sess: WebDomSession, tag_code: u16) -> u32 {
+        for i in 1..sess.slots.len() {
+            if let Option::Some(meta) = sess.slots.try_get(i) {
+                if meta.live && meta.tag_code == tag_code {
+                    return wrapping_u32(i);
+                }
+            }
+        }
+        SLOT_NONE
+    }
+
+    @test
+    fn a_reparented_keyed_child_keeps_its_binding() -> bool {
+        let limits = session_limits();
+        let mut rec = reconciler_new(TEST_SESSION_ID, in limits.as_slice());
+        let mut web = session_new();
+        if !project_frame(inout rec, inout web, in two_column_page(false)) {
+            return false;
+        }
+        let button = slot_with_tag(in web, TAG_BUTTON);
+        let Option::Some(before) = web.slots.try_get(widen_u64(button)) else {
+            return false;
+        };
+        if !project_frame(inout rec, inout web, in two_column_page(true)) {
+            return false;
+        }
+        let Option::Some(after) = web.slots.try_get(widen_u64(button)) else {
+            return false;
+        };
+        let mut detached = false;
+        let mut moved = false;
+        for i in 0..web.writer.commands.len() {
+            if let Option::Some(cmd) = web.writer.commands.try_get(i) {
+                if cmd.opcode == OP_REMOVE_NODE {
+                    if cmd.cmd_flags != CMD_FLAG_KEEP_BINDING {
+                        return false;
+                    }
+                    detached = true;
+                }
+                if cmd.opcode == OP_MOVE_BEFORE && cmd.target_slot == button {
+                    moved = true;
+                }
+            }
+        }
+        detached && moved && after.live && after.generation == before.generation
+    }
+
+    @test
+    fn a_dropped_property_returns_to_the_browser_default() -> bool {
+        let limits = session_limits();
+        let mut rec = reconciler_new(TEST_SESSION_ID, in limits.as_slice());
+        let mut web = session_new();
+        if !project_frame(inout rec, inout web, in lone_button(true))
+            || !project_frame(inout rec, inout web, in lone_button(false))
+        {
+            return false;
+        }
+        let mut enabled = false;
+        for i in 0..web.writer.commands.len() {
+            if let Option::Some(cmd) = web.writer.commands.try_get(i) {
+                if cmd.opcode == OP_SET_BOOL_PROP
+                    && cmd.code == PROP_DISABLED
+                    && cmd.cmd_flags == CMD_FLAG_NONE
+                {
+                    enabled = true;
+                }
+            }
+        }
+        enabled && web.aura_slots.is_empty()
+    }
+
+    @test
+    fn a_value_the_budget_refused_is_written_on_retry() -> bool {
+        let mut sess = session_new();
+        begin_frame(inout sess, false);
+        let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+        let Result::Ok(input_h) = mount_element(inout sess, root, TAG_INPUT) else {
+            return false;
+        };
+        let filler = WebPatchCmd {
+            opcode: OP_SET_EVENTS,
+            cmd_flags: CMD_FLAG_NONE,
+            code: 0,
+            target_slot: input_h.slot,
+            target_gen: input_h.generation,
+            aux_word: 0,
+        };
+        while push_raw_cmd(inout sess.writer, filler) == Result::Ok(()) {}
+        let refused = sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+            == Result::Err(WebFault::BudgetExceeded);
+        begin_frame(inout sess, false);
+        refused
+            && sync_controlled_value(inout sess, input_h, in "vesper".as_bytes())
+                == Result::Ok(true)
+    }
 
     @test
     fn generational_aba_rejects_stale_event_after_recycle() -> bool {

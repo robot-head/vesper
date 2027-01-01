@@ -11,7 +11,7 @@ use @vesper/backend-checks-input::source_wire::{
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::types::TyKind;
 use @vesper/check-data::util::{add, n32, w};
-use @vesper/check-data::world::set_by_symbol;
+use @vesper/check-data::world::{SOURCE_OFFSET_MASK, set_by_symbol};
 use @vesper/check-effects::check::{check_world, cmp_names, write_errors};
 use @vesper/check-effects::kinds::{
     EXPR_ASSIGN,
@@ -47,6 +47,7 @@ use @vesper/check-effects::kinds::{
 use @vesper/check-effects::prog::{CallRow, EffDecl, ExprNode, Fun, NONE32, ParamRow, PatNode, Prog};
 use @vesper/check-effects::walker::{syms_new, walk_new};
 use @vesper/check-names-packages::load::decode_bytes;
+use @vesper/front::parse::{STACK_LIMIT_ATTRIBUTE, stack_limit_bytes};
 use @vesper/check-names-packages::state::{put_sym, st_new};
 use @vesper/place-ir-lower::ast::{
     Ast,
@@ -514,6 +515,51 @@ fn source_snapshot(
         last = Option::Some(base);
     }
     !file.is_empty() && !text.is_empty()
+}
+
+fn mentions(in bytes: Slice[u8], in word: Slice[u8]) -> bool {
+    if word.len() > bytes.len() {
+        return false;
+    }
+    for at in 0..add(bytes.len() -% word.len(), 1) {
+        if bytes[at..add(at, word.len())].eq(in word) {
+            return true;
+        }
+    }
+    false
+}
+
+// A scan of the snapshot reads only its text, but the snapshot needs a path to
+// name the program by.
+const SCAN_PATH: Str = "program";
+
+// Whether some function of the program declares `@stack_limit`, which the
+// build verifies on its machine frames. A program whose source cannot be
+// read back counts as declaring one, so the verifier refuses it.
+pub fn declares_stack_limit(in lw: Lowered) -> bool {
+    let graph = lw.verifier_graph.as_slice();
+    if !mentions(in graph, in STACK_LIMIT_ATTRIBUTE.as_bytes()) {
+        return false;
+    }
+    let mut file = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
+    let mut modules = ChunkSeq::new[u64]();
+    if !source_snapshot(in graph, in SCAN_PATH.as_bytes(), inout file, inout text, inout modules) {
+        return true;
+    }
+    for i in 0..lw.low.ast.fn_spans.len() {
+        if let Option::Some(span) = lw.low.ast.fn_spans.try_get(i) {
+            let start = span.start & SOURCE_OFFSET_MASK;
+            let end = span.end & SOURCE_OFFSET_MASK;
+            if start <= end
+                && end <= text.len()
+                && stack_limit_bytes(in text[start..end]).is_some()
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub fn verifier_source(

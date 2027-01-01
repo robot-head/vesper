@@ -409,9 +409,22 @@ fn depth_of(
     depth.try_get(root).unwrap_or(0)
 }
 
+// The object of the image that holds the program's own functions.
+const USER_OBJECT_INDEX: u64 = 1;
+
+// A `@stack_limit` function of the program's object: its symbol and the
+// bytes it allows.
+pub copy struct StackLimit {
+    pub name: Span,
+    pub bytes: u64,
+}
+
 // The depths of `main` and the trap handler over the objects
-// `req[bodies[i]]`, which together must fit in `stack_bytes`; false with
-// `err` set when they do not, or when a depth has no bound.
+// `req[bodies[i]]`, each of which must fit in `stack_bytes`, and of each
+// function in `limits`, which must fit in its own bytes; false with `err` set
+// when one does not, or when a depth has no bound. The trap entry starts
+// again at the top of the stack, so a trap adds nothing below the function it
+// interrupts.
 pub fn stack_depths(
     target: u64,
     stack_bytes: u64,
@@ -419,6 +432,7 @@ pub fn stack_depths(
     in req: Slice[u8],
     in names: Slice[Span],
     in bodies: Slice[Span],
+    in limits: Slice[StackLimit],
     inout main_depth: u64,
     inout trap_depth: u64,
     inout err: ChunkSeq[u8],
@@ -495,7 +509,51 @@ pub fn stack_depths(
             return false;
         }
     }
+    for limit in limits {
+        let mut row = Absent::Row;
+        for at in 0..count {
+            let f = function_at(in graph.functions.as_slice(), at);
+            if f.obj == USER_OBJECT_INDEX && same_name(in req, f.name, limit.name) {
+                row = at;
+                break;
+            }
+        }
+        if row == Absent::Row {
+            fail_limit(in req, inout err, limit, "` is not in the image".as_bytes());
+            return false;
+        }
+        // A function below `main` or an earlier limit is already measured.
+        let need = depth_of(
+            in req,
+            in graph,
+            row,
+            exit_stack_bytes,
+            inout state,
+            inout depth,
+            inout err,
+        );
+        if !err.is_empty() {
+            return false;
+        }
+        if need > limit.bytes {
+            let mut why = ChunkSeq::new[u8]();
+            why.extend(in "` needs ".as_bytes());
+            push_number(inout why, need);
+            why.extend(in " bytes of stack, over its @stack_limit of ".as_bytes());
+            push_number(inout why, limit.bytes);
+            fail_limit(in req, inout err, limit, why.as_slice());
+            return false;
+        }
+    }
     true
+}
+
+fn fail_limit(in req: Slice[u8], inout err: ChunkSeq[u8], limit: StackLimit, in why: Slice[u8]) {
+    let mut message = ChunkSeq::new[u8]();
+    message.extend(in "`".as_bytes());
+    message.extend(in req[limit.name.start..add(limit.name.start, limit.name.len)]);
+    message.extend(in why);
+    fail_stack(inout err, in message.as_slice());
 }
 
 fn fail_stack_budget(inout err: ChunkSeq[u8], need: u64, reserved: u64) {
