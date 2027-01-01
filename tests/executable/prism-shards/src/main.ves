@@ -1,0 +1,216 @@
+// Every shard answers with its number and how many requests it has answered,
+// written in the request's region. The client makes one connection at a time
+// until each shard has answered, and each shard's count has to go up by one at
+// a time, which it only does if the shard's state is its own.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-region::{RequestHandler, answer_in_region};
+use @vesper/prism-shards::{core_count, shards_fork, shards_running, shards_stop};
+use @vesper/prism::server::{
+    Server,
+    serve,
+    server_close,
+    server_config,
+    server_listen,
+    server_listen_shared,
+    server_port,
+    server_step,
+};
+use @vesper/tcp::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long the client waits for a reply, and for every shard to have answered.
+const PATIENCE_MS: u64 = 10000;
+const READ_BYTES: u64 = 65536;
+const SHARDS: u64 = 4;
+// Requests each shard has to have answered.
+const EACH: u64 = 3;
+const WORD_BYTES: u64 = 8;
+const BYTE_BITS: u64 = 8;
+const BYTE_MASK: u64 = 255;
+
+const NO_LISTENER: u64 = 1;
+const SHARDS_MISSING: u64 = 2;
+const NO_REPLY: u64 = 3;
+const SHARD_SILENT: u64 = 4;
+const STATE_SHARED: u64 = 5;
+const PORT_TAKEN: u64 = 6;
+const NO_CORES: u64 = 7;
+const PORT_NOT_SHARED: u64 = 8;
+const NOT_STOPPED: u64 = 9;
+
+struct App {
+    requests: u64,
+    shard: u64,
+}
+
+fn read_word(in bytes: Slice[u8], at: u64) -> u64 {
+    let mut word: u64 = 0;
+    for i in 0..WORD_BYTES {
+        let part = widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+        word = word | wrapping_shl_u64(part, wrapping_u32(i *% BYTE_BITS));
+    }
+    word
+}
+
+impl RequestHandler[[]] for App {
+    fn handle(
+        inout self,
+        in request: ParsedRequest,
+        sink response: Responder[HeadersPending],
+    ) -> ResponseSent eff [req: Region] {
+        self.requests = self.requests +% 1;
+        let mut reply = req.seq[u8]();
+        reply.reserve_exact(WORD_BYTES +% WORD_BYTES);
+        for i in 0..WORD_BYTES {
+            let part = wrapping_shr_u64(self.shard, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK;
+            reply.push(wrapping_u8(part));
+        }
+        for i in 0..WORD_BYTES {
+            let part = wrapping_shr_u64(self.requests, wrapping_u32(i *% BYTE_BITS)) & BYTE_MASK;
+            reply.push(wrapping_u8(part));
+        }
+        response.send(200, in "", in reply.as_slice())
+    }
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink response: Responder[HeadersPending],
+) -> ResponseSent {
+    answer_in_region(inout app, in request, sink response)
+}
+
+// What a shard other than 0 does, until it is killed. The server it was forked
+// with is shard 0's, so it closes its copy and listens for itself.
+fn serve_beside(inout server: Server, inout app: App, port: u16) -> u64 eff [Ffi[TcpNet]] {
+    server_close(inout server);
+    server = match server_listen_shared(in loopback(port), server_config()) {
+        Result::Ok(own) => own,
+        Result::Err(_) => return NO_LISTENER,
+    };
+    let _ = serve(inout server, inout app, answer);
+    NO_LISTENER
+}
+
+// One request on a connection of its own. The reply's body, the last two words
+// that arrive, goes to `got`.
+fn exchange(inout server: Server, inout app: App, port: u16, inout got: ChunkSeq[u8]) -> bool
+    eff [Ffi[TcpNet]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return false,
+    };
+    let request = "GET / HTTP/1.1\r\nHost: shard\r\nConnection: close\r\n\r\n".as_bytes();
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    let mut closed = false;
+    while !closed && socket_now_ms() -% start <= PATIENCE_MS {
+        if sent < request.len() {
+            match socket_transmit(fd, in request, inout sent) {
+                Result::Ok(_) => {},
+                Result::Err(_) => break,
+            }
+        }
+        let _ = server_step(inout server, inout app, answer, STEP_MS);
+        match socket_receive(fd, inout got, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                closed = true;
+            },
+        }
+    }
+    socket_close_fd(fd);
+    closed && got.len() >= WORD_BYTES +% WORD_BYTES
+}
+
+// A shard that has answered, and the count it answered last.
+copy struct Seen {
+    number: u64,
+    count: u64,
+}
+
+fn visit(inout server: Server, inout app: App, port: u16) -> u64 eff [Ffi[TcpNet]] {
+    let mut seen = ChunkSeq::new[Seen]();
+    let start = socket_now_ms();
+    while socket_now_ms() -% start <= PATIENCE_MS {
+        let mut got = ChunkSeq::new[u8]();
+        if !exchange(inout server, inout app, port, inout got) {
+            return NO_REPLY;
+        }
+        let at = got.len() -% WORD_BYTES -% WORD_BYTES;
+        let number = read_word(in got.as_slice(), at);
+        let count = read_word(in got.as_slice(), at +% WORD_BYTES);
+        let mut known = false;
+        for i in 0..seen.len() {
+            let mut entry = seen.try_get(i).unwrap_or(Seen { number: 0, count: 0 });
+            if entry.number == number {
+                known = true;
+                if count != entry.count +% 1 {
+                    return STATE_SHARED;
+                }
+                entry.count = count;
+                let _ = seen.try_set(i, entry);
+            }
+        }
+        if !known {
+            if count != 1 {
+                return STATE_SHARED;
+            }
+            seen.push(Seen { number, count });
+        }
+        let mut done = seen.len() == SHARDS;
+        for entry in seen.as_slice() {
+            done = done && entry.count >= EACH;
+        }
+        if done {
+            return 0;
+        }
+    }
+    SHARD_SILENT
+}
+
+fn main() -> u64 eff [Ffi[TcpNet], Ffi[ShardSys]] {
+    if core_count() == 0 {
+        return NO_CORES;
+    }
+    let mut server = match server_listen_shared(in loopback(ANY_PORT), server_config()) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return NO_LISTENER,
+    };
+    let port = server_port(in server);
+    // A listener that does not ask to share is refused the port.
+    if let Result::Ok(_) = server_listen(in loopback(port), server_config()) {
+        return PORT_TAKEN;
+    }
+    // And one that does gets it.
+    let mut second = match server_listen_shared(in loopback(port), server_config()) {
+        Result::Ok(second) => second,
+        Result::Err(_) => return PORT_NOT_SHARED,
+    };
+    server_close(inout second);
+    let mut app = App { requests: 0, shard: 0 };
+    let shard = shards_fork(SHARDS);
+    if shard.index != 0 {
+        app.shard = shard.index;
+        return serve_beside(inout server, inout app, port);
+    }
+    if shards_running(in shard) != SHARDS {
+        return SHARDS_MISSING;
+    }
+    let outcome = visit(inout server, inout app, port);
+    if !shards_stop(sink shard) {
+        return NOT_STOPPED;
+    }
+    outcome
+}

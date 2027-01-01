@@ -1,0 +1,471 @@
+// TLS clients of a `@vesper/prism-tls` server whose sockets are read and written
+// through io_uring. Neither side blocks: each helper turns the server while it
+// waits.
+use @vesper/flux-tls::{
+    TlsClient,
+    TlsError,
+    tls_client_trusted,
+    tls_connected,
+    tls_drain,
+    tls_feed,
+    tls_send,
+    trust_pem,
+    trust_store_new,
+};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-tls::{
+    SecureServer,
+    secure_close,
+    secure_listen,
+    secure_port,
+    secure_pump,
+    server_identity,
+};
+use @vesper/prism-uring::{Uring, uring_close, uring_new, uring_receive, uring_send};
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism::server::{ServerConfig, server_answer, server_config};
+use @vesper/tcp::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+const PATIENCE_MS: u64 = 20000;
+const IDLE_MS: u64 = 500;
+const READ_BYTES: u64 = 65536;
+// A slow client takes this much between turns.
+const SLOW_BYTES: u64 = 32768;
+// A time inside the certificates' lifetime, in seconds since 1970.
+const NOW: u64 = 1830000000;
+const BIG_BYTES: u64 = 1000000;
+const BIG_RESPONSES: u64 = 6;
+const FILL: u8 = 120;
+const BIG: u8 = 98;
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+// A TLS record's head, where its length is, and the length of a sealed alert.
+const RECORD_HEADER: u64 = 5;
+const LENGTH_HIGH: u64 = 3;
+const LENGTH_LOW: u64 = 4;
+const LENGTH_RADIX: u64 = 256;
+const SEALED_ALERT_BYTES: u64 = 19;
+// HTTP/2: the type byte of a frame head and the type of a SETTINGS frame.
+const FRAME_TYPE_AT: u64 = 3;
+const SETTINGS: u8 = 4;
+const FRAME_HEAD_BYTES: u64 = 9;
+
+const NO_SERVER: u64 = 1;
+const NO_HANDSHAKE: u64 = 2;
+const NO_HELLO: u64 = 3;
+const BIG_BROKEN: u64 = 4;
+const NO_GOODBYE: u64 = 5;
+const NO_SETTINGS: u64 = 6;
+const IDLE_KEPT: u64 = 7;
+
+struct App {
+    requests: u64,
+}
+
+struct Rig {
+    ring: Uring,
+    secure: SecureServer,
+    app: App,
+}
+
+struct Peer {
+    fd: i32,
+    tls: TlsClient,
+    // Plaintext the server sent, and the records it came in.
+    got: ChunkSeq[u8],
+    records: ChunkSeq[u8],
+    // Records on their way to the server, of which `sent` have left.
+    wire: ChunkSeq[u8],
+    sent: u64,
+    closed: bool,
+    failed: bool,
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink response: Responder[HeadersPending],
+) -> ResponseSent {
+    app.requests = app.requests +% 1;
+    if request.target.bytes.try_get(0).unwrap_or(0) == BIG {
+        let mut body = ChunkSeq::new[u8]();
+        body.resize(BIG_BYTES, FILL);
+        response.send(200, in "", in body.as_slice())
+    } else {
+        response.send(200, in "", in "hello".as_bytes())
+    }
+}
+
+fn open_rig(config: ServerConfig) -> Option[Rig] eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let Option::Some(identity) = server_identity(
+        in include_str("data/server-p256.pem").as_bytes(),
+        in include_str("data/server-p256.key").as_bytes(),
+    ) else {
+        return Option::None;
+    };
+    let secure = match secure_listen(in loopback(ANY_PORT), config, sink identity) {
+        Result::Ok(secure) => secure,
+        Result::Err(_) => return Option::None,
+    };
+    match uring_new() {
+        Result::Ok(ring) => Option::Some(Rig { ring, secure, app: App { requests: 0 } }),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn close_rig(
+    inout rig.{
+        ring.driver,
+        ring.links,
+        secure.layer.sessions,
+        secure.server.clients,
+        secure.server.listener
+    }: Rig,
+) eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    uring_close(inout rig.ring, inout rig.secure.server);
+    secure_close(inout rig.secure);
+}
+
+fn turn(inout rig: Rig) -> bool eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    if let Result::Err(_) = uring_receive(inout rig.ring, inout rig.secure.server, STEP_MS) {
+        return false;
+    }
+    secure_pump(inout rig.secure);
+    server_answer(inout rig.secure.server, inout rig.app, answer);
+    secure_pump(inout rig.secure);
+    match uring_send(inout rig.ring, inout rig.secure.server) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn connect(port: u16, in alpn: Str) -> Option[Peer] eff [Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return Option::None,
+    };
+    let mut trust = trust_store_new(false);
+    let _ = trust_pem(inout trust, in include_str("data/ca.pem").as_bytes());
+    let mut tls = tls_client_trusted(
+        in "localhost".as_bytes(),
+        in alpn.as_bytes(),
+        inout trust,
+        NOW,
+    );
+    let hello = tls_drain(inout tls);
+    Option::Some(
+        Peer {
+            fd,
+            tls,
+            got: ChunkSeq::new[u8](),
+            records: ChunkSeq::new[u8](),
+            wire: hello,
+            sent: 0,
+            closed: false,
+            failed: false,
+        },
+    )
+}
+
+fn take(inout tls: TlsClient, in bytes: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        Option::Some(tls_feed(inout tls, in bytes))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    }
+}
+
+// Send what waits, take a turn of the server and read up to `limit` bytes.
+fn drive(inout rig: Rig, inout peer: Peer, limit: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    if !peer.closed && peer.sent < peer.wire.len() {
+        match socket_transmit(peer.fd, in peer.wire.as_slice(), inout peer.sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                peer.closed = true;
+            },
+        }
+    }
+    if !turn(inout rig) {
+        return false;
+    }
+    if peer.closed {
+        return true;
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    match socket_receive(peer.fd, inout raw, limit) {
+        Result::Ok(_) => {},
+        Result::Err(_) => {
+            peer.closed = true;
+        },
+    }
+    if raw.is_empty() || peer.failed {
+        return true;
+    }
+    peer.records.extend(in raw.as_slice());
+    match take(inout peer.tls, in raw.as_slice()) {
+        Option::Some(plain) => peer.got.extend(in plain.as_slice()),
+        Option::None => {
+            peer.failed = true;
+        },
+    }
+    let answers = tls_drain(inout peer.tls);
+    peer.wire.extend(in answers.as_slice());
+    true
+}
+
+fn handshake(inout rig: Rig, inout peer: Peer) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while !tls_connected(in peer.tls) || peer.sent < peer.wire.len() {
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        if !drive(inout rig, inout peer, READ_BYTES) {
+            return false;
+        }
+    }
+    true
+}
+
+fn say(inout peer.{tls.outgoing, tls.phase, tls.send, wire}: Peer, in bytes: Slice[u8])
+    eff [Ffi[Crypto], Fail[TlsError]] {
+    tls_send(inout peer.tls, in bytes);
+    let records = tls_drain(inout peer.tls);
+    peer.wire.extend(in records.as_slice());
+}
+
+// Turn until the server has sent `count` bytes of plaintext.
+fn await_bytes(inout rig: Rig, inout peer: Peer, count: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while peer.got.len() < count {
+        if peer.closed || peer.failed || socket_now_ms() -% start > PATIENCE_MS {
+            return false;
+        }
+        if !drive(inout rig, inout peer, READ_BYTES) {
+            return false;
+        }
+    }
+    true
+}
+
+// Turn until the server has ended the connection.
+fn await_close(inout rig: Rig, inout peer: Peer, limit: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    let start = socket_now_ms();
+    while !peer.closed {
+        if socket_now_ms() -% start > PATIENCE_MS || !drive(inout rig, inout peer, limit) {
+            return false;
+        }
+    }
+    true
+}
+
+fn ends_with(in bytes: Slice[u8], in word: Slice[u8]) -> bool {
+    if word.len() > bytes.len() {
+        return false;
+    }
+    let from = bytes.len() -% word.len();
+    for i in 0..word.len() {
+        if bytes.try_get(from +% i).unwrap_or(0) != word.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether the last record is one the size of a sealed alert.
+fn ends_with_goodbye(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    let mut last: u64 = 0;
+    while at +% RECORD_HEADER <= bytes.len() {
+        let high = widen_u64(bytes.try_get(at +% LENGTH_HIGH).unwrap_or(0));
+        let low = widen_u64(bytes.try_get(at +% LENGTH_LOW).unwrap_or(0));
+        last = high *% LENGTH_RADIX +% low;
+        at = at +% RECORD_HEADER +% last;
+    }
+    at == bytes.len() && last == SEALED_ALERT_BYTES
+}
+
+// Where the body of the response that starts at `from` begins, or 0.
+fn body_at(in bytes: Slice[u8], from: u64) -> u64 {
+    let mut ends: u64 = 0;
+    for i in from..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if byte == LINE_FEED {
+            ends = ends +% 1;
+            if ends == 2 {
+                return i +% 1;
+            }
+        } else if byte != CARRIAGE_RETURN {
+            ends = 0;
+        }
+    }
+    0
+}
+
+fn bodies_whole(in bytes: Slice[u8]) -> bool {
+    let mut at: u64 = 0;
+    for _ in 0..BIG_RESPONSES {
+        let from = body_at(in bytes, at);
+        if from == 0 || from +% BIG_BYTES > bytes.len() {
+            return false;
+        }
+        for i in 0..BIG_BYTES {
+            if bytes.try_get(from +% i).unwrap_or(0) != FILL {
+                return false;
+            }
+        }
+        at = from +% BIG_BYTES;
+    }
+    at == bytes.len()
+}
+
+fn hello(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut peer = match connect(secure_port(in rig.secure), in "http/1.1") {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    if !handshake(inout rig, inout peer) {
+        return NO_HANDSHAKE;
+    }
+    let request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    for round in 0..2 {
+        say(inout peer, in request.as_bytes());
+        let start = socket_now_ms();
+        let mut heard = false;
+        while !heard {
+            if peer.closed || socket_now_ms() -% start > PATIENCE_MS {
+                return NO_HELLO;
+            }
+            if !drive(inout rig, inout peer, READ_BYTES) {
+                return NO_HELLO;
+            }
+            heard = ends_with(in peer.got.as_slice(), in "hello".as_bytes());
+        }
+        if round == 0 {
+            peer.got.clear();
+        }
+    }
+    socket_close_fd(peer.fd);
+    0
+}
+
+fn big_responses(inout rig: Rig) -> u64
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut peer = match connect(secure_port(in rig.secure), in "http/1.1") {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    if !handshake(inout rig, inout peer) {
+        return NO_HANDSHAKE;
+    }
+    for _ in 0..BIG_RESPONSES -% 1 {
+        say(inout peer, in "GET /b HTTP/1.1\r\nHost: localhost\r\n\r\n".as_bytes());
+    }
+    say(
+        inout peer,
+        in "GET /b HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".as_bytes(),
+    );
+    if !await_close(inout rig, inout peer, SLOW_BYTES) || !bodies_whole(in peer.got.as_slice()) {
+        return BIG_BROKEN;
+    }
+    socket_close_fd(peer.fd);
+    if ends_with_goodbye(in peer.records.as_slice()) {
+        0
+    } else {
+        NO_GOODBYE
+    }
+}
+
+// ALPN agrees HTTP/2, and the server answers its opening with its settings.
+fn second_protocol(inout rig: Rig) -> u64
+    eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut peer = match connect(secure_port(in rig.secure), in "h2") {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    if !handshake(inout rig, inout peer) {
+        return NO_HANDSHAKE;
+    }
+    let mut opening = ChunkSeq::new[u8]();
+    opening.extend(in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes());
+    // An empty SETTINGS frame: its length, type, flags and stream.
+    for i in 0..FRAME_HEAD_BYTES {
+        opening.push(if i == FRAME_TYPE_AT { SETTINGS } else { 0 });
+    }
+    say(inout peer, in opening.as_slice());
+    if !await_bytes(inout rig, inout peer, FRAME_HEAD_BYTES)
+        || peer.got.try_get(FRAME_TYPE_AT).unwrap_or(0) != SETTINGS
+    {
+        return NO_SETTINGS;
+    }
+    socket_close_fd(peer.fd);
+    0
+}
+
+fn exchanges() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut rig = match open_rig(server_config()) {
+        Option::Some(rig) => rig,
+        Option::None => return NO_SERVER,
+    };
+    let mut outcome = hello(inout rig);
+    if outcome == 0 {
+        outcome = big_responses(inout rig);
+    }
+    if outcome == 0 {
+        outcome = second_protocol(inout rig);
+    }
+    close_rig(inout rig);
+    outcome
+}
+
+// A connection that says nothing after its handshake is closed.
+fn idle() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let mut config = server_config();
+    config.idle_ms = IDLE_MS;
+    let mut rig = match open_rig(config) {
+        Option::Some(rig) => rig,
+        Option::None => return NO_SERVER,
+    };
+    let mut peer = match connect(secure_port(in rig.secure), in "http/1.1") {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    if !handshake(inout rig, inout peer) {
+        return NO_HANDSHAKE;
+    }
+    let closed = await_close(inout rig, inout peer, READ_BYTES);
+    socket_close_fd(peer.fd);
+    close_rig(inout rig);
+    if closed { 0 } else { IDLE_KEPT }
+}
+
+fn run() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto], Fail[TlsError]] {
+    let outcome = exchanges();
+    if outcome != 0 {
+        return outcome;
+    }
+    idle()
+}
+
+fn main() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet], Ffi[Crypto]] {
+    handle Fail[TlsError] in {
+        run()
+    } with {
+        return value => value,
+        raise(_, _) => NO_HANDSHAKE,
+    }
+}

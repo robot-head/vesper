@@ -1,0 +1,199 @@
+// A handler whose work is counted in steps, each of which may be cancelled, and
+// a client of it in the same thread: neither side blocks, so the client turns
+// the server while it waits.
+use @vesper-std/core::pulse::{Cancel};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism::server::{
+    Server,
+    ServerConfig,
+    server_close,
+    server_config,
+    server_listen,
+    server_port,
+    server_step,
+};
+use @vesper/tcp::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a client waits for what it expects.
+const PATIENCE_MS: u64 = 10000;
+const READ_BYTES: u64 = 65536;
+// The deadline of a request, and more steps than fit in it.
+const SHORT_MS: u64 = 50;
+const ENDLESS: u64 = 4000000;
+// The steps of work that finishes.
+const STEPS: u64 = 1000;
+// The first byte of the path picks what the handler does.
+const AT_QUICK: u8 = 113;
+const AT_ENDLESS: u8 = 101;
+const AT_GONE: u8 = 103;
+
+struct App {
+    // The steps the request being handled asks for.
+    wanted: u64,
+    // Steps taken over all requests.
+    steps: u64,
+    // Requests whose work was given up.
+    given_up: u64,
+}
+
+fn count(inout app: App) -> u64 eff [Cancel] {
+    let mut taken: u64 = 0;
+    while taken < app.wanted {
+        Cancel::check();
+        taken = taken +% 1;
+        app.steps = app.steps +% 1;
+    }
+    taken
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink res: Responder[HeadersPending],
+) -> ResponseSent eff [Ffi[TcpNet]] {
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    app.wanted = if kind == AT_ENDLESS { ENDLESS } else { STEPS };
+    match res.until_cancelled(inout app, count) {
+        Option::Some(taken) => if taken == STEPS {
+            res.text(200, in "done")
+        } else {
+            res.text(500, in "short")
+        },
+        Option::None => {
+            app.given_up = app.given_up +% 1;
+            res.text(503, in "given up")
+        },
+    }
+}
+
+fn turn(inout server: Server, inout app: App) eff [Ffi[TcpNet]] {
+    let _ = server_step(inout server, inout app, answer, STEP_MS);
+}
+
+fn holds(in bytes: Slice[u8], in part: Slice[u8]) -> bool {
+    let count = part.len();
+    let mut at: u64 = 0;
+    while at +% count <= bytes.len() {
+        if bytes[at..at +% count].eq(in part) {
+            return true;
+        }
+        at = at +% 1;
+    }
+    false
+}
+
+// Ask for `request` on `fd` and read until `reply` is in what has come back.
+fn exchange(inout server: Server, inout app: App, fd: i32, in request: Str, in reply: Str) -> bool
+    eff [Ffi[TcpNet]] {
+    let bytes = request.as_bytes();
+    let start = socket_now_ms();
+    let mut sent: u64 = 0;
+    let mut got = ChunkSeq::new[u8]();
+    while socket_now_ms() -% start <= PATIENCE_MS {
+        if sent < bytes.len() {
+            match socket_transmit(fd, in bytes, inout sent) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+        }
+        turn(inout server, inout app);
+        match socket_receive(fd, inout got, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+        if holds(in got.as_slice(), in reply.as_bytes()) {
+            return true;
+        }
+    }
+    false
+}
+
+// Ask and leave without waiting for the answer, and turn the server until the
+// request has been given up.
+fn ask_and_leave(inout server: Server, inout app: App, port: u16) -> bool eff [Ffi[TcpNet]] {
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return false,
+    };
+    let bytes = "GET /gone HTTP/1.1\r\nHost: a.test\r\n\r\n".as_bytes();
+    let mut sent: u64 = 0;
+    while sent < bytes.len() {
+        match socket_transmit(fd, in bytes, inout sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => return false,
+        }
+    }
+    socket_close_fd(fd);
+    let before = app.given_up;
+    let start = socket_now_ms();
+    while app.given_up == before && socket_now_ms() -% start <= PATIENCE_MS {
+        turn(inout server, inout app);
+    }
+    app.given_up != before
+}
+
+// Work that finishes, work that outlives its deadline, and work whose client
+// has left, under `config`.
+fn check(inout app: App, config: ServerConfig) -> u64 eff [Ffi[TcpNet]] {
+    let mut server = match server_listen(in loopback(ANY_PORT), config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return 1,
+    };
+    let port = server_port(in server);
+    let fd = match socket_connect(in loopback(port), CONNECT_MS) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => return 2,
+    };
+    if config.deadline_ms == 0 {
+        // No deadline: only a client that leaves cancels.
+        let quick = "GET /quick HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        if !exchange(inout server, inout app, fd, in quick, in "done") || app.steps != STEPS {
+            return 3;
+        }
+        if !ask_and_leave(inout server, inout app, port) || app.steps != STEPS {
+            return 4;
+        }
+    } else {
+        let endless = "GET /endless HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        let before = app.steps;
+        if !exchange(inout server, inout app, fd, in endless, in "503") {
+            return 5;
+        }
+        // What the work did before it was given up stays done.
+        if app.given_up == 0 || app.steps == before {
+            return 6;
+        }
+        // The connection goes on, and the next request has a deadline of its own.
+        let quick = "GET /quick HTTP/1.1\r\nHost: a.test\r\n\r\n";
+        if !exchange(inout server, inout app, fd, in quick, in "done") {
+            return 7;
+        }
+    }
+    socket_close_fd(fd);
+    server_close(inout server);
+    0
+}
+
+fn main() -> u64 eff [Ffi[TcpNet]] {
+    let mut app = App { wanted: 0, steps: 0, given_up: 0 };
+    let mut unhurried = server_config();
+    unhurried.deadline_ms = 0;
+    let failed = check(inout app, unhurried);
+    if failed != 0 {
+        return failed;
+    }
+    let mut hurried = server_config();
+    hurried.deadline_ms = SHORT_MS;
+    check(inout app, hurried)
+}

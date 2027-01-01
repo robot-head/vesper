@@ -4,6 +4,7 @@
 // performed while the responder is live: declare it `linear effect`, or
 // perform it before there is anything to discard.
 
+use @vesper-std/core::pulse::Cancel;
 use @vesper/prism-http1::connection::RequestId;
 use @vesper/prism-http1::response::{Response, response_close, response_header, response_new};
 use @vesper/prism-http1::routing::ParsedRequest;
@@ -151,6 +152,29 @@ impl Responder[HeadersPending] {
     // counted from the start of the turn that called the handler.
     pub fn deadline_passed(in self) -> bool eff [Ffi[TcpNet]] {
         self.expires_ms != 0 && socket_now_ms() >= self.expires_ms
+    }
+
+    // Run `work` on `state`, giving it up at the first `Cancel::check()` it
+    // makes once the request is past its deadline or its client has left, as
+    // `deadline_passed` and `peer_stream_reset` say. `None` is given up, and
+    // what `work` had changed by then stays changed. A response that is live
+    // cannot be left by an abort, so this is where a handler's work that may be
+    // cancelled goes. `work` can perform no other effect (issue 12164).
+    pub fn until_cancelled[W, T](
+        in self,
+        inout state: W,
+        in work: fn(inout W) -> T eff [Cancel],
+    ) -> Option[T] eff [Ffi[TcpNet]] {
+        handle Cancel in {
+            Option::Some(work(inout state))
+        } with {
+            return value => value,
+            check(k) => if self.peer_stream_reset() || self.deadline_passed() {
+                Option::None
+            } else {
+                k(())
+            },
+        }
     }
 
     // Give the request up without an answer: the HTTP/1.1 connection closes,
