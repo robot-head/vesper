@@ -91,6 +91,7 @@ use @vesper/codegen-seq::{
     RUNTIME_DROP_RANGE,
     SEQ_CHUNK_LAST,
     SEQ_CLEAR_DROP,
+    SEQ_FINISH_DROP,
     SEQ_FINISH_EMPTY,
     SEQ_LAST_MEMORY,
     SEQ_REPLACE_PRODUCT,
@@ -9160,9 +9161,8 @@ impl Gen {
         if rnode.kind != TyKind::Named || rnode.n != 1 {
             return false;
         }
-        // Only the prelude's `Atomic[T] { cell: ChunkSeq[T] }` is intercepted
-        // (`atomics::intercepted`): a program's own type of that name keeps
-        // its methods.
+        // The caller checks prelude provenance. The cell must also have
+        // the physical layout required by the atomic emitter.
         if !self.body_atomic_shape(receiver) {
             return false;
         }
@@ -10090,10 +10090,19 @@ impl Gen {
             // Emitted with no callee word, as a builtin is.
             builtin_calls.push(call);
         } else if i.op == Op::Call
-            && get(in self.tables.atomic_ops, n32(self.program.op(i.a))) != 0
+            && atomic_operation(
+                in self.ctx.world,
+                in self.tables.atomic_ops,
+                n32(self.program.op(i.a)),
+            )
+                != 0
         {
             kind = INST_ATOMIC;
-            let code = get(in self.tables.atomic_ops, n32(self.program.op(i.a)));
+            let code = atomic_operation(
+                in self.ctx.world,
+                in self.tables.atomic_ops,
+                n32(self.program.op(i.a)),
+            );
             if !self.body_atomic(in h, i, code, inout ops, inout extra) {
                 return false;
             }
@@ -11272,7 +11281,9 @@ impl Gen {
             return false;
         }
         if chunk && n == 1 && self.ctx.names.spells(label, in FINISH_LABEL.as_bytes()) {
-            extra.push(SEQ_FINISH_EMPTY);
+            if !self.body_finish_plan(receiver, inout extra) {
+                return false;
+            }
             return self.body_raise(
                 in h,
                 ops_s.runtime_error,
@@ -12074,6 +12085,18 @@ impl Gen {
             text.extend(in ")".as_bytes());
         }
         self.ctx.names.spells(label, in text.as_slice())
+    }
+
+    // A finish of an owned element type carries the same destructor tree as clear.
+    fn body_finish_plan(inout self, receiver: u32, inout extra: ChunkSeq[u64]) -> bool {
+        let elem = default_type(inout self.ctx.types, self.ctx.types.arg(receiver, 0));
+        if self.is_box(elem) || self.body_owns_memory(elem) {
+            extra.push(SEQ_FINISH_DROP);
+            self.body_seq_elements(receiver, inout extra)
+        } else {
+            extra.push(SEQ_FINISH_EMPTY);
+            true
+        }
     }
 
     // `byte_seq_op`'s fixed-width read or write (#2653): `SEQ_WIDE` or
@@ -15332,20 +15355,28 @@ impl Gen {
                     || self.ctx.names.spells(pool.label, in TRY_EXTEND_WITHIN_LABEL.as_bytes())
                 {
                     uses = uses | RUNTIME_GROWS;
-                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes()) {
-                    uses = uses | RUNTIME_FREES;
                 } else if pool.label == self.ops.seq_new {
                     uses = uses | RUNTIME_EMPTY_HEADER;
-                } else if self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
+                } else if self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes())
+                    || self.ctx.names.spells(pool.label, in TRUNCATE_LABEL.as_bytes())
                     || self.ctx.names.spells(pool.label, in CLEAR_LABEL.as_bytes())
                     || pool.label == self.ops.seq_try_set
                 {
+                    let finish = self.ctx.names.spells(pool.label, in FINISH_LABEL.as_bytes());
+                    if finish {
+                        uses = uses | RUNTIME_FREES;
+                    }
                     let value = self.body_value(in h, self.program.op(inc(add(i.a, CALL_ARGS))));
                     if value != NONE64 {
                         let seq = default_type(inout self.ctx.types, n32(u64_at(in h.vty, value)));
                         if self.body_seq_type(seq) || self.body_slice_type(seq) {
                             let elem = self.ctx.types.arg(seq, 0);
-                            if type_needs_drop(inout self.ctx, elem) {
+                            if finish {
+                                let elem = default_type(inout self.ctx.types, elem);
+                                if self.is_box(elem) || self.body_owns_memory(elem) {
+                                    uses = uses | RUNTIME_DROP_RANGE;
+                                }
+                            } else if type_needs_drop(inout self.ctx, elem) {
                                 uses = uses | RUNTIME_DROP_RANGE;
                             }
                         }
@@ -18129,7 +18160,33 @@ pub fn fn_scan_bound_insert(
     }
 }
 
+// The symbol table describes spelling, not provenance. In a world where
+// the prelude is absent, identically named methods stay ordinary calls.
+fn atomic_operation(in world: World, in operations: ChunkSeq[u32], symbol: u32) -> u32 {
+    if world.atomic_prelude {
+        get(in operations, symbol)
+    } else {
+        0
+    }
+}
+
 test {
+    use @vesper/check-data::input::ctx_new;
+    use @vesper/check-data::world::set_by_symbol;
+
+    fn test_atomic_planner_selects_only_prelude_methods() -> bool {
+        let mut ctx = ctx_new();
+        let load = ctx.names.intern(in "Atomic::load".as_bytes());
+        let unknown = ctx.names.intern(in "Atomic::read".as_bytes());
+        let mut operations = ChunkSeq::new[u32]();
+        set_by_symbol(inout operations, load, ATOMIC_LOAD);
+        let ordinary = atomic_operation(in ctx.world, in operations, load);
+        ctx.world.atomic_prelude = true;
+        ordinary == 0
+            && atomic_operation(in ctx.world, in operations, load) == ATOMIC_LOAD
+            && atomic_operation(in ctx.world, in operations, unknown) == 0
+    }
+
     fn positive_value(in x: u64) -> bool {
         x != 0
     }

@@ -6,7 +6,7 @@ use vesper_fiber_codegen::prototype::{
     emit_object,
 };
 
-fn check(triple: &str, arch: Architecture, call_reloc: u32) {
+fn check(triple: &str, arch: Architecture, call_reloc: object::elf::RelocationType) {
     for opt in [OptLevel::None, OptLevel::Speed] {
         let (bytes, clif) = emit_object(triple, opt).unwrap();
         assert!(clif.contains("call fn0"));

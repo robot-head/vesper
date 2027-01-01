@@ -1,0 +1,457 @@
+// Epoch-consistent streaming SSR HTML serializer, O(K) resumable marker emitter,
+// HTML-safe `\\u003c`-escaped JSON resume sidecar, and WCAG 2.2 AA structural
+// validator (manuscript §40.10–§40.11).
+
+use self::codes::{
+    ASCII_AMP,
+    ASCII_APOS,
+    ASCII_BACKSLASH,
+    ASCII_CR,
+    ASCII_GT,
+    ASCII_LF,
+    ASCII_LT,
+    ASCII_QUOTE,
+    ASCII_SPACE,
+    ASCII_TAB,
+    ASCII_ZERO,
+    ATTR_ARIA_LABEL,
+    ATTR_TITLE,
+    TAG_INPUT,
+    WebFault,
+    attr_html_name,
+    is_allowed_attr,
+    is_allowed_tag,
+    is_interactive_tag,
+    is_safe_uri_bytes,
+    is_uri_attr,
+    tag_html_name,
+};
+
+pub const DECIMAL_RADIX: u64 = 10;
+const DECIMAL_RADIX_U8: u8 = 10;
+const ASCII_LOWER_A: u8 = 0x61;
+const HEX_DIGIT_BITS: u8 = 4;
+const HEX_DIGIT_MASK: u8 = 0x0F;
+
+pub copy struct SsrAttr {
+    pub code: u16,
+    pub val_start: u32,
+    pub val_len: u32,
+}
+
+pub struct SsrNodeSpec {
+    pub slot: u32,
+    pub generation: u32,
+    pub tag_code: u16,
+    pub event_mask: u16,
+    pub prevent_mask: u16,
+    pub dynamic_binding: bool,
+    pub text_start: u32,
+    pub text_len: u32,
+    pub attrs: ChunkSeq[SsrAttr],
+    pub children: ChunkSeq[u32],
+}
+
+pub copy struct ResumeBinding {
+    pub slot: u32,
+    pub generation: u32,
+    pub event_mask: u16,
+    pub prevent_mask: u16,
+}
+
+pub struct SsrOutput {
+    pub html: ChunkSeq[u8],
+    pub resume_json: ChunkSeq[u8],
+    pub bindings: ChunkSeq[ResumeBinding],
+    pub state_epoch: u64,
+}
+
+pub fn append_decimal_u64(inout dst: ChunkSeq[u8], value: u64) {
+    if value == 0 {
+        dst.push(ASCII_ZERO);
+        return;
+    }
+    let mut digits = ChunkSeq::new[u8]();
+    let mut n = value;
+    while n > 0 {
+        let rem = wrapping_u8(n % DECIMAL_RADIX);
+        digits.push(ASCII_ZERO +% rem);
+        n = n / DECIMAL_RADIX;
+    }
+    let mut rev = digits.len();
+    while rev > 0 {
+        rev = rev -% 1;
+        if let Option::Some(d) = digits.try_get(rev) {
+            dst.push(d);
+        }
+    }
+}
+
+pub fn append_escaped_html(inout dst: ChunkSeq[u8], in text: Slice[u8]) {
+    for i in 0..text.len() {
+        if let Option::Some(b) = text.try_get(i) {
+            if b == ASCII_AMP {
+                dst.extend(in "&amp;".as_bytes());
+            } else if b == ASCII_LT {
+                dst.extend(in "&lt;".as_bytes());
+            } else if b == ASCII_GT {
+                dst.extend(in "&gt;".as_bytes());
+            } else if b == ASCII_QUOTE {
+                dst.extend(in "&quot;".as_bytes());
+            } else if b == ASCII_APOS {
+                dst.extend(in "&#39;".as_bytes());
+            } else {
+                dst.push(b);
+            }
+        }
+    }
+}
+
+fn hex_digit(nibble: u8) -> u8 {
+    if nibble < DECIMAL_RADIX_U8 {
+        ASCII_ZERO +% nibble
+    } else {
+        ASCII_LOWER_A +% (nibble -% DECIMAL_RADIX_U8)
+    }
+}
+
+// Writes a control byte, which JSON forbids inside a string, as `\\u00XX`.
+fn append_control_escape(inout dst: ChunkSeq[u8], b: u8) {
+    dst.extend(in "\\u00".as_bytes());
+    dst.push(hex_digit(b >> HEX_DIGIT_BITS));
+    dst.push(hex_digit(b & HEX_DIGIT_MASK));
+}
+
+// Escapes `<`, `>`, `&`, `"`, `\\`, and control bytes using `\\u00XX` so embedded
+// JSON inside `<script type="application/vnd.vesper-resume+json">` can never
+// emit a literal `</script>` sequence regardless of user payload contents.
+pub fn append_safe_json_str(inout dst: ChunkSeq[u8], in text: Slice[u8]) {
+    dst.push(ASCII_QUOTE);
+    for i in 0..text.len() {
+        if let Option::Some(b) = text.try_get(i) {
+            if b == ASCII_QUOTE {
+                dst.extend(in "\\\"".as_bytes());
+            } else if b == ASCII_BACKSLASH {
+                dst.extend(in "\\\\".as_bytes());
+            } else if b == ASCII_LT {
+                dst.extend(in "\\u003c".as_bytes());
+            } else if b == ASCII_GT {
+                dst.extend(in "\\u003e".as_bytes());
+            } else if b == ASCII_AMP {
+                dst.extend(in "\\u0026".as_bytes());
+            } else if b == ASCII_LF {
+                dst.extend(in "\\n".as_bytes());
+            } else if b == ASCII_CR {
+                dst.extend(in "\\r".as_bytes());
+            } else if b == ASCII_TAB {
+                dst.extend(in "\\t".as_bytes());
+            } else if b < ASCII_SPACE {
+                append_control_escape(inout dst, b);
+            } else {
+                dst.push(b);
+            }
+        }
+    }
+    dst.push(ASCII_QUOTE);
+}
+
+fn node_has_accessible_label(in node: SsrNodeSpec) -> bool {
+    if node.text_len > 0 {
+        return true;
+    }
+    for i in 0..node.attrs.len() {
+        if let Option::Some(attr) = node.attrs.try_get(i) {
+            if (attr.code == ATTR_ARIA_LABEL || attr.code == ATTR_TITLE) && attr.val_len > 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_byte(in bytes: Slice[u8], needle: u8) -> bool {
+    for i in 0..bytes.len() {
+        if bytes.try_get(i) == Option::Some(needle) {
+            return true;
+        }
+    }
+    false
+}
+
+fn render_node_recursive(
+    in nodes: Slice[SsrNodeSpec],
+    in str_arena: Slice[u8],
+    node_idx: u32,
+    inside_interactive: bool,
+    inout dst_html: ChunkSeq[u8],
+    inout bindings: ChunkSeq[ResumeBinding],
+) -> Result[(), WebFault] {
+    match nodes.try_get(widen_u64(node_idx)) {
+        Option::Some(node) => render_node(
+            in node,
+            in nodes,
+            in str_arena,
+            inside_interactive,
+            inout dst_html,
+            inout bindings,
+        ),
+        Option::None => Result::Err(WebFault::TruncatedWire),
+    }
+}
+
+fn render_node(
+    in node: SsrNodeSpec,
+    in nodes: Slice[SsrNodeSpec],
+    in str_arena: Slice[u8],
+    inside_interactive: bool,
+    inout dst_html: ChunkSeq[u8],
+    inout bindings: ChunkSeq[ResumeBinding],
+) -> Result[(), WebFault] {
+    if !is_allowed_tag(node.tag_code) {
+        return Result::Err(WebFault::ForbiddenTag);
+    }
+
+    let interactive = is_interactive_tag(node.tag_code) || node.event_mask != 0;
+    if interactive {
+        if inside_interactive {
+            return Result::Err(WebFault::WcagNestedInteractive);
+        }
+        if !node_has_accessible_label(in node) {
+            return Result::Err(WebFault::WcagMissingLabel);
+        }
+    }
+
+    let tname = tag_html_name(node.tag_code);
+    dst_html.push(ASCII_LT);
+    dst_html.extend(in tname.as_bytes());
+
+    // Stamp `data-v="slot:gen"` strictly on the K interactive or dynamic nodes.
+    let needs_marker = node.event_mask != 0 || node.dynamic_binding;
+    if needs_marker {
+        dst_html.extend(in " data-v=\"".as_bytes());
+        append_decimal_u64(inout dst_html, widen_u64(node.slot));
+        dst_html.extend(in ":".as_bytes());
+        append_decimal_u64(inout dst_html, widen_u64(node.generation));
+        dst_html.push(ASCII_QUOTE);
+        bindings.push(ResumeBinding {
+            slot: node.slot,
+            generation: node.generation,
+            event_mask: node.event_mask,
+            prevent_mask: node.prevent_mask,
+        });
+    }
+
+    for ai in 0..node.attrs.len() {
+        if let Option::Some(attr) = node.attrs.try_get(ai) {
+            if !is_allowed_attr(attr.code) {
+                return Result::Err(WebFault::ForbiddenAttr);
+            }
+            let vstart = widen_u64(attr.val_start);
+            let vend = vstart +% widen_u64(attr.val_len);
+            if vstart > str_arena.len() || vend > str_arena.len() {
+                return Result::Err(WebFault::TruncatedWire);
+            }
+            let vslice = str_arena[vstart..vend];
+            if is_uri_attr(attr.code) && !is_safe_uri_bytes(in vslice) {
+                return Result::Err(WebFault::UnsafeUri);
+            }
+            let aname = attr_html_name(attr.code);
+            dst_html.extend(in " ".as_bytes());
+            dst_html.extend(in aname.as_bytes());
+            dst_html.extend(in "=\"".as_bytes());
+            append_escaped_html(inout dst_html, in vslice);
+            dst_html.push(ASCII_QUOTE);
+        }
+    }
+
+    dst_html.push(ASCII_GT);
+    if node.tag_code == TAG_INPUT {
+        return Result::Ok(());
+    }
+
+    if node.text_len > 0 {
+        let tstart = widen_u64(node.text_start);
+        let tend = tstart +% widen_u64(node.text_len);
+        if tstart > str_arena.len() || tend > str_arena.len() {
+            return Result::Err(WebFault::TruncatedWire);
+        }
+        append_escaped_html(inout dst_html, in str_arena[tstart..tend]);
+    }
+
+    for ci in 0..node.children.len() {
+        if let Option::Some(child_idx) = node.children.try_get(ci) {
+            match render_node_recursive(
+                in nodes,
+                in str_arena,
+                child_idx,
+                inside_interactive || interactive,
+                inout dst_html,
+                inout bindings,
+            ) {
+                Result::Ok(_) => (),
+                Result::Err(err) => return Result::Err(err),
+            }
+        }
+    }
+
+    dst_html.extend(in "</".as_bytes());
+    dst_html.extend(in tname.as_bytes());
+    dst_html.push(ASCII_GT);
+    Result::Ok(())
+}
+
+pub fn render_resumable_ssr(
+    in nodes: Slice[SsrNodeSpec],
+    in str_arena: Slice[u8],
+    root_idx: u32,
+    state_epoch: u64,
+    in state_label: Slice[u8],
+) -> Result[SsrOutput, WebFault] {
+    let mut html = ChunkSeq::new[u8]();
+    let mut bindings = ChunkSeq::new[ResumeBinding]();
+
+    match render_node_recursive(
+        in nodes,
+        in str_arena,
+        root_idx,
+        false,
+        inout html,
+        inout bindings,
+    ) {
+        Result::Ok(_) => (),
+        Result::Err(err) => return Result::Err(err),
+    }
+
+    let mut resume_json = ChunkSeq::new[u8]();
+    resume_json.extend(in "{\"epoch\":".as_bytes());
+    append_decimal_u64(inout resume_json, state_epoch);
+    resume_json.extend(in ",\"label\":".as_bytes());
+    append_safe_json_str(inout resume_json, in state_label);
+    resume_json.extend(in ",\"slots\":[".as_bytes());
+
+    for bi in 0..bindings.len() {
+        if bi > 0 {
+            resume_json.extend(in ",".as_bytes());
+        }
+        if let Option::Some(b) = bindings.try_get(bi) {
+            resume_json.extend(in "[".as_bytes());
+            append_decimal_u64(inout resume_json, widen_u64(b.slot));
+            resume_json.extend(in ",".as_bytes());
+            append_decimal_u64(inout resume_json, widen_u64(b.generation));
+            resume_json.extend(in ",".as_bytes());
+            append_decimal_u64(inout resume_json, widen_u64(b.event_mask));
+            resume_json.extend(in ",".as_bytes());
+            append_decimal_u64(inout resume_json, widen_u64(b.prevent_mask));
+            resume_json.extend(in "]".as_bytes());
+        }
+    }
+    resume_json.extend(in "]}".as_bytes());
+
+    Result::Ok(SsrOutput { html, resume_json, bindings, state_epoch })
+}
+
+test {
+    @test
+    fn json_strings_escape_every_control_byte() -> bool {
+        let mut buf = ChunkSeq::new[u8]();
+        append_safe_json_str(inout buf, in "a\x01b\x1F".as_bytes());
+        let want = "\"a\\u0001b\\u001f\"".as_bytes();
+        if buf.len() != want.len() {
+            return false;
+        }
+        for i in 0..want.len() {
+            if buf.try_get(i) != want.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    @test
+    fn ssr_marks_only_interactive_leaves_and_escapes_script_close() -> bool {
+        let mut arena = ChunkSeq::new[u8]();
+        arena.extend(in "Refresh</script><img on=1>".as_bytes());
+
+        let mut root_children = ChunkSeq::new[u32]();
+        root_children.push(1);
+        root_children.push(2);
+
+        let mut nodes = ChunkSeq::new[SsrNodeSpec]();
+        nodes.push(SsrNodeSpec {
+            slot: 1,
+            generation: 1,
+            tag_code: 5,
+            event_mask: 0,
+            prevent_mask: 0,
+            dynamic_binding: false,
+            text_start: 0,
+            text_len: 0,
+            attrs: ChunkSeq::new[SsrAttr](),
+            children: root_children,
+        });
+        nodes.push(SsrNodeSpec {
+            slot: 2,
+            generation: 1,
+            tag_code: 2,
+            event_mask: 0,
+            prevent_mask: 0,
+            dynamic_binding: false,
+            text_start: 0,
+            text_len: 7,
+            attrs: ChunkSeq::new[SsrAttr](),
+            children: ChunkSeq::new[u32](),
+        });
+        nodes.push(SsrNodeSpec {
+            slot: 3,
+            generation: 1,
+            tag_code: 3,
+            event_mask: 1,
+            prevent_mask: 0,
+            dynamic_binding: true,
+            text_start: 0,
+            text_len: 7,
+            attrs: ChunkSeq::new[SsrAttr](),
+            children: ChunkSeq::new[u32](),
+        });
+
+        let Result::Ok(rendered) = render_resumable_ssr(
+            in nodes.as_slice(),
+            in arena.as_slice(),
+            0,
+            42,
+            in arena[7..26],
+        ) else {
+            return false;
+        };
+
+        rendered.bindings.len() == 1 && !contains_byte(in rendered.resume_json.as_slice(), ASCII_LT)
+    }
+
+    @test
+    fn wcag_rejects_unlabeled_button() -> bool {
+        let mut nodes = ChunkSeq::new[SsrNodeSpec]();
+        nodes.push(SsrNodeSpec {
+            slot: 1,
+            generation: 1,
+            tag_code: 3,
+            event_mask: 1,
+            prevent_mask: 0,
+            dynamic_binding: false,
+            text_start: 0,
+            text_len: 0,
+            attrs: ChunkSeq::new[SsrAttr](),
+            children: ChunkSeq::new[u32](),
+        });
+        let arena = ChunkSeq::new[u8]();
+        match render_resumable_ssr(
+            in nodes.as_slice(),
+            in arena.as_slice(),
+            0,
+            1,
+            in arena.as_slice(),
+        ) {
+            Result::Err(WebFault::WcagMissingLabel) => true,
+            _ => false,
+        }
+    }
+}

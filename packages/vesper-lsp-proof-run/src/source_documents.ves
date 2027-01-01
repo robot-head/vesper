@@ -2,7 +2,7 @@
 use @vesper-std/fmt::fmt;
 use @vesper-std/fmt::fmt;
 use @vesper-std/sugar::guard;
-use @vesper/lsp::{NO_TOKEN, decoded};
+use @vesper/lsp::decoded;
 use @vesper/lsp-documents::document::{
     Change,
     Store,
@@ -19,7 +19,7 @@ use @vesper/lsp-documents::document::{
     store_len,
     store_open,
 };
-use @vesper/lsp::commands::{bounded_u64, get, int32, kind_is, method_is, token};
+use @vesper/lsp::commands::{bounded_u64, child, get, int32, kind_is, method_is, token, value_is};
 use @vesper/serde::{Doc, Kind};
 use @vesper/span::{Error as SpanError, Position, Range, Resource as SpanResource};
 use self::source::{Lens, source_lenses};
@@ -38,7 +38,10 @@ pub fn formatting_documents() -> Documents {
     Documents { store: formatting_store() }
 }
 
-fn string(in doc: Doc, in body: Slice[u8], at: u64) -> Option[String] {
+fn string(in doc: Doc, in body: Slice[u8], value: Option[u64]) -> Option[String] {
+    let Option::Some(at) = value else {
+        return Option::None;
+    };
     if !kind_is(in doc, at, Kind::String) {
         return Option::None;
     }
@@ -47,22 +50,22 @@ fn string(in doc: Doc, in body: Slice[u8], at: u64) -> Option[String] {
     String::from_utf8(in bytes.as_slice())
 }
 
-fn point(in doc: Doc, in body: Slice[u8], at: u64) -> Position {
+fn point(in doc: Doc, in body: Slice[u8], at: Option[u64]) -> Position {
     Position {
         line: wrapping_u32(
-            bounded_u64(in doc, in body, get(in doc, in body, at, in "line"), MAX_POSITION)
+            bounded_u64(in doc, in body, child(in doc, in body, at, in "line"), MAX_POSITION)
                 .unwrap_or(0)
         ),
         character: wrapping_u32(
-            bounded_u64(in doc, in body, get(in doc, in body, at, in "character"), MAX_POSITION)
+            bounded_u64(in doc, in body, child(in doc, in body, at, in "character"), MAX_POSITION)
                 .unwrap_or(0)
         ),
     }
 }
 
-pub fn forget(inout d: Documents, in doc: Doc, in body: Slice[u8], params: u64) {
-    let td = get(in doc, in body, params, in "textDocument");
-    match string(in doc, in body, get(in doc, in body, td, in "uri")) {
+pub fn forget(inout d: Documents, in doc: Doc, in body: Slice[u8], params: Option[u64]) {
+    let td = child(in doc, in body, params, in "textDocument");
+    match string(in doc, in body, child(in doc, in body, td, in "uri")) {
         Option::Some(uri) => {
             handle Fail[StoreError] in {
                 let closed = store_close(inout d.store, in uri.as_str());
@@ -91,32 +94,39 @@ fn apply(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Refusal {
-    let td = get(in doc, in body, params, in "textDocument");
-    guard let Option::Some(uri) = string(in doc, in body, get(in doc, in body, td, in "uri")) else {
+    let td = child(in doc, in body, params, in "textDocument");
+    guard let Option::Some(uri) = string(
+        in doc,
+        in body,
+        child(in doc, in body, td, in "uri"),
+    ) else {
         return accepted();
     };
     guard let Option::Some(version) = int32(
         in doc,
         in body,
-        get(in doc, in body, td, in "version"),
+        child(in doc, in body, td, in "version"),
     ) else {
         return accepted();
     };
     let refused = handle Fail[StoreError] in {
         if method_is(in method, in "textDocument/didOpen") {
-            match string(in doc, in body, get(in doc, in body, td, in "text")) {
+            match string(in doc, in body, child(in doc, in body, td, in "text")) {
                 Option::Some(v) => {
                     let at = store_open(inout d.store, in uri.as_str(), version, in v.as_str());
                 },
                 Option::None => {},
             }
         } else if method_is(in method, in "textDocument/didChange") {
-            let changes = get(in doc, in body, params, in "contentChanges");
+            let changes = child(in doc, in body, params, in "contentChanges");
             let mut items = ChunkSeq::new[Change]();
-            let mut c = changes +% 1;
-            let end = token(in doc, changes).next;
+            let (first, end) = match changes {
+                Option::Some(at) => (at +% 1, token(in doc, at).next),
+                Option::None => (0, 0),
+            };
+            let mut c = first;
             while c < end {
                 guard let Option::Some(text) = string(
                     in doc,
@@ -133,10 +143,10 @@ fn apply(
                     MAX_POSITION,
                 );
                 items.push(Change {
-                    has_range: kind_is(in doc, r, Kind::Object),
+                    has_range: value_is(in doc, r, Kind::Object),
                     range: Range {
-                        start: point(in doc, in body, get(in doc, in body, r, in "start")),
-                        end: point(in doc, in body, get(in doc, in body, r, in "end")),
+                        start: point(in doc, in body, child(in doc, in body, r, in "start")),
+                        end: point(in doc, in body, child(in doc, in body, r, in "end")),
                     },
                     has_len: len != Option::None,
                     len: len.unwrap_or(0),
@@ -159,7 +169,7 @@ pub fn observe(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) {
     if method_is(in method, in "textDocument/didClose") {
         forget(inout d, in doc, in body, params);
@@ -187,7 +197,7 @@ pub fn observe_logged(
     in method: Slice[u8],
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout log: ChunkSeq[u8],
 ) -> bool {
     let refused = apply(inout d, in method, in doc, in body, params);
@@ -266,7 +276,12 @@ fn put_store_error(inout r#out: ChunkSeq[u8], e: StoreError) {
     }
 }
 
-pub fn lookup(in d: Documents, in doc: Doc, in body: Slice[u8], params: u64) -> Option[Lens] {
+pub fn lookup(
+    in d: Documents,
+    in doc: Doc,
+    in body: Slice[u8],
+    params: Option[u64],
+) -> Option[Lens] {
     match lookup_lenses(in d, in doc, in body, params) {
         Option::Some(list) => list.try_get(0),
         Option::None => Option::None,
@@ -277,17 +292,21 @@ pub fn lookup_lenses(
     in d: Documents,
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Option[ChunkSeq[Lens]] {
-    let td = get(in doc, in body, params, in "textDocument");
-    guard let Option::Some(uri) = string(in doc, in body, get(in doc, in body, td, in "uri")) else {
+    let td = child(in doc, in body, params, in "textDocument");
+    guard let Option::Some(uri) = string(
+        in doc,
+        in body,
+        child(in doc, in body, td, in "uri"),
+    ) else {
         return Option::None;
     };
     guard let Option::Some(at) = store_get(in d.store, in uri.as_str()) else {
         return Option::None;
     };
-    let version = get(in doc, in body, td, in "version");
-    if version != NO_TOKEN
+    let version = child(in doc, in body, td, in "version");
+    if version.is_some()
         && int32(in doc, in body, version) != Option::Some(doc_version(in d.store, at))
     {
         return Option::None;
@@ -308,19 +327,23 @@ pub fn lookup_text(
     in d: Documents,
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
     inout uri_out: ChunkSeq[u8],
     inout text_out: ChunkSeq[u8],
 ) -> bool {
-    let td = get(in doc, in body, params, in "textDocument");
-    guard let Option::Some(uri) = string(in doc, in body, get(in doc, in body, td, in "uri")) else {
+    let td = child(in doc, in body, params, in "textDocument");
+    guard let Option::Some(uri) = string(
+        in doc,
+        in body,
+        child(in doc, in body, td, in "uri"),
+    ) else {
         return false;
     };
     guard let Option::Some(at) = store_get(in d.store, in uri.as_str()) else {
         return false;
     };
-    let version = get(in doc, in body, td, in "version");
-    if version != NO_TOKEN
+    let version = child(in doc, in body, td, in "version");
+    if version.is_some()
         && int32(in doc, in body, version) != Option::Some(doc_version(in d.store, at))
     {
         return false;
@@ -336,10 +359,14 @@ pub fn stored_version(
     in d: Documents,
     in doc: Doc,
     in body: Slice[u8],
-    params: u64,
+    params: Option[u64],
 ) -> Option[i64] {
-    let td = get(in doc, in body, params, in "textDocument");
-    guard let Option::Some(uri) = string(in doc, in body, get(in doc, in body, td, in "uri")) else {
+    let td = child(in doc, in body, params, in "textDocument");
+    guard let Option::Some(uri) = string(
+        in doc,
+        in body,
+        child(in doc, in body, td, in "uri"),
+    ) else {
         return Option::None;
     };
     match store_get(in d.store, in uri.as_str()) {

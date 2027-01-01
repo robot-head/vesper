@@ -69,7 +69,6 @@ pub const BINDER_PREFIX: u64 = U16_BYTES + 1;
 const SUPPORTED_VERSIONS: u64 = 43;
 const CERTIFICATE_AUTHORITIES: u64 = 47;
 const SIGNATURE_ALGORITHMS_CERT: u64 = 50;
-pub const NO_SIGNATURE: u64 = 0;
 const POST_HANDSHAKE_AUTH: u64 = 49;
 const KEY_SHARE: u64 = 51;
 const QUIC_PARAMS: u64 = 0x39;
@@ -748,7 +747,7 @@ pub fn certificate_request() -> ChunkSeq[u8] eff [Fail[WireError]] {
 
 // RFC 8446 §4.3.2. QUIC only permits handshake-time authentication.
 // Root names are hints for selecting a credential, never trust anchors.
-pub fn parse_certificate_request(in msg: Slice[u8], scheme: u64) eff [Fail[WireError]] {
+pub fn parse_certificate_request(in msg: Slice[u8], scheme: Option[u64]) eff [Fail[WireError]] {
     let mut c = payload(in msg, CERTIFICATE_REQUEST);
     legal(read(in msg, inout c, 1) == 0);
     let mut extensions = contents(in msg, c, U16_BYTES);
@@ -763,8 +762,8 @@ pub fn parse_certificate_request(in msg: Slice[u8], scheme: u64) eff [Fail[WireE
             decoded(remaining(schemes) > 0 && remaining(schemes) % U16_BYTES == 0);
             if id == SIGNATURE_ALGORITHMS {
                 signatures = true;
-                if scheme != NO_SIGNATURE {
-                    offered(in msg, schemes, scheme);
+                if let Option::Some(wanted) = scheme {
+                    offered(in msg, schemes, wanted);
                 }
             }
         } else if id == CERTIFICATE_AUTHORITIES {
@@ -1030,7 +1029,7 @@ fn require(present: bool) eff [Fail[WireError]] {
     }
 }
 
-pub fn parse_client_hello(in msg: Slice[u8], in alpn: Slice[u8], scheme: u64) -> ClientHello
+pub fn parse_client_hello(in msg: Slice[u8], in alpn: Slice[u8], scheme: Option[u64]) -> ClientHello
     eff [Fail[WireError]] {
     parse_client_hello_for(Cipher::Aes128Gcm, in msg, in alpn, scheme)
 }
@@ -1097,7 +1096,7 @@ pub fn parse_client_hello_for(
     cipher: Cipher,
     in msg: Slice[u8],
     in alpn: Slice[u8],
-    scheme: u64,
+    scheme: Option[u64],
 ) -> ClientHello eff [Fail[WireError]] {
     parse_offer(cipher, in msg, in alpn, scheme, 0, false)
 }
@@ -1114,8 +1113,8 @@ fn missing_share(in msg: Slice[u8], offered_groups: Cursor, preferred: u64) -> u
     Fail::raise(WireError::NoCommonAlgorithm)
 }
 
-// `NO_SIGNATURE` asks for no signature scheme, as a resumption needs none. A certificate exchange
-// parses the hello again with the scheme of its key.
+// Without a `scheme`, none is asked of the client hello, as a resumption needs none. A certificate
+// exchange parses the hello again with the scheme of its key.
 // A server allowed to request one new share receives an empty share
 // with a mutually supported group. The regular parser still requires
 // a complete share in the first flight.
@@ -1123,11 +1122,15 @@ pub fn parse_offer(
     cipher: Cipher,
     in msg: Slice[u8],
     in alpn: Slice[u8],
-    scheme: u64,
+    scheme: Option[u64],
     preferred: u64,
     allow_retry: bool,
 ) -> ClientHello eff [Fail[WireError]] {
-    legal(scheme == NO_SIGNATURE || signature_supported(scheme));
+    let supported = match scheme {
+        Option::Some(wanted) => signature_supported(wanted),
+        Option::None => true,
+    };
+    legal(supported);
     let mut c = hello_body(in msg, CLIENT_HELLO);
     let suites = vector(in msg, inout c, U16_BYTES);
     offered(in msg, suites, suite_id(cipher));
@@ -1167,8 +1170,8 @@ pub fn parse_offer(
             groups = contents(in msg, data, U16_BYTES);
         } else if id == SIGNATURE_ALGORITHMS {
             let schemes = contents(in msg, data, U16_BYTES);
-            if scheme != NO_SIGNATURE {
-                offered(in msg, schemes, scheme);
+            if let Option::Some(wanted) = scheme {
+                offered(in msg, schemes, wanted);
             }
             signatures = true;
         } else if id == KEY_SHARE {
@@ -1696,7 +1699,11 @@ test {
         let key = hex(in "9370b2c9caa47fbabaf4559fedba753de171fa71f50f1ce15d43e994ec74d748");
         let reply = hex(in "9d3c940d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a");
         handle Fail[WireError] in {
-            let hello = parse_client_hello(in client.as_slice(), in "alpn".as_bytes(), ECDSA_P256);
+            let hello = parse_client_hello(
+                in client.as_slice(),
+                in "alpn".as_bytes(),
+                Option::Some(ECDSA_P256),
+            );
             let share = parse_server_hello(in server.as_slice());
             hello.name.as_slice().eq(in "example.com".as_bytes())
                 && hello.params.len() == 50
@@ -1721,7 +1728,7 @@ test {
             let hello = parse_client_hello(
                 in client.as_slice(),
                 in "vesper-warp/1".as_bytes(),
-                ED25519,
+                Option::Some(ED25519),
             );
             hello.name.as_slice().eq(in "warp.test".as_bytes())
                 && hello.share.as_slice().eq(in share.as_slice())
@@ -1774,8 +1781,8 @@ test {
                 in alpn,
                 in params,
             );
-            let ip = parse_client_hello(in v4.as_slice(), in alpn, ED25519);
-            let host = parse_client_hello(in a.as_slice(), in alpn, ED25519);
+            let ip = parse_client_hello(in v4.as_slice(), in alpn, Option::Some(ED25519));
+            let host = parse_client_hello(in a.as_slice(), in alpn, Option::Some(ED25519));
             v4.as_slice().eq(in v6.as_slice())
                 && ip.name.len() == 0
                 && a.as_slice().eq(in b.as_slice())
@@ -1825,14 +1832,28 @@ test {
                 in alpn,
                 in "\x0f\x00".as_bytes(),
             );
-            let offer = parse_offer(cipher, in first.as_slice(), in alpn, ED25519, group, true);
+            let offer = parse_offer(
+                cipher,
+                in first.as_slice(),
+                in alpn,
+                Option::Some(ED25519),
+                group,
+                true,
+            );
             let message = retry_message(cipher, offer.group);
             let request = parse_retry(in message.as_slice(), in first.as_slice());
             let mut share = ChunkSeq::new[u8]();
             share.resize(share_size(group, false), 0);
             let mut second = second_offer(in first.as_slice(), in request, in share.as_slice(), 0);
             check_second(in first.as_slice(), in second.as_slice(), group);
-            let parsed = parse_offer(cipher, in second.as_slice(), in alpn, ED25519, group, false);
+            let parsed = parse_offer(
+                cipher,
+                in second.as_slice(),
+                in alpn,
+                Option::Some(ED25519),
+                group,
+                false,
+            );
             second.try_set(HELLO_RANDOM_AT, 0);
             offer.group == group
                 && offer.share.try_get(0) == Option::None
@@ -1876,7 +1897,14 @@ test {
             }
             end16(inout empty, start);
             end_message(inout empty);
-            let offer = parse_offer(cipher, in empty.as_slice(), in alpn, ED25519, 0, true);
+            let offer = parse_offer(
+                cipher,
+                in empty.as_slice(),
+                in alpn,
+                Option::Some(ED25519),
+                0,
+                true,
+            );
             share_size(offer.group, false) > 0 && offer.share.try_get(0) == Option::None
         } with {
             return value => value,
@@ -1901,7 +1929,7 @@ test {
             let request = parse_retry(in message.as_slice(), in first.as_slice());
             let cookie = hex(in "beef");
             let second = second_offer(in first.as_slice(), in request, in share, 0);
-            let hello = parse_client_hello(in second.as_slice(), in alpn, ED25519);
+            let hello = parse_client_hello(in second.as_slice(), in alpn, Option::Some(ED25519));
             request.group == X25519
                 && request.cookie.as_slice().eq(in cookie.as_slice())
                 && second.len() == first.len() +% 8
@@ -1958,12 +1986,12 @@ test {
         let classical = "share 01234567890123456789012345".as_bytes();
         handle Fail[WireError] in {
             let first = hybrid_hello(in share.as_slice());
-            let plain = parse_client_hello(in first.as_slice(), in alpn, ED25519);
+            let plain = parse_client_hello(in first.as_slice(), in alpn, Option::Some(ED25519));
             let hybrid = parse_offer(
                 cipher,
                 in first.as_slice(),
                 in alpn,
-                ED25519,
+                Option::Some(ED25519),
                 X25519_MLKEM768,
                 false,
             );
@@ -2043,7 +2071,7 @@ test {
                 Cipher::Aes128Gcm,
                 in second.as_slice(),
                 in "h3".as_bytes(),
-                ED25519,
+                Option::Some(ED25519),
                 X25519_MLKEM768,
                 false,
             );
@@ -2062,7 +2090,7 @@ test {
         let params = "\x0f\x00".as_bytes();
         handle Fail[WireError] in {
             let client = client_hello(in random, in share, in name, in alpn, in params);
-            let hello = parse_client_hello(in client.as_slice(), in alpn, ED25519);
+            let hello = parse_client_hello(in client.as_slice(), in alpn, Option::Some(ED25519));
             let server = server_hello(in random, in share, in hello.session_id.as_slice());
             let key = parse_server_hello(in server.as_slice());
             let ee = encrypted_extensions(in alpn, in params);
@@ -2117,7 +2145,7 @@ test {
 
     fn rejects_request(in data: Str, expected: WireError) -> bool {
         handle Fail[WireError] in {
-            parse_certificate_request(in data.as_bytes(), ECDSA_P256);
+            parse_certificate_request(in data.as_bytes(), Option::Some(ECDSA_P256));
             false
         } with {
             return value => value,
@@ -2128,10 +2156,10 @@ test {
     fn test_certificate_request_algorithms_and_limits() -> bool {
         handle Fail[WireError] in {
             let request = certificate_request();
-            parse_certificate_request(in request.as_slice(), ED25519);
-            parse_certificate_request(in request.as_slice(), ECDSA_P256);
-            parse_certificate_request(in request.as_slice(), ECDSA_P384);
-            parse_certificate_request(in request.as_slice(), RSA_PSS_SHA384);
+            parse_certificate_request(in request.as_slice(), Option::Some(ED25519));
+            parse_certificate_request(in request.as_slice(), Option::Some(ECDSA_P256));
+            parse_certificate_request(in request.as_slice(), Option::Some(ECDSA_P384));
+            parse_certificate_request(in request.as_slice(), Option::Some(RSA_PSS_SHA384));
             rejects_request(in "\x0d\x00\x00\x03\x00\x00\x00", WireError::MissingExtension)
                 && rejects_request(in "\x0d\x00\x00\x04\x01A\x00\x00", WireError::IllegalParameter)
                 && rejects_request(

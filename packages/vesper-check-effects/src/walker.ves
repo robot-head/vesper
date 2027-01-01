@@ -1457,10 +1457,9 @@ fn adt_vars(in ctx: Ctx, ctor_key: u64, ty: u32) -> Vars {
 
 // `world.calls.get(span)` as a substitution.
 fn call_vars(in prog: Prog, start: u64, end: u64, inout vars: Vars) {
-    let call_index = prog.call(start, end);
-    if call_index == NONE32 {
+    let Option::Some(call_index) = prog.call(start, end) else {
         return;
-    }
+    };
     let row = prog.call_row(w(call_index));
     for i in 0..w(row.var_count) {
         let at = add(w(row.var_start), i *% PAIR_WORDS);
@@ -1480,8 +1479,7 @@ pub fn expr(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> bo
     } else if kind == EXPR_NAME {
         let local_index = local(in walk, node.a);
         if local_index == NONE32 {
-            let fun_index = prog.lookup(node.a);
-            if fun_index != NONE32 {
+            if let Option::Some(fun_index) = prog.lookup(node.a) {
                 walk.found.addr_taken.insert(widen_u64(node.a));
                 if (caps_of(in ctx, walk.syms, prog.fun(fun_index).row) & RT) != 0 {
                     walk.indirect.insert(widen_u64(node.a));
@@ -2046,8 +2044,11 @@ fn handler(inout ctx: Ctx, in prog: Prog, inout walk: Walk, node: ExprNode) -> b
                 node.end,
             );
         } else {
-            let decl_index = prog.decl_of(effect_name);
-            if decl_index != NONE32 && prog.decl(decl_index).linear {
+            let linear = match prog.decl_of(effect_name) {
+                Option::Some(decl_index) => prog.decl(decl_index).linear,
+                Option::None => false,
+            };
+            if linear {
                 let code_start = begin(inout walk, E_RT_RESUMABLE_HANDLER);
                 put(inout walk, "eff [Realtime] body installs a resumable handler for '");
                 put_name(in ctx, inout walk, effect_name);
@@ -2199,9 +2200,12 @@ fn op_clauses(
             } else {
                 // Operation arguments are secret only when their declared
                 // type is; state carries its own taint.
-                let op_index = prog.find_op(decl_index, op_name);
+                let found = match decl_index {
+                    Option::Some(decl) => prog.find_op(decl, op_name),
+                    Option::None => Option::None,
+                };
                 let mut secret = false;
-                if op_index != NONE32 {
+                if let Option::Some(op_index) = found {
                     let op = prog.op(w(op_index));
                     if i < w(op.param_count) {
                         secret = secret_type(
@@ -2250,8 +2254,7 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
         if wrapping_intrinsic(in ctx, name) {
             return callee(C_INTRINSIC, NONE32, NONE32, NONE32, false);
         }
-        let fun_index = prog.lookup(name);
-        if fun_index != NONE32 {
+        if let Option::Some(fun_index) = prog.lookup(name) {
             return callee(C_FUNCTION, fun_index, NONE32, NONE32, false);
         }
         if other_intrinsic(in ctx, name) {
@@ -2262,10 +2265,10 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
         if colons < size {
             let effect_name = sub_sym(in ctx, inout walk, name, 0, colons);
             let op_name = sub_sym(in ctx, inout walk, name, add(colons, PATH_SEP_LEN), size);
-            let decl_index = prog.decl_of(effect_name);
-            let op_index = prog.find_op(decl_index, op_name);
-            if op_index != NONE32 {
-                return callee(C_EFFECT_OP, op_index, decl_index, NONE32, false);
+            if let Option::Some(decl_index) = prog.decl_of(effect_name) {
+                if let Option::Some(op_index) = prog.find_op(decl_index, op_name) {
+                    return callee(C_EFFECT_OP, op_index, decl_index, NONE32, false);
+                }
             }
         }
         return callee(C_UNKNOWN, NONE32, NONE32, NONE32, false);
@@ -2277,10 +2280,10 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
             for i in 0..row_len(in ctx, func.row) {
                 let effect = row_effect(in ctx, func.row, i);
                 if effect.label != 0 && (effect.label -% 1) == base_node.a {
-                    let decl_index = prog.decl_of(effect.name);
-                    let op_index = prog.find_op(decl_index, node.b);
-                    if op_index != NONE32 {
-                        return callee(C_EFFECT_OP, op_index, decl_index, NONE32, false);
+                    if let Option::Some(decl_index) = prog.decl_of(effect.name) {
+                        if let Option::Some(op_index) = prog.find_op(decl_index, node.b) {
+                            return callee(C_EFFECT_OP, op_index, decl_index, NONE32, false);
+                        }
                     }
                     break;
                 }
@@ -2294,8 +2297,7 @@ fn resolve(inout ctx: Ctx, in prog: Prog, inout walk: Walk, expr_id: u32) -> Cal
             walk.scratch.push(COLON);
             ctx.names.write(node.b, inout walk.scratch);
             let key = ctx.names.lookup(in walk.scratch.as_slice());
-            let fun_index = prog.lookup(key);
-            if fun_index != NONE32 {
+            if let Option::Some(fun_index) = prog.lookup(key) {
                 return callee(C_FUNCTION, fun_index, NONE32, NONE32, false);
             }
         }
@@ -2335,7 +2337,7 @@ fn secret_into_place(
             }
         }
     }
-    let named = prog.lookup(func.name) != NONE32
+    let named = prog.lookup(func.name).is_some()
         && !walk.summaries.addr_taken.has(widen_u64(func.name));
     if const_time && public && param_inout && named && param_index != NONE32 {
         walk.found.outputs.insert(pair(func.name, param_index));
@@ -2959,8 +2961,7 @@ pub fn coerce(inout ctx: Ctx, in prog: Prog, inout walk: Walk, value: u32, targe
         NONE32
     };
     if value_node.kind == EXPR_NAME && local_index == NONE32 {
-        let fun_index = prog.lookup(value_node.a);
-        if fun_index != NONE32 {
+        if let Option::Some(fun_index) = prog.lookup(value_node.a) {
             actual = Option::Some(caps_of(in ctx, walk.syms, prog.fun(fun_index).row));
         }
     } else {

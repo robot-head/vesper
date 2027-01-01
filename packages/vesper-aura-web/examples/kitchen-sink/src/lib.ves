@@ -1,0 +1,484 @@
+// @vesper-example/aura-web-kitchen-sink: End-to-end showcase of all seven
+// @vesper/aura-web subsystems in a single verified state machine.
+
+use @vesper/aura-web::{
+    ATTR_ARIA_LABEL,
+    ATTR_CLASS,
+    CMD_FLAG_NONE,
+    COMBINE_IDENTITY,
+    COMBINE_PARITY,
+    COMBINE_SUM,
+    DISPATCH_STALE_HANDLE,
+    DecodedEvent,
+    DomHandle,
+    EVT_CLICK,
+    EVT_INPUT,
+    INITIAL_GENERATION,
+    KeyedItem,
+    LISTEN_CLICK_BIT,
+    LISTEN_INPUT_BIT,
+    NAV_FIRST_CHILD,
+    OP_REGISTER_TEMPLATE,
+    OP_SET_ATTR,
+    QueuedEarlyEvent,
+    ROOT_SLOT,
+    SignalGraph,
+    SignalId,
+    SsrAttr,
+    SsrNodeSpec,
+    SsrOutput,
+    TAG_BUTTON,
+    TAG_DIV,
+    TAG_INPUT,
+    TAG_LI,
+    TAG_MAIN,
+    TAG_SPAN,
+    TAG_UL,
+    WebDomSession,
+    WebFault,
+    WebPatchCmd,
+    append_decimal_u64,
+    attach_resumed_slot,
+    begin_frame,
+    clone_template_and_bind_hole,
+    commit_frame,
+    create_effect,
+    create_memo,
+    create_state,
+    enqueue_early_event,
+    flush_effects,
+    graph_new,
+    handle_incoming_event,
+    intern_batch_str,
+    link_dep,
+    mount_element,
+    pull_node,
+    push_checked_attr_cmd,
+    push_raw_cmd,
+    reconcile_keyed_children,
+    render_resumable_ssr,
+    replay_early_events,
+    session_new,
+    set_event_subscriptions,
+    set_text,
+    sync_controlled_value,
+    unmount_element,
+    write_state,
+};
+
+pub const TEMPLATE_METRIC_ROW_ID: u16 = 1;
+pub const INITIAL_EPOCH_VALUE: i64 = 10;
+pub const PARITY_EVEN_STEP: i64 = 12;
+pub const PARITY_ODD_STEP: i64 = 13;
+
+pub struct KitchenSinkState {
+    pub signals: SignalGraph,
+    pub epoch_source: SignalId,
+    pub left_parity: SignalId,
+    pub right_parity: SignalId,
+    pub diamond_sink: SignalId,
+    pub render_effect: SignalId,
+    pub session: WebDomSession,
+    pub counter_btn: DomHandle,
+    pub filter_input: DomHandle,
+    pub list_parent: DomHandle,
+    pub hole_span: DomHandle,
+    pub ephemeral_btn: DomHandle,
+    pub keyed_items: ChunkSeq[KeyedItem],
+}
+
+// Initializes the complete Kitchen Sink state machine, wiring a 3-color diamond
+// signal graph, registering and cloning a static HTML template with cursor-hole
+// binding, mounting a controlled input, and populating a keyed list.
+pub fn kitchen_sink_init() -> Result[(KitchenSinkState, u64), WebFault] {
+    let mut signals = graph_new();
+    let Option::Some(epoch_source) = create_state(inout signals, INITIAL_EPOCH_VALUE) else {
+        return Result::Err(WebFault::BudgetExceeded);
+    };
+    let Option::Some(left_parity) = create_memo(inout signals, COMBINE_PARITY, 1) else {
+        return Result::Err(WebFault::BudgetExceeded);
+    };
+    let Option::Some(right_parity) = create_memo(inout signals, COMBINE_PARITY, 1) else {
+        return Result::Err(WebFault::BudgetExceeded);
+    };
+    let Option::Some(diamond_sink) = create_memo(inout signals, COMBINE_SUM, 2) else {
+        return Result::Err(WebFault::BudgetExceeded);
+    };
+    let Option::Some(render_effect) = create_effect(inout signals, COMBINE_IDENTITY, 3) else {
+        return Result::Err(WebFault::BudgetExceeded);
+    };
+    let _ = link_dep(inout signals, epoch_source, left_parity);
+    let _ = link_dep(inout signals, epoch_source, right_parity);
+    let _ = link_dep(inout signals, left_parity, diamond_sink);
+    let _ = link_dep(inout signals, right_parity, diamond_sink);
+    let _ = link_dep(inout signals, diamond_sink, render_effect);
+    let _ = flush_effects(inout signals);
+
+    let mut session = session_new();
+    begin_frame(inout session, false);
+    let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+
+    // 1. Register & clone a static `<template>` and bind its dynamic child hole.
+    let tpl_json = "{\"tag\":1,\"attrs\":[[1,\"ks-tpl-card\"]],\"children\":[{\"tag\":2,\"attrs\":[[1,\"ks-hole\"]],\"children\":[]}]}";
+    let tpl_str_idx = match intern_batch_str(inout session.writer, in tpl_json.as_bytes()) {
+        Result::Ok(idx) => idx,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = push_raw_cmd(
+        inout session.writer,
+        WebPatchCmd {
+            opcode: OP_REGISTER_TEMPLATE,
+            cmd_flags: CMD_FLAG_NONE,
+            code: TEMPLATE_METRIC_ROW_ID,
+            target_slot: ROOT_SLOT,
+            target_gen: INITIAL_GENERATION,
+            aux_word: tpl_str_idx,
+        },
+    );
+    let (_tpl_root, hole_span) = match clone_template_and_bind_hole(
+        inout session,
+        root,
+        TEMPLATE_METRIC_ROW_ID,
+        TAG_DIV,
+        TAG_SPAN,
+        NAV_FIRST_CHILD,
+        1,
+    ) {
+        Result::Ok(pair) => pair,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = set_text(inout session, hole_span, in "epoch:10".as_bytes());
+
+    // 2. Mount interactive counter button & ephemeral ABA test button.
+    let counter_btn = match mount_element(inout session, root, TAG_BUTTON) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = set_text(inout session, counter_btn, in "Advance epoch".as_bytes());
+    let _ = set_event_subscriptions(inout session, counter_btn, LISTEN_CLICK_BIT, 0);
+
+    let ephemeral_btn = match mount_element(inout session, root, TAG_BUTTON) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = set_text(inout session, ephemeral_btn, in "Recycle slot".as_bytes());
+    let _ = set_event_subscriptions(inout session, ephemeral_btn, LISTEN_CLICK_BIT, 0);
+
+    // 3. Mount controlled `<input>` with caret-preserving value sync.
+    let filter_input = match mount_element(inout session, root, TAG_INPUT) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = push_checked_attr_cmd(
+        inout session.writer,
+        OP_SET_ATTR,
+        ATTR_ARIA_LABEL,
+        filter_input.slot,
+        filter_input.generation,
+        in "Canonical filter".as_bytes(),
+    );
+    let _ = set_event_subscriptions(inout session, filter_input, LISTEN_INPUT_BIT, 0);
+    let _ = sync_controlled_value(inout session, filter_input, in "quorum-west".as_bytes());
+
+    // 4. Mount keyed list container and 4 keyed rows for Patience LIS diffing.
+    let list_parent = match mount_element(inout session, root, TAG_UL) {
+        Result::Ok(h) => h,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = push_checked_attr_cmd(
+        inout session.writer,
+        OP_SET_ATTR,
+        ATTR_CLASS,
+        list_parent.slot,
+        list_parent.generation,
+        in "ks-keyed-list".as_bytes(),
+    );
+
+    let mut keyed_items = ChunkSeq::new[KeyedItem]();
+    for k in [10_u64, 20_u64, 30_u64, 40_u64] {
+        let li = match mount_element(inout session, list_parent, TAG_LI) {
+            Result::Ok(h) => h,
+            Result::Err(e) => return Result::Err(e),
+        };
+        let mut label_buf = ChunkSeq::new[u8]();
+        label_buf.extend(in "shard-".as_bytes());
+        append_decimal_u64(inout label_buf, k);
+        let _ = set_text(inout session, li, in label_buf.as_slice());
+        keyed_items.push(KeyedItem { key: k, slot: li.slot });
+    }
+
+    let initial_bytes = commit_frame(inout session);
+    Result::Ok(
+        (
+            KitchenSinkState {
+                signals,
+                epoch_source,
+                left_parity,
+                right_parity,
+                diamond_sink,
+                render_effect,
+                session,
+                counter_btn,
+                filter_input,
+                list_parent,
+                hole_span,
+                ephemeral_btn,
+                keyed_items,
+            },
+            initial_bytes,
+        )
+    )
+}
+
+// Exercises early-cutoff signal propagation: returns `(diamond_value, sink_eval_count)`.
+// Writing an even->even value leaves `left_parity` and `right_parity` unchanged so
+// `diamond_sink` does not re-evaluate; writing odd flips parity and evaluates `diamond_sink` once.
+pub fn kitchen_sink_step_signal(
+    inout ks.{diamond_sink, epoch_source, hole_span, session, signals}: KitchenSinkState,
+    next_epoch: i64,
+) -> (i64, u32) {
+    let _ = write_state(inout ks.signals, ks.epoch_source, next_epoch);
+    let _ = flush_effects(inout ks.signals);
+    let val = pull_node(inout ks.signals, ks.diamond_sink);
+    let evals = match ks.signals.nodes.try_get(widen_u64(ks.diamond_sink.index)) {
+        Option::Some(n) => n.eval_count,
+        Option::None => 0,
+    };
+
+    begin_frame(inout ks.session, false);
+    let mut txt = ChunkSeq::new[u8]();
+    txt.extend(in "epoch:".as_bytes());
+    if next_epoch >= 0 {
+        append_decimal_u64(inout txt, wrapping_u64(next_epoch));
+    }
+    let _ = set_text(inout ks.session, ks.hole_span, in txt.as_slice());
+    let _ = commit_frame(inout ks.session);
+    (val, evals)
+}
+
+// Reorders the keyed shard list using Patience LIS minimal DOM moves.
+pub fn kitchen_sink_rotate_shards(
+    inout ks.{keyed_items, list_parent, session}: KitchenSinkState
+) -> Result[u32, WebFault] {
+    if ks.keyed_items.len() < 2 {
+        return Result::Ok(0);
+    }
+    let mut rotated = ChunkSeq::new[KeyedItem]();
+    if let Option::Some(last_item) = ks.keyed_items.try_get(ks.keyed_items.len() -% 1) {
+        rotated.push(last_item);
+    }
+    for i in 0..(ks.keyed_items.len() -% 1) {
+        if let Option::Some(item) = ks.keyed_items.try_get(i) {
+            rotated.push(item);
+        }
+    }
+    begin_frame(inout ks.session, false);
+    let edits = match reconcile_keyed_children(
+        inout ks.session,
+        ks.list_parent,
+        in ks.keyed_items.as_slice(),
+        in rotated.as_slice(),
+    ) {
+        Result::Ok(n) => n,
+        Result::Err(e) => return Result::Err(e),
+    };
+    let _ = commit_frame(inout ks.session);
+    ks.keyed_items = rotated;
+    Result::Ok(edits)
+}
+
+// Recycles `ephemeral_btn` into a new slot generation and verifies that a stale
+// browser event carrying the retired `(slot, old_gen)` pair is rejected.
+pub fn kitchen_sink_recycle_and_probe_aba(
+    inout ks.{ephemeral_btn, session}: KitchenSinkState
+) -> (u32, u32) {
+    let stale_handle = ks.ephemeral_btn;
+    begin_frame(inout ks.session, false);
+    let _ = unmount_element(inout ks.session, stale_handle);
+    let root = DomHandle { slot: ROOT_SLOT, generation: INITIAL_GENERATION };
+    if let Result::Ok(fresh) = mount_element(inout ks.session, root, TAG_BUTTON) {
+        let _ = set_text(inout ks.session, fresh, in "Recycled slot".as_bytes());
+        let _ = set_event_subscriptions(inout ks.session, fresh, LISTEN_CLICK_BIT, 0);
+        ks.ephemeral_btn = fresh;
+    }
+    let _ = commit_frame(inout ks.session);
+
+    let stale_status = handle_incoming_event(
+        inout ks.session,
+        DecodedEvent {
+            event_kind: EVT_CLICK,
+            target_slot: stale_handle.slot,
+            target_gen: stale_handle.generation,
+            detail_a: 0,
+            payload_offset: 0,
+            payload_len: 0,
+        },
+    );
+    let fresh_status = handle_incoming_event(
+        inout ks.session,
+        DecodedEvent {
+            event_kind: EVT_CLICK,
+            target_slot: ks.ephemeral_btn.slot,
+            target_gen: ks.ephemeral_btn.generation,
+            detail_a: 0,
+            payload_offset: 0,
+            payload_len: 0,
+        },
+    );
+    (stale_status, fresh_status)
+}
+
+// Builds an O(K) resumable SSR payload and replays buffered pre-Wasm events.
+pub fn kitchen_sink_ssr_and_resume() -> Result[(SsrOutput, u32), WebFault] {
+    let mut arena = ChunkSeq::new[u8]();
+    arena.extend(in "Kitchen Sink SSR".as_bytes());
+    arena.extend(in "Advance epoch".as_bytes());
+
+    let mut children = ChunkSeq::new[u32]();
+    children.push(1);
+    children.push(2);
+
+    let mut nodes = ChunkSeq::new[SsrNodeSpec]();
+    nodes.push(SsrNodeSpec {
+        slot: 1,
+        generation: INITIAL_GENERATION,
+        tag_code: TAG_MAIN,
+        event_mask: 0,
+        prevent_mask: 0,
+        dynamic_binding: false,
+        text_start: 0,
+        text_len: 0,
+        attrs: ChunkSeq::new[SsrAttr](),
+        children,
+    });
+    nodes.push(SsrNodeSpec {
+        slot: 2,
+        generation: INITIAL_GENERATION,
+        tag_code: TAG_SPAN,
+        event_mask: 0,
+        prevent_mask: 0,
+        dynamic_binding: false,
+        text_start: 0,
+        text_len: 16,
+        attrs: ChunkSeq::new[SsrAttr](),
+        children: ChunkSeq::new[u32](),
+    });
+    nodes.push(SsrNodeSpec {
+        slot: 3,
+        generation: INITIAL_GENERATION,
+        tag_code: TAG_BUTTON,
+        event_mask: LISTEN_CLICK_BIT,
+        prevent_mask: 0,
+        dynamic_binding: true,
+        text_start: 16,
+        text_len: 13,
+        attrs: ChunkSeq::new[SsrAttr](),
+        children: ChunkSeq::new[u32](),
+    });
+
+    let rendered = match render_resumable_ssr(
+        in nodes.as_slice(),
+        in arena.as_slice(),
+        0,
+        10,
+        in "ks-epoch-10</script>".as_bytes(),
+    ) {
+        Result::Ok(ssr_res) => ssr_res,
+        Result::Err(e) => return Result::Err(e),
+    };
+
+    let mut resumed = session_new();
+    begin_frame(inout resumed, true);
+    for i in 0..rendered.bindings.len() {
+        if let Option::Some(b) = rendered.bindings.try_get(i) {
+            let _ = attach_resumed_slot(
+                inout resumed,
+                b.slot,
+                b.generation,
+                TAG_BUTTON,
+                b.event_mask,
+                b.prevent_mask,
+            );
+        }
+    }
+    let _ = commit_frame(inout resumed);
+
+    let _ = enqueue_early_event(
+        inout resumed,
+        QueuedEarlyEvent {
+            event_kind: EVT_CLICK,
+            target_slot: 3,
+            target_gen: INITIAL_GENERATION,
+            detail_a: 1,
+        },
+    );
+    let _ = enqueue_early_event(
+        inout resumed,
+        QueuedEarlyEvent { event_kind: EVT_CLICK, target_slot: 3, target_gen: 99, detail_a: 2 },
+    );
+    let replayed = replay_early_events(inout resumed);
+    Result::Ok((rendered, replayed))
+}
+
+test {
+    @test
+    fn kitchen_sink_exercises_all_seven_subsystems() -> bool {
+        let Result::Ok((mounted_ks, init_bytes)) = kitchen_sink_init() else {
+            return false;
+        };
+        let mut ks = mounted_ks;
+
+        // 1. Initial eval_count of diamond_sink is 1. Even -> even step (10 -> 12)
+        //    triggers diamond early-cutoff (eval_count stays 1, value 0);
+        //    even -> odd step (12 -> 13) evaluates diamond_sink once (eval_count 2, value 2).
+        let (even_val, evals_after_even) = kitchen_sink_step_signal(inout ks, PARITY_EVEN_STEP);
+        let (odd_val, evals_after_odd) = kitchen_sink_step_signal(inout ks, PARITY_ODD_STEP);
+
+        // 2. Rotating [10, 20, 30, 40] -> [40, 10, 20, 30] keeps LIS [10, 20, 30]
+        //    stationary and emits strictly 1 move edit!
+        let Result::Ok(lis_moves) = kitchen_sink_rotate_shards(inout ks) else {
+            return false;
+        };
+
+        // 3. Controlled input resync after simulated user edit.
+        let _ = handle_incoming_event(
+            inout ks.session,
+            DecodedEvent {
+                event_kind: EVT_INPUT,
+                target_slot: ks.filter_input.slot,
+                target_gen: ks.filter_input.generation,
+                detail_a: 0,
+                payload_offset: 0,
+                payload_len: 0,
+            },
+        );
+        begin_frame(inout ks.session, false);
+        let resynced = sync_controlled_value(
+            inout ks.session,
+            ks.filter_input,
+            in "quorum-west".as_bytes(),
+        )
+            == Result::Ok(true);
+        let _ = commit_frame(inout ks.session);
+
+        // 4. Generational ABA rejects stale handle and accepts fresh generation.
+        let (stale_res, fresh_res) = kitchen_sink_recycle_and_probe_aba(inout ks);
+
+        // 5. O(K) SSR stamps strictly 1 interactive leaf and replays 1 valid early event.
+        let Result::Ok((ssr_res, replayed_ok)) = kitchen_sink_ssr_and_resume() else {
+            return false;
+        };
+
+        init_bytes > 24
+            && even_val == 0
+            && evals_after_even == 1
+            && odd_val == 2
+            && evals_after_odd == 2
+            && lis_moves == 1
+            && resynced
+            && stale_res == DISPATCH_STALE_HANDLE
+            && (fresh_res & DISPATCH_STALE_HANDLE) == 0
+            && ssr_res.bindings.len() == 1
+            && replayed_ok == 1
+    }
+}
