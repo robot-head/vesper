@@ -64,6 +64,98 @@ fn main() -> i64 {
 
 See `examples/checked_math.ves`. With a live `linear` owner, first establish an exit protocol such as the one in `examples/wal/src/lib.ves`; a handler alone does not consume the owner.
 
+## Example: bind a source contract to a kernel proof
+
+For the supported named-predicate extraction path, a `requires_f` function describes the theorem's input domain and `ensures_f` describes the successful result (and final `inout` values, when present). These helpers are not automatically executed as runtime guards. Keep the actual checked operation, typed failure, and caller boundary tests.
+
+Save the following as `successor.ves`. The contract describes strictly increasing successful successors for inputs below `u64::MAX`; the runtime test also exercises the excluded input and expects typed failure.
+
+```vesper
+fn checked_successor(x: u64) -> u64 eff [Fail[ArithOverflow]] {
+    x + 1
+}
+
+fn requires_checked_successor(x: u64) -> bool {
+    x < u64::MAX
+}
+
+fn ensures_checked_successor(x: u64, r: u64) -> bool {
+    r == x +% 1 && r > x
+}
+
+fn probe(x: u64) -> Option[u64] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(checked_successor(x))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn main() -> u64 {
+    let max = u64::MAX;
+    if probe(0) == Option::Some(1)
+        && probe(41) == Option::Some(42)
+        && probe(max -% 1) == Option::Some(max)
+        && probe(max) == Option::None
+        && requires_checked_successor(0)
+        && !requires_checked_successor(max)
+        && ensures_checked_successor(41, 42)
+        && !ensures_checked_successor(41, 41)
+    {
+        42
+    } else {
+        0
+    }
+}
+```
+
+Save the following as `successor.proofs.lean`. Prove the emitted contract proposition, and separately provide an inhabited-input witness. Do not replace the generated proposition with an unrelated hand-written model or add assumptions to make the proof pass.
+
+```lean
+namespace VesperProofs.AuthoringSuccessor
+open Vesper
+
+theorem successor_contract : «checked_successor$contract» := by
+  intro x pre r run
+  simp [requires_checked_successor] at pre
+  have max_nat : (UInt64.ofInt 18446744073709551615).toNat = 18446744073709551615 := by decide
+  have fits : x.toNat + 1 ≤ 18446744073709551615 := by
+    simp [«$arith_simps»] at pre
+    rw [max_nat] at pre
+    omega
+  simp [checked_successor, fits] at run
+  cases run
+  simp [ensures_checked_successor]
+  simp [«$arith_simps»] <;> omega
+
+theorem successor_input : «checked_successor$admissible» := by
+  refine ⟨0, ?_⟩
+  decide
+
+end VesperProofs.AuthoringSuccessor
+```
+
+Use the repository's pinned compiler and Lean toolchain:
+
+```sh
+vesper check successor.ves
+vesper fmt --check successor.ves
+vesper lint successor.ves --json
+vesper run successor.ves
+vesper verify successor.ves --extract --proofs successor.proofs.lean \
+  --contract-proof checked_successor=VesperProofs.AuthoringSuccessor.successor_contract \
+  --contract-witness checked_successor=VesperProofs.AuthoringSuccessor.successor_input \
+  --allow-axiom propext --allow-axiom Classical.choice --allow-axiom Quot.sound \
+  --lean /path/to/lean --json
+```
+
+Require actual checked bindings in `checked_contracts` and `checked_preconditions`, kernel-replay acceptance, and no forbidden axioms; an extraction-only proposition inventory is not proof evidence. Also execute the intended backend tests. This audit is partial correctness of the extracted model under an inhabited precondition, not termination, successful return on every admitted input, extraction correctness, or native-code correspondence.
+
+A wrapping successor (`x +% 1`) can satisfy the same successful-result proposition for `x < u64::MAX` but returns zero instead of typed failure at MAX; the runtime oracle must reject it even if the theorem still checks. An identity implementation (`x +% 0`) violates the proposition on the admitted input zero. A failed tactic alone is not a counterexample: inspect the emitted proposition or prove its negation with that concrete witness. Keep the original public behavior and proof domain separate; never narrow a public contract merely to obtain an easier proof.
+
+See `docs/proof-audits.md` and `tests/fixtures/lean_extract/contracts.ves` with its corresponding proof file for the binding protocol and additional supported examples.
+
 ## Read the real diagnostics
 
 Examples of focused CLI discovery:
