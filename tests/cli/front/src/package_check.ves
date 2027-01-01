@@ -124,12 +124,18 @@ const IMMUTABLE_BINDING: Str = "E0313";
 const SECOND_CLASS_STORE: Str = "E1520";
 const SECOND_CLASS_VIEW: Str = "E1521";
 const CHECKED: Str = "checked ";
-// The warning a check prints when it passes a give-up on the typer's answer.
-const PART_NOT_CHECKED: Str = "part of this package is not checked";
-// A package that depends on a stand-in for Pulse and that the ownership walk
-// gives up on.
-const PULSE_GIVE_UP: Str = "tests/fixtures/packages/accept/pulse_ownership_give_up";
 const NO_CODE: Str = "";
+const KEPT_LINEAR: Str = "E0302";
+const MOVED_UNDER_VIEW: Str = "E1531";
+const LINEAR_TOKEN: Str = "linear struct Token { id: u64 }\nfn spend(sink t: Token) -> u64 { let Token { id } = t; id }\nfn peek(in t: Token) -> u64 { t.id }\nfn id(x: u64) -> u64 { x }\n";
+// A loan and a move in one statement of an argument block.
+const LENT_THEN_MOVED: Str = "fn main() -> u64 { let t = Token { id: 1 }; id({ let x = 1; peek(in t) +% spend(sink t) }) }\n";
+// The `else` of a `let` returns without consuming the value.
+const ELSE_KEEPS: Str = "fn f(o: Option[u64], sink t: Token) -> u64 {\n    let Option::Some(i) = o else { return 0; };\n    spend(sink t) +% i\n}\nfn main() -> u64 { f(Option::None, Token { id: 1 }) }\n";
+// An argument holding a view of the field lent after it.
+const VIEWED: Str = "struct S { b: ChunkSeq[u8] }\ncopy struct V { data: Slice[u8] }\nfn view(in d: Slice[u8]) -> V { V { data: d } }\n";
+const VIEW_ACROSS_LEND: Str = "fn both(v: V, inout b: ChunkSeq[u8]) -> u64 { b.push(1u8); v.data.len() }\nfn pump(inout s: S) { let _ = both(view(s.b.as_slice()), inout s.b); }\nfn main() -> u64 { 0 }\n";
+const VIEW_IN_ARGUMENT_BLOCK: Str = "fn eat(sink b: ChunkSeq[u8]) -> u64 { b.len() }\nfn id(x: u64) -> u64 { x }\nfn main() -> u64 {\n    let b = ChunkSeq::new[u8]();\n    id({\n        let v = b.as_slice();\n        let n = eat(sink b);\n        n +% v.len()\n    })\n}\n";
 // What a check that gives up and fails prints.
 const GAVE_UP: Str = "not yet supported by vesper";
 // Generics that drop one of two values of their type parameter, one of them
@@ -137,6 +143,8 @@ const GAVE_UP: Str = "not yet supported by vesper";
 const DROPPING_GENERICS: Str = "fn first_of[T](first: T, second: Option[T]) -> T {\n    match second {\n        Option::Some(value) => value,\n        Option::None => first,\n    }\n}\nfn first_some[T](first: Option[T], second: Option[T], other: T) -> T {\n    match first {\n        Option::Some(value) => value,\n        Option::None => first_of(other, second),\n    }\n}\n";
 // Every use gives the type parameter a `copy` type.
 const COPY_USES: Str = "fn main() -> u64 { first_some(Option::Some(1), Option::None, 2) +% first_of(3, Option::None) }\n";
+// A local that shares a generic function's name reads no function.
+const SHADOWING_USES: Str = "fn main() -> u64 { let first_of = 1; first_of +% first_some(Option::Some(2), Option::None, 3) }\n";
 // The outer call hands a linear type to the inner generic.
 const LINEAR_USES: Str = "linear struct Token { id: u64 }\nfn spend(sink t: Token) -> u64 { let Token { id } = t; id }\nfn main() -> u64 { spend(first_some(Option::None, Option::Some(Token { id: 1 }), Token { id: 2 })) }\n";
 
@@ -902,6 +910,14 @@ pub fn check_package_generics(inout context: Context) eff [Env, Fs, Stdio, Proce
     packaged(
         inout context,
         in directory.as_str(),
+        in "shadowed-uses",
+        in DROPPING_GENERICS,
+        in SHADOWING_USES,
+        in NO_CODE,
+    );
+    packaged(
+        inout context,
+        in directory.as_str(),
         in "linear-uses",
         in DROPPING_GENERICS,
         in LINEAR_USES,
@@ -909,26 +925,41 @@ pub fn check_package_generics(inout context: Context) eff [Env, Fs, Stdio, Proce
     );
 }
 
-// A give-up that passes says so.
-pub fn check_package_warnings(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
-    let mut args = ChunkSeq::new[String]();
-    args.push(owned(in "check"));
-    args.push(owned(in PULSE_GIVE_UP));
-    match spawn(
-        in context.vesper.as_str(),
-        in context.repo.as_str(),
-        in context.scratch.as_str(),
-        in args,
-        in ChunkSeq::new[String](),
-    ) {
-        Option::Some(answer) => {
-            if answer.code != 0 || !says(in answer, in PART_NOT_CHECKED) {
-                problem(
-                    inout context,
-                    in "check of a Pulse package that gives up: no pass with a warning",
-                );
-            }
-        },
-        Option::None => problem(inout context, in "cannot run `vesper check`"),
-    }
+// Ownership shapes `check` follows are in `tests/fixtures/ownership_flow.ves`;
+// these are the unsound neighbors it still refuses.
+pub fn check_ownership_neighbors(inout context: Context)
+    eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let directory = owned(in context.scratch.as_str());
+    filed(
+        inout context,
+        in directory.as_str(),
+        in "lent-then-moved",
+        in LINEAR_TOKEN,
+        in LENT_THEN_MOVED,
+        in GAVE_UP,
+    );
+    filed(
+        inout context,
+        in directory.as_str(),
+        in "else-keeps",
+        in LINEAR_TOKEN,
+        in ELSE_KEEPS,
+        in KEPT_LINEAR,
+    );
+    filed(
+        inout context,
+        in directory.as_str(),
+        in "view-across-lend",
+        in VIEWED,
+        in VIEW_ACROSS_LEND,
+        in GAVE_UP,
+    );
+    filed(
+        inout context,
+        in directory.as_str(),
+        in "view-in-argument-block",
+        in "",
+        in VIEW_IN_ARGUMENT_BLOCK,
+        in MOVED_UNDER_VIEW,
+    );
 }
