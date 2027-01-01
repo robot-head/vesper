@@ -12,6 +12,7 @@ const SOURCE_SUFFIX: Str = ".ves";
 const IMAGE_SUFFIX: Str = ".elf";
 const RISCV: Str = "riscv64imac-unknown-none-elf";
 const AARCH64: Str = "aarch64-unknown-none";
+const X86_64: Str = "x86_64-unknown-none";
 const BUILT: Str = "built ";
 const ELF_MAGIC: Str = "\x7fELF";
 
@@ -65,10 +66,18 @@ fn image_case(
         in stem.as_str(),
         in source.as_str(),
         in image.as_str(),
-        in target,
+        in target_flags(in target).as_slice(),
         builds,
         in needle,
     );
+}
+
+// The flags that name `target`.
+fn target_flags(in target: Str) -> ChunkSeq[String] {
+    let mut flags = ChunkSeq::new[String]();
+    flags.push(owned(in "--target"));
+    flags.push(owned(in target));
+    flags
 }
 
 // `image_case` for a package of `program` and the module `module_text` as
@@ -97,20 +106,21 @@ fn package_case(
         in stem.as_str(),
         in root.as_str(),
         in image.as_str(),
-        in target,
+        in target_flags(in target).as_slice(),
         builds,
         in needle,
     );
 }
 
-// Builds `source` into `image` and checks the answer.
+// Whether `vesper build` of `source` with `flags` writes `image` is `builds`,
+// and `needle` is in what it prints.
 fn build_case(
     inout context: Context,
     in directory: Str,
     in stem: Str,
     in source: Str,
     in image: Str,
-    in target: Str,
+    in flags: Slice[String],
     builds: bool,
     in needle: Str,
 ) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
@@ -118,8 +128,9 @@ fn build_case(
     let mut args = ChunkSeq::new[String]();
     args.push(owned(in "build"));
     args.push(owned(in source));
-    args.push(owned(in "--target"));
-    args.push(owned(in target));
+    for flag in flags {
+        args.push(owned(in flag.as_str()));
+    }
     args.push(owned(in "-o"));
     args.push(owned(in image));
     match spawn(
@@ -150,7 +161,67 @@ fn build_case(
     }
 }
 
-// The cases both targets answer alike.
+// `build_case` of the scalar program with `flags`.
+fn unikernel_case(
+    inout context: Context,
+    in directory: Str,
+    in stem: Str,
+    in flags: Slice[String],
+    builds: bool,
+    in needle: Str,
+) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let source = under(in directory, in join(in stem, in SOURCE_SUFFIX).as_str());
+    let image = under(in directory, in join(in stem, in IMAGE_SUFFIX).as_str());
+    write(in source.as_str(), in SCALARS.as_bytes());
+    build_case(
+        inout context,
+        in directory,
+        in stem,
+        in source.as_str(),
+        in image.as_str(),
+        in flags,
+        builds,
+        in needle,
+    );
+}
+
+// `--unikernel` makes the x86_64 image unless the AArch64 one is named, and
+// refuses any other target.
+fn check_unikernel(inout context: Context, in directory: Str)
+    eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let mut plain = ChunkSeq::new[String]();
+    plain.push(owned(in "--unikernel"));
+    unikernel_case(
+        inout context,
+        in directory,
+        in "unikernel",
+        in plain.as_slice(),
+        true,
+        in X86_64,
+    );
+    let mut arm = target_flags(in AARCH64);
+    arm.push(owned(in "--unikernel"));
+    unikernel_case(
+        inout context,
+        in directory,
+        in "unikernel-arm",
+        in arm.as_slice(),
+        true,
+        in AARCH64,
+    );
+    let mut other = target_flags(in RISCV);
+    other.push(owned(in "--unikernel"));
+    unikernel_case(
+        inout context,
+        in directory,
+        in "unikernel-riscv",
+        in other.as_slice(),
+        false,
+        in "--unikernel builds",
+    );
+}
+
+// The cases every target answers alike.
 fn check_common(inout context: Context, in directory: Str, in target: Str)
     eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     image_case(inout context, in directory, in "scalars", in SCALARS, in target, true, in BUILT);
@@ -237,7 +308,10 @@ pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[I
     let directory = scratch.as_str();
     check_common(inout context, in directory, in RISCV);
     check_common(inout context, in directory, in AARCH64);
+    check_common(inout context, in directory, in X86_64);
+    check_unikernel(inout context, in directory);
     image_case(inout context, in directory, in "floats", in FLOATS, in AARCH64, true, in BUILT);
+    image_case(inout context, in directory, in "floats", in FLOATS, in X86_64, true, in BUILT);
     image_case(
         inout context,
         in directory,
@@ -254,6 +328,15 @@ pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[I
         in "heap",
         in HEAP,
         in AARCH64,
+        false,
+        in "no libc, allocator",
+    );
+    image_case(
+        inout context,
+        in directory,
+        in "heap",
+        in HEAP,
+        in X86_64,
         false,
         in "no libc, allocator",
     );
