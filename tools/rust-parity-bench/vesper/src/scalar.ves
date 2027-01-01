@@ -1,0 +1,158 @@
+// Domain 1: Scalar, Arithmetic & Control Flow.
+// Workloads: checked_arith, modular_bitmix, branch_recursion.
+use self::common::{mix_checksum, next_u64, rotl64};
+
+const CHECKED_STEPS: u64 = 4096;
+const CHECKED_MASK: u64 = 0x7fff;
+const CHECKED_SCALE: u64 = 37;
+const CHECKED_BIAS: u64 = 1021;
+const CHECKED_SUB: u64 = 511;
+const CHECKED_DIV_BIAS: u64 = 3;
+const CHECKED_DIV_MASK: u64 = 63;
+const CHECKED_MOD_BASE: u64 = 997;
+const CHECKED_PROBE_MASK: u64 = 63;
+const CHECKED_HUGE_A: u64 = 0x100000001;
+const CHECKED_HUGE_B: u64 = 0x200000000;
+const CHECKED_OVERFLOW_SCALE: u64 = 8;
+const CHECKED_HIGH_SHIFT: u32 = 16;
+const OVERFLOW_FALLBACK: u64 = 0x5bd1e995;
+
+const BITMIX_ROUNDS: u64 = 16384;
+const SIP_INIT_V0: u64 = 0x736f6d6570736575;
+const SIP_INIT_V1: u64 = 0x646f72616e646f6d;
+const SIP_INIT_V2: u64 = 0x6c7967656e657261;
+const SIP_INIT_V3: u64 = 0x7465646279746573;
+const SIP_ROT_A: u32 = 13;
+const SIP_ROT_B: u32 = 16;
+const SIP_ROT_C: u32 = 32;
+const SIP_ROT_D: u32 = 17;
+const SIP_ROT_E: u32 = 21;
+
+const TAK_X_BASE: i64 = 18;
+const TAK_Y_BASE: i64 = 12;
+const TAK_Z_BASE: i64 = 6;
+const TAK_SEED_MASK: u64 = 1;
+const BSEARCH_LEN: u64 = 512;
+const BSEARCH_QUERIES: u64 = 2048;
+const BSEARCH_STEP_MASK: u64 = 15;
+const BSEARCH_STEP_BASE: u64 = 3;
+const BSEARCH_MISS_TAG: u64 = 0xffff;
+const BSEARCH_TARGET_MASK: u64 = 0x1fff;
+
+fn checked_pipeline(raw: u64, step: u64) -> u64 eff [Fail[ArithOverflow], Fail[RuntimeError]] {
+    if (step & CHECKED_PROBE_MASK) == CHECKED_PROBE_MASK {
+        let big_a = CHECKED_HUGE_A + (raw & CHECKED_MASK);
+        let high_part = wrapping_shr_u64(raw, CHECKED_HIGH_SHIFT) & CHECKED_MASK;
+        let big_b = CHECKED_HUGE_B + high_part + CHECKED_HUGE_B;
+        let prod = big_a * (big_b * CHECKED_OVERFLOW_SCALE);
+        return prod;
+    }
+    let small = (raw & CHECKED_MASK) + CHECKED_BIAS;
+    let scaled = (small * CHECKED_SCALE) - CHECKED_SUB;
+    let denom = (step & CHECKED_DIV_MASK) + CHECKED_DIV_BIAS;
+    let quot = scaled / denom;
+    let rem = scaled % CHECKED_MOD_BASE;
+    quot + rem
+}
+
+pub fn bench_checked_arith(seed: u64) -> u64 {
+    let mut rng = seed;
+    let mut acc: u64 = 0;
+    for step in 0..CHECKED_STEPS {
+        let draw = next_u64(inout rng);
+        let val = handle Fail[RuntimeError] in {
+            handle Fail[ArithOverflow] in {
+                checked_pipeline(draw, step)
+            } with {
+                return v => v,
+                raise(_, _) => OVERFLOW_FALLBACK,
+            }
+        } with {
+            return v => v,
+            raise(_, _) => OVERFLOW_FALLBACK,
+        };
+        acc = mix_checksum(acc, val);
+    }
+    acc
+}
+
+pub fn bench_modular_bitmix(seed: u64) -> u64 {
+    let k0 = seed ^ SIP_INIT_V0;
+    let k1 = rotl64(seed, SIP_ROT_D) ^ SIP_INIT_V1;
+    let mut v0 = SIP_INIT_V0 ^ k0;
+    let mut v1 = SIP_INIT_V1 ^ k1;
+    let mut v2 = SIP_INIT_V2 ^ k0;
+    let mut v3 = SIP_INIT_V3 ^ k1;
+    for round in 0..BITMIX_ROUNDS {
+        v3 = v3 ^ round;
+        v0 = v0 +% v1;
+        v1 = rotl64(v1, SIP_ROT_A) ^ v0;
+        v0 = rotl64(v0, SIP_ROT_C);
+        v2 = v2 +% v3;
+        v3 = rotl64(v3, SIP_ROT_B) ^ v2;
+        v0 = v0 +% v3;
+        v3 = rotl64(v3, SIP_ROT_E) ^ v0;
+        v2 = v2 +% v1;
+        v1 = rotl64(v1, SIP_ROT_D) ^ v2;
+        v2 = rotl64(v2, SIP_ROT_C);
+        v0 = v0 ^ round;
+    }
+    (v0 ^ v1) ^ (v2 ^ v3)
+}
+
+fn tak(x: i64, y: i64, z: i64) -> i64 {
+    if y < x {
+        tak(
+            tak(wrapping_sub(x, 1), y, z),
+            tak(wrapping_sub(y, 1), z, x),
+            tak(wrapping_sub(z, 1), x, y),
+        )
+    } else {
+        z
+    }
+}
+
+fn binary_search_u64(in sorted: Slice[u64], target: u64) -> u64 {
+    let mut lo: u64 = 0;
+    let mut hi = sorted.len();
+    loop {
+        if lo >= hi {
+            break BSEARCH_MISS_TAG +% lo;
+        }
+        let mid = lo +% ((hi -% lo) >> 1);
+        let cur = sorted.try_get(mid).unwrap_or(0);
+        if cur == target {
+            break mid;
+        } else if cur < target {
+            lo = mid +% 1;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+pub fn bench_branch_recursion(seed: u64) -> u64 {
+    let jitter = wrapping_i64(seed & TAK_SEED_MASK);
+    let tak_res = wrapping_u64(tak(
+        wrapping_add(TAK_X_BASE, jitter),
+        wrapping_add(TAK_Y_BASE, jitter),
+        wrapping_add(TAK_Z_BASE, jitter),
+    ));
+
+    let mut rng = seed;
+    let mut table = ChunkSeq::with_capacity[u64](BSEARCH_LEN);
+    let mut running: u64 = 0;
+    for _ in 0..BSEARCH_LEN {
+        let delta = (next_u64(inout rng) & BSEARCH_STEP_MASK) +% BSEARCH_STEP_BASE;
+        running = running +% delta;
+        table.push(running);
+    }
+    let mut acc = tak_res;
+    let view = table.as_slice();
+    for _ in 0..BSEARCH_QUERIES {
+        let target = next_u64(inout rng) & BSEARCH_TARGET_MASK;
+        let idx = binary_search_u64(in view, target);
+        acc = mix_checksum(acc, idx);
+    }
+    acc
+}

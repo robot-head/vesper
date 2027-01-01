@@ -9,6 +9,7 @@ use @vesper/ast::{
     Ast,
     ArgNode,
     ClauseNode,
+    ConstantDecl,
     EffectNode,
     EffectsNode,
     ExprNode,
@@ -19,6 +20,7 @@ use @vesper/ast::{
     none,
     pat_at,
     type_at,
+    ITEM_CONSTANT,
     TYPE_FUNCTION,
     TYPE_NAMED,
     TYPE_ROW,
@@ -366,6 +368,22 @@ fn push_frame(inout stack: ChunkSeq[Frame], kind: u8, id: u32, depth: u32) {
     stack.push(Frame { kind, id, depth });
 }
 
+// A constant declaration contributes both its type and its initializer to
+// the same bounded preflight walk as a function body.
+fn push_constant_frames(
+    in constants: Slice[ConstantDecl],
+    id: u32,
+    depth: u32,
+    inout stack: ChunkSeq[Frame],
+) -> bool {
+    let Option::Some(declaration) = constants.try_get(widen_u64(id)) else {
+        return false;
+    };
+    push_frame(inout stack, NODE_TYPE, declaration.ty, depth);
+    push_frame(inout stack, NODE_EXPR, declaration.initializer, depth);
+    true
+}
+
 // The text of a type's name; empty for a type that is not `Named`.
 pub fn named_text(in a: Ast, t: u32) -> String {
     let n = type_at(in a, t);
@@ -555,6 +573,15 @@ fn plain_walk(in a: Ast, inout scratch: WalkScratch) -> Walk {
                         list_at(in a, c.methods, k),
                         next,
                     );
+                }
+            } else if item.kind == ITEM_CONSTANT {
+                if !push_constant_frames(
+                    in a.constants.as_slice(),
+                    item.node,
+                    next,
+                    inout scratch.stack,
+                ) {
+                    return walk_declined();
                 }
             } else {
                 return walk_declined();
@@ -798,4 +825,71 @@ fn plain_walk(in a: Ast, inout scratch: WalkScratch) -> Walk {
         }
     }
     walk_ok()
+}
+
+test {
+    fn constant_row(ty: u32, initializer: u32) -> ConstantDecl {
+        ConstantDecl {
+            name: 7,
+            ty,
+            initializer,
+            literal: 0,
+            untyped: false,
+            public: false,
+            exported: false,
+            start: 0,
+            end: 9,
+        }
+    }
+
+    fn test_constant_frames_visit_type_and_initializer() -> bool {
+        let mut constants = ChunkSeq::new[ConstantDecl]();
+        constants.push(constant_row(9, 11));
+        constants.push(constant_row(13, 17));
+        let mut stack = ChunkSeq::new[Frame]();
+        push_frame(inout stack, NODE_ITEM, 4, 0);
+        if !push_constant_frames(in constants.as_slice(), 1, 128, inout stack) {
+            return false;
+        }
+        let Option::Some(prior) = stack.try_get(0) else {
+            return false;
+        };
+        let Option::Some(ty) = stack.try_get(1) else {
+            return false;
+        };
+        let Option::Some(expr) = stack.try_get(2) else {
+            return false;
+        };
+        stack.len() == 3
+            && prior.kind == NODE_ITEM
+            && prior.id == 4
+            && prior.depth == 0
+            && ty.kind == NODE_TYPE
+            && ty.id == 13
+            && ty.depth == 128
+            && expr.kind == NODE_EXPR
+            && expr.id == 17
+            && expr.depth == 128
+    }
+
+    fn test_constant_frames_missing_row_does_not_push() -> bool {
+        let mut constants = ChunkSeq::new[ConstantDecl]();
+        constants.push(constant_row(9, 11));
+        let mut stack = ChunkSeq::new[Frame]();
+        push_frame(inout stack, NODE_ITEM, 4, 0);
+        !push_constant_frames(in constants.as_slice(), 1, 1, inout stack) && stack.len() == 1
+    }
+
+    fn test_constant_frames_preserve_invalid_reference_for_walker() -> bool {
+        let mut constants = ChunkSeq::new[ConstantDecl]();
+        constants.push(constant_row(9, 0xffffffff));
+        let mut stack = ChunkSeq::new[Frame]();
+        if !push_constant_frames(in constants.as_slice(), 0, 129, inout stack) {
+            return false;
+        }
+        let Option::Some(expr) = stack.try_get(1) else {
+            return false;
+        };
+        stack.len() == 2 && expr.kind == NODE_EXPR && expr.id == 0xffffffff && expr.depth == 129
+    }
 }

@@ -42,23 +42,20 @@ pub enum Id: _ {
 // The bytes of the number token `-0`.
 const NEGATIVE_ZERO_LEN: u64 = 2;
 
-// No token.
-pub const NO_TOKEN: u64 = 18446744073709551615;
-
 // A parsed envelope: its variant and its parts as token indices into the
-// body's tape (`NO_TOKEN` when absent).
+// body's tape, `None` where the body has no such part.
 pub copy struct Env {
     pub kind: u64,
     pub id_tag: u64,
     pub id_int: i64,
-    pub id: u64,
-    pub method: u64,
-    pub params: u64,
-    pub result: u64,
-    pub error: u64,
+    pub id: Option[u64],
+    pub method: Option[u64],
+    pub params: Option[u64],
+    pub result: Option[u64],
+    pub error: Option[u64],
     pub code: i64,
-    pub message: u64,
-    pub data: u64,
+    pub message: Option[u64],
+    pub data: Option[u64],
 }
 
 // `indexed_error`.
@@ -88,7 +85,7 @@ fn parse_doc(inout doc: Doc, in body: Slice[u8], json_limits: Limits) -> Option[
 }
 
 // `get`: the value token of `name` in the object at `index`.
-fn get(in doc: Doc, in body: Slice[u8], index: u64, in name: Str, limits: Plimits) -> u64
+fn get(in doc: Doc, in body: Slice[u8], index: u64, in name: Str, limits: Plimits) -> Option[u64]
     eff [Fail[Perr]] {
     let found: Result[Option[u64], Error] = handle Fail[Error] in {
         field_ok(doc_field(in doc, in body, index, in name.as_bytes(), limits.max_json_work))
@@ -97,8 +94,7 @@ fn get(in doc: Doc, in body: Slice[u8], index: u64, in name: Str, limits: Plimit
         raise(e, resume) => field_err(e),
     };
     match found {
-        Result::Ok(Option::Some(i)) => i,
-        Result::Ok(Option::None) => NO_TOKEN,
+        Result::Ok(member) => member,
         Result::Err(e) => Fail::raise(indexed_error(e)),
     }
 }
@@ -209,10 +205,6 @@ fn check_keys(in doc: Doc, in body: Slice[u8], index: u64, in_error: bool) -> Un
     }
 }
 
-fn present(token_index: u64) -> bool {
-    token_index != NO_TOKEN
-}
-
 fn kind_of(in doc: Doc, token_index: u64) -> Kind {
     token(in doc, token_index).kind
 }
@@ -224,13 +216,51 @@ fn is_container(kind: Kind) -> bool {
     }
 }
 
+// The code, message and data of the error object at `failure`.
+fn error_parts(
+    in doc: Doc,
+    in body: Slice[u8],
+    failure: u64,
+    limits: Plimits,
+    inout env: Env,
+) -> Unit eff [Fail[Perr]] {
+    if kind_of(in doc, failure) != Kind::Object {
+        Fail::raise(Perr::PInvalidEnvelope);
+    }
+    check_keys(in doc, in body, failure, true);
+    let code = match get(in doc, in body, failure, "code", limits) {
+        Option::Some(code) => code,
+        Option::None => Fail::raise(Perr::PInvalidEnvelope),
+    };
+    if kind_of(in doc, code) != Kind::Number {
+        Fail::raise(Perr::PInvalidEnvelope);
+    }
+    match parse_i32(in body, token(in doc, code)) {
+        Option::Some(v) => {
+            env.code = v;
+        }
+        Option::None => Fail::raise(Perr::PInvalidEnvelope),
+    }
+    let message = match get(in doc, in body, failure, "message", limits) {
+        Option::Some(message) => message,
+        Option::None => Fail::raise(Perr::PInvalidEnvelope),
+    };
+    if kind_of(in doc, message) != Kind::String {
+        Fail::raise(Perr::PInvalidEnvelope);
+    }
+    env.message = Option::Some(message);
+    env.data = get(in doc, in body, failure, "data", limits);
+}
+
 // `preflight_envelope`, returning the parts it looked up.
 fn preflight(in doc: Doc, in body: Slice[u8], limits: Plimits) -> Env eff [Fail[Perr]] {
     if kind_of(in doc, 0) != Kind::Object {
         Fail::raise(Perr::PInvalidEnvelope);
     }
-    let version = get(in doc, in body, 0, "jsonrpc", limits);
-    ensure present(version) else Perr::PInvalidEnvelope;
+    let version = match get(in doc, in body, 0, "jsonrpc", limits) {
+        Option::Some(version) => version,
+        Option::None => Fail::raise(Perr::PInvalidEnvelope),
+    };
     if kind_of(in doc, version) != Kind::String || !equals(in doc, in body, version, "2.0") {
         Fail::raise(Perr::PInvalidEnvelope);
     }
@@ -239,10 +269,13 @@ fn preflight(in doc: Doc, in body: Slice[u8], limits: Plimits) -> Env eff [Fail[
     let method = get(in doc, in body, 0, "method", limits);
     // A null `params` is an absent one: some clients send it.
     let written = get(in doc, in body, 0, "params", limits);
-    let params = if present(written) && kind_of(in doc, written) == Kind::Null {
-        NO_TOKEN
-    } else {
-        written
+    let params = match written {
+        Option::Some(value) => if kind_of(in doc, value) == Kind::Null {
+            Option::None
+        } else {
+            written
+        },
+        Option::None => Option::None,
     };
     let result = get(in doc, in body, 0, "result", limits);
     let error = get(in doc, in body, 0, "error", limits);
@@ -256,57 +289,54 @@ fn preflight(in doc: Doc, in body: Slice[u8], limits: Plimits) -> Env eff [Fail[
         result,
         error,
         code: 0,
-        message: NO_TOKEN,
-        data: NO_TOKEN,
+        message: Option::None,
+        data: Option::None,
     };
-    if present(method) {
-        if kind_of(in doc, method) != Kind::String {
-            Fail::raise(Perr::PInvalidEnvelope);
-        }
-        let len = token(in doc, method).decoded_len;
-        if len == 0 || len > limits.max_method_bytes {
-            Fail::raise(Perr::PInvalidEnvelope);
-        }
-        if present(result) || present(error) {
-            Fail::raise(Perr::PInvalidEnvelope);
-        }
-        if present(id) {
-            node_id(in doc, in body, id, false, limits);
-            env.kind = Envelope::Request;
-        } else {
-            env.kind = Envelope::Notification;
-        }
-        if present(params) && !is_container(kind_of(in doc, params)) {
-            Fail::raise(Perr::PInvalidEnvelope);
-        }
-    } else {
-        if present(params) || present(result) == present(error) {
-            Fail::raise(Perr::PInvalidEnvelope);
-        }
-        ensure present(id) else Perr::PInvalidId;
-        node_id(in doc, in body, id, true, limits);
-        if present(error) {
-            if kind_of(in doc, error) != Kind::Object {
+    match method {
+        Option::Some(name) => {
+            if kind_of(in doc, name) != Kind::String {
                 Fail::raise(Perr::PInvalidEnvelope);
             }
-            check_keys(in doc, in body, error, true);
-            let code = get(in doc, in body, error, "code", limits);
-            ensure present(code) else Perr::PInvalidEnvelope;
-            if kind_of(in doc, code) != Kind::Number {
+            let len = token(in doc, name).decoded_len;
+            if len == 0 || len > limits.max_method_bytes {
                 Fail::raise(Perr::PInvalidEnvelope);
             }
-            match parse_i32(in body, token(in doc, code)) {
-                Option::Some(v) => {
-                    env.code = v;
+            if result.is_some() || error.is_some() {
+                Fail::raise(Perr::PInvalidEnvelope);
+            }
+            match id {
+                Option::Some(request_id) => {
+                    node_id(in doc, in body, request_id, false, limits);
+                    env.kind = Envelope::Request;
                 }
-                Option::None => Fail::raise(Perr::PInvalidEnvelope),
+                Option::None => {
+                    env.kind = Envelope::Notification;
+                }
             }
-            let message = get(in doc, in body, error, "message", limits);
-            if !present(message) || kind_of(in doc, message) != Kind::String {
+            match params {
+                Option::Some(value) => {
+                    if !is_container(kind_of(in doc, value)) {
+                        Fail::raise(Perr::PInvalidEnvelope);
+                    }
+                }
+                Option::None => {}
+            }
+        }
+        Option::None => {
+            if params.is_some() || result.is_some() == error.is_some() {
                 Fail::raise(Perr::PInvalidEnvelope);
             }
-            env.message = message;
-            env.data = get(in doc, in body, error, "data", limits);
+            let response_id = match id {
+                Option::Some(response_id) => response_id,
+                Option::None => Fail::raise(Perr::PInvalidId),
+            };
+            node_id(in doc, in body, response_id, true, limits);
+            match error {
+                Option::Some(failure) => {
+                    error_parts(in doc, in body, failure, limits, inout env);
+                }
+                Option::None => {}
+            }
         }
     }
     env
@@ -350,26 +380,37 @@ pub fn parse_envelope(inout doc: Doc, in body: Slice[u8], limits: Plimits) -> En
     }
     let mut env = preflight(in doc, in body, limits);
     json_numbers(in doc, in body);
-    if present(env.id) {
-        let id_token = token(in doc, env.id);
-        match id_token.kind {
-            Kind::String => {
-                env.id_tag = Id::String;
-            }
-            Kind::Number => {
-                if negative_zero(in body, id_token) {
-                    Fail::raise(Perr::PInvalidId);
+    match env.id {
+        Option::Some(id) => {
+            let id_token = token(in doc, id);
+            match id_token.kind {
+                Kind::String => {
+                    env.id_tag = Id::String;
                 }
-                env.id_tag = Id::Int;
-                env.id_int = parse_i32(in body, id_token).unwrap_or(0);
+                Kind::Number => {
+                    if negative_zero(in body, id_token) {
+                        Fail::raise(Perr::PInvalidId);
+                    }
+                    env.id_tag = Id::Int;
+                    env.id_int = parse_i32(in body, id_token).unwrap_or(0);
+                }
+                _ => {}
             }
-            _ => {}
         }
+        Option::None => {}
     }
-    if present(env.error)
-        && negative_zero(in body, token(in doc, get(in doc, in body, env.error, "code", limits)))
-    {
-        Fail::raise(Perr::PInvalidEnvelope);
+    match env.error {
+        Option::Some(failure) => {
+            match get(in doc, in body, failure, "code", limits) {
+                Option::Some(code) => {
+                    if negative_zero(in body, token(in doc, code)) {
+                        Fail::raise(Perr::PInvalidEnvelope);
+                    }
+                }
+                Option::None => {}
+            }
+        }
+        Option::None => {}
     }
     env
 }
