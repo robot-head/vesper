@@ -1172,13 +1172,20 @@ struct Reg {
     rules: ChunkSeq[u64],
     keys: ChunkSeq[u64],
     // Bindings: key first, len, def, alias, environment (0 the module's
-    // `heads`, k + 1 the definition scope k of `scopes`).
+    // `heads`, k + 1 the definition scope k of `scopes`), tier.
     heads: ChunkSeq[u64],
     // `imported_scope`: each import's definition scope.
     imported_scope: ChunkSeq[u64],
+    // Canonical catalogue IDs, not declaration text or caller aliases.
+    canonical: ChunkSeq[u64],
+    tiered: bool,
 }
 
-const HW: u64 = 5;
+const HW: u64 = 6;
+const HEAD_ENV: u64 = 4;
+const HEAD_TIER: u64 = 5;
+const EXPLICIT_HEAD: u64 = 0;
+const REST_HEAD: u64 = 1;
 
 // The definition `def`; a blank one past the last.
 fn def_at(in registry: Reg, def: u64) -> Def {
@@ -1531,6 +1538,17 @@ fn item_of(in ast: Ast, item_index: u64) -> ItemNode {
 // `bind(defs, env, id, visible)`: `visible` is the pool range of the name
 // the definition is bound under, `env` the environment (see `Reg.heads`).
 fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env: u64) -> Dg {
+    bind_tier(inout registry, id, visible_first, visible_len, env, EXPLICIT_HEAD)
+}
+
+fn bind_tier(
+    inout registry: Reg,
+    id: u64,
+    visible_first: u64,
+    visible_len: u64,
+    env: u64,
+    tier: u64,
+) -> Dg {
     if id >= ndefs(in registry) {
         return diag(in "unknown imported sugar declaration", 0, 0);
     }
@@ -1557,11 +1575,17 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
     for key in 0..(keys.len() >> 1) {
         let key_first = w64(in keys, key << 1);
         let key_len = w64(in keys, inc(key << 1));
-        for head in 0..(registry.heads.len() / HW) {
+        let explicit_heads = if tier == EXPLICIT_HEAD {
+            registry.heads.len() / HW
+        } else {
+            0
+        };
+        for head in 0..explicit_heads {
             let row = head *% HW;
             let head_first = w64(in registry.heads, row);
             let head_len = w64(in registry.heads, inc(row));
-            if w64(in registry.heads, add(row, 4)) == env
+            if w64(in registry.heads, add(row, HEAD_ENV)) == env
+                && w64(in registry.heads, add(row, HEAD_TIER)) == EXPLICIT_HEAD
                 && ranges_eq(
                     in registry.pool,
                     head_first,
@@ -1582,7 +1606,11 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
                 } else {
                     (0, 0)
                 };
-                let diagnostic = diag_seq(in message, start, end);
+                let diagnostic = if registry.tiered {
+                    dg_new(in "E0113", in message, start, end)
+                } else {
+                    diag_seq(in message, start, end)
+                };
                 return_vector[u8](inout registry.scratch.bytes, sink message);
                 return diagnostic;
             }
@@ -1592,18 +1620,49 @@ fn bind(inout registry: Reg, id: u64, visible_first: u64, visible_len: u64, env:
         registry.heads.push(id);
         registry.heads.push(if alias { 1 } else { 0 });
         registry.heads.push(env);
+        registry.heads.push(tier);
     }
     return_vector[u64](inout registry.scratch.words, sink keys);
     dg_ok()
 }
 
-fn find_head(
+// Distinct imports of a diamond may have different aliases/row IDs but
+// still denote one authored declaration. Never deduplicate by rule text.
+fn same_definition(in registry: Reg, a: u64, b: u64) -> bool {
+    if a == b {
+        return true;
+    }
+    let Option::Some(ai) = def_at(in registry, a).import else {
+        return false;
+    };
+    let Option::Some(bi) = def_at(in registry, b).import else {
+        return false;
+    };
+    let Option::Some(ak) = registry.canonical.try_get(ai) else {
+        return false;
+    };
+    let Option::Some(bk) = registry.canonical.try_get(bi) else {
+        return false;
+    };
+    ak == bk
+}
+
+copy struct HeadChoice {
+    row: Option[u64],
+    ambiguous: bool,
+    has_call: bool,
+}
+
+// Select only the lowest numerical tier. A set of rest definitions can
+// stay ambiguous here without producing any diagnostic. Only lookup at
+// a real invocation makes that ambiguity an error.
+fn choose_head(
     in registry: Reg,
     in src: ChunkSeq[u8],
     key_start: u64,
     key_end: u64,
     author: Option[u64],
-) -> Option[u64] {
+) -> HeadChoice {
     let env = match author {
         Option::Some(import) => if import < registry.imported_scope.len() {
             inc(w64(in registry.imported_scope, import))
@@ -1612,24 +1671,41 @@ fn find_head(
         },
         Option::None => 0,
     };
+    let mut choice = HeadChoice { row: Option::None, ambiguous: false, has_call: false };
     for head in 0..(registry.heads.len() / HW) {
         let row = head *% HW;
+        let tier = w64(in registry.heads, add(row, HEAD_TIER));
+        if w64(in registry.heads, add(row, HEAD_ENV)) != env {
+            continue;
+        }
         let head_first = w64(in registry.heads, row);
         let head_len = w64(in registry.heads, inc(row));
-        if w64(in registry.heads, add(row, 4)) == env
-            && ranges_eq(
-                in registry.pool,
-                head_first,
-                add(head_first, head_len),
-                in src,
-                key_start,
-                key_end,
-            )
-        {
-            return Option::Some(row);
+        if !ranges_eq(
+            in registry.pool,
+            head_first,
+            add(head_first, head_len),
+            in src,
+            key_start,
+            key_end,
+        ) {
+            continue;
+        }
+        let def = w64(in registry.heads, add(row, 2));
+        let is_call = sort_is(in registry, def, in "call");
+        // bind_tier rejects duplicate explicit triggers in this env.
+        // This also keeps the legacy first-hit path for ordinary imports.
+        if tier == EXPLICIT_HEAD {
+            return HeadChoice { row: Option::Some(row), ambiguous: false, has_call: is_call };
+        }
+        if choice.row.is_none() {
+            choice = HeadChoice { row: Option::Some(row), ambiguous: false, has_call: is_call };
+        } else if let Option::Some(previous) = choice.row {
+            choice.ambiguous = choice.ambiguous
+                || !same_definition(in registry, w64(in registry.heads, add(previous, 2)), def);
+            choice.has_call = choice.has_call || is_call;
         }
     }
-    Option::None
+    choice
 }
 
 fn registered_call(
@@ -1640,10 +1716,7 @@ fn registered_call(
     author: Option[u64],
 ) -> bool {
     let (start, end) = call_key(in cst, in src, node);
-    match find_head(in registry, in src, start, end, author) {
-        Option::Some(head) => sort_is(in registry, w64(in registry.heads, add(head, 2)), in "call"),
-        Option::None => false,
-    }
+    choose_head(in registry, in src, start, end, author).has_call
 }
 
 // `Registry::get(key, call, author)`: the definition, else `err` is
@@ -1659,7 +1732,14 @@ fn lookup(
     inout alias: bool,
     inout err: Dg,
 ) -> Option[u64] {
-    if let Option::Some(row) = find_head(in registry, in src, key_start, key_end, author) {
+    let choice = choose_head(in registry, in src, key_start, key_end, author);
+    if choice.ambiguous {
+        err = dg_str(in "E0113", in "ambiguous rest-imported sugar `", call_start, call_end);
+        cat_range(inout err.msg, in src, key_start, key_end);
+        err.msg.push(96);
+        return Option::None;
+    }
+    if let Option::Some(row) = choice.row {
         alias = w64(in registry.heads, add(row, 3)) == 1;
         return Option::Some(w64(in registry.heads, add(row, 2)));
     }
@@ -2727,6 +2807,10 @@ pub struct Imports {
     scopes: ChunkSeq[u64],
     names: ChunkSeq[u64],
     visible: ChunkSeq[u64],
+    // Rest candidates are kept separately; no eager choice by alias.
+    rest_visible: ChunkSeq[u64],
+    canonical: ChunkSeq[u64],
+    tiered: bool,
     // The `linear` effects the source imports, each closed by a 0 byte.
     linear: ChunkSeq[u8],
 }
@@ -2747,6 +2831,9 @@ pub fn imports_none() -> Imports {
         scopes: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u64](),
         visible: ChunkSeq::new[u64](),
+        rest_visible: ChunkSeq::new[u64](),
+        canonical: ChunkSeq::new[u64](),
+        tiered: false,
         linear: ChunkSeq::new[u8](),
     }
 }
@@ -2771,6 +2858,9 @@ pub fn copy_imports(in imports: Imports) -> Imports {
         scopes: copied_words(in imports.scopes),
         names: copied_words(in imports.names),
         visible: copied_words(in imports.visible),
+        rest_visible: copied_words(in imports.rest_visible),
+        canonical: copied_words(in imports.canonical),
+        tiered: imports.tiered,
         linear: copied_text(in imports.linear),
     }
 }
@@ -2963,6 +3053,86 @@ pub fn plan_bootstrap_sugars(
     Option::Some(imports)
 }
 
+// A new plan for the syntax-prelude resolver. The resolver must supply
+// canonical definition indexes and filter exclusions/visibility first.
+// Unlike the legacy planner, this keeps distinct candidates with equal
+// aliases and defers rest trigger collisions until actual CST lookup.
+pub fn plan_tiered_sugars(
+    caller: u64,
+    module_count: u64,
+    in definitions: ChunkSeq[PackageSugarDefinition],
+    in explicit: ChunkSeq[PackageSugarBinding],
+    in rest: ChunkSeq[PackageSugarBinding],
+) -> Option[Imports] {
+    if caller >= module_count
+        || explicit.len() > MAX_STEPS
+        || rest.len() > sub(MAX_STEPS, explicit.len())
+    {
+        return Option::None;
+    }
+    let mut imports = imports_none();
+    imports.tiered = true;
+    let mut used = ChunkSeq::new[u64]();
+    used.resize(add(explicit.len(), rest.len()), 0);
+    if !plan_tier(inout imports, inout used, caller, in definitions, in explicit, false)
+        || !plan_tier(inout imports, inout used, caller, in definitions, in rest, true)
+    {
+        return Option::None;
+    }
+    used.resize(n_imports(in imports), 0);
+    imports.canonical = used;
+    Option::Some(imports)
+}
+
+fn plan_tier(
+    inout imports: Imports,
+    inout used: ChunkSeq[u64],
+    caller: u64,
+    in definitions: ChunkSeq[PackageSugarDefinition],
+    in bindings: ChunkSeq[PackageSugarBinding],
+    rest: bool,
+) -> bool {
+    for i in 0..bindings.len() {
+        match bindings.try_get(i) {
+            Option::Some(binding) => {
+                if binding.module_index == caller {
+                    let Option::Some(row) = import_plan_add(
+                        inout imports,
+                        inout used,
+                        in definitions.as_slice(),
+                        binding.definition,
+                        in binding.alias,
+                    ) else {
+                        return false;
+                    };
+                    if rest {
+                        add_visible_row(inout imports.rest_visible, row);
+                    } else {
+                        add_visible_row(inout imports.visible, row);
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+fn add_visible_row(inout rows: ChunkSeq[u64], row: u64) {
+    for i in 0..rows.len() {
+        if w64(in rows, i) == row {
+            return;
+        }
+    }
+    rows.push(row);
+}
+
+// The same import-row-to-definition mapping consumed by emitted-region
+// author metadata; tier candidates are not fabricated ordinary exports.
+pub fn tiered_import_definitions(in imports: Imports) -> ChunkSeq[u64] {
+    copied_words(in imports.canonical)
+}
+
 pub fn visible_import_count(in imports: Imports) -> u64 {
     imports.visible.len()
 }
@@ -3099,9 +3269,22 @@ fn read_sugar_declaration(
 }
 
 fn bind_visible_imports(inout registry: Reg, in imports: Imports) -> Dg {
+    let explicit = bind_visible_tier(inout registry, in imports, in imports.visible, EXPLICIT_HEAD);
+    if explicit.failed {
+        return explicit;
+    }
+    bind_visible_tier(inout registry, in imports, in imports.rest_visible, REST_HEAD)
+}
+
+fn bind_visible_tier(
+    inout registry: Reg,
+    in imports: Imports,
+    in rows: ChunkSeq[u64],
+    tier: u64,
+) -> Dg {
     let n = n_imports(in imports);
-    for visible in 0..imports.visible.len() {
-        let id = w64(in imports.visible, visible);
+    for visible in 0..rows.len() {
+        let id = w64(in rows, visible);
         if id >= n {
             return diag(in "invalid sugar import", 0, 0);
         }
@@ -3112,7 +3295,14 @@ fn bind_visible_imports(inout registry: Reg, in imports: Imports) -> Dg {
             alias_first,
             add(alias_first, w64(in imports.rows, inc(id << 2))),
         );
-        let bound = bind(inout registry, id, visible_first, w64(in imports.rows, inc(id << 2)), 0);
+        let bound = bind_tier(
+            inout registry,
+            id,
+            visible_first,
+            w64(in imports.rows, inc(id << 2)),
+            0,
+            tier,
+        );
         if bound.failed {
             return bound;
         }
@@ -3322,6 +3512,8 @@ pub fn expand_metered(
         keys: ChunkSeq::new[u64](),
         heads: ChunkSeq::new[u64](),
         imported_scope: ChunkSeq::new[u64](),
+        canonical: copied_words(in imports.canonical),
+        tiered: imports.tiered,
     };
     let mut state = St {
         scratch: work_vectors(),
@@ -5584,6 +5776,8 @@ fn bootstrap_expand_raw(
         keys: ChunkSeq::new[u64](),
         heads: ChunkSeq::new[u64](),
         imported_scope: ChunkSeq::new[u64](),
+        canonical: copied_words(in imports.canonical),
+        tiered: imports.tiered,
     };
     let mut state = BootstrapState {
         src: ChunkSeq::new[u8](),
@@ -6139,6 +6333,444 @@ pub fn expand_module_bounded(
 }
 
 test {
+    fn tier_bytes(in word: Str) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        cat(inout bytes, in word);
+        bytes
+    }
+
+    fn tier_definition(
+        inout defs: ChunkSeq[PackageSugarDefinition],
+        module: u64,
+        in name: Str,
+        in rule: Str,
+    ) {
+        defs.push(sink PackageSugarDefinition {
+            module_index: module,
+            name: tier_bytes(in name),
+            declaration: tier_bytes(in rule),
+        });
+    }
+
+    fn tier_binding(inout bindings: ChunkSeq[PackageSugarBinding], definition: u64, in alias: Str) {
+        bindings.push(sink PackageSugarBinding {
+            module_index: 0,
+            alias: tier_bytes(in alias),
+            definition,
+        });
+    }
+
+    fn tier_tags() -> ChunkSeq[PackageSugarDefinition] {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x +% 1u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x +% 2u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x +% 3u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "noise",
+            in "pub sugar noise: tag emits eff [Trace] { rule (noise{ $x:expr }) => { $x } }",
+        );
+        defs
+    }
+
+    fn tier_rest_pair(first: u64, second: u64) -> ChunkSeq[PackageSugarBinding] {
+        let mut rest = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout rest, first, in "pick");
+        tier_binding(inout rest, second, in "pick");
+        rest
+    }
+
+    const REPLAY_DORMANT: u64 = 0;
+    const REPLAY_LOCAL: u64 = 50;
+    const REPLAY_LOCAL_CALL: u64 = 51;
+    const REPLAY_BAD: u64 = 250;
+    const REPLAY_ALIAS: u64 = 64;
+    const REPLAY_EMITS: u64 = 128;
+
+    fn replay_code(in d: Dg, in code: Str) -> bool {
+        d.failed && range_is(in d.code, 0, d.code.len(), in code.as_bytes())
+    }
+
+    fn replay_imports(in imports: Imports, in source: ChunkSeq[u8]) -> u64 {
+        // Exact registry construction from expand_metered; actual producer
+        // reads authored declarations, no test-supplied Def/head rows.
+        let mut registry = Reg {
+            scratch: work_vectors(),
+            pool: ChunkSeq::new[u8](),
+            defs: ChunkSeq::new[Def](),
+            rules: ChunkSeq::new[u64](),
+            keys: ChunkSeq::new[u64](),
+            heads: ChunkSeq::new[u64](),
+            imported_scope: ChunkSeq::new[u64](),
+            canonical: copied_words(in imports.canonical),
+            tiered: imports.tiered,
+        };
+        let mut work = WORK;
+        let read = read_imports(inout registry, in imports, inout work);
+        if read.failed {
+            return if replay_code(in read, in "E0113") {
+                113
+            } else {
+                REPLAY_BAD
+            };
+        }
+        // Same real normal parser and local declaration registration as
+        // expand_metered. No expansion or policy region is synthesized.
+        let parsed = parse_checks(in source, false, false);
+        if parsed.refused.failed || !parsed.diags.is_empty() {
+            return REPLAY_BAD;
+        }
+        let cst = parsed.cst;
+        for node in 0..cst.nodes.len() {
+            if node_at(in cst, node).kind != N_SUGAR_DECL {
+                continue;
+            }
+            let defined = read_definition(inout registry, in source, in cst, node, Option::None);
+            if defined.failed {
+                return REPLAY_BAD;
+            }
+            let id = sub(ndefs(in registry), 1);
+            let name = def_at(in registry, id).name;
+            let bound = bind(inout registry, id, name.first, name.len, 0);
+            if bound.failed {
+                return if replay_code(in bound, in "E0113") {
+                    113
+                } else {
+                    REPLAY_BAD
+                };
+            }
+        }
+        let mut result = REPLAY_DORMANT;
+        for node in 0..cst.nodes.len() {
+            let kind = node_at(in cst, node).kind;
+            let mut parent = parent_of(in cst, node_at(in cst, node));
+            let mut inside_declaration = false;
+            while parent < cst.nodes.len() {
+                let p = node_at(in cst, parent);
+                if p.kind == N_SUGAR_DECL {
+                    inside_declaration = true;
+                    break;
+                }
+                let higher = parent_of(in cst, p);
+                if higher >= parent {
+                    break;
+                }
+                parent = higher;
+            }
+            if inside_declaration {
+                continue;
+            }
+            if !call_node(kind)
+                && !(kind == NodeKind::SurfaceMacroCall
+                    && registered_call(in registry, in source, in cst, node, Option::None))
+            {
+                continue;
+            }
+            if result != REPLAY_DORMANT {
+                return REPLAY_BAD;
+            }
+            let (ks, ke) = call_key(in cst, in source, node);
+            let start = sig_start(in cst, node);
+            let end = n_end(in cst, node);
+            let mut alias = false;
+            let mut issue = dg_ok();
+            let selected = lookup(
+                in registry,
+                in source,
+                ks,
+                ke,
+                start,
+                end,
+                Option::None,
+                inout alias,
+                inout issue,
+            );
+            match selected {
+                Option::None => {
+                    if issue.span_start != start
+                        || issue.span_end != end
+                        || start >= end
+                        || ks >= ke
+                        || ks < start
+                        || ke > end
+                    {
+                        return REPLAY_BAD;
+                    }
+                    return if replay_code(in issue, in "E0113") {
+                        113
+                    } else if replay_code(in issue, in "E0142") {
+                        142
+                    } else {
+                        REPLAY_BAD
+                    };
+                },
+                Option::Some(def) => {
+                    let found = def_at(in registry, def);
+                    match found.import {
+                        Option::None => {
+                            result = if sort_is(in registry, def, in "call") {
+                                REPLAY_LOCAL_CALL
+                            } else {
+                                REPLAY_LOCAL
+                            };
+                        },
+                        Option::Some(id) => {
+                            let Option::Some(key) = registry.canonical.try_get(id) else {
+                                return REPLAY_BAD;
+                            };
+                            result = add(1, key)
+                                | (if alias { REPLAY_ALIAS } else { 0 })
+                                | (
+                                    if found.emits.is_some() {
+                                        REPLAY_EMITS
+                                    } else {
+                                        0
+                                    }
+                                );
+                        },
+                    }
+                },
+            }
+        }
+        result
+    }
+
+    fn replay_go(in imports: Imports, in source: Str) -> u64 {
+        let bytes = tier_bytes(in source);
+        replay_imports(in imports, in bytes)
+    }
+
+    fn test_registry_real_cst_head_demand() -> bool {
+        let defs = tier_tags();
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        for order in 0..2 {
+            let mut rest = tier_rest_pair(order, 1 -% order);
+            tier_binding(inout rest, 3, in "noise");
+            let Option::Some(plan) = plan_tiered_sugars(0, 4, in defs, in empty, in rest) else {
+                return false;
+            };
+            if replay_go(
+                in plan,
+                in "fn pick(x: u64) -> u64 { x } fn run() -> u64 { let noise: u64 = 42; pick(noise) }",
+            )
+                != REPLAY_DORMANT
+                || replay_go(in plan, in "fn run() -> u64 { pick{ 40u64 } }") != 113
+                || replay_go(in plan, in "fn run() -> u64 eff [Trace] { noise{ 42u64 } }")
+                    != (4 | REPLAY_EMITS)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_registry_real_cst_explicit_local_rename() -> bool {
+        let defs = tier_tags();
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        for order in 0..2 {
+            let rest = tier_rest_pair(order, 1 -% order);
+            let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+            tier_binding(inout explicit, 2, in "pick");
+            let Option::Some(plan) = plan_tiered_sugars(0, 4, in defs, in explicit, in rest) else {
+                return false;
+            };
+            if replay_go(in plan, in "fn run() -> u64 { pick{ 39u64 } }") != 3 {
+                return false;
+            }
+            let Option::Some(local) = plan_tiered_sugars(0, 4, in defs, in empty, in rest) else {
+                return false;
+            };
+            if replay_go(
+                in local,
+                in "sugar pick: tag { rule (pick{ $x:expr }) => { $x } } fn run() -> u64 { pick{ 42u64 } }",
+            )
+                != REPLAY_LOCAL
+            {
+                return false;
+            }
+        }
+        let mut renamed = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout renamed, 0, in "chosen");
+        let Option::Some(plan) = plan_tiered_sugars(0, 4, in defs, in renamed, in empty) else {
+            return false;
+        };
+        replay_go(in plan, in "fn run() -> u64 { chosen{ 41u64 } }") == (1 | REPLAY_ALIAS)
+            && replay_go(in plan, in "fn run() -> u64 { pick{ 41u64 } }") == 142
+    }
+
+    fn test_registry_real_cst_glyph_diamond_and_collision() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "add_one",
+            in "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        // Identical declaration bytes are deliberately different ItemKeys.
+        tier_definition(
+            inout defs,
+            2,
+            in "add_one",
+            in "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        let mut rest = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout rest, 0, in "add_one");
+        tier_binding(inout rest, 0, in "add_alias");
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(diamond) = plan_tiered_sugars(0, 3, in defs, in empty, in rest) else {
+            return false;
+        };
+        if replay_go(in diamond, in "fn run() -> u64 { 40u64 .+ 2u64 }") != 1
+            || tiered_import_definitions(in diamond).len() != 2
+        {
+            return false;
+        }
+        tier_binding(inout rest, 1, in "add_two");
+        let Option::Some(overlap) = plan_tiered_sugars(0, 3, in defs, in empty, in rest) else {
+            return false;
+        };
+        if replay_go(in overlap, in "fn run() -> u64 { 42 }") != REPLAY_DORMANT
+            || replay_go(in overlap, in "fn run() -> u64 { 40u64 .+ 2u64 }") != 113
+        {
+            return false;
+        }
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout explicit, 1, in "add_two");
+        let Option::Some(chosen) = plan_tiered_sugars(0, 3, in defs, in explicit, in rest) else {
+            return false;
+        };
+        if replay_go(in chosen, in "fn run() -> u64 { 40u64 .+ 2u64 }") != 2 {
+            return false;
+        }
+        tier_binding(inout explicit, 0, in "add_one");
+        let Option::Some(eager) = plan_tiered_sugars(0, 3, in defs, in explicit, in empty) else {
+            return false;
+        };
+        replay_go(in eager, in "fn run() -> u64 { 42 }") == 113
+    }
+
+    fn test_registry_real_cst_surface_macro_selected_sort() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "pick",
+            in "pub sugar pick: call { rule (pick!($x:expr_syntax)) => { $x } }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "pick",
+            in "pub sugar pick: call { rule (pick!($x:expr_syntax)) => { $x } }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x } }",
+        );
+        let rest = tier_rest_pair(0, 1);
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(overlap) = plan_tiered_sugars(0, 4, in defs, in empty, in rest) else {
+            return false;
+        };
+        if replay_go(in overlap, in "fn run() -> u64 { pick!(42u64) }") != 113 {
+            return false;
+        }
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout explicit, 2, in "pick");
+        let Option::Some(tag) = plan_tiered_sugars(0, 4, in defs, in explicit, in rest) else {
+            return false;
+        };
+        // Remains a Forge call, not a sugar call: the explicit tag has won.
+        replay_go(in tag, in "fn run() -> u64 { pick!(42u64) }") == REPLAY_DORMANT
+            && replay_go(in tag, in "fn run() -> u64 { pick{42u64} }") == 3
+    }
+
+    fn bootstrap_suffix(in plan: Imports, in source: Str, in suffix: Str) -> bool {
+        let bytes = tier_bytes(in source);
+        match expand_bootstrap_module(in bytes, in plan) {
+            Result::Err(_) => false,
+            Result::Ok(output) => {
+                let n = output.source.len();
+                n >= suffix.len()
+                    && range_is(in output.source, sub(n, suffix.len()), n, in suffix.as_bytes())
+            },
+        }
+    }
+
+    fn test_bootstrap_tiered_actual_tag_expansion() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{}) => {11} }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{}) => {28} }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{}) => {42} }",
+        );
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        let source = "pub fn sample() -> u64 { pick{} }";
+        let rest = tier_rest_pair(0, 1);
+        let Option::Some(overlap) = plan_tiered_sugars(0, 4, in defs, in empty, in rest) else {
+            return false;
+        };
+        if !bootstrap_suffix(in overlap, in "pub fn sample() -> u64 {42}", in "{42}") {
+            return false;
+        }
+        let refused = match expand_bootstrap_module(in tier_bytes(in source), in overlap) {
+            Result::Ok(_) => false,
+            Result::Err(issue) => replay_code(in issue, in "E0113"),
+        };
+        if !refused {
+            return false;
+        }
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        tier_binding(inout explicit, 2, in "pick");
+        let Option::Some(chosen) = plan_tiered_sugars(0, 4, in defs, in explicit, in rest) else {
+            return false;
+        };
+        if !bootstrap_suffix(in chosen, in source, in "(42) }") {
+            return false;
+        }
+        let diamond = tier_rest_pair(0, 0);
+        let Option::Some(one) = plan_tiered_sugars(0, 4, in defs, in empty, in diamond) else {
+            return false;
+        };
+        bootstrap_suffix(in one, in source, in "(11) }")
+            && bootstrap_suffix(
+                in overlap,
+                in "sugar pick: tag { rule (pick{}) => {42} } pub fn sample() -> u64 { pick{} }",
+                in "(42) }",
+            )
+    }
+
     fn imported_scale(in text: Str) -> Option[Imports] {
         let mut definitions = ChunkSeq::new[PackageSugarDefinition]();
         let mut name = ChunkSeq::new[u8]();
