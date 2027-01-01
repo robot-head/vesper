@@ -178,7 +178,13 @@ use @vesper/loom-calculus::loader::{
     version_matches,
 };
 use @vesper/loom-calculus::manifest_toml::{empty_ceiling, manifest_from_toml};
-use @vesper/silicon-host::mapped::{MappedItems, mapped_apply, mapped_items, mapped_sites};
+use @vesper/silicon-host::mapped::{
+    MappedItems,
+    MappedSite,
+    mapped_apply,
+    mapped_items,
+    mapped_sites,
+};
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
@@ -1931,34 +1937,94 @@ fn expand_mapped(
             },
         }
     }
+    let authored = if l.lint_authored.is_empty() {
+        text.len()
+    } else {
+        l.lint_authored.len()
+    };
+    Option::Some(apply_mapped(
+        in text,
+        in sites,
+        in items,
+        capture,
+        authored,
+        inout l.lint_includes,
+    ))
+}
+
+// `text` with each struct's fields and methods written in. With `capture`,
+// `include_sites` also maps what is written, for lint; `authored` is the
+// length of the module's file.
+fn apply_mapped(
+    in text: Slice[u8],
+    in sites: ChunkSeq[MappedSite],
+    in items: ChunkSeq[MappedItems],
+    capture: bool,
+    authored: u64,
+    inout include_sites: ChunkSeq[u64],
+) -> ChunkSeq[u8] {
     // Where each struct's `{` ends and how much text follows it there.
     let mut braces = ChunkSeq::new[(u64, u64)]();
-    if capture {
-        let mut at: u64 = 0;
-        for site in sites.as_slice() {
-            match items.try_get(at) {
-                Option::Some(added) => braces.push((site.body, added.body.len())),
-                Option::None => {},
-            }
-            at = at +% 1;
+    let mut at: u64 = 0;
+    for site in sites.as_slice() {
+        match items.try_get(at) {
+            Option::Some(added) => braces.push((site.body, added.body.len())),
+            Option::None => {},
         }
+        at = at +% 1;
     }
     let expanded = mapped_apply(in text, in sites, in items);
     if capture {
-        let authored = if l.lint_authored.is_empty() {
-            text.len()
-        } else {
-            l.lint_authored.len()
-        };
         map_generated_text(
-            inout l.lint_includes,
+            inout include_sites,
             in braces.as_slice(),
             text.len(),
             authored,
             expanded.len(),
         );
     }
-    Option::Some(expanded)
+    expanded
+}
+
+// The `@svd_pac` expansion of a module for a lint report on a row the
+// compiler has already checked: `text` is the module after `include_str`,
+// `authored` the length of its file and `include_sites` the include map of
+// `text`, which this extends. `None` when the module has no annotated struct
+// or a description cannot be read.
+pub fn expand_mapped_for_lint(
+    in dir: Slice[u8],
+    in text: Slice[u8],
+    authored: u64,
+    windows: bool,
+    inout include_sites: ChunkSeq[u64],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !contains(in text, in SVD_PAC.as_bytes()) {
+        return Option::None;
+    }
+    let Result::Ok(sites) = mapped_sites(in text) else {
+        return Option::None;
+    };
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let mut items: ChunkSeq[MappedItems] = ChunkSeq::new();
+    for site in sites.as_slice() {
+        let path = join(in dir, in site.file.as_bytes(), windows);
+        let read = handle Fail[IoError] in {
+            Option::Some(read_path(in path.as_slice()))
+        } with {
+            return v => v,
+            raise(_e, _k) => Option::None,
+        };
+        let Option::Some(description) = read else {
+            return Option::None;
+        };
+        match mapped_items(in site, in description.as_slice()) {
+            Result::Ok(added) => items.push(sink added),
+            Result::Err(_) => return Option::None,
+        }
+    }
+    Option::Some(apply_mapped(in text, in sites, in items, true, authored, inout include_sites))
 }
 
 // The words of one include site, and where three of them are in it.
