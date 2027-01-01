@@ -1,0 +1,121 @@
+"""Native Vesper vs. Release-Optimized Rust performance parity benchmark task."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "root_path", "scratch_dir")
+
+_VERSION_PREFIX = "vesper "
+BENCH_ROOT_REL = "tools/rust-parity-bench"
+DEFAULT_EPOCHS = 12
+DEFAULT_WARMUP = 2
+DEFAULT_SEED = 20261230
+DEFAULT_ITER_SCALE = 1
+
+def _vesper_version(ctx, vesper_bin, root) -> str:
+    # `vesper --version` prints a logo beside the version line.
+    for line in capture(ctx, vesper_bin, ["--version"], root).splitlines():
+        start = line.find(_VERSION_PREFIX)
+        if start >= 0:
+            return line[start:].strip()
+    return "unknown"
+
+def _impl(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    if ctx.args.vesper_bin:
+        vesper_bin = root_path(ctx.std.env.current_dir(), ctx.args.vesper_bin)
+    else:
+        vesper_bin = executable(ctx, root, VESPER)
+
+    bench_root = root + "/" + BENCH_ROOT_REL
+    vesper_pkg = bench_root + "/vesper"
+    rust_manifest = bench_root + "/rust/Cargo.toml"
+    dashboard_dir = bench_root + "/dashboard"
+    # Concurrent runs must not replace each other's binaries.
+    out_dir = scratch_dir(ctx, "vesper-rust-parity-")
+
+    vesper_opt_exe = out_dir + "/vesper-parity-bench"
+    vesper_noopt_exe = out_dir + "/vesper-parity-bench-noopt"
+    rust_target_dir = out_dir + "/rust-target"
+
+    capture(
+        ctx,
+        vesper_bin,
+        ["build", vesper_pkg, "-o", vesper_opt_exe, "--simple"],
+        cwd = root,
+    )
+    capture(
+        ctx,
+        vesper_bin,
+        ["build", vesper_pkg, "-o", vesper_noopt_exe, "--simple", "--no-opt"],
+        cwd = root,
+    )
+    capture(
+        ctx,
+        "cargo",
+        [
+            "build",
+            "--release",
+            "--manifest-path",
+            rust_manifest,
+            "--target-dir",
+            rust_target_dir,
+        ],
+        cwd = root,
+        env = {"RUSTFLAGS": "-C target-cpu=native"},
+    )
+
+    runner_exe = rust_target_dir + "/release/parity-runner"
+    rust_bench_exe = rust_target_dir + "/release/rust-parity-bench"
+    json_out = ctx.args.json_out or (dashboard_dir + "/latest-results.json")
+    html_template = dashboard_dir + "/index.html"
+    html_out = ctx.args.html_out or html_template
+
+    summary = capture(
+        ctx,
+        runner_exe,
+        [
+            "--vesper-bin",
+            vesper_opt_exe,
+            "--vesper-noopt-bin",
+            vesper_noopt_exe,
+            "--rust-bin",
+            rust_bench_exe,
+            "--epochs",
+            str(ctx.args.epochs),
+            "--warmup",
+            str(ctx.args.warmup),
+            "--seed",
+            str(ctx.args.seed),
+            "--iter-scale",
+            str(ctx.args.iter_scale),
+            "--json-out",
+            json_out,
+            "--html-template",
+            html_template,
+            "--html-out",
+            html_out,
+            "--vesper-version",
+            _vesper_version(ctx, vesper_bin, root),
+            "--rust-version",
+            capture(ctx, "rustc", ["--version"], root).strip(),
+        ],
+        cwd = root,
+    )
+    ctx.std.io.stdout.write(summary)
+    return 0
+
+rust_parity_bench = task(
+    implementation = _impl,
+    group = ["benchmark"],
+    kind = "rust-parity",
+    summary = "Compare Vesper with release Rust on the parity workloads",
+    description = "Run the 25-workload Vesper vs. release-optimized Rust parity suite and stamp the interactive HTML dashboard.",
+    args = {
+        "vesper_bin": args.string(default = ""),
+        "epochs": args.uint(default = DEFAULT_EPOCHS),
+        "warmup": args.uint(default = DEFAULT_WARMUP),
+        "seed": args.uint(default = DEFAULT_SEED),
+        "iter_scale": args.uint(default = DEFAULT_ITER_SCALE),
+        "json_out": args.string(default = ""),
+        "html_out": args.string(default = ""),
+    },
+)

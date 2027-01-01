@@ -4266,6 +4266,8 @@ The expression `cmd"producer" | cmd"consumer"` consumes two commands to form a l
 
 A script can derive a parser from a structure. A field named `out_path` gives `--out-path` and, when its initial is unique, `-o`. The letter `h` is reserved for help. Boolean fields are switches, `Option` permits omission, and integer conversion checks the type's range and any declared inclusive bounds. Positional values fill available non-switch fields. `--` ends option recognition. Use `String` for a UTF-8 argument and `OsStr` for a native byte value.
 
+Like `cmd`, `@cli` works only in a script that `vesper` runs. A package cannot use it, and `vesper check` and `vesper build` report `E0002`.
+
 Save the following as `stamp.ves` and run it inside a Git checkout with a commit. The unfenced script uses the native libraries of #link(<ch-10-7>)[Section 11.7].
 
 #block(breakable: false)[
@@ -8809,7 +8811,7 @@ theorem paired_additive_drift_difference (a b commonDrift : Int) :
 <ch-tempest>
 #chapter-deck[Symmetry-Reduced Actor Exploration, Pure Fault Generators, WGL Linearizability, and Elle Cycle Detection]
 
-*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster. Running unmodified production modules under interchangeable handlers and `vesper test --tempest` remain part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
+*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster. `vesper test --tempest` selects the tests marked for Tempest (#link(<ch-tempest-5>)[Section 25.5]). Running unmodified production modules under interchangeable handlers remains part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
 
 Distributed systems verification has historically split across two incompatible approaches. Embedded white-box model checkers such as #link("https://docs.rs/stateright")[Stateright `0.31.0`] (#link("https://github.com/stateright/stateright")[GitHub]) improve on standalone specification languages (#link("https://www.stateright.rs/comparison-with-tlaplus.html")[TLA+/TLC]) by verifying executable Rust #link("https://docs.rs/stateright/latest/stateright/trait.Model.html")[`Model`] and #link("https://docs.rs/stateright/latest/stateright/actor/index.html")[`ActorModel`] code via exhaustive BFS/DFS and canonical #link("https://docs.rs/stateright/latest/stateright/trait.Representative.html")[`Representative`] symmetry reduction. In Rust, however, actors must be rewritten around copy-on-write state (`&mut Cow<Self::State>`) and deferred #link("https://docs.rs/stateright/latest/stateright/actor/struct.Out.html")[`Out<Self>`] command buffers because ambient network and disk effects cannot be intercepted transparently. Explicit-state exploration also blows up past 3–5 replicas, nondeterministic `HashMap` iteration corrupts action-index counterexample paths, and Stateright `0.31.0`'s acyclic bitset tracker (#link("https://docs.rs/stateright/latest/stateright/struct.Property.html")[`Property::eventually`]) silently misses liveness violations along cycle-closing edges (#link("https://docs.rs/stateright/latest/src/stateright/checker.rs.html")[`checker.rs`]).
 
@@ -9130,7 +9132,9 @@ The history module classifies errors and encodes the 40-byte little-endian wire 
 
 `vesper tempest serve` runs the Maelstrom node over standard input and output. `vesper tempest check register HISTORY` and `vesper tempest check list-append HISTORY [--model MODEL]` judge a JSON-lines client history. The exit status is 0 for a consistent history, 1 for a violation, 2 for a usage or input error and 3 when the check cannot decide.
 
-`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover and Quarry's write-ahead log on `NightmareFs`. `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect. Running an unmodified production module under the three tiers, the `@test(tempest = ...)` forms and `vesper test --tempest` remain part of the design.
+`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover and Quarry's write-ahead log on `NightmareFs`. `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect.
+
+`vesper test --tempest PATH` runs only the tests whose `@test` carries a `tempest = ...` plan, and fails when it finds none. The plan marks a test and is otherwise not read: each test calls its own checker. Plan settings such as `cases` and `shrink_vchrono`, and running an unmodified production module under the three tiers, remain part of the design.
 
 === 25.6 Nightmare-Mode Storage Fault Injection: Inode Amnesia, `fsyncgate`, and Correlated Power Cuts
 <ch-tempest-6>
@@ -10813,7 +10817,7 @@ In Rust's `tracing` crate, spans rely on synchronous `Drop` guards that cannot d
 
 Beacon stores the 24-byte `SpanContext` (`trace_id_hi`, `trace_id_lo`, `span_id`, and `trace_flags`) inside Vesper Pulse's pinned `EvidenceVector` (`r15` on `x86_64`, `x28` on AArch64, #link(<ch-14-5>)[Section 15.5]) so trace context never depends on thread-local `RefCell` globals that break across work-stealing fiber migrations. Child fibers spawned inside `Pulse::scope` inherit the parent trace context in one register copy.
 
-Conventional OpenTelemetry SDKs allocate `Vec<KeyValue>` and boxed strings on the global heap per span or log event, which drives tail-latency spikes under load. Beacon writes spans, structured logs, and trace-linked exemplars straight into core-local, cache-aligned Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) ring buffers whose hot columns match Apache Arrow IPC buffers for direct OTLP-Arrow export.
+Conventional OpenTelemetry SDKs allocate `Vec<KeyValue>` and boxed strings on the global heap per span or log event, which drives tail-latency spikes under load. Beacon records finished spans in caller-owned rings, one of which is a Vesper Strata `tiled(16) struct` (`AoSoA`, #link(<ch-12-5>)[Section 13.5]) with a column per hot field (#link(<ch-31-3>)[Section 34.3]), and records latencies in core-local histograms with exemplar span ids.
 
 Pairing Vesper Bridge `wire struct` views (#link(<ch-15-2>)[Section 16.2]) with Vesper Vector `eff [Isa[P]]` nibble lookups (#link(<ch-13>)[Chapter 14]), Beacon parses and formats 55-byte W3C `traceparent` headers and Kafka trace headers in \~3 nanoseconds without `unsafe`. Latency metrics aggregate into core-local logarithmic sub-bucket histograms (`ShardHistogram`) mutated through disjoint `inout shard.{telemetry}` projections (`[T-CallProj]`) without atomic CAS contention.
 
@@ -10877,53 +10881,153 @@ fn parse_w3c_traceparent[P: IsaProfile](
 
 === 34.3 Columnar `AoSoA` Ring Buffers and Zero-Copy OTLP-Arrow (`OTAP`) Export
 <ch-31-3>
-Vesper Forge's WASI `@span_schema` macro assigns each call site a compile-time `schema_id` and writes fixed-width columns directly into a core-local 16-wide `AoSoA` ring buffer mapped in Hardware Domain 1 (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]), without heap-allocating attribute maps:
+`@span_schema` is the schema id of its call site, a `u32` that the compiler computes from the module's source and the site's position in it. Two sites of a module have different ids, no site has the id `0`, and every build of the same source gives the same ones; an edit to the module changes them. `@vesper/beacon` keeps finished spans in `TiledSeq[SpanTileRow]` columns, 16 spans to a tile, without heap-allocating attribute maps. The caller sizes the columns once, `tile_ring_push` and `tile_ring_row` write and read them as a ring, `ring_pop_front` removes what has been read, and `schema_and_status` packs the id with the span's status. Mapping the ring into Hardware Domain 1 (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]) is proposed and not built (#link("https://github.com/robot-head/vesper/issues/12167")[issue 12167]).
 
-```
-// 16-span cache-aligned AoSoA tile: hot timing and trace columns match OTLP-Arrow column buffers!
-tiled(16) copy struct SpanTileRow {
-    hot trace_id_hi: u64,
-    hot trace_id_lo: u64,
-    hot span_id: u64,
-    hot parent_span_id: u64,
-    hot start_unix_ns: u64,
-    hot duration_ns: u64,
-    hot schema_and_status: u64,
-    hot primary_attr_u64: u64,
-    cold error_summary: InlineStr[64],
+The program below handles `Trace` for one broker append at a time and records the spans in the columns. It runs as `tests/executable/span-columns`.
+
+```vesper
+use @vesper/beacon::{
+    FinishError,
+    SpanTileRow,
+    ring_new,
+    schema_and_status,
+    tile_ring_push,
+    tile_ring_row,
+    tile_schema_id,
+    tile_status,
+};
+
+const STATUS_OK: u8 = 0;
+const STATUS_ERROR: u8 = 1;
+const ROWS: u64 = 16;
+const CHECK_SLOT: u64 = 1;
+const CHECK_STATUS: u64 = 2;
+const CHECK_SCHEMA: u64 = 3;
+const CHECK_RING: u64 = 4;
+const CHECK_PUSH: u64 = 5;
+
+// What the handler saw of the one span an append starts.
+copy struct Finished {
+    schema_id: u32,
+    status: u8,
+    attr: u64,
 }
 
-// Zero-Global-Heap instrumented broker append:
-fn append_instrumented_batch(
-    inout broker.{index, telemetry}: BrokerShard,
-    in raw_traceparent: ByteSlice,
-    sink batch: RecordBatch,
-) -> Result[CommitReceipt, WalError] eff [Trace, Storage, Clock, Isa[Avx2], Fail[WalError]] {
-    let parent_ctx = parse_w3c_traceparent[Avx2](in raw_traceparent)
-        .unwrap_or_else(|_| Trace::current_ctx());
+fn wal_append(slot: u64) -> u64 eff [Trace] {
+    let span = Trace::start_span(@span_schema, "krabka.wal.append");
+    Trace::emit_ok(sink span, slot);
+    slot
+}
 
-    handle Trace with_parent(parent_ctx) in {
-        let span: ActiveSpan = Trace::start_span(0x1042, "krabka.wal.append");
+fn wal_reject(code: u32) -> u64 eff [Trace] {
+    let span = Trace::start_span(@span_schema, "krabka.wal.reject");
+    Trace::emit_err(sink span, code, "wal_fsync_failed");
+    0
+}
 
-        // Note: An unguarded `?` here is statically rejected by `[T-Let]` because `span` is linear!
-        match write_and_fsync_batch(inout broker.index, sink batch) {
-            Ok(receipt) => {
-                let elapsed_ns = Clock::now_ns().wrapping_sub(span.start_mono_ns);
-                broker.telemetry.append_latency.record_exemplar(elapsed_ns, span.ctx.span_id);
-                Trace::emit_ok(sink span, receipt.wal_slot);
-                Ok(receipt)
+fn finished(schema_id: u32, status: u8, attr: u64) -> Finished {
+    Finished { schema_id, status, attr }
+}
+
+// Runs one append, keeping what its span carried.
+fn traced(ok: bool, value: u64) -> Finished {
+    let ctx = SpanContext { trace_id_hi: 1, trace_id_lo: 2, span_id: 3, flags: 1 };
+    handle Trace state seen = finished(0, 0, 0) in {
+        if ok { wal_append(value) } else { wal_reject(9) }
+    } with {
+        return (_, seen) => seen,
+        current_ctx(seen, resume) => resume(ctx, seen),
+        start_span(schema, _, seen, resume) => resume(
+            ActiveSpan { ctx, parent_span_id: 0, start_mono_ns: 0, schema_id: schema },
+            seen,
+        ),
+        start_child(parent, schema, _, seen, resume) => resume(
+            ActiveSpan {
+                ctx: parent,
+                parent_span_id: parent.span_id,
+                start_mono_ns: 0,
+                schema_id: schema,
+            },
+            seen,
+        ),
+        emit_ok(span, attr, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_OK, attr))
+        },
+        emit_err(span, code, _, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_ERROR, widen_u64(code)))
+        },
+        emit_attr(span, _, _, resume) => {
+            let ActiveSpan { ctx, parent_span_id, start_mono_ns, schema_id } = span;
+            resume((), finished(schema_id, STATUS_OK, 0))
+        },
+    }
+}
+
+fn row(in span: Finished) -> SpanTileRow {
+    SpanTileRow {
+        trace_id_hi: 1,
+        trace_id_lo: 2,
+        span_id: 3,
+        parent_span_id: 0,
+        start_unix_ns: 0,
+        duration_ns: 0,
+        schema_and_status: schema_and_status(span.schema_id, span.status),
+        primary_attr_u64: span.attr,
+        trace_flags: 1,
+    }
+}
+
+fn record() -> u64 eff [Fail[FinishError]] {
+    let appended = traced(true, 41);
+    let rejected = traced(false, 0);
+    let again = traced(true, 42);
+
+    // The columns are sized once; recording a span allocates nothing.
+    let mut rows = TiledSeq::new[SpanTileRow]();
+    for _ in 0..ROWS {
+        rows.push(row(in appended));
+    }
+    let mut ring = ring_new();
+    tile_ring_push(inout rows, inout ring, row(in appended));
+    tile_ring_push(inout rows, inout ring, row(in rejected));
+
+    let first = tile_ring_row(in rows, ring, 0);
+    let second = tile_ring_row(in rows, ring, 1);
+    match (first, second) {
+        (Option::Some(a), Option::Some(b)) => {
+            if a.primary_attr_u64 != 41 || b.primary_attr_u64 != 9 {
+                return CHECK_SLOT;
             }
-            Err(wal_err) => {
-                broker.telemetry.append_errors += 1;
-                Trace::emit_err(sink span, wal_err.code(), "wal_fsync_failed");
-                Fail::raise(wal_err)
+            if tile_status(a.schema_and_status) != STATUS_OK
+                || tile_status(b.schema_and_status) != STATUS_ERROR
+            {
+                return CHECK_STATUS;
             }
-        }
+            // One id per call site, the same every time it runs.
+            if tile_schema_id(a.schema_and_status) == tile_schema_id(b.schema_and_status)
+                || again.schema_id != appended.schema_id
+            {
+                return CHECK_SCHEMA;
+            }
+            0
+        },
+        _ => CHECK_RING,
+    }
+}
+
+fn main() -> u64 {
+    handle Fail[FinishError] in {
+        record()
+    } with {
+        return status => status,
+        raise(_, _) => CHECK_PUSH,
     }
 }
 ```
 
-When a 16-row `SpanTileRow` block fills on a worker shard, a background Vesper Pulse `io_uring` fiber flushes the contiguous column pages through `packages/vesper-beacon-arrow` directly into an OTLP-Arrow gRPC/HTTP2 frame over *Prism* (`IORING_OP_SEND_ZC`), without touching global heap memory or stalling foreground request fibers.
+Nothing flushes a filled tile by itself. The Arrow exporter of `packages/vesper-beacon-arrow` reads the `SpanRow` ring of `span_finish`; sending the columns from a background Vesper Pulse fiber over `io_uring` into an OTLP-Arrow frame over *Prism* (`IORING_OP_SEND_ZC`) is proposed (#link("https://github.com/robot-head/vesper/issues/12167")[issue 12167]).
 
 === 34.4 Compile-Time PII Redaction and Lean 4 Non-Interference Proofs
 <ch-31-4>
@@ -11358,7 +11462,9 @@ The Prism packages are Vesper-only, with no Rust crate counterparts.
 
 `@vesper/prism` (`packages/vesper-prism`) is the server a program starts. It serves HTTP/1.1, HTTP/2 and RFC 6455 WebSocket over TCP on Linux and macOS, many connections on one thread, with limits on the number of connections, on how long a request may take to arrive and on how long a connection may be silent. `server_listen` opens it. `serve`, or one `server_step` at a time, calls the program's handler with the decoded request and a `linear` `Responder[HeadersPending]`, which the handler turns into the `ResponseSent` it returns. An abortable effect cannot be performed while the responder is live (`E0402`). `examples/prism-server` is a complete program.
 
-A connection that opens with the HTTP/2 client preface is served as HTTP/2 without TLS (RFC 9113 section 3.3, prior knowledge), and any other as HTTP/1.1, so one port and one handler serve both. The handler is called once for each stream's whole request, with `:authority` as its `Host` field and the `cookie` fields joined. Request bodies and response bodies respect the flow-control windows, `max_streams` bounds the requests a connection has open, and a response that closes the connection sends `GOAWAY`. `@vesper/prism-http2` holds the connection, without I/O, and `@vesper/beacon-arrow-grpc` shares its frame writers. The server does not push, does not take the `h2c` upgrade, and carries no WebSocket over HTTP/2 (RFC 8441); without TLS, browsers do not speak HTTP/2 to it.
+A connection that opens with the HTTP/2 client preface is served as HTTP/2, and any other as HTTP/1.1, so one port and one handler serve both. The handler is called once for each stream's whole request, with `:authority` as its `Host` field and the `cookie` fields joined. Request bodies and response bodies respect the flow-control windows, `max_streams` bounds the requests a connection has open, and a response that closes the connection sends `GOAWAY`. `@vesper/prism-http2` holds the connection, without I/O, and `@vesper/beacon-arrow-grpc` shares its frame writers. The server does not push, does not take the `h2c` upgrade, and carries no WebSocket over HTTP/2 (RFC 8441).
+
+`server_listen` serves plain TCP, on which a client speaks HTTP/2 by prior knowledge (RFC 9113 section 3.3), as browsers do not. `@vesper/prism-tls` serves the same handlers over TLS 1.3, over which they do. `secure_listen` takes a server identity, which `server_identity` reads from a certificate chain and its PKCS\#8 private key in PEM, and `secure_step` and `secure_serve` stand for `server_step` and `serve`, with a counterpart for each of their WebSocket and streaming forms. ALPN agrees `h2` with a client that offers it, and `http/1.1` with one that offers that and not `h2`. A client that offers only other protocols is refused, and one that names none is served whichever it speaks. The TLS is `@vesper/tls-server`: the suite is `TLS_AES_128_GCM_SHA256` and the key exchange X25519, so a client without X25519 is refused, and one that sent no share for it is asked once to retry. There is no session resumption, and a server has one identity whatever name a client asks for. `server_require_clients` asks each client for a certificate. A handshake has `request_ms`. A program that uses the package links the `vesper_crypto_sys` and `vesper_warp_keys` libraries. The package encrypts and decrypts between the socket and the server, through `server_pump`, so `@vesper/prism` itself links no crypto library.
 
 An HTTP/1.1 request may name its target in absolute form, whose authority then stands for the `Host` field, may follow one empty line, and may hold empty elements in `Connection`. The server answers `Expect: 100-continue` with `100 Continue` while the body is still arriving, after the responses it owes first, and refuses any other expectation with `417`. An HTTP/1.0 request needs no `Host` field. The server closes the connection after answering it, and sends it a streamed response without chunk framing, ended by the close. A path may begin `//`, as `//x` does. Its first segment is then empty, and no route matches it, because a route parameter does not capture an empty segment. A handler that copies such a path into a URL must keep it from being read as a host. An empty segment anywhere else is refused with `400`.
 
@@ -12102,7 +12208,7 @@ fn aura_swift_unmount_root(sink host: SwiftHost);
 
 === 40.6 Headless SimAura Testing, Lean 4 WCAG Proofs, and Self-Hosted Core (`@vesper/aura`)
 <ch-37-6>
-`vesper test --sim-ui` implements `UiBackend` over an in-memory semantic widget and AccessKit tree paired with `SimPulse` (#link(<ch-14>)[Chapter 15]), testing multi-window keyboard navigation, async network races, and `CloseDecision` crash consistency in milliseconds without a display server.
+`SimAura` (`@vesper/aura::sim_ui`) implements `UiBackend` over an in-memory retained widget tree and the accessibility tree derived from it. `sim_aura()` takes `eff [UiThread]`, and `vesper test --sim-ui` runs the tests that have that effect, paired with `SimPulse` (#link(<ch-14>)[Chapter 15]): it runs each one under every order its pending events can arrive in (keyboard events in the order they are sent, async completions in any order) and under the fault positions of its `@test(fault_profile = ...)`. The exploration is bounded to 4096 orders under one fault position: a test with more passes on the orders tried, and its report says `delivery orders bounded`. Multi-window keyboard navigation, async network races and `CloseDecision` crash consistency are so tested in milliseconds without a display server.
 
 In Lean, `lean/InspectorUiSpecs.lean` checks that every modeled interactive control has a nonempty accessible label and that a successful modeled close commits an unsaved bookmark transaction:
 

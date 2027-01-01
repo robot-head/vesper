@@ -17,6 +17,7 @@ const BYTE_TAB: u8 = 9;
 const BYTE_SPACE: u8 = 32;
 const BYTE_AMP: u8 = 38;
 const BYTE_SLASH: u8 = 47;
+const BYTE_STAR: u8 = 42;
 const BYTE_LPAREN: u8 = 40;
 const BYTE_COMMA: u8 = 44;
 const BYTE_COLON: u8 = 58;
@@ -130,8 +131,9 @@ fn is_scalar_type_name(in word: Slice[u8]) -> bool {
         || ascii_eq(in word, in "bool")
 }
 
-// The end of the line comment or string literal at `from`, or `from` when
-// neither starts there.
+// The end of a comment or string literal at `from`, or `from` when
+// neither starts there. Nested block comments are skipped only within the
+// supplied context; an open comment consumes the rest of that context.
 test {
     fn test_reserve_guidance_preserves_bound_and_empty_start() -> bool {
         let Option::Some(rule) = rule_entry(19) else {
@@ -158,6 +160,27 @@ fn skip_comment_or_string(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
             i = i +% 1;
         }
         return i;
+    }
+    if first == BYTE_SLASH && (from +% 1) < limit && byte_at(in bytes, from +% 1) == BYTE_STAR {
+        let mut depth: u64 = 1;
+        let mut i = from +% 2;
+        while (i +% 1) < limit {
+            let b = byte_at(in bytes, i);
+            let next = byte_at(in bytes, i +% 1);
+            if b == BYTE_SLASH && next == BYTE_STAR {
+                depth = depth +% 1;
+                i = i +% 2;
+            } else if b == BYTE_STAR && next == BYTE_SLASH {
+                depth = depth -% 1;
+                i = i +% 2;
+                if depth == 0 {
+                    return i;
+                }
+            } else {
+                i = i +% 1;
+            }
+        }
+        return limit;
     }
     if first != BYTE_DOUBLE_QUOTE {
         return from;
@@ -298,6 +321,31 @@ pub fn foreign_syntax_help(in source: Slice[u8], start: u64, end: u64) -> Str {
     ""
 }
 
+test {
+    fn syntax_help_near_end(in source: Str) -> Str {
+        // Negative controls include actual diagnostics near a malformed
+        // statement, not merely an empty source with no syntax.
+        let at = source.len() -% 3;
+        foreign_syntax_help(in source.as_bytes(), at, at +% 1)
+    }
+
+    fn test_foreign_syntax_help_skips_nested_block_comments() -> bool {
+        syntax_help_near_end(in "fn f() { /* &mut T */ let x = ; }") == ""
+            && syntax_help_near_end(in "fn f() { /* f::<T> /* nested */ &mut T */ let x = ; }")
+                == ""
+            && syntax_help_near_end(in "fn f() { /* unclosed &mut T") == ""
+            && syntax_help_near_end(in "fn f() { /* ::<T> */ let x = y as u64; }") == HELP_AS_CAST
+            && syntax_help_near_end(in "fn f(/* comment */ x: &mut u64) {}") == HELP_AMP_MUT
+    }
+
+    fn test_foreign_syntax_help_keeps_existing_literal_and_line_comment_guards() -> bool {
+        syntax_help_near_end(in "// &mut T\nfn f() { let x = ; }") == ""
+            && syntax_help_near_end(in "fn f() { let s = \"\\\" &mut T\"; let x = ; }") == ""
+            && syntax_help_near_end(in "fn f(x: &u64) {}") == HELP_AMP_REF
+            && syntax_help_near_end(in "fn f() { let x = id::<u64>(1); }") == HELP_ANGLE_TURBOFISH
+    }
+}
+
 struct FeatureDoc {
     slug: String,
     title: String,
@@ -326,6 +374,26 @@ struct DiagDoc {
     before: String,
     after: String,
     agent_hint: String,
+}
+
+test {
+    fn test_contract_guidance_preserves_wrapping_domain() -> bool {
+        let Option::Some(feature) = feature_entry(13) else {
+            return false;
+        };
+        let Option::Some(rule) = rule_entry(27) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "ghost-contracts")
+            && ascii_eq(in rule.code.as_bytes(), in "L0631")
+            && !rule.fixable
+            && feature.before.as_bytes().eq(in rule.before.as_bytes())
+            && feature.after.as_bytes().eq(in rule.after.as_bytes())
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn inc(x: u64) -> u64 ensures result == x +% 1 { x +% 1 }",
+            )
+    }
 }
 
 fn feature_entry(index: u64) -> Option[FeatureDoc] {
@@ -364,7 +432,7 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations.",
             before: "let h = wrapping_add(a <<% 5, b);",
             after: "let h = (a <<% 5) +% b;",
-            agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over `wrapping_add`/`sub`/`mul` and `bit_*` calls, or handle overflow with `Fail` / `saturating_*`.",
+            agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over equivalent wrapping and bitwise calls. Preserve checked arithmetic and its Fail unless the contract explicitly calls for modular or saturating results.",
         }),
         4 => Option::Some(FeatureDoc {
             slug: "explicit-casts",
@@ -382,16 +450,16 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges.",
             before: "if s.len() == 0 { return 0; } let v = s[0];",
             after: "if s.is_empty() { return 0; } let v = s[?0] ?? 0;",
-            agent_hint: "Eliminate panic/Fail bounds checks in indexing with `s[?i] ?? default` or loop directly over `for x in s`.",
+            agent_hint: "Use `s[?i]` to inspect a potentially missing element. A fallback is equivalent only if absence is impossible or the intended contract defines that fallback; otherwise preserve Fail or handle absence explicitly. Use `for x in s` when the index itself is not needed.",
         }),
         6 => Option::Some(FeatureDoc {
             slug: "coalesce-and-try",
             title: "Option/Result Ergonomics (??, !?, ?)",
             codes: "L0622",
-            summary: "Replace boilerplate `match opt { Some(v) => v, None => ... }` with `??` (fallback), `!?` (map to Fail), or `?` (propagate).",
-            before: "match opt { Option::Some(v) => v, Option::None => 0 }",
-            after: "opt ?? 0",
-            agent_hint: "Use `opt ?? fallback` for defaults, `opt !? err` to raise a typed error, and `expr?` to propagate Option/Result.",
+            summary: "`??` supplies a fallback for an absent Option; `!?` raises a typed error and `?` propagates the applicable Option/Result failure.",
+            before: "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { match opt { Option::Some(v) => v, Option::None => fallback(inout calls), } }",
+            after: "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { opt ?? fallback(inout calls) }",
+            agent_hint: "Keep the fallback lazy: a coalesce rewrite must evaluate it only for None, not for Some. For `!?` or `?`, preserve the exact typed error, propagation target, ownership transfers, and observable effects.",
         }),
         7 => Option::Some(FeatureDoc {
             slug: "structured-control",
@@ -433,10 +501,10 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "wire-and-bits",
             title: "Wire Layouts & Endian Safety",
             codes: "L0632",
-            summary: "Declarative `wire struct` layouts generate verified, alignment-safe encoders/decoders without manual byte-shifting bugs.",
-            before: "(b0 <<% 8) | b1",
-            after: "wire struct Header { tag: u16be }",
-            agent_hint: "Replace repeated manual shift-and-or byte assembly with `wire struct` fields of endian-typed integers such as `u16be` and `u32le`.",
+            summary: "Declarative `wire struct` layouts describe fixed binary fields with explicit endian types; checked views decode their bytes and return typed layout errors.",
+            before: "fn read_tag(in bytes: Slice[u8]) -> Result[u16, WireLayoutError] { let Option::Some(b0) = bytes.try_get(0) else { return Result::Err[u16, WireLayoutError](WireLayoutError::ShortBuffer { needed: 2, actual: bytes.len() }); }; let Option::Some(b1) = bytes.try_get(1) else { return Result::Err[u16, WireLayoutError](WireLayoutError::ShortBuffer { needed: 2, actual: bytes.len() }); }; Result::Ok[u16, WireLayoutError](((b0 :> u16) <<% 8) | (b1 :> u16)) }",
+            after: "wire struct Header { tag: u16be } fn read_tag(in bytes: Slice[u8]) -> Result[u16, WireLayoutError] { match bytes.view_wire_checked[Header]() { Result::Ok(header) => Result::Ok[u16, WireLayoutError](header.tag), Result::Err(error) => Result::Err[u16, WireLayoutError](error), } }",
+            agent_hint: "Use `bytes.view_wire_checked[Header]()` to decode a checked layout, not just declare it. Preserve short-buffer and constant-field errors, verify trailing-byte behavior, and recheck on the intended backend. Treat partial lint analysis as unverified.",
         }),
         12 => Option::Some(FeatureDoc {
             slug: "comprehensions-and-tags",
@@ -451,19 +519,36 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "ghost-contracts",
             title: "Ghost Contracts & Formal Proofs",
             codes: "L0631",
-            summary: "Zero-runtime-cost `requires`/`ensures`/`invariant` clauses and `ghost` bindings integrate directly with `vesper verify` and Lean extraction.",
-            before: "fn inc(x: u64) -> u64 ensures true { x +% 1 }",
-            after: "fn inc(x: u64) -> u64 requires x < 100 ensures result == x +% 1 { x +% 1 }",
-            agent_hint: "Avoid vacuous `ensures true` clauses (L0631); state meaningful mathematical postconditions checked by `vesper verify`.",
+            summary: "`requires`/`where`, `ensures`, `invariant`, and ghost bindings express contracts separately from runtime computation; use proof or checker evidence for the stated property.",
+            before: "fn inc(x: u64) -> u64 ensures result == result { x +% 1 }",
+            after: "fn inc(x: u64) -> u64 ensures result == x +% 1 { x +% 1 }",
+            agent_hint: "Strengthen a vacuous postcondition with the true result relation, preserving the caller domain and effects. Wrapping addition is not monotonic at the maximum value. Do not invent a precondition to make proof easier; validate the property and its boundary cases.",
         }),
         _ => Option::None,
     }
 }
 
+// The lint rules the coach gives advice for, shared with their catalog entries.
+const OVERBROAD_INOUT_RULE: Str = "L0101";
+const UNUSED_EFFECT_RULE: Str = "L0102";
+const STD_SUGAR_RULE: Str = "L0501";
+const GRAPH_SUGAR_RULE: Str = "L0502";
+const COMPREHENSION_RULE: Str = "L0503";
+const CANONICALIZATION_RULE: Str = "L0302";
+const CONTAINER_OR_MATH_RULE: Str = "L0615";
+const REDUNDANT_FLOW_RULE: Str = "L0621";
+const MANUAL_COMBINATOR_RULE: Str = "L0622";
+
+fn rule_code(in code: Str) -> String {
+    let mut text = String::new();
+    text.push_str(in code);
+    text
+}
+
 fn rule_entry(index: u64) -> Option[RuleDoc] {
     match index {
         0 => Option::Some(RuleDoc {
-            code: "L0101",
+            code: rule_code(in OVERBROAD_INOUT_RULE),
             name: "overbroad_inout_projection",
             feature: "field-projections",
             fixable: true,
@@ -473,7 +558,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Narrow the signature and callers to the exact accessed FieldTree paths.",
         }),
         1 => Option::Some(RuleDoc {
-            code: "L0102",
+            code: rule_code(in UNUSED_EFFECT_RULE),
             name: "unused_effect_capability",
             feature: "effects-and-handlers",
             fixable: true,
@@ -538,19 +623,19 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "total-arithmetic",
             fixable: false,
             summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration.",
-            before: "s.n = s.n + 1;",
-            after: "s.n = s.n +% 1;",
-            agent_hint: "Use wrapping/saturating arithmetic or move checked ops outside the critical loan.",
+            before: "write(inout s, s.n + 1);",
+            after: "let n = s.n + 1; write(inout s, n);",
+            agent_hint: "Compute fallible values before taking the loan when this preserves evaluation order and effects, or handle Fail with cleanup on every path. Keep checked overflow unless the contract explicitly allows wrapping or saturation.",
         }),
         8 => Option::Some(RuleDoc {
-            code: "L0302",
+            code: rule_code(in CANONICALIZATION_RULE),
             name: "algebraic_canonicalization",
             feature: "total-arithmetic",
             fixable: true,
             summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics.",
             before: "x +% 0",
             after: "x",
-            agent_hint: "Simplify algebraic identities (`x + 0`, `x & 0`, nested identical masks).",
+            agent_hint: "Simplify a proven algebraic identity, e.g. `x +% 0` or nested identical masks. `x & 0` is zero, not x; preserve evaluation effects when eliminating a value.",
         }),
         9 => Option::Some(RuleDoc {
             code: "L0401",
@@ -563,7 +648,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Tighten `capability_ceiling` in `Loom.toml` to least-privilege capabilities.",
         }),
         10 => Option::Some(RuleDoc {
-            code: "L0501",
+            code: rule_code(in STD_SUGAR_RULE),
             name: "use_std_sugar",
             feature: "comprehensions-and-tags",
             fixable: true,
@@ -573,7 +658,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Run `vesper lint --fix` to apply checked std sugar rewrites.",
         }),
         11 => Option::Some(RuleDoc {
-            code: "L0502",
+            code: rule_code(in GRAPH_SUGAR_RULE),
             name: "use_compile_graph_sugar",
             feature: "comprehensions-and-tags",
             fixable: true,
@@ -583,7 +668,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Run `vesper lint --fix` within the package graph to apply verified sugar.",
         }),
         12 => Option::Some(RuleDoc {
-            code: "L0503",
+            code: rule_code(in COMPREHENSION_RULE),
             name: "use_comprehension_or_tag",
             feature: "comprehensions-and-tags",
             fixable: true,
@@ -693,7 +778,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Lend large aggregates with `in` instead of copying by value.",
         }),
         23 => Option::Some(RuleDoc {
-            code: "L0615",
+            code: rule_code(in CONTAINER_OR_MATH_RULE),
             name: "suboptimal_container_or_math",
             feature: "checked-indexing",
             fixable: true,
@@ -703,7 +788,7 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Use `is_empty()`, vector reductions, or hoist invariant linear scans.",
         }),
         24 => Option::Some(RuleDoc {
-            code: "L0621",
+            code: rule_code(in REDUNDANT_FLOW_RULE),
             name: "collapsible_and_redundant_flow",
             feature: "structured-control",
             fixable: true,
@@ -713,14 +798,14 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             agent_hint: "Flatten control flow with `&&`, guard clauses, `let`, or direct boolean expressions.",
         }),
         25 => Option::Some(RuleDoc {
-            code: "L0622",
+            code: rule_code(in MANUAL_COMBINATOR_RULE),
             name: "manual_option_result_combinator",
             feature: "coalesce-and-try",
             fixable: true,
-            summary: "Verbose `match` on `Option`/`Result` duplicates `??`, `!?`, `unwrap_or`, or `?`.",
-            before: "match opt { Option::Some(v) => v, Option::None => 0 }",
-            after: "opt ?? 0",
-            agent_hint: "Replace boilerplate Option/Result matches with `??`, `!?`, or `?` combinators.",
+            summary: "Some Option/Result matches can use `??`, `!?`, or `?` if branch evaluation and error behavior agree.",
+            before: "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { match opt { Option::Some(v) => v, Option::None => fallback(inout calls), } }",
+            after: "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { opt ?? fallback(inout calls) }",
+            agent_hint: "Do not replace a branch-dependent fallback with an eagerly evaluated argument. Preserve exactly-once evaluation, typed errors, effects, and ownership, and recheck the rewrite rather than assuming all matches qualify.",
         }),
         26 => Option::Some(RuleDoc {
             code: "L0623",
@@ -737,20 +822,20 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             name: "vacuous_ghost_or_test_contract",
             feature: "ghost-contracts",
             fixable: false,
-            summary: "Contract `ensures true` or test assertion is trivially satisfied.",
-            before: "ensures true",
-            after: "ensures result >= a",
-            agent_hint: "Write a falsifiable postcondition or assertion matching the real invariant.",
+            summary: "A vacuous postcondition such as `ensures result == result` or tautological test assertion does not constrain behavior; specify a real invariant without changing admitted calls.",
+            before: "fn inc(x: u64) -> u64 ensures result == result { x +% 1 }",
+            after: "fn inc(x: u64) -> u64 ensures result == x +% 1 { x +% 1 }",
+            agent_hint: "Choose a postcondition that describes the existing computation, including modular arithmetic at wraparound. Keep the existing precondition and signature; check the proof and test a falsifying case rather than assuming a strengthened contract is true.",
         }),
         28 => Option::Some(RuleDoc {
             code: "L0632",
             name: "manual_wire_endian_shift",
             feature: "wire-and-bits",
             fixable: false,
-            summary: "Repeated manual shift/mask byte decoding can use a `wire struct`.",
-            before: "((b0 :> u16) <<% 8) | (b1 :> u16)",
-            after: "wire struct Packet { field: u16be }",
-            agent_hint: "Model fixed binary frames with `wire struct` endian-annotated fields.",
+            summary: "Repeated manual shift/mask byte decoding can use a checked `wire struct` view for a fixed layout.",
+            before: "fn read_tag(in bytes: Slice[u8]) -> Result[u16, WireLayoutError] { let Option::Some(b0) = bytes.try_get(0) else { return Result::Err[u16, WireLayoutError](WireLayoutError::ShortBuffer { needed: 2, actual: bytes.len() }); }; let Option::Some(b1) = bytes.try_get(1) else { return Result::Err[u16, WireLayoutError](WireLayoutError::ShortBuffer { needed: 2, actual: bytes.len() }); }; Result::Ok[u16, WireLayoutError](((b0 :> u16) <<% 8) | (b1 :> u16)) }",
+            after: "wire struct Header { tag: u16be } fn read_tag(in bytes: Slice[u8]) -> Result[u16, WireLayoutError] { match bytes.view_wire_checked[Header]() { Result::Ok(header) => Result::Ok[u16, WireLayoutError](header.tag), Result::Err(error) => Result::Err[u16, WireLayoutError](error), } }",
+            agent_hint: "Model fixed binary frames with endian-annotated fields and decode using `view_wire_checked`; keep typed layout errors and any protocol-specific validation rather than silently defaulting a malformed frame. Treat partial lint analysis as unverified.",
         }),
         29 => Option::Some(RuleDoc {
             code: "L0633",
@@ -806,6 +891,40 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
     }
 }
 
+test {
+    fn wire_example_contains(in text: Slice[u8], in part: Slice[u8]) -> bool {
+        if part.len() > text.len() {
+            return false;
+        }
+        for at in 0..=(text.len() -% part.len()) {
+            if text[at..(at +% part.len())].eq(in part) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_wire_guidance_keeps_the_checked_example_in_both_entries() -> bool {
+        let Option::Some(feature) = feature_entry(11) else {
+            return false;
+        };
+        let Option::Some(rule) = rule_entry(28) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "wire-and-bits")
+            && ascii_eq(in rule.code.as_bytes(), in "L0632")
+            && !rule.fixable
+            && feature.before.as_bytes().eq(in rule.before.as_bytes())
+            && feature.after.as_bytes().eq(in rule.after.as_bytes())
+            && wire_example_contains(in rule.before.as_bytes(), in "ShortBuffer".as_bytes())
+            && wire_example_contains(in rule.after.as_bytes(), in "view_wire_checked".as_bytes())
+            && wire_example_contains(
+                in rule.after.as_bytes(),
+                in "Result::Err[u16, WireLayoutError](error)".as_bytes(),
+            )
+    }
+}
+
 fn diag_entry(index: u64) -> Option[DiagDoc] {
     match index {
         0 => Option::Some(DiagDoc {
@@ -830,7 +949,7 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "Overlapping argument or borrow projections.",
             before: "fn step(inout s: S, inout c: u64)\n  step(inout s, inout s.counter);",
             after: "fn step(inout s.{state}: S, inout c: u64)\n  step(inout s, inout s.counter);",
-            agent_hint: "Project each `inout` parameter down to the fields it uses, so that the arguments are disjoint.",
+            agent_hint: "Project `inout` parameters only to their actual accessed fields. If the fields overlap, sequence the calls or redesign ownership; a projection cannot make overlapping access disjoint.",
         }),
         3 => Option::Some(DiagDoc {
             code: "E0303",
@@ -838,15 +957,15 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "Use of a moved value.",
             before: "send(sink msg); log(in msg);",
             after: "log(in msg); send(sink msg);",
-            agent_hint: "Borrow with `in` before transferring ownership with `sink`, or declare small plain data `copy`.",
+            agent_hint: "Borrow with `in` before transferring ownership with `sink` only if reordering is valid; otherwise redesign the API to return ownership or stop using the moved value. Do not change affine or linear resources to `copy` just to silence the error.",
         }),
         4 => Option::Some(DiagDoc {
             code: "E0401",
             feature: "effects-and-handlers",
             summary: "Unhandled effect, commonly `Fail` from checked arithmetic or indexing.",
             before: "fn add(a: u64, b: u64) -> u64 { a + b }",
-            after: "fn add(a: u64, b: u64) -> u64 { a +% b }",
-            agent_hint: "Declare the effect (for checked arithmetic, `eff [Fail[ArithOverflow]]`), handle it with `handle`, or use total `+%` / `s[?i]`.",
+            after: "fn add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b }",
+            agent_hint: "Declare the required effect if the caller may handle it, or handle Fail locally. Use a checked proof of the relevant bound if applicable. Wrapping arithmetic or optional indexing changes the result/error contract; use it only when that behavior is intended.",
         }),
         5 => Option::Some(DiagDoc {
             code: "E0402",
@@ -854,7 +973,7 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             summary: "A live linear value, or a non-stationary `inout`, crosses an operation that can abort.",
             before: "let t = T { id: x }; let n = x + 1; close(sink t);",
             after: "let n = x + 1; let t = T { id: x }; close(sink t);",
-            agent_hint: "Do the fallible work before creating the linear value, or handle the failure and consume the value on both paths.",
+            agent_hint: "Do the fallible work before acquiring the linear value only when this preserves observable effects and evaluation order. Otherwise handle failure and consume or return the value on every applicable path.",
         }),
         6 => Option::Some(DiagDoc {
             code: "E0410",
@@ -865,6 +984,25 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
             agent_hint: "Bind the inner result to a local so that the earlier call finishes before the next loan starts.",
         }),
         _ => Option::None,
+    }
+}
+
+test {
+    fn test_coalesce_guidance_preserves_lazy_example() -> bool {
+        let Option::Some(feature) = feature_entry(6) else {
+            return false;
+        };
+        let Option::Some(rule) = rule_entry(25) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "coalesce-and-try")
+            && ascii_eq(in rule.code.as_bytes(), in "L0622")
+            && feature.before.as_bytes().eq(in rule.before.as_bytes())
+            && feature.after.as_bytes().eq(in rule.after.as_bytes())
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { opt ?? fallback(inout calls) }",
+            )
     }
 }
 
@@ -1105,6 +1243,68 @@ pub fn explain_topic(in topic: Slice[u8], json: bool) -> Option[ChunkSeq[u8]] {
         }
     }
     Option::None
+}
+
+// Coaching is deliberately narrower than the full explanatory catalog. A rule
+// may identify a real problem without its illustrative rewrite preserving
+// overflow, ownership, observable effects, or the meaning of a contract.
+pub fn coach_rank(in code: Slice[u8]) -> Option[u64] {
+    if ascii_eq(in code, in OVERBROAD_INOUT_RULE)
+        || ascii_eq(in code, in UNUSED_EFFECT_RULE)
+        || ascii_eq(in code, in STD_SUGAR_RULE)
+        || ascii_eq(in code, in GRAPH_SUGAR_RULE)
+        || ascii_eq(in code, in COMPREHENSION_RULE)
+    {
+        return Option::Some(0);
+    }
+    if ascii_eq(in code, in CANONICALIZATION_RULE)
+        || ascii_eq(in code, in CONTAINER_OR_MATH_RULE)
+        || ascii_eq(in code, in REDUNDANT_FLOW_RULE)
+        || ascii_eq(in code, in MANUAL_COMBINATOR_RULE)
+    {
+        return Option::Some(1);
+    }
+    Option::None
+}
+
+// The caller supplies a real typed lint finding, never a guessed code.
+// Examples are catalog illustrations, not a proof or an applied edit.
+pub fn coach_hint(in code: Slice[u8], fixable: bool) -> Option[ChunkSeq[u8]] {
+    if coach_rank(in code).is_none() {
+        return Option::None;
+    }
+    let mut i: u64 = 0;
+    loop {
+        let Option::Some(doc) = rule_entry(i) else {
+            return Option::None;
+        };
+        if doc.code.as_bytes().eq(in code) {
+            let mut advice = ChunkSeq::new[u8]();
+            put_str(inout advice, in "  Feature: ");
+            put_str(inout advice, in doc.feature.as_str());
+            put_str(inout advice, in "\n  Why: ");
+            put_str(inout advice, in doc.summary.as_str());
+            put_str(inout advice, in "\n  Example (illustrative, not an edit): ");
+            put_str(inout advice, in doc.before.as_str());
+            put_str(inout advice, in " -> ");
+            put_str(inout advice, in doc.after.as_str());
+            put_str(inout advice, in "\n  ");
+            if fixable && doc.fixable {
+                put_str(
+                    inout advice,
+                    in "Lint reports a rewrite candidate; use checked replay before applying it.",
+                );
+            } else {
+                put_str(inout advice, in "No checked rewrite candidate reported; review manually.");
+            }
+            put_str(
+                inout advice,
+                in "\n  Preserve overflow, ownership, effects and public contracts; recheck and test. Lint is not a proof.\n",
+            );
+            return Option::Some(advice);
+        }
+        i = i +% 1;
+    }
 }
 
 pub fn render_features(json: bool) -> ChunkSeq[u8] {
@@ -1369,6 +1569,26 @@ test {
             }
         }
         explained && i != 0
+    }
+
+    fn test_semantics_preserving_guidance() -> bool {
+        let checked_add = match diag_entry(4) {
+            Option::Some(doc) =>
+                doc.after
+                    .as_bytes()
+                    .eq(
+                        in "fn add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] { a + b }"
+                            .as_bytes()
+                    ),
+            Option::None => false,
+        };
+        let checked_loan = match rule_entry(7) {
+            Option::Some(doc) =>
+                !doc.fixable
+                    && doc.after.as_bytes().eq(in "let n = s.n + 1; write(inout s, n);".as_bytes()),
+            Option::None => false,
+        };
+        checked_add && checked_loan
     }
 
     fn test_check_guidance_response() -> bool {
