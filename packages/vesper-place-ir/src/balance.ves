@@ -17,6 +17,7 @@
 // constructor without fields own nothing. Paths that end in a `Never`
 // instruction are not checked.
 
+use @vesper/check-data::id_slots::{IdSlots, clear_id, empty_ids, grow_ids, id_at, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyMode, TyPass, Types};
 use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, stage2_heap_reset, u64_at, w};
@@ -228,7 +229,8 @@ fn check_and_observe(
 
 // ----- tokens from Place IR ----------------------------------------------------
 
-const NONE: u32 = 4294967295;
+// What the world lookups answer for nothing.
+const WORLD_NONE: u32 = 4294967295;
 const NO_OBSERVATION: u64 = 0xffff_ffff_ffff_ffff;
 // `modes` entries: whether a type is linear.
 const MODE_UNKNOWN: u8 = 0;
@@ -273,8 +275,8 @@ const CTOR_FIELDS_AT: u64 = 3;
 struct Tracker {
     // type id -> `MODE_*`, under no bounds
     modes: ChunkSeq[u8],
-    // name symbol -> the slot of the local it names, or `NONE`
-    named: ChunkSeq[u32],
+    // name symbol -> the slot of the local it names
+    named: IdSlots,
     assign: u32,
     raise: u32,
 }
@@ -284,8 +286,8 @@ struct Body {
     blocks: ChunkSeq[LinearCfgBlock],
     succs: ChunkSeq[u64],
     ops: ChunkSeq[SemLinearOp],
-    // value id -> slot, or `NONE`
-    valued: ChunkSeq[u32],
+    // value id -> slot
+    valued: IdSlots,
     slots: u32,
     site: u64,
     slot_types: ChunkSeq[u32],
@@ -456,7 +458,7 @@ fn number(
         let name = w(n32(op_s(in ops_s, at)));
         let ty = n32(op_s(in ops_s, inc(at)));
         if linear_type(inout t, in types, in names, in world, ty, in bounds, bounded) {
-            let _ = t.named.try_set(name, next_slot(inout b, ty));
+            set_id(inout t.named, name, next_slot(inout b, ty));
         }
     }
     let mut at = h.params;
@@ -469,16 +471,19 @@ fn number(
         if !linear_type(inout t, in types, in names, in world, ty, in bounds, bounded) {
             continue;
         }
-        let mut slot = t.named.try_get(name).unwrap_or(NONE);
         if synthetic && pass == widen_u64(TyPass::Sink) {
             // Synthetic closure/handler bodies may receive borrowed captures as `sink`.
-            let _ = t.named.try_set(name, NONE);
+            clear_id(inout t.named, name);
             continue;
         }
-        if slot == NONE {
-            slot = next_slot(inout b, ty);
-            let _ = t.named.try_set(name, slot);
-        }
+        let slot = match name_slot(in t.named, name) {
+            Option::Some(held) => held,
+            Option::None => {
+                let fresh = next_slot(inout b, ty);
+                set_id(inout t.named, name, fresh);
+                fresh
+            },
+        };
         if pass == widen_u64(TyPass::In) || pass == widen_u64(TyPass::Inout) {
             b.entry.push(slot);
             b.exit.push(slot);
@@ -490,18 +495,16 @@ fn number(
     }
     // A capture belongs to the enclosing function.
     for i in 0..h.capture_count {
-        let _ = t.named.try_set(w(n32(op_s(in ops_s, add(h.captures, i)))), NONE);
+        clear_id(inout t.named, w(n32(op_s(in ops_s, add(h.captures, i)))));
     }
     for i in 0..h.value_count {
         let pair = add(h.values, i *% PAIR_WORDS);
         let value = op_s(in ops_s, pair);
         let ty = n32(op_s(in ops_s, inc(pair)));
         if linear_type(inout t, in types, in names, in world, ty, in bounds, bounded) {
-            if value >= b.valued.len() {
-                b.valued.resize(inc(value), NONE);
-            }
+            grow_ids(inout b.valued, inc(value));
             let slot = next_slot(inout b, ty);
-            let _ = b.valued.try_set(value, slot);
+            set_id(inout b.valued, value, slot);
         }
     }
 }
@@ -510,21 +513,21 @@ fn number(
 fn forget(inout t.{named}: Tracker, in p: Program, h: Header) {
     let ops_s = p.ops.as_slice();
     for i in 0..h.local_count {
-        let _ = t.named.try_set(w(n32(op_s(in ops_s, add(h.locals, i *% PAIR_WORDS)))), NONE);
+        clear_id(inout t.named, w(n32(op_s(in ops_s, add(h.locals, i *% PAIR_WORDS)))));
     }
     let mut at = h.params;
     for _ in 0..h.param_count {
-        let _ = t.named.try_set(w(n32(op_s(in ops_s, at))), NONE);
+        clear_id(inout t.named, w(n32(op_s(in ops_s, at))));
         at = add(at, add(PARAM_FIXED_WORDS, op_s(in ops_s, add(at, PARAM_PROJECTION_COUNT_AT))));
     }
 }
 
-fn value_slot(in b: Body, value: u64) -> u32 {
-    b.valued.try_get(value).unwrap_or(NONE)
+fn value_slot(in b: Body, value: u64) -> Option[u32] {
+    id_at(in b.valued, value)
 }
 
-fn name_slot(in named: Slice[u32], name: u64) -> u32 {
-    named.try_get(name).unwrap_or(NONE)
+fn name_slot(in named: IdSlots, name: u64) -> Option[u32] {
+    id_at(in named, name)
 }
 
 // A sink read of a linear field moves that part of the local. Give
@@ -542,35 +545,47 @@ enum Access: u8 {
     Consume = 2,
 }
 
-fn part_slot(in parts: Slice[Part], parent: u32, name: u32) -> u32 {
+fn part_slot(in parts: Slice[Part], parent: u32, name: u32) -> Option[u32] {
     for part in parts {
         if part.parent == parent && part.name == name {
-            return part.slot;
+            return Option::Some(part.slot);
         }
     }
-    NONE
+    Option::None
 }
 
-fn projected_slot(in parts: Slice[Part], in p: Program, root: u32, path: u64, borrow: bool) -> u32 {
-    let mut slot = root;
+fn projected_slot(
+    in parts: Slice[Part],
+    in p: Program,
+    root: Option[u32],
+    path: u64,
+    borrow: bool,
+) -> Option[u32] {
+    let Option::Some(base) = root else {
+        return Option::None;
+    };
+    let mut slot = base;
     for i in 0..p.path(path).n {
-        let next = part_slot(in parts, slot, p.path_name(path, i));
-        if next == NONE {
-            if !borrow {
-                return NONE;
-            }
-            // A copy field of a split record is independent of its
-            // linear siblings. An unsplit resource stays borrowed.
-            for part in parts {
-                if part.parent == slot {
-                    return NONE;
+        match part_slot(in parts, slot, p.path_name(path, i)) {
+            Option::Some(next) => {
+                slot = next;
+            },
+            Option::None => {
+                if !borrow {
+                    return Option::None;
                 }
-            }
-            return slot;
+                // A copy field of a split record is independent of its
+                // linear siblings. An unsplit resource stays borrowed.
+                for part in parts {
+                    if part.parent == slot {
+                        return Option::None;
+                    }
+                }
+                return Option::Some(slot);
+            },
         }
-        slot = next;
     }
-    slot
+    Option::Some(slot)
 }
 
 fn split_record(
@@ -595,7 +610,7 @@ fn split_record(
         return;
     };
     let index = world.lookup(types.name(ty));
-    if index == NONE {
+    if index == WORLD_NONE {
         return;
     }
     let adt = world.adt(index);
@@ -607,7 +622,7 @@ fn split_record(
     for i in 0..w(adt.gn) {
         let generic = world.generic(add(w(adt.ga), i));
         let arg = vars.get(generic.name);
-        if arg != NONE {
+        if arg != WORLD_NONE {
             fields.set(generic.name, mode_of(in types, in names, in world, arg, in bounds));
         }
     }
@@ -630,7 +645,14 @@ fn split_record(
             continue;
         }
         let actual = vars.get(types.name(field.ty));
-        let slot = next_slot(inout b, if actual == NONE { field.ty } else { actual });
+        let slot = next_slot(
+            inout b,
+            if actual == WORLD_NONE {
+                field.ty
+            } else {
+                actual
+            },
+        );
         b.parts.push(Part { parent, name: field.name, slot });
         if entry < b.entry.len() {
             if replace {
@@ -661,27 +683,24 @@ fn split_places(
             let inst = p.inst(add(block.i0, j));
             if inst.op != Op::Read
                 || p.op(add(inst.a, READ_PASS_AT)) != widen_u64(TyPass::Sink)
-                || value_slot(in b, w(inst.dest)) == NONE
+                || value_slot(in b, w(inst.dest)).is_none()
             {
                 continue;
             }
             let path = p.op(add(inst.a, READ_PATH_AT));
-            let mut slot = name_slot(in t.named.as_slice(), p.op(inst.a));
+            let mut slot = name_slot(in t.named, p.op(inst.a));
             for i in 0..p.path(path).n {
-                if slot == NONE {
+                let Option::Some(held) = slot else {
                     break;
-                }
-                split_record(inout b, in types, in names, in world, in bounds, slot);
-                slot = part_slot(in b.parts.as_slice(), slot, p.path_name(path, i));
+                };
+                split_record(inout b, in types, in names, in world, in bounds, held);
+                slot = part_slot(in b.parts.as_slice(), held, p.path_name(path, i));
             }
         }
     }
 }
 
 fn access(inout ops: ChunkSeq[SemLinearOp], in parts: Slice[Part], slot: u32, action: u8) {
-    if slot == NONE {
-        return;
-    }
     let mut split = false;
     for part in parts {
         if part.parent == slot {
@@ -701,12 +720,19 @@ fn access(inout ops: ChunkSeq[SemLinearOp], in parts: Slice[Part], slot: u32, ac
     }
 }
 
-fn bind(inout b.{ops, parts}: Body, slot: u32) {
-    access(inout b.ops, in b.parts.as_slice(), slot, Access::Bind);
+// A value or place without a slot is not tracked, and gets no tokens.
+fn bind(inout b.{ops, parts}: Body, slot: Option[u32]) {
+    let Option::Some(held) = slot else {
+        return;
+    };
+    access(inout b.ops, in b.parts.as_slice(), held, Access::Bind);
 }
 
-fn consume(inout b.{ops, parts}: Body, slot: u32) {
-    access(inout b.ops, in b.parts.as_slice(), slot, Access::Consume);
+fn consume(inout b.{ops, parts}: Body, slot: Option[u32]) {
+    let Option::Some(held) = slot else {
+        return;
+    };
+    access(inout b.ops, in b.parts.as_slice(), held, Access::Consume);
 }
 
 // What a walk over a pattern does with each name.
@@ -719,7 +745,7 @@ enum PatternUse: _ {
 // Walks the pattern at `pos`, binding its linear names or marking them
 // borrowed (`use_` is a `PatternUse`): the position after it.
 fn walk_pattern(
-    inout named: ChunkSeq[u32],
+    inout named: IdSlots,
     inout b: Body,
     in p: Program,
     pos: u64,
@@ -730,11 +756,11 @@ fn walk_pattern(
     let body = add(pos, PATTERN_HEAD);
     if kind == widen_u64(Pat::Bind) {
         let name = p.op(body);
-        let slot = name_slot(in named.as_slice(), name);
+        let slot = name_slot(in named, name);
         if use_ == PatternUse::Bind {
             bind(inout b, slot);
-        } else if use_ == PatternUse::Borrow && slot != NONE {
-            let _ = named.try_set(name, NONE);
+        } else if use_ == PatternUse::Borrow && slot.is_some() {
+            clear_id(inout named, name);
             changed = true;
         }
         inc(body)
@@ -770,20 +796,20 @@ fn walk_pattern(
 }
 
 // A projected sink read can own its result when the local was split.
-fn read_slot(in named: ChunkSeq[u32], in b: Body, in p: Program, a: u64) -> u32 {
-    let root = name_slot(in named.as_slice(), p.op(a));
+fn read_slot(in named: IdSlots, in b: Body, in p: Program, a: u64) -> Option[u32] {
+    let root = name_slot(in named, p.op(a));
     projected_slot(in b.parts.as_slice(), in p, root, p.op(add(a, READ_PATH_AT)), false)
 }
 
-fn moves(in named: ChunkSeq[u32], in b: Body, in p: Program, a: u64) -> bool {
+fn moves(in named: IdSlots, in b: Body, in p: Program, a: u64) -> bool {
     p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink)
-        && read_slot(in named, in b, in p, a) != NONE
+        && read_slot(in named, in b, in p, a).is_some()
 }
 
 // Takes the slots from borrowed values and the names bound from them. A
 // block may precede the one that defines what it names, so this repeats until
 // nothing changes.
-fn drop_borrows(inout named: ChunkSeq[u32], inout b: Body, in p: Program, f: FnRow) {
+fn drop_borrows(inout named: IdSlots, inout b: Body, in p: Program, f: FnRow) {
     loop {
         let mut changed = false;
         for k in 0..f.bc {
@@ -792,26 +818,26 @@ fn drop_borrows(inout named: ChunkSeq[u32], inout b: Body, in p: Program, f: FnR
                 let i = p.inst(add(bk.i0, j));
                 let dest = widen_u64(i.dest);
                 if i.op == Op::Closure || (i.op == Op::Data && p.op(add(i.a, DATA_COUNT_AT)) == 0) {
-                    if value_slot(in b, dest) != NONE {
-                        let _ = b.valued.try_set(dest, NONE);
+                    if value_slot(in b, dest).is_some() {
+                        clear_id(inout b.valued, dest);
                         changed = true;
                     }
                 } else if i.op == Op::Read {
-                    if value_slot(in b, dest) != NONE && !moves(in named, in b, in p, i.a) {
-                        let _ = b.valued.try_set(dest, NONE);
+                    if value_slot(in b, dest).is_some() && !moves(in named, in b, in p, i.a) {
+                        clear_id(inout b.valued, dest);
                         changed = true;
                     }
                 } else if i.op == Op::Seq {
                     // The receiver comes first; a shared one lends elements.
                     let args = inc(i.a);
-                    if value_slot(in b, dest) != NONE
+                    if value_slot(in b, dest).is_some()
                         && p.op(args) != 0
                         && p.op(inc(args)) == widen_u64(TyPass::In)
                     {
-                        let _ = b.valued.try_set(dest, NONE);
+                        clear_id(inout b.valued, dest);
                         changed = true;
                     }
-                } else if i.op == Op::Bind && value_slot(in b, p.op(i.a)) == NONE {
+                } else if i.op == Op::Bind && value_slot(in b, p.op(i.a)).is_none() {
                     let end = walk_pattern(
                         inout named,
                         inout b,
@@ -854,25 +880,25 @@ fn argument_tokens(in t: Tracker, inout b: Body, in p: Program, pos: u64, observ
             && root != 0
             && p.path(p.op(add(at, ARG_PATH_AT))).n == 0
         {
-            bind(inout b, name_slot(in t.named.as_slice(), root -% 1));
+            bind(inout b, name_slot(in t.named, root -% 1));
         }
     }
 }
 
 // The slot of a moved place's root, which an alias pair at `pos` (a count,
 // then name pairs) may name in place of the local.
-fn moved_slot(in t: Tracker, in p: Program, pos: u64, root: u64) -> u32 {
+fn moved_slot(in t: Tracker, in p: Program, pos: u64, root: u64) -> Option[u32] {
     let ops_s = p.ops.as_slice();
-    let mut slot = name_slot(in t.named.as_slice(), root);
+    let mut slot = name_slot(in t.named, root);
     for i in 0..op_s(in ops_s, pos) {
-        if slot != NONE {
+        if slot.is_some() {
             break;
         }
         let first = add(inc(pos), i *% PAIR_WORDS);
         if op_s(in ops_s, first) == root {
-            slot = name_slot(in t.named.as_slice(), op_s(in ops_s, inc(first)));
+            slot = name_slot(in t.named, op_s(in ops_s, inc(first)));
         } else if op_s(in ops_s, inc(first)) == root {
-            slot = name_slot(in t.named.as_slice(), op_s(in ops_s, first));
+            slot = name_slot(in t.named, op_s(in ops_s, first));
         }
     }
     slot
@@ -906,19 +932,25 @@ fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow
     let a = i.a;
     let dest = value_slot(in b, widen_u64(i.dest));
     if op == Op::Read {
-        let slot = read_slot(in t.named, in b, in p, a);
-        if slot != NONE && p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink) {
-            consume(inout b, slot);
+        let moved: Option[u32] = if p.op(add(a, READ_PASS_AT)) == widen_u64(TyPass::Sink) {
+            read_slot(in t.named, in b, in p, a)
+        } else {
+            Option::None
+        };
+        if moved.is_some() {
+            consume(inout b, moved);
             bind(inout b, dest);
         } else {
-            let root = name_slot(in t.named.as_slice(), p.op(a));
-            let place = projected_slot(
+            let root = name_slot(in t.named, p.op(a));
+            let Option::Some(place) = projected_slot(
                 in b.parts.as_slice(),
                 in p,
                 root,
                 p.op(add(a, READ_PATH_AT)),
                 true,
-            );
+            ) else {
+                return;
+            };
             access(inout b.ops, in b.parts.as_slice(), place, Access::Borrow);
         }
         return;
@@ -926,7 +958,7 @@ fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow
     if op == Op::Bind {
         let source = value_slot(in b, p.op(a));
         consume(inout b, source);
-        if source != NONE {
+        if source.is_some() {
             let mut unused = false;
             let end = walk_pattern(
                 inout t.named,
@@ -942,7 +974,7 @@ fn instruction_tokens(inout t: Tracker, inout b: Body, in p: Program, i: InstRow
     if op == Op::Write {
         consume(inout b, value_slot(in b, p.op(add(a, WRITE_VALUE_AT))));
         if n32(p.op(add(a, WRITE_OP_AT))) == t.assign {
-            bind(inout b, name_slot(in t.named.as_slice(), p.op(a)));
+            bind(inout b, name_slot(in t.named, p.op(a)));
         }
         return;
     }
@@ -1054,7 +1086,7 @@ fn function_balance(
         blocks: ChunkSeq::new[LinearCfgBlock](),
         succs: ChunkSeq::new[u64](),
         ops: ChunkSeq::new[SemLinearOp](),
-        valued: ChunkSeq::new[u32](),
+        valued: empty_ids(0),
         slots: 0,
         site,
         slot_types: ChunkSeq::new[u32](),
@@ -1147,11 +1179,9 @@ pub fn linear_balance(in p: Program, in names: Names, in types: Types, in world:
 fn tracker(in names: Names, in types: Types) -> Tracker {
     let mut modes: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](types.nodes.len());
     modes.resize(types.nodes.len(), MODE_UNKNOWN);
-    let mut named: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](names.len());
-    named.resize(names.len(), NONE);
     Tracker {
         modes,
-        named,
+        named: empty_ids(names.len()),
         assign: names.lookup(in ASSIGN_OPERATOR.as_bytes()),
         raise: names.lookup(in RAISE_OPERATION.as_bytes()),
     }
@@ -1463,21 +1493,22 @@ test {
         let no_path = ChunkSeq::new[u32]();
         let path = p.add_path(in no_path);
         p.put(path, Tag::Path);
-        let mut named = ChunkSeq::new[u32]();
-        named.push(NONE);
-        named.push(0);
-        named.push(NONE);
+        let mut named = empty_ids(3);
+        set_id(inout named, name, 0);
         let tracker = Tracker { modes: ChunkSeq::new[u8](), named, assign: 0, raise: 0 };
         let mut body = Body {
             blocks: ChunkSeq::new[LinearCfgBlock](),
             succs: ChunkSeq::new[u64](),
             ops: ChunkSeq::new[SemLinearOp](),
-            valued: ChunkSeq::new[u32](),
+            valued: empty_ids(0),
             slots: 1,
+            site: NO_OBSERVATION,
+            slot_types: ChunkSeq::new[u32](),
+            parts: ChunkSeq::new[Part](),
             entry: ChunkSeq::new[u32](),
             exit: ChunkSeq::new[u32](),
         };
-        argument_tokens(in tracker, inout body, in p, 0);
+        argument_tokens(in tracker, inout body, in p, 0, false);
         if body.ops.len() != 1 {
             return false;
         }
