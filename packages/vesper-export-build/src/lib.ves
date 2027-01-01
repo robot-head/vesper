@@ -89,6 +89,7 @@ use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_ir::SysLinkKind;
 use @vesper/vsys::module_library::carrier_none_value;
 use @vesper/vsys::module_memory::{LINK_PAIR, LINK_WRAP, is_compiler_import};
+use @vesper/vsys::module_target::{SysArch, SysOs, arch_name, target_of as sys_target};
 pub use @vesper/stage2::{LibraryFront, Lowered, optimize_library_front, stage2_lower_library_front};
 use @vesper-std/fs::{IoError, is_file_path, read_path};
 use @vesper/stage2::ffi::{foreign_read, jit_imports};
@@ -247,6 +248,8 @@ const ARCH_RISCV64: Str = "riscv64";
 // The calling conventions `@ABI@` stands for in a `.vsys` library.
 const ABI_SYSV64: Str = "sysv64";
 const ABI_AAPCS64: Str = "aapcs64";
+const ABI_LP64: Str = "lp64";
+const OS_BARE: Str = "none";
 const ABI_DARWIN64: Str = "darwin64";
 const ABI_WIN64: Str = "win64";
 const ABI_LP64D: Str = "lp64d";
@@ -1023,6 +1026,77 @@ fn text_of(in s: Str) -> ChunkSeq[u8] {
     o
 }
 
+// The bare-metal target `triple` names, if it names one.
+fn bare_target(in triple: Slice[u8]) -> Option[Target] {
+    let name = String::from_utf8(in triple)?;
+    let found = sys_target(name.as_str())?;
+    if found.os != SysOs::YoBare {
+        return Option::None;
+    }
+    let abi = if found.arch == SysArch::YaRiscv64 {
+        text_of(in ABI_LP64)
+    } else {
+        text_of(in ABI_AAPCS64)
+    };
+    let mut t = ChunkSeq::new[u8]();
+    t.extend(in triple);
+    Option::Some(
+        Target { triple: t, abi, os: text_of(in OS_BARE), arch: text_of(in arch_name(found.arch)) },
+    )
+}
+
+// Whether `triple` names a bare-metal target.
+pub fn is_bare_triple(in triple: Slice[u8]) -> bool {
+    match bare_target(in triple) {
+        Option::Some(_) => true,
+        Option::None => false,
+    }
+}
+
+// Whether a mounted `[vsys.<name>]` module links a library, which a bare-metal
+// image has no place for.
+pub fn links_a_library(in graph: PackageGraph) -> bool {
+    for module in graph.mounted.as_slice() {
+        if module.link != SysLinkKind::YlNoLink {
+            return true;
+        }
+    }
+    false
+}
+
+// The foreign sources of a bare-metal build: the libraries of the mounted
+// `[vsys.<name>]` modules, whose mappings' accessors are compiled inline.
+fn bare_foreign_inputs(
+    in root_dir: Slice[u8],
+    in target: Target,
+    inout discovered: Option[PackageGraph],
+) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    let mut r#out = ChunkSeq::new[ForeignSource]();
+    let needs_discovery = match discovered {
+        Option::Some(_) => false,
+        Option::None => true,
+    };
+    if needs_discovery {
+        if let Option::Some(graph) = discover_package_graph(in root_dir) {
+            let mut mounted = graph;
+            if !mount_sys_modules(inout mounted, in target.triple.as_slice()) {
+                return Option::None;
+            }
+            discovered = Option::Some(mounted);
+        }
+    }
+    let modules = match discovered {
+        Option::Some(graph) => mounted_libraries(in graph),
+        // A program that is no package has no modules.
+        Option::None => return Option::Some(r#out),
+    };
+    for mi in 0..modules.len() {
+        let filled = fill_descriptor(in token(in modules.as_slice(), mi), in target);
+        r#out.push(foreign_source(tier_of(HANDLER_DIRECT), in filled));
+    }
+    Option::Some(r#out)
+}
+
 // The target OS as Stage 2's loader takes it.
 pub fn target_os(in triple: Slice[u8]) -> ChunkSeq[u8] {
     match target_of(in triple) {
@@ -1705,6 +1779,9 @@ pub fn foreign_inputs_with_discovery(
     in triple: Slice[u8],
     inout discovered: Option[PackageGraph],
 ) -> Option[ChunkSeq[ForeignSource]] eff [Ffi[StdFs]] {
+    if let Option::Some(target) = bare_target(in triple) {
+        return bare_foreign_inputs(in root_dir, in target, inout discovered);
+    }
     guard let Option::Some(target) = target_for(in os, in triple) else {
         return Option::Some(ChunkSeq::new[ForeignSource]());
     };
