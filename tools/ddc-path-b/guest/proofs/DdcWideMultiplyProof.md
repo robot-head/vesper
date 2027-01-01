@@ -6,7 +6,6 @@ release acceptance theorem.
 
 ## Actual source route
 
-Tested on main `15bbfbc004ab9d867bdd96fa0b03bf9687771f74`.
 `tools/ddc-path-b/core/src/builtins.ves` handles `mul_wide` by emitting
 `v_mul64(a,b,&tuple.f0,&tuple.f1)`, with both arguments and tuple words
 of u64 type. `tools/ddc-path-b/core/src/abi.ves::integers` obtains
@@ -92,16 +91,16 @@ LEAN_PATH=. lean -o MultiplyExtract.olean MultiplyExtract.lean
 LEAN_PATH=. lean DdcWideMultiplyProof.lean
 ```
 
-Check yielded no diagnostics; the two emitted modules were byte-identical
-SHA-256 `9a818b44ae2b50bcd005865297dd921441bc5d524386553849a15a0788e0f0f9`.
-All 12 theorems and ten concrete extreme/carry controls passed. All
-theorem axiom reports are subsets of `propext`, `Classical.choice`,
-and `Quot.sound`; no native decision axioms or admitted goals.
+The check prints no diagnostics and the two emitted modules are
+byte-identical. Lean accepts the 12 theorems and ten concrete
+extreme/carry controls. Each theorem's axiom report is a subset of
+`propext`, `Classical.choice`, and `Quot.sound`, with no native-decision
+axioms or admitted goals.
 
-Four independent actual source mutations (fresh copies of multiply.ves)
-all checked (no diagnostics), emitted and kernel-compiled the generated
-module. The unchanged proof was rejected for each, and concrete
-`decide` checks detected changed outputs (not just proof-shape differences):
+Apply each of these four mutations to a fresh copy of multiply.ves. Each
+mutant checks with no diagnostics and emits, and its generated module
+compiles. The unchanged proof rejects it, and concrete `decide` checks
+detect changed outputs (not just proof-shape differences):
 
 1. Drop `+% wrapping_shr_u64(middle, HALF_BITS)` from the high word.
 2. Drop `+% (second & HALF_MASK)` from middle.
@@ -178,8 +177,8 @@ vesper build consumer -o consumer_bin
 ./consumer_bin
 ```
 
-Check returned empty diagnostics; evaluator output and Linux x86_64
-native consumer exit both 42. These 2,112 actual tests include all
+The check prints empty diagnostics, and both the evaluator and the Linux
+x86_64 native binary give 42. The 2,112 tests include all
 64 boundary pairs and 2,048 deterministic successive LCG pairs, each
 compared to the real primary `mul_wide` tuple and the packed result of
 a primary u128 product. In particular the boundary set includes zero,
