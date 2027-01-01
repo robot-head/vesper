@@ -25,6 +25,7 @@ use self::state::{
     intern_buf,
     intern_str,
     join_path,
+    kind_associated,
     kind_both,
     kind_has,
     kind_sugar,
@@ -68,6 +69,8 @@ pub fn unknown_import() -> u32 { 111 }
 pub fn private_item() -> u32 { 112 }
 
 pub fn ambiguous() -> u32 { 113 }
+
+pub fn invalid_rest() -> u32 { 114 }
 
 // ---------------------------------------------------------------- names
 
@@ -571,6 +574,11 @@ fn use_module_with_buffers(
 
 fn module_alias_candidate(in loader: St, use_row: u64, name_row: u64) -> bool {
     let alias = at32(in loader.import_alias, name_row);
+    let names = w(at32(in loader.use_names_first, use_row));
+    let count = w(at32(in loader.use_names_len, use_row));
+    if count != 0 && rest_import(in loader, names +% count -% 1) {
+        return false;
+    }
     if alias == none()
         || excluded_import(in loader, name_row)
         || at8(in loader.use_public, use_row) != 0
@@ -734,6 +742,12 @@ pub fn lookup(
 }
 
 // `as _` checks the source item but does not introduce a local name.
+// Rest occupies a reserved pseudo-name in the existing UseName arena.
+pub fn rest_import(in loader: St, name_row: u64) -> bool {
+    let name = at32(in loader.import_name, name_row);
+    sym_len(in loader, name) == 2 && sym_starts(in loader, name, in "..")
+}
+
 pub fn excluded_import(in loader: St, name_row: u64) -> bool {
     let alias = at32(in loader.import_alias, name_row);
     alias != none() && loader.interner.symbol_eq(symbol_from_id(alias), in "_")
@@ -898,7 +912,9 @@ pub fn reexports(inout loader: St) {
                         let name_count = w(at32(in loader.use_names_len, use_row));
                         for k in 0..name_count {
                             let name_row = names_first +% k;
-                            if excluded_import(in loader, name_row) {
+                            if excluded_import(in loader, name_row)
+                                || rest_import(in loader, name_row)
+                            {
                                 continue;
                             }
                             let local = local_of(in loader, name_row);
@@ -1323,6 +1339,337 @@ fn resolved_name(inout loader: St, key: u64, definition_path: bool) -> u32 {
     }
 }
 
+// Rest candidates remain outside the eager explicit Binding/targets maps.
+// Index module identities once; an explicit spelling anywhere in the same
+// source module suppresses that source name from every rest of that target.
+pub fn prepare_rest(inout loader: St) {
+    if loader.rest_scopes.is_empty() {
+        return;
+    }
+    loader.rest_target.resize(loader.use_package.len(), none());
+    let mut display = String::new();
+    for module in 0..loader.mod_pkg.len() {
+        if !loader.rest_scopes.contains_key(n32(module)) {
+            continue;
+        }
+        let first = w(at32(in loader.mod_use_first, module));
+        let count = w(at32(in loader.mod_use_len, module));
+        for row in first..(first +% count) {
+            let target = use_module(inout loader, n32(module), n32(row), inout display);
+            loader.err_code = 0;
+            loader.rest_target.try_set(row, target);
+        }
+    }
+}
+
+pub copy struct RestMatch {
+    first: u64,
+    second: u64,
+}
+
+pub fn absent_rest() -> u64 { u64::MAX }
+
+fn rest_add(inout found: RestMatch, key: u64) {
+    if found.first == absent_rest() {
+        found.first = key;
+    } else if found.first != key && found.second == absent_rest() {
+        found.second = key;
+    }
+}
+
+fn rest_suppressed(in loader: St, scope: u32, target: u32, name: u32) -> bool {
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    for row in first..(first +% count) {
+        if at32(in loader.rest_target, row) != target {
+            continue;
+        }
+        let names = w(at32(in loader.use_names_first, row));
+        let len = w(at32(in loader.use_names_len, row));
+        for n in names..(names +% len) {
+            if !rest_import(in loader, n) && at32(in loader.import_name, n) == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn rest_row(in loader: St, row: u64) -> bool {
+    let len = w(at32(in loader.use_names_len, row));
+    if len == 0 || at8(in loader.use_public, row) != 0 {
+        return false;
+    }
+    let first = w(at32(in loader.use_names_first, row));
+    rest_import(in loader, first +% len -% 1)
+}
+
+fn rest_item(in loader: St, target: u32, name: u32, ns: u8) -> Option[u64] {
+    let local = pair(target, name);
+    let item = if loader.item_kind.contains_key(local) {
+        name
+    } else {
+        loader.constant_items.get(local).unwrap_or(name)
+    };
+    let key = pair(target, item);
+    let candidate = match loader.item_kind.get(key) {
+        Option::Some(kind) => {
+            if !loader.public.contains_key(key) {
+                return Option::None;
+            }
+            ItemKey { key, kind }
+        },
+        Option::None => {
+            let Option::Some(canonical) = loader.reexport_key.get(local) else {
+                return Option::None;
+            };
+            ItemKey { key: canonical, kind: loader.reexport_kind.get(local).unwrap_or(0) }
+        },
+    };
+    if candidate.kind == kind_sugar()
+        || !kind_has(candidate.kind, ns)
+        || loader.capabilities.contains_key(candidate.key)
+        || is_foreign(in loader, candidate.key)
+    {
+        return Option::None;
+    }
+    Option::Some(candidate.key)
+}
+
+// A read-only query for an unqualified type hole in the caller's scope.
+// Ambiguous candidates also count as known names: actual reference checking
+// emits the ambiguity at that hole instead of capturing a template name.
+pub fn rest_has(in loader: St, scope: u32, name: u32, ns: u8) -> bool {
+    if !loader.rest_scopes.contains_key(scope)
+        || loader.rest_target.is_empty()
+        || ns == kind_sugar()
+    {
+        return false;
+    }
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    for row in first..(first +% count) {
+        if !rest_row(in loader, row) {
+            continue;
+        }
+        let target = at32(in loader.rest_target, row);
+        if target != none()
+            && !rest_suppressed(in loader, scope, target, name)
+            && rest_item(in loader, target, name, ns).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch {
+    let mut found = RestMatch { first: absent_rest(), second: absent_rest() };
+    if !loader.rest_scopes.contains_key(scope)
+        || loader.rest_target.is_empty()
+        || ns == kind_sugar()
+    {
+        return found;
+    }
+    let source = if sym_starts(in loader, name, in const_prefix()) {
+        sym_slice(inout loader, name, const_prefix().len(), sym_len(in loader, name))
+    } else {
+        name
+    };
+    // A path through an ADT's type is resolved by its head. A path
+    // through a value enum is handled separately by rest_member.
+    if sym_path_split(in loader, source) < sym_len(in loader, source) {
+        return found;
+    }
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    for row in first..(first +% count) {
+        if !rest_row(in loader, row) {
+            continue;
+        }
+        let target = at32(in loader.rest_target, row);
+        if target == none() || rest_suppressed(in loader, scope, target, source) {
+            continue;
+        }
+        if let Option::Some(key) = rest_item(in loader, target, source, ns) {
+            rest_add(inout found, key);
+        }
+    }
+    found
+}
+
+// A value-enum head denotes the entire sorted canonical member set,
+// not whichever requested member happens to appear in one source. Compare
+// whole groups so two different groups remain ambiguous even if one lacks M.
+pub copy struct RestMember {
+    definition: u64,
+    first_group: u64,
+    second_group: u64,
+}
+
+// The associated namespace includes an explicit value-enum head. Test it
+// before examining a rest member, including constant folding and template
+// lookup where a temporary caller Binding map is not authoritative.
+fn rest_explicit_head(in loader: St, scope: u32, head: u32) -> bool {
+    let own = pair(scope, head);
+    if loader.group_head.contains_key(own)
+        || loader.path_reexport_head.contains_key(own)
+        || loader.module_aliases.contains_key(own)
+        || kind_has(loader.item_kind.get(own).unwrap_or(0), kind_associated())
+    {
+        return true;
+    }
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    for row in first..(first +% count) {
+        let target = at32(in loader.rest_target, row);
+        if target == none() {
+            continue;
+        }
+        let names = w(at32(in loader.use_names_first, row));
+        let len = w(at32(in loader.use_names_len, row));
+        for n in names..(names +% len) {
+            if rest_import(in loader, n)
+                || excluded_import(in loader, n)
+                || local_of(in loader, n) != head
+            {
+                continue;
+            }
+            let source = pair(target, at32(in loader.import_name, n));
+            if loader.group_head.contains_key(source)
+                || loader.path_reexport_head.contains_key(source)
+                || kind_has(loader.item_kind.get(source).unwrap_or(0), kind_associated())
+                || kind_has(loader.reexport_kind.get(source).unwrap_or(0), kind_associated())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+pub fn rest_member(inout loader: St, scope: u32, path: u32) -> RestMember {
+    let mut found = RestMember {
+        definition: absent_rest(),
+        first_group: absent_rest(),
+        second_group: absent_rest(),
+    };
+    if !loader.rest_scopes.contains_key(scope) || loader.rest_target.is_empty() {
+        return found;
+    }
+    let len = sym_len(in loader, path);
+    let cut = sym_path_split(in loader, path);
+    if cut >= len {
+        return found;
+    }
+    let head = sym_slice(inout loader, path, 0, cut);
+    if rest_explicit_head(in loader, scope, head) {
+        return found;
+    }
+    let member = sym_slice(inout loader, path, cut +% 2, len);
+    if sym_path_split(in loader, member) < sym_len(in loader, member) {
+        return found;
+    }
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    let mut previous_keys = ChunkSeq::new[u64]();
+    let mut previous_names = ChunkSeq::new[u32]();
+    let mut display = String::new();
+    for row in first..(first +% count) {
+        if !rest_row(in loader, row) {
+            continue;
+        }
+        let target = at32(in loader.rest_target, row);
+        if target == none() || rest_suppressed(in loader, scope, target, head) {
+            continue;
+        }
+        if !loader.group_head.contains_key(pair(target, head))
+            && !loader.path_reexport_head.contains_key(pair(target, head))
+        {
+            continue;
+        }
+        let status = group(inout loader, target, head, false, in display, 0, 0);
+        loader.err_code = 0;
+        if status != 1 || loader.result_keys.is_empty() {
+            continue;
+        }
+        if found.first_group == absent_rest() {
+            found.first_group = at64(in loader.result_keys, 0);
+            previous_keys.extend(in loader.result_keys.as_slice());
+            previous_names.extend(in loader.result_members.as_slice());
+            for i in 0..loader.result_members.len() {
+                if at32(in loader.result_members, i) == member {
+                    found.definition = at64(in loader.result_keys, i);
+                }
+            }
+        } else {
+            let mut equal = previous_keys.len() == loader.result_keys.len();
+            if equal {
+                for i in 0..previous_keys.len() {
+                    if at64(in previous_keys, i) != at64(in loader.result_keys, i)
+                        || at32(in previous_names, i) != at32(in loader.result_members, i)
+                    {
+                        equal = false;
+                        break;
+                    }
+                }
+            }
+            if !equal {
+                found.second_group = at64(in loader.result_keys, 0);
+                break;
+            }
+        }
+    }
+    if found.first_group != absent_rest() && found.second_group == absent_rest() {
+        let related = rest_lookup(inout loader, scope, head, kind_associated());
+        if related.first != absent_rest() {
+            found.second_group = related.first;
+        }
+    }
+    found
+}
+
+pub fn rest_member_name(inout loader: St, scope: u32, path: u32, start: u32, end: u32) -> u32 {
+    let found = rest_member(inout loader, scope, path);
+    if found.first_group == absent_rest() {
+        return none();
+    }
+    if found.second_group != absent_rest() {
+        err(inout loader, ambiguous(), start, end);
+        loader.err_msg.push_str(in "ambiguous rest import of value enum");
+        emit(inout loader, at32(in loader.mod_file, w(loader.cur_module)));
+        return path;
+    }
+    if found.definition == absent_rest() {
+        err(inout loader, unknown_import(), start, end);
+        loader.err_msg.push_str(in "unknown member of rest-imported value enum");
+        emit(inout loader, at32(in loader.mod_file, w(loader.cur_module)));
+        return path;
+    }
+    name_of(inout loader, found.definition)
+}
+
+pub fn rest_name(inout loader: St, scope: u32, name: u32, ns: u8, start: u32, end: u32) -> u32 {
+    let found = rest_lookup(inout loader, scope, name, ns);
+    if found.second != absent_rest() {
+        err(inout loader, ambiguous(), start, end);
+        let mut msg = String::new();
+        msg.push_str(in "ambiguous rest import '");
+        push_sym(in loader, name, inout msg);
+        msg.push_str(in "': ");
+        push_shown(in loader, found.first, inout msg);
+        msg.push_str(in " and ");
+        push_shown(in loader, found.second, inout msg);
+        loader.err_msg.push_str(in msg);
+        emit(inout loader, at32(in loader.mod_file, w(loader.cur_module)));
+        return name;
+    }
+    if found.first == absent_rest() {
+        return none();
+    }
+    name_of(inout loader, found.first)
+}
+
 pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64] {
     let own = pair(scope, name);
     match loader.item_kind.get(own) {
@@ -1342,7 +1689,10 @@ pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64]
         let names_count = w(at32(in loader.use_names_len, use_row));
         for index in 0..names_count {
             let name_row = names_first +% index;
-            if excluded_import(in loader, name_row) || local_of(in loader, name_row) != name {
+            if rest_import(in loader, name_row)
+                || excluded_import(in loader, name_row)
+                || local_of(in loader, name_row) != name
+            {
                 continue;
             }
             shown.clear();
@@ -1371,5 +1721,10 @@ pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64]
             };
         }
     }
-    Option::None
+    let found = rest_lookup(inout loader, scope, name, ns);
+    if found.second == absent_rest() && found.first != absent_rest() {
+        Option::Some(found.first)
+    } else {
+        Option::None
+    }
 }
