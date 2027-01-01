@@ -353,6 +353,13 @@ fn keeps_root_name(in loader: St, key: u64) -> bool {
 // mangled too, unless it is public, and so exported under that name, and no
 // prelude in the program declares it.
 pub fn name_of(inout loader: St, key: u64) -> u32 {
+    if let Option::Some(owner) = loader.variant_member_owner.get(key) {
+        let full = lo(key);
+        let cut = sym_path_split(in loader, full);
+        let member = sym_slice(inout loader, full, cut +% 2, sym_len(in loader, full));
+        let renamed_owner = name_of(inout loader, owner);
+        return join_path(inout loader, renamed_owner, member);
+    }
     if is_foreign(in loader, key) {
         return lo(key);
     }
@@ -573,6 +580,9 @@ fn use_module_with_buffers(
 }
 
 fn module_alias_candidate(in loader: St, use_row: u64, name_row: u64) -> bool {
+    if at32(in loader.use_enum_owner, use_row) != none() {
+        return false;
+    }
     let alias = at32(in loader.import_alias, name_row);
     let names = w(at32(in loader.use_names_first, use_row));
     let count = w(at32(in loader.use_names_len, use_row));
@@ -898,7 +908,7 @@ pub fn reexports(inout loader: St) {
                     Option::Some(byte) => byte != 0,
                     Option::None => false,
                 };
-                if public {
+                if public && at32(in loader.use_enum_owner, use_row) == none() {
                     let target_module = use_module(
                         inout loader,
                         n32(module),
@@ -1342,6 +1352,82 @@ fn resolved_name(inout loader: St, key: u64, definition_path: bool) -> u32 {
 // Rest candidates remain outside the eager explicit Binding/targets maps.
 // Index module identities once; an explicit spelling anywhere in the same
 // source module suppresses that source name from every rest of that target.
+// The member source is either an ADT owner ItemKey or the value enum
+// group at a resolved module-local name. Groups are verified as public
+// by group(), and never mistaken for ordinary types or arbitrary paths.
+pub copy struct EnumSource {
+    owner: u64,
+    kind: u8,
+}
+
+pub fn enum_source(
+    inout loader: St,
+    target: u32,
+    name: u32,
+    same: bool,
+    in display: String,
+    start: u32,
+    end: u32,
+) -> Option[EnumSource] {
+    let group_status = group(inout loader, target, name, same, in display, start, end);
+    if group_status == 2 {
+        return Option::None;
+    }
+    if group_status == 1 {
+        return Option::Some(EnumSource { owner: pair(target, name), kind: 2 });
+    }
+    let owner = lookup(inout loader, target, name, same, in display, start, end);
+    if let Option::Some(item) = owner {
+        if loader.enum_index.contains_key(item.key) {
+            return Option::Some(EnumSource { owner: item.key, kind: 1 });
+        }
+    }
+    if loader.err_code != private_item() {
+        err(inout loader, invalid_rest(), start, end);
+        loader.err_msg.push_str(in "member import target is not an enum or value enum");
+    }
+    Option::None
+}
+
+pub fn enum_member_key(
+    inout loader.{
+        interner,
+        variant_member_owner,
+        enum_index,
+        enum_variant_first,
+        enum_variant_len,
+        enum_variants,
+        result_keys,
+        result_members
+    }: St,
+    source: EnumSource,
+    member: u32,
+) -> Option[u64] {
+    if source.kind == 2 {
+        // enum_source populated the sorted value-enum group.
+        for i in 0..loader.result_members.len() {
+            if at32(in loader.result_members, i) == member {
+                return Option::Some(at64(in loader.result_keys, i));
+            }
+        }
+        return Option::None;
+    }
+    let Option::Some(row) = loader.enum_index.get(source.owner) else {
+        return Option::None;
+    };
+    let first = w(at32(in loader.enum_variant_first, w(row)));
+    let count = w(at32(in loader.enum_variant_len, w(row)));
+    for i in first..(first +% count) {
+        if at32(in loader.enum_variants, i) == member {
+            let path = join_path(inout loader, lo(source.owner), member);
+            let key = pair(hi(source.owner), path);
+            loader.variant_member_owner.insert(key, source.owner);
+            return Option::Some(key);
+        }
+    }
+    Option::None
+}
+
 pub fn prepare_rest(inout loader: St) {
     if loader.rest_scopes.is_empty() {
         return;
@@ -1377,11 +1463,13 @@ fn rest_add(inout found: RestMatch, key: u64) {
     }
 }
 
-fn rest_suppressed(in loader: St, scope: u32, target: u32, name: u32) -> bool {
+fn rest_suppressed(in loader: St, scope: u32, target: u32, owner: u32, name: u32) -> bool {
     let first = w(at32(in loader.mod_use_first, w(scope)));
     let count = w(at32(in loader.mod_use_len, w(scope)));
     for row in first..(first +% count) {
-        if at32(in loader.rest_target, row) != target {
+        if at32(in loader.rest_target, row) != target
+            || at32(in loader.use_enum_owner, row) != owner
+        {
             continue;
         }
         let names = w(at32(in loader.use_names_first, row));
@@ -1449,12 +1537,12 @@ pub fn rest_has(in loader: St, scope: u32, name: u32, ns: u8) -> bool {
     let first = w(at32(in loader.mod_use_first, w(scope)));
     let count = w(at32(in loader.mod_use_len, w(scope)));
     for row in first..(first +% count) {
-        if !rest_row(in loader, row) {
+        if !rest_row(in loader, row) || at32(in loader.use_enum_owner, row) != none() {
             continue;
         }
         let target = at32(in loader.rest_target, row);
         if target != none()
-            && !rest_suppressed(in loader, scope, target, name)
+            && !rest_suppressed(in loader, scope, target, none(), name)
             && rest_item(in loader, target, name, ns).is_some()
         {
             return true;
@@ -1488,11 +1576,31 @@ pub fn rest_lookup(inout loader: St, scope: u32, name: u32, ns: u8) -> RestMatch
             continue;
         }
         let target = at32(in loader.rest_target, row);
-        if target == none() || rest_suppressed(in loader, scope, target, source) {
+        let owner = at32(in loader.use_enum_owner, row);
+        if target == none() || rest_suppressed(in loader, scope, target, owner, source) {
             continue;
         }
-        if let Option::Some(key) = rest_item(in loader, target, source, ns) {
-            rest_add(inout found, key);
+        if owner == none() {
+            if let Option::Some(key) = rest_item(in loader, target, source, ns) {
+                rest_add(inout found, key);
+            }
+        } else if ns == kind_value() {
+            let display = String::new();
+            let selected = enum_source(
+                inout loader,
+                target,
+                owner,
+                target == scope,
+                in display,
+                0,
+                0,
+            );
+            loader.err_code = 0;
+            if let Option::Some(selected) = selected {
+                if let Option::Some(key) = enum_member_key(inout loader, selected, source) {
+                    rest_add(inout found, key);
+                }
+            }
         }
     }
     found
@@ -1523,7 +1631,7 @@ fn rest_explicit_head(in loader: St, scope: u32, head: u32) -> bool {
     let count = w(at32(in loader.mod_use_len, w(scope)));
     for row in first..(first +% count) {
         let target = at32(in loader.rest_target, row);
-        if target == none() {
+        if target == none() || at32(in loader.use_enum_owner, row) != none() {
             continue;
         }
         let names = w(at32(in loader.use_names_first, row));
@@ -1576,11 +1684,11 @@ pub fn rest_member(inout loader: St, scope: u32, path: u32) -> RestMember {
     let mut previous_names = ChunkSeq::new[u32]();
     let mut display = String::new();
     for row in first..(first +% count) {
-        if !rest_row(in loader, row) {
+        if !rest_row(in loader, row) || at32(in loader.use_enum_owner, row) != none() {
             continue;
         }
         let target = at32(in loader.rest_target, row);
-        if target == none() || rest_suppressed(in loader, scope, target, head) {
+        if target == none() || rest_suppressed(in loader, scope, target, none(), head) {
             continue;
         }
         if !loader.group_head.contains_key(pair(target, head))
@@ -1699,6 +1807,30 @@ pub fn sugar_key(inout loader: St, scope: u32, name: u32, ns: u8) -> Option[u64]
             let target = use_module(inout loader, scope, n32(use_row), inout shown);
             loader.err_code = 0;
             if target == none() {
+                return Option::None;
+            }
+            let owner = at32(in loader.use_enum_owner, use_row);
+            if owner != none() {
+                if ns != kind_value() {
+                    continue;
+                }
+                let selected = enum_source(
+                    inout loader,
+                    target,
+                    owner,
+                    target == scope,
+                    in shown,
+                    at32(in loader.import_start, name_row),
+                    at32(in loader.import_end, name_row),
+                );
+                loader.err_code = 0;
+                if let Option::Some(selected) = selected {
+                    return enum_member_key(
+                        inout loader,
+                        selected,
+                        at32(in loader.import_name, name_row),
+                    );
+                }
                 return Option::None;
             }
             let found = lookup(
