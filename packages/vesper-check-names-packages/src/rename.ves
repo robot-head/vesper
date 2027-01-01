@@ -84,6 +84,9 @@ use self::PULSE_PACKAGE;
 use self::constants::PATH_SEPARATOR_LEN;
 use self::state::{
     St,
+    associated_domain_conflict,
+    domain_binding,
+    hidden_in_domain,
     CONST_FLAG_CONTAINS_PREFIX,
     CONST_FLAG_FUNCTION,
     at32,
@@ -132,7 +135,7 @@ use self::resolve::{
     is_core_name,
     local_of,
     name_of,
-    qualified,
+    qualified_domain,
     qualified_sugar_identity,
     rest_has,
     rest_lookup,
@@ -347,11 +350,7 @@ fn type_from_hole(in loader: St, name: u32, start: u32, end: u32) -> bool {
     }
     let known = has(in loader.types, name)
         || rest_has(in loader, loader.cur_module, name, kind_type())
-        || match loader.names.get(name)
-    {
-        Option::Some(binding) => kind_has(binding.kind, kind_type()),
-        Option::None => false,
-    };
+        || domain_binding(in loader, name, kind_type()).is_some();
     if !known {
         return false;
     }
@@ -428,16 +427,8 @@ fn resolve_at_definition(
     if target != none() {
         return target;
     }
-    let bound = (ns == kind_value() && loader.enum_names.contains_key(name))
-        || match loader.names.get(name)
-    {
-        Option::Some(binding) => kind_has(binding.kind, ns),
-        Option::None => false,
-    };
-    let hidden = !loader.is_root && match loader.hidden.get(name) {
-        Option::Some(kind) => kind_has(kind, ns),
-        Option::None => false,
-    };
+    let bound = domain_binding(in loader, name, ns).is_some();
+    let hidden = !loader.is_root && hidden_in_domain(in loader, name, ns);
     let local = (ns == kind_value() && has(in loader.values, name))
         || (ns == kind_type() && has(in loader.types, name));
     if !fresh(in loader, name) && (bound || hidden || local) {
@@ -745,18 +736,14 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
         }
         return resolve_at_definition(inout loader, scope, name, start, end, ns);
     }
-    match loader.names.get(name) {
-        Option::Some(binding) => {
-            if kind_has(binding.kind, ns) {
-                return binding.lowered;
-            }
-        },
-        Option::None => {},
+    if ns == kind_associated() && associated_domain_conflict(in loader, name) {
+        err(inout loader, ambiguous(), start, end);
+        loader.err_msg.push_str(in "ambiguous associated name across explicit import domains");
+        emit(inout loader, file(in loader));
+        return name;
     }
-    if ns == kind_value() {
-        if let Option::Some(binding) = loader.enum_names.get(name) {
-            return binding.lowered;
-        }
+    if let Option::Some(binding) = domain_binding(in loader, name, ns) {
+        return binding.lowered;
     }
     let module = loader.cur_module;
     let rest = rest_name(inout loader, module, name, ns, start, end);
@@ -775,29 +762,22 @@ fn resolve(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32 {
             return variant;
         }
     }
-    if !loader.is_root {
-        match loader.hidden.get(name) {
-            Option::Some(kind) => {
-                if kind_has(kind, ns) {
-                    err(inout loader, unknown_import(), start, end);
-                    let mut msg = String::new();
-                    msg.push_str(in "'");
-                    push_sym(in loader, name, inout msg);
-                    msg.push_str(in "' is not declared or imported in this module");
-                    loader.err_msg.push_str(in msg);
-                    let mut help = String::new();
-                    help.push_str(in "items of other modules need an import such as `use self::");
-                    push_sym(in loader, name, inout help);
-                    help.push_str(in ";` or a path such as `self::");
-                    push_sym(in loader, name, inout help);
-                    help.push_str(in "`");
-                    loader.err_help.push_str(in help);
-                    loader.err_has_help = true;
-                    emit(inout loader, file(in loader));
-                }
-            },
-            Option::None => {},
-        }
+    if !loader.is_root && hidden_in_domain(in loader, name, ns) {
+        err(inout loader, unknown_import(), start, end);
+        let mut msg = String::new();
+        msg.push_str(in "'");
+        push_sym(in loader, name, inout msg);
+        msg.push_str(in "' is not declared or imported in this module");
+        loader.err_msg.push_str(in msg);
+        let mut help = String::new();
+        help.push_str(in "items of other modules need an import such as `use self::");
+        push_sym(in loader, name, inout help);
+        help.push_str(in ";` or a path such as `self::");
+        push_sym(in loader, name, inout help);
+        help.push_str(in "`");
+        loader.err_help.push_str(in help);
+        loader.err_has_help = true;
+        emit(inout loader, file(in loader));
     }
     none()
 }
@@ -838,7 +818,12 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     if is_qualified(in loader, name)
         || (cut < len && loader.module_aliases.contains_key(pair(module, head)))
     {
-        let resolved = qualified(inout loader, module, name, start, end);
+        let final_ns = if ns == kind_associated() {
+            kind_value()
+        } else {
+            ns
+        };
+        let resolved = qualified_domain(inout loader, module, name, start, end, final_ns);
         if resolved == none() {
             emit(inout loader, file(in loader));
             return name;
@@ -853,10 +838,8 @@ fn scoped_path(inout loader: St, name: u32, start: u32, end: u32, ns: u8) -> u32
     }
     if cut < len && (ns == kind_type() || ns == kind_associated()) {
         let bound = if scope == none() {
-            loader.groups.contains_key(head) || match loader.names.get(head) {
-                Option::Some(binding) => kind_has(binding.kind, kind_associated()),
-                Option::None => false,
-            }
+            loader.groups.contains_key(head)
+                || domain_binding(in loader, head, kind_associated()).is_some()
         } else {
             sugar_key(inout loader, module, head, kind_associated()).is_some()
         };
@@ -1324,7 +1307,7 @@ pub fn effects(inout loader: St, inout ast: Ast, effects_id: u32, start: u32, en
 // The `Ffi` module of an imported capability that `name` binds here, else
 // `ast_none()`. A capability of this module was expanded at lowering.
 fn capability_of(in loader: St, name: u32) -> u32 {
-    match loader.names.get(name) {
+    match domain_binding(in loader, name, kind_type()) {
         Option::Some(binding) => loader.capabilities.get(binding.definition).unwrap_or(ast_none()),
         Option::None => ast_none(),
     }
@@ -1497,16 +1480,11 @@ fn constant_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
             return owned;
         }
     } else {
-        if let Option::Some(binding) = loader.names.get(name) {
-            if kind_has(binding.kind, kind_value()) {
-                return binding.lowered;
-            }
-        }
-        if let Option::Some(binding) = loader.enum_names.get(name) {
+        if let Option::Some(binding) = domain_binding(in loader, name, kind_value()) {
             return binding.lowered;
         }
         let prefixed = const_of(inout loader, name);
-        if let Option::Some(binding) = loader.names.get(prefixed) {
+        if let Option::Some(binding) = domain_binding(in loader, prefixed, kind_value()) {
             return binding.lowered;
         }
     }
@@ -1542,10 +1520,7 @@ fn constructor_name(inout loader: St, name: u32, start: u32, end: u32) -> u32 {
         }
     }
     let explicit = if scope == none() {
-        match loader.names.get(name) {
-            Option::Some(binding) => kind_has(binding.kind, kind_value()),
-            Option::None => false,
-        }
+        domain_binding(in loader, name, kind_value()).is_some()
     } else {
         sugar_key(inout loader, module, name, kind_value()).is_some()
     };
@@ -2601,7 +2576,7 @@ pub fn owner(inout loader: St, bound_owner: u32) -> u32 {
     } else {
         sym_slice(inout loader, bound_owner, 0, cut)
     };
-    let target = match loader.names.get(head) {
+    let target = match domain_binding(in loader, head, kind_associated()) {
         Option::Some(binding) => binding.lowered,
         Option::None => {
             return bound_owner;
