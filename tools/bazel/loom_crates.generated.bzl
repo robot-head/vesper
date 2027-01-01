@@ -152,6 +152,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:device_package",
                 "//packages/vesper-ffi:package",
                 "//packages/vesper-pulse:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/ignis_host.vsys",
@@ -167,6 +168,7 @@ LOOM_CRATES = {
                 "//crates/vesper-ignis-vulkan:presentation_package",
                 "//packages/vesper-ffi:package",
                 "//packages/vesper-std/fs:package",
+                "//packages/vesper-std/sugar:package",
             ],
             vsys = [
                 "sys/probe_c.vsys",
@@ -355,6 +357,7 @@ LOOM_CRATES = {
         struct(
             name = "port_package",
             directory = "vesper",
+            deps = ["//packages/vesper-std/sugar:package"],
         ),
     ],
 }
