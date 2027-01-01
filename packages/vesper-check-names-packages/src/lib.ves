@@ -1137,6 +1137,122 @@ test {
         seen == 2
     }
 
+    fn test_public_value_member_export_selection_and_lowering() -> bool {
+        let explicit = rest_root_dump(
+            in "pub use self::b::E::{A, B}; pub const WIDTH: u64 = A +% B; fn f(a: [u64; A]) -> u64 { match B { B => WIDTH, _ => 0 } }"
+        );
+        let rest = rest_root_dump(
+            in "pub use self::b::E::..;     pub const WIDTH: u64 = A +% B; fn f(a: [u64; A]) -> u64 { match B { B => WIDTH, _ => 0 } }"
+        );
+        if explicit.is_empty() || !explicit.as_slice().eq(in rest.as_slice()) {
+            return false;
+        }
+        let graph = public_rest_graph(
+            in "pub use self::b::E::{A as R, B as _, ..}; fn main() -> u64 { R +% C }",
+            in "pub enum E: u64 { A = 1, B = 2, C = 41 }",
+            in "use super::{R,C}; pub const N: u64 = R +% C;",
+            in "pub fn f() -> u64 { self::R +% self::C }",
+        );
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        if assembly_parse_errors(in assembly) != 0 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let r = intern_str(inout assembly.loader, in "R");
+        let c = intern_str(inout assembly.loader, in "C");
+        let a = intern_str(inout assembly.loader, in "A");
+        let b = intern_str(inout assembly.loader, in "B");
+        let e = intern_str(inout assembly.loader, in "E");
+        let r_rows = public_candidates(in assembly.loader, 0, r);
+        let c_rows = public_candidates(in assembly.loader, 0, c);
+        if r_rows.len() != 1
+            || c_rows.len() != 1
+            || !public_candidates(in assembly.loader, 0, a).is_empty()
+            || !public_candidates(in assembly.loader, 0, b).is_empty()
+            || !public_candidates(in assembly.loader, 0, e).is_empty()
+        {
+            return false;
+        }
+        let r_key = r_rows.try_get(0).unwrap_or(ItemKey { key: 0, kind: 0 }).key;
+        let c_key = c_rows.try_get(0).unwrap_or(ItemKey { key: 0, kind: 0 }).key;
+        if hi(r_key) != 1 || hi(c_key) != 1 || r_key == c_key {
+            return false;
+        }
+        let r_lowered = name_of(inout assembly.loader, r_key);
+        let c_lowered = name_of(inout assembly.loader, c_key);
+        for i in 0..4 {
+            if !exclusion_advance(inout assembly, in graph.as_slice()) {
+                return false;
+            }
+        }
+        let meta = assembly_metadata(sink assembly);
+        meta.diagnostic_rows.is_empty()
+            && has_public_symbol(in meta.root_public_items, r_lowered)
+            && has_public_symbol(in meta.root_public_items, c_lowered)
+    }
+
+    fn test_public_value_member_canonical_exclusion_and_late_diamond() -> bool {
+        let ok = public_rest_graph(
+            in "pub use self::b::E::..; pub use self::c::Alias::{A as R, B as _}; pub use self::c::Alias::..;",
+            in "pub enum E: u64 { A=1, B=2, C=41 }",
+            in "pub use super::d::Later as Alias;",
+            in "pub use super::b::E as Later;",
+        );
+        let mut assembly = assembly_begin_bytes(in ok.as_slice());
+        let a = intern_str(inout assembly.loader, in "A");
+        let b = intern_str(inout assembly.loader, in "B");
+        let r = intern_str(inout assembly.loader, in "R");
+        let c = intern_str(inout assembly.loader, in "C");
+        if assembly_parse_errors(in assembly) != 0
+            || assembly_has_diagnostics(in assembly)
+            || !public_candidates(in assembly.loader, 0, a).is_empty()
+            || !public_candidates(in assembly.loader, 0, b).is_empty()
+            || public_candidates(in assembly.loader, 0, r).len() != 1
+            || public_candidates(in assembly.loader, 0, c).len() != 1
+        {
+            return false;
+        }
+        public_codes(in ok.as_slice(), 0)
+    }
+
+    fn test_public_value_member_eager_conflict_and_cycle() -> bool {
+        let bad = public_rest_graph(
+            in "pub use self::b::E::..; pub use self::c::Alias::..; fn main() -> u64 { 42 }",
+            in "pub enum E: u64 { A=1 }",
+            in "pub use super::d::Other as Alias;",
+            in "pub enum Other: u64 { A=2 }",
+        );
+        let reversed = public_rest_graph(
+            in "pub use self::c::Alias::..; pub use self::b::E::..; fn main() -> u64 { 42 }",
+            in "pub enum E: u64 { A=1 }",
+            in "pub use super::d::Other as Alias;",
+            in "pub enum Other: u64 { A=2 }",
+        );
+        let cycle = public_rest_graph(
+            in "pub use self::b::E::..; pub use self::c::..;",
+            in "pub enum E: u64 { A=42 }",
+            in "pub use super::d::..;",
+            in "pub use super::b::E::..; pub use super::c::..;",
+        );
+        let declaration = public_rest_graph(
+            in "pub const A: u64 = 1; pub use self::b::E::..;",
+            in "pub enum E: u64 { A=2 }",
+            in "",
+            in "",
+        );
+        public_codes(in bad.as_slice(), 113)
+            && public_codes(in reversed.as_slice(), 113)
+            && public_codes(in declaration.as_slice(), 113)
+            && public_codes(in cycle.as_slice(), 0)
+    }
+
+    fn test_public_value_members_fail_closed() -> bool {
+        exclusion_error(in "pub use @fixture/missing::E::..;", 114)
+            && exclusion_error(in "pub use sys::os::E::..;", 114)
+            && exclusion_error(in "pub use self::b::E::{Missing as _, ..};", 111)
+            && exclusion_error(in "pub use self::b::Color::..;", 114)
+            && exclusion_error(in "pub use self::b::Color::Red;", 114)
+    }
+
     fn test_public_rest_value_enum_groups() -> bool {
         let ok = public_rest_graph(
             in "pub use self::b::..; pub use self::c::..; fn main() -> u64 { E::A }",
@@ -1632,19 +1748,13 @@ fn bind_enum_members(
 ) {
     let start = at32(in loader.use_start, use_row);
     let end = at32(in loader.use_end, use_row);
-    if at8(in loader.use_public, use_row) != 0 {
-        err(inout loader, invalid_rest(), start, end);
-        loader.err_msg
-            .push_str(in "public enum-member imports are not supported by this resolver yet");
-        binding_error(inout loader, file);
-        return;
-    }
+    let public = at8(in loader.use_public, use_row) != 0;
     let owner = at32(in loader.use_enum_owner, use_row);
     let Option::Some(selected) = enum_source(
         inout loader,
         target,
         owner,
-        target == module,
+        !public && target == module,
         in display,
         start,
         end,
@@ -1652,6 +1762,14 @@ fn bind_enum_members(
         binding_error(inout loader, file);
         return;
     };
+    if public && selected.kind != 2 {
+        err(inout loader, invalid_rest(), start, end);
+        loader.err_msg.push_str(
+            in "public ADT constructor aliases require an exported constructor identity"
+        );
+        binding_error(inout loader, file);
+        return;
+    }
     let first = w(at32(in loader.use_names_first, use_row));
     let count = w(at32(in loader.use_names_len, use_row));
     for row in first..(first +% count) {
@@ -1815,7 +1933,8 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     for use_index in 0..use_count {
         let use_row = use_first +% use_index;
         let public_rest = at8(in loader.use_public, use_row) != 0
-            && has_rest_row(in loader, use_row);
+            && (has_rest_row(in loader, use_row)
+                || at32(in loader.use_enum_owner, use_row) != none());
         if public_rest && !public_rest_allowed(in loader, module, use_row, none()) {
             err(
                 inout loader,
