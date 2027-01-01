@@ -1,6 +1,6 @@
 use @vesper-std/sugar::guard;
 use self::proto_lexer::{ProtoToken, ProtoTokenKind, tokenize};
-use self::proto_message::{Syntax, read_header};
+use self::proto_message::{ReservedName, Syntax, read_header};
 use self::proto_numbers::parse_unsigned;
 
 const I32_MAX_MAGNITUDE: u64 = 2147483647;
@@ -17,11 +17,23 @@ const SEMICOLON: Str = ";";
 const OPEN_BRACE: Str = "{";
 const CLOSE_BRACE: Str = "}";
 const MINUS: Str = "-";
+const RESERVED: Str = "reserved";
+const TO: Str = "to";
+const MAX: Str = "max";
+const COMMA: Str = ",";
+const I32_MAX_VALUE: i32 = 2147483647;
+const QUOTE_PAIR_BYTES: u64 = 2;
 
 pub copy struct EnumMember {
     pub name_start: u64,
     pub name_end: u64,
     pub number: i32,
+}
+
+// Enum reservation endpoints are inclusive and signed (unlike message tags).
+pub copy struct EnumReservedRange {
+    pub first: i32,
+    pub last: i32,
 }
 
 pub struct EnumDeclaration {
@@ -32,6 +44,8 @@ pub struct EnumDeclaration {
     pub package_end: u64,
     pub allow_alias: bool,
     pub members: ChunkSeq[EnumMember],
+    pub reserved_names: ChunkSeq[ReservedName],
+    pub reserved_numbers: ChunkSeq[EnumReservedRange],
 }
 
 fn at(in tokens: Slice[ProtoToken], pos: u64) -> Option[ProtoToken] {
@@ -57,8 +71,154 @@ fn identifier(token: ProtoToken) -> bool {
     }
 }
 
+// Parse the same signed decimal, octal or hexadecimal literal for values and
+// reserved endpoints, including i32::MIN without overflowing its magnitude.
+fn signed_number(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+) -> Option[i32] {
+    let negative = word(in source, in tokens, pos, in MINUS.as_bytes());
+    if negative {
+        pos = pos +% 1;
+    }
+    guard let Option::Some(literal) = at(in tokens.as_slice(), pos) else {
+        return Option::None;
+    };
+    match literal.kind {
+        ProtoTokenKind::ProtoNumber => {},
+        _ => return Option::None,
+    }
+    guard let Option::Some(magnitude) = parse_unsigned(in source[literal.start..literal.end]) else {
+        return Option::None;
+    };
+    if (negative && magnitude > I32_MIN_MAGNITUDE) || (!negative && magnitude > I32_MAX_MAGNITUDE) {
+        return Option::None;
+    }
+    let number = if negative {
+        wrapping_i32(0 -% magnitude)
+    } else {
+        wrapping_i32(magnitude)
+    };
+    pos = pos +% 1;
+    Option::Some(number)
+}
+
+fn reserved_names(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    bare: bool,
+    max_reservations: u64,
+    inout names: ChunkSeq[ReservedName],
+) -> bool {
+    loop {
+        if names.len() >= max_reservations {
+            return false;
+        }
+        guard let Option::Some(token) = at(in tokens.as_slice(), pos) else {
+            return false;
+        };
+        let name = if bare {
+            if !identifier(token) {
+                return false;
+            }
+            ReservedName { start: token.start, end: token.end }
+        } else {
+            if token.kind != ProtoTokenKind::StringLiteral
+                || token.end -% token.start < QUOTE_PAIR_BYTES
+            {
+                return false;
+            }
+            let name = ReservedName { start: token.start +% 1, end: token.end -% 1 };
+            guard let Option::Some(pieces) = tokenize(in source[name.start..name.end]) else {
+                return false;
+            };
+            guard let Option::Some(part) = pieces.try_get(0) else {
+                return false;
+            };
+            if pieces.len() != 1
+                || !identifier(part)
+                || part.start != 0
+                || part.end != name.end -% name.start
+            {
+                return false;
+            }
+            name
+        };
+        for prior in names.as_slice() {
+            if source[prior.start..prior.end].eq(in source[name.start..name.end]) {
+                return false;
+            }
+        }
+        names.push(name);
+        pos = pos +% 1;
+        if word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+            pos = pos +% 1;
+            return true;
+        }
+        if !word(in source, in tokens, pos, in COMMA.as_bytes()) {
+            return false;
+        }
+        pos = pos +% 1;
+    }
+}
+
+fn reserved_numbers(
+    in source: Slice[u8],
+    in tokens: ChunkSeq[ProtoToken],
+    inout pos: u64,
+    max_reservations: u64,
+    inout ranges: ChunkSeq[EnumReservedRange],
+) -> bool {
+    loop {
+        if ranges.len() >= max_reservations {
+            return false;
+        }
+        guard let Option::Some(first) = signed_number(in source, in tokens, inout pos) else {
+            return false;
+        };
+        let mut last = first;
+        if word(in source, in tokens, pos, in TO.as_bytes()) {
+            pos = pos +% 1;
+            if word(in source, in tokens, pos, in MAX.as_bytes()) {
+                last = I32_MAX_VALUE;
+                pos = pos +% 1;
+            } else {
+                guard let Option::Some(value) = signed_number(
+                    in source,
+                    in tokens,
+                    inout pos,
+                ) else {
+                    return false;
+                };
+                last = value;
+            }
+        }
+        if first > last {
+            return false;
+        }
+        for prior in ranges.as_slice() {
+            if first <= prior.last && prior.first <= last {
+                return false;
+            }
+        }
+        ranges.push(EnumReservedRange { first, last });
+        if word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
+            pos = pos +% 1;
+            return true;
+        }
+        if !word(in source, in tokens, pos, in COMMA.as_bytes()) {
+            return false;
+        }
+        pos = pos +% 1;
+    }
+}
+
 // Parses one standalone enum declaration and retains source spans for maps.
 // Unsupported options and declarations are rejected instead of being skipped.
+// max_members separately bounds live members, reserved names and numeric
+// ranges (a range counts once, regardless of its width).
 pub fn parse(in source: Slice[u8], max_members: u64) -> Option[EnumDeclaration] {
     parse_with_enum_feature(in source, max_members, false)
 }
@@ -99,6 +259,8 @@ pub fn parse_with_enum_feature(
     }
     pos = pos +% 1;
     let mut members = ChunkSeq::new[EnumMember]();
+    let mut names = ChunkSeq::new[ReservedName]();
+    let mut ranges = ChunkSeq::new[EnumReservedRange]();
     let mut alias = false;
     let mut alias_seen = false;
     loop {
@@ -129,6 +291,29 @@ pub fn parse_with_enum_feature(
             pos = pos +% 1;
             continue;
         }
+        if word(in source, in tokens, pos, in RESERVED.as_bytes())
+            && !word(in source, in tokens, pos +% 1, in EQUALS.as_bytes())
+        {
+            pos = pos +% 1;
+            guard let Option::Some(next) = at(in tokens.as_slice(), pos) else {
+                return Option::None;
+            };
+            let editions = syntax == Syntax::Editions || syntax == Syntax::Editions2024;
+            let is_name = if editions {
+                identifier(next)
+            } else {
+                next.kind == ProtoTokenKind::StringLiteral
+            };
+            let accepted = if is_name {
+                reserved_names(in source, in tokens, inout pos, editions, max_members, inout names)
+            } else {
+                reserved_numbers(in source, in tokens, inout pos, max_members, inout ranges)
+            };
+            if !accepted {
+                return Option::None;
+            }
+            continue;
+        }
         if members.len() >= max_members {
             return Option::None;
         }
@@ -143,32 +328,7 @@ pub fn parse_with_enum_feature(
             return Option::None;
         }
         pos = pos +% 1;
-        let negative = word(in source, in tokens, pos, in MINUS.as_bytes());
-        if negative {
-            pos = pos +% 1;
-        }
-        guard let Option::Some(literal) = at(in tokens.as_slice(), pos) else {
-            return Option::None;
-        };
-        match literal.kind {
-            ProtoTokenKind::ProtoNumber => {},
-            _ => return Option::None,
-        }
-        guard let Option::Some(magnitude) = parse_unsigned(
-            in source[literal.start..literal.end]
-        ) else {
-            return Option::None;
-        };
-        if (negative && magnitude > I32_MIN_MAGNITUDE)
-            || (!negative && magnitude > I32_MAX_MAGNITUDE)
-        {
-            return Option::None;
-        }
-        let number = if negative {
-            wrapping_i32(0 -% magnitude)
-        } else {
-            wrapping_i32(magnitude)
-        };
+        let number = signed_number(in source, in tokens, inout pos)?;
         if first_zero && members.is_empty() && number != 0 {
             return Option::None;
         }
@@ -180,7 +340,6 @@ pub fn parse_with_enum_feature(
             }
         }
         members.push(EnumMember { name_start: member.start, name_end: member.end, number });
-        pos = pos +% 1;
         if !word(in source, in tokens, pos, in SEMICOLON.as_bytes()) {
             return Option::None;
         }
@@ -188,6 +347,20 @@ pub fn parse_with_enum_feature(
     }
     if members.is_empty() {
         return Option::None;
+    }
+    for member in members.as_slice() {
+        for range in ranges.as_slice() {
+            if range.first <= member.number && member.number <= range.last {
+                return Option::None;
+            }
+        }
+        for reserved in names.as_slice() {
+            if source[reserved.start..reserved.end]
+                .eq(in source[member.name_start..member.name_end])
+            {
+                return Option::None;
+            }
+        }
     }
     let mut duplicate_number = false;
     for left in 0..members.len() {
@@ -217,10 +390,95 @@ pub fn parse_with_enum_feature(
         package_end: header.package_end,
         allow_alias: alias,
         members,
+        reserved_names: names,
+        reserved_numbers: ranges,
     })
 }
 
 test {
+    fn test_editions_reserved_enum_spans_and_signed_ranges() -> bool {
+        let source = "edition = \"2024\"; enum E { reserved OLD, OTHER; reserved -0x80000000 to -2, 1 to max; ZERO = 0; NEG = -1; }";
+        guard let Option::Some(value) = parse(in source.as_bytes(), 2) else {
+            return false;
+        };
+        guard let Option::Some(first) = value.reserved_names.try_get(0) else {
+            return false;
+        };
+        guard let Option::Some(second) = value.reserved_names.try_get(1) else {
+            return false;
+        };
+        let bytes = source.as_bytes();
+        value.members.len() == 2
+            && value.reserved_names.len() == 2
+            && bytes[first.start..first.end].eq(in "OLD".as_bytes())
+            && bytes[second.start..second.end].eq(in "OTHER".as_bytes())
+            && value.reserved_numbers.try_get(0)
+                == Option::Some(EnumReservedRange { first: -2147483648, last: -2 })
+            && value.reserved_numbers.try_get(1)
+                == Option::Some(EnumReservedRange { first: 1, last: 2147483647 })
+    }
+
+    fn test_legacy_enum_reservations_use_quoted_identifiers() -> bool {
+        let legacy = "syntax = \"proto2\"; enum E { A = -1; reserved 'OLD', \"OTHER\"; reserved -2, 0x7fffffff; B = 1; }";
+        let proto3 = "syntax = \"proto3\"; enum E { ZERO = 0; reserved \"OLD\"; }";
+        let fragment = "enum E { A = 1; reserved \"OLD\"; }";
+        let legacy_bare = "syntax = \"proto3\"; enum E { ZERO = 0; reserved OLD; }";
+        let edition_quoted = "edition = \"2023\"; enum E { ZERO = 0; reserved \"OLD\"; }";
+        let escaped = "syntax = \"proto3\"; enum E { ZERO = 0; reserved \"O\\x4cD\"; }";
+        parse(in legacy.as_bytes(), 2) != Option::None
+            && parse(in proto3.as_bytes(), 1) != Option::None
+            && parse(in fragment.as_bytes(), 1) != Option::None
+            && parse(in legacy_bare.as_bytes(), 1) == Option::None
+            && parse(in edition_quoted.as_bytes(), 1) == Option::None
+            && parse(in escaped.as_bytes(), 1) == Option::None
+    }
+
+    fn test_enum_reservations_reject_reuse_and_overlap() -> bool {
+        let name_before = "edition = \"2023\"; enum E { ZERO = 0; reserved ZERO; }";
+        let name_after = "edition = \"2023\"; enum E { reserved ZERO; ZERO = 0; }";
+        let number_before = "edition = \"2023\"; enum E { ZERO = 0; reserved -1 to 1; }";
+        let number_after = "edition = \"2023\"; enum E { reserved 0; ZERO = 0; }";
+        let overlap = "edition = \"2023\"; enum E { ZERO = 0; reserved 1 to 3; reserved 3 to max; }";
+        let duplicate = "edition = \"2023\"; enum E { ZERO = 0; reserved OLD; reserved OLD; }";
+        parse(in name_before.as_bytes(), 2) == Option::None
+            && parse(in name_after.as_bytes(), 2) == Option::None
+            && parse(in number_before.as_bytes(), 2) == Option::None
+            && parse(in number_after.as_bytes(), 2) == Option::None
+            && parse(in overlap.as_bytes(), 2) == Option::None
+            && parse(in duplicate.as_bytes(), 2) == Option::None
+    }
+
+    fn test_enum_reservation_bounds_and_mixed_forms() -> bool {
+        let reverse = "edition = \"2024\"; enum E { ZERO = 0; reserved 3 to 2; }";
+        let low = "edition = \"2024\"; enum E { ZERO = 0; reserved -2147483649; }";
+        let high = "edition = \"2024\"; enum E { ZERO = 0; reserved 2147483648; }";
+        let mixed = "edition = \"2024\"; enum E { ZERO = 0; reserved OLD, 2; }";
+        let mixed_quoted = "edition = \"2024\"; enum E { ZERO = 0; reserved OLD, \"OTHER\"; }";
+        let bare_names = "edition = \"2024\"; enum E { ZERO = 0; reserved OLD, OTHER; }";
+        let numeric = "edition = \"2024\"; enum E { ZERO = 0; reserved 1, 2; }";
+        parse(in reverse.as_bytes(), 2) == Option::None
+            && parse(in low.as_bytes(), 2) == Option::None
+            && parse(in high.as_bytes(), 2) == Option::None
+            && parse(in mixed.as_bytes(), 2) == Option::None
+            && parse(in mixed_quoted.as_bytes(), 2) == Option::None
+            && parse(in bare_names.as_bytes(), 1) == Option::None
+            && parse(in bare_names.as_bytes(), 2) != Option::None
+            && parse(in numeric.as_bytes(), 1) == Option::None
+            && parse(in numeric.as_bytes(), 2) != Option::None
+    }
+
+    fn test_enum_reservations_preserve_alias_and_default_rules() -> bool {
+        let alias = "edition = \"2023\"; enum E { reserved OLD; reserved 1; ZERO = 0; ANOTHER = 0; option allow_alias = true; }";
+        let alias_conflict = "edition = \"2023\"; enum E { ZERO = 0; ANOTHER = 0; option allow_alias = true; reserved 0; }";
+        let nonzero = "edition = \"2024\"; enum E { reserved 0; A = 1; }";
+        let keyword = "enum E { reserved = 1; }";
+        parse(in alias.as_bytes(), 2) != Option::None
+            && parse(in alias_conflict.as_bytes(), 2) == Option::None
+            && parse(in nonzero.as_bytes(), 2) == Option::None
+            && parse_with_enum_feature(in nonzero.as_bytes(), 2, true) != Option::None
+            && parse(in keyword.as_bytes(), 1) != Option::None
+    }
+
     fn member_name_is_min(in source: Slice[u8], member: EnumMember) -> bool {
         source[member.name_start..member.name_end].eq(in "MIN".as_bytes())
     }
