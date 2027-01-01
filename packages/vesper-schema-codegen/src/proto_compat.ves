@@ -13,7 +13,7 @@ use self::proto_descriptor_graph::{
     read_descriptor_oneofs,
     read_descriptor_reservations,
 };
-use self::proto_interop_repeated::{compile_schema as compile_repeated_schema, normalized_source};
+use self::proto_interop_repeated::compile_repeated_layout;
 use self::proto_lexer::tokenize;
 use self::proto_message::{Field, Message, parse_message};
 use self::proto_presence::{
@@ -505,20 +505,35 @@ fn parses_as_message(in source: Slice[u8]) -> bool {
 // nested declarations, services and other Editions features still require
 // resolution by a complete schema compiler.
 
-// Only strip repeated encoding options after the repeated codec's semantic
-// validator accepts the complete schema. The normalized bytes retain offsets.
-fn repeated_or_original(in source: Slice[u8], max_source_bytes: u64) -> ChunkSeq[u8] {
-    if !parses_as_message(in source)
-        && compile_repeated_schema(in source, max_source_bytes) != Option::None
-    {
-        match normalized_source(in source) {
-            Option::Some(value) => return value,
-            Option::None => {},
+// Only strip options after the generator's semantic validator accepts the
+// complete schema. Both normalized bytes and resolved singular presence
+// must survive normalization; offsets still refer to the original source.
+fn normalize_for_compatibility(
+    in source: Slice[u8],
+    max_source_bytes: u64,
+    max_items: u64,
+    inout normalized: ChunkSeq[u8],
+    inout presence: ChunkSeq[ResolvedPresence],
+) {
+    if let Option::Some(value) = parse_presence(in source, max_source_bytes, max_items) {
+        normalized.extend(in value.normalized.as_slice());
+        presence.extend(in value.fields.as_slice());
+        return;
+    }
+    // Preserve the source comparator's existing raw-message profile. Only
+    // schemas with options requiring normalization use the mixed-layout route.
+    if !parses_as_message(in source) {
+        if let Option::Some(layout) = compile_repeated_layout(
+            in source,
+            max_source_bytes,
+            max_items,
+        ) {
+            normalized.extend(in layout.normalized.as_slice());
+            presence.extend(in layout.presences.as_slice());
+            return;
         }
     }
-    let mut original = ChunkSeq::new[u8]();
-    original.extend(in source);
-    original
+    normalized.extend(in source);
 }
 
 fn effective_presence(
@@ -623,22 +638,22 @@ pub fn compatible(
     }
     let mut old_normalized = ChunkSeq::new[u8]();
     let mut old_presence = ChunkSeq::new[ResolvedPresence]();
-    match parse_presence(in old_source, max_source_bytes, max_items) {
-        Option::Some(value) => {
-            old_normalized.extend(in value.normalized.as_slice());
-            old_presence.extend(in value.fields.as_slice());
-        },
-        Option::None => old_normalized = repeated_or_original(in old_source, max_source_bytes),
-    }
+    normalize_for_compatibility(
+        in old_source,
+        max_source_bytes,
+        max_items,
+        inout old_normalized,
+        inout old_presence,
+    );
     let mut new_normalized = ChunkSeq::new[u8]();
     let mut new_presence = ChunkSeq::new[ResolvedPresence]();
-    match parse_presence(in new_source, max_source_bytes, max_items) {
-        Option::Some(value) => {
-            new_normalized.extend(in value.normalized.as_slice());
-            new_presence.extend(in value.fields.as_slice());
-        },
-        Option::None => new_normalized = repeated_or_original(in new_source, max_source_bytes),
-    }
+    normalize_for_compatibility(
+        in new_source,
+        max_source_bytes,
+        max_items,
+        inout new_normalized,
+        inout new_presence,
+    );
     guard let Option::Some(old) = parse_message(in old_normalized.as_slice()) else {
         return false;
     };
@@ -871,6 +886,168 @@ test {
         let invalid = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.repeated_field_encoding = INVALID]; }";
         compatible(in packed.as_bytes(), in expanded.as_bytes(), 256, 1)
             && !compatible(in packed.as_bytes(), in invalid.as_bytes(), 256, 1)
+    }
+
+    fn test_mixed_editions_layout_wire_compatibility() -> bool {
+        let old = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; } option features.repeated_field_encoding = EXPANDED;";
+        let reordered = "edition = \"2024\"; option features.repeated_field_encoding = PACKED; option features.field_presence = IMPLICIT; message M { repeated string labels = 3; repeated fixed32 low = 1 [features.repeated_field_encoding = EXPANDED]; string name = 2 [features.field_presence = EXPLICIT]; repeated sint32 high = 9; }";
+        let unpacked = "edition = \"2024\"; option features.field_presence = IMPLICIT; option features.repeated_field_encoding = EXPANDED; message M { repeated sint32 high = 9; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let Option::Some(a) = compile_repeated_layout(in old.as_bytes(), 512, 4) else {
+            return false;
+        };
+        let Option::Some(b) = compile_repeated_layout(in reordered.as_bytes(), 512, 4) else {
+            return false;
+        };
+        let Option::Some(c) = compile_repeated_layout(in unpacked.as_bytes(), 512, 4) else {
+            return false;
+        };
+        if a.normalized.len() != old.len()
+            || b.normalized.len() != reordered.len()
+            || a.fields.len() != 4
+            || b.fields.len() != 4
+            || c.fields.len() != 4
+            || a.presences.len() != 1
+            || b.presences.len() != 1
+            || c.presences.len() != 1
+            || a.packed.len() != 4
+            || b.packed.len() != 4
+            || c.packed.len() != 4
+            || a.packed.try_get(3) != Option::Some(true)
+            || c.packed.try_get(3) != Option::Some(false)
+        {
+            return false;
+        }
+        for i in 0..a.fields.len() {
+            let Option::Some(x) = a.fields.try_get(i) else {
+                return false;
+            };
+            let Option::Some(y) = b.fields.try_get(i) else {
+                return false;
+            };
+            let Option::Some(z) = c.fields.try_get(i) else {
+                return false;
+            };
+            if x.number != y.number
+                || x.number != z.number
+                || x.kind != y.kind
+                || x.kind != z.kind
+                || x.repeated != y.repeated
+                || x.repeated != z.repeated
+                || a.packed.try_get(i) != b.packed.try_get(i)
+            {
+                return false;
+            }
+        }
+        let Option::Some(x) = a.presences.try_get(0) else {
+            return false;
+        };
+        let Option::Some(y) = b.presences.try_get(0) else {
+            return false;
+        };
+        let Option::Some(z) = c.presences.try_get(0) else {
+            return false;
+        };
+        x.number == 2
+            && y.number == 2
+            && z.number == 2
+            && x.presence == FieldPresence::ExplicitPresence
+            && y.presence == FieldPresence::ExplicitPresence
+            && z.presence == FieldPresence::ExplicitPresence
+            && compatible(in old.as_bytes(), in old.as_bytes(), 512, 4)
+            && compatible(in old.as_bytes(), in reordered.as_bytes(), 512, 4)
+            && compatible(in reordered.as_bytes(), in old.as_bytes(), 512, 4)
+            && compatible(in old.as_bytes(), in unpacked.as_bytes(), 512, 4)
+            && compatible(in unpacked.as_bytes(), in old.as_bytes(), 512, 4)
+            && !compatible(in old.as_bytes(), in reordered.as_bytes(), 512, 3)
+            && !compatible(in old.as_bytes(), in old.as_bytes(), old.len() -% 1, 4)
+    }
+
+    fn test_mixed_editions_layout_preserves_presence_and_reservations() -> bool {
+        let old = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12; reserved \"retired\"; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let implicit = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12; reserved \"retired\"; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let wrong_type = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12; reserved \"retired\"; repeated sint64 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let renamed = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12; reserved \"retired\"; repeated sint32 different = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let removed = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12, 2; reserved \"retired\", \"name\"; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let missing_name = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 10 to 12, 2; reserved \"retired\"; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; repeated fixed32 low = 1; repeated string labels = 3; }";
+        let reused = "edition = \"2024\"; option features.field_presence = IMPLICIT; message M { reserved 11 to 12; reserved \"retired\"; repeated sint32 high = 9 [features.repeated_field_encoding = PACKED]; string name = 2 [features.field_presence = EXPLICIT]; repeated fixed32 low = 1; repeated string labels = 3; uint64 next = 10; }";
+        if let Option::None = compile_repeated_layout(in old.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in implicit.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in wrong_type.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in renamed.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in removed.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in missing_name.as_bytes(), 512, 8) {
+            return false;
+        }
+        if let Option::None = compile_repeated_layout(in reused.as_bytes(), 512, 8) {
+            return false;
+        }
+        if !compatible(in old.as_bytes(), in old.as_bytes(), 512, 8) {
+            return false;
+        }
+        if !compatible(in old.as_bytes(), in removed.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in old.as_bytes(), in implicit.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in implicit.as_bytes(), in old.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in old.as_bytes(), in wrong_type.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in old.as_bytes(), in renamed.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in old.as_bytes(), in missing_name.as_bytes(), 512, 8) {
+            return false;
+        }
+        if compatible(in old.as_bytes(), in reused.as_bytes(), 512, 8) {
+            return false;
+        }
+        true
+    }
+
+    fn test_mixed_editions_layout_does_not_mask_invalid_options() -> bool {
+        let invalid_pack = "edition = \"2024\"; message M { repeated string labels = 3 [features.repeated_field_encoding = PACKED]; uint64 a = 1; }";
+        let invalid_presence = "edition = \"2024\"; message M { repeated uint64 a = 1 [features.field_presence = EXPLICIT]; string name = 2; }";
+        let duplicate = "edition = \"2024\"; option features.field_presence = IMPLICIT; option features.field_presence = EXPLICIT; message M { repeated uint64 a = 1; string name = 2; }";
+        let required = "edition = \"2024\"; message M { repeated uint64 a = 1; string name = 2 [features.field_presence = LEGACY_REQUIRED]; }";
+        if let Option::Some(_) = compile_repeated_layout(in invalid_pack.as_bytes(), 512, 4) {
+            return false;
+        }
+        if compatible(in invalid_pack.as_bytes(), in invalid_pack.as_bytes(), 512, 4) {
+            return false;
+        }
+        if let Option::Some(_) = compile_repeated_layout(in invalid_presence.as_bytes(), 512, 4) {
+            return false;
+        }
+        if compatible(in invalid_presence.as_bytes(), in invalid_presence.as_bytes(), 512, 4) {
+            return false;
+        }
+        if let Option::Some(_) = compile_repeated_layout(in duplicate.as_bytes(), 512, 4) {
+            return false;
+        }
+        if compatible(in duplicate.as_bytes(), in duplicate.as_bytes(), 512, 4) {
+            return false;
+        }
+        if let Option::Some(_) = compile_repeated_layout(in required.as_bytes(), 512, 4) {
+            return false;
+        }
+        if compatible(in required.as_bytes(), in required.as_bytes(), 512, 4) {
+            return false;
+        }
+        true
     }
 
     fn test_editions_presence_compatibility() -> bool {

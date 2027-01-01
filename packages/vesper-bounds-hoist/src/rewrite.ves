@@ -14,7 +14,6 @@
 // POOL_HOISTED (label: the access) and POOL_GUARD (label: `inclusive`,
 // `negated << 1`, `plus << 8`, `minus << 16`).
 
-use @vesper/check-data::id_slots::{IdSlots, empty_ids, grow_ids, id_at, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyPass, Types};
 use @vesper/check-data::util::{WorkVectors, return_vector, stage2_heap_mark, take_vector};
@@ -25,6 +24,7 @@ use self::encode::{POOL_GUARD, POOL_HOISTED, TypeCache, seq_class};
 use self::fun::{Fun, add, counted_access, has, inc, is_vector, n32, u32_at, u64_at, u8_at, w};
 use self::words::SeqWord;
 
+const NO_MAP: u64 = 18446744073709551615;
 const NO_HEAP_MARK: u64 = 0;
 const BLOCK_KEY_SHIFT: u32 = 32;
 const HEAD_INCOMING_START: u64 = 2;
@@ -90,12 +90,28 @@ pub fn has_access(
     fi: u64,
 ) -> bool {
     let fr = p.function(fi);
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
+    let ops_s = p.ops.as_slice();
     for b in fr.b0..add(fr.b0, fr.bc) {
-        let block = p.block(b);
+        let Option::Some(block) = blocks_s.try_get(b) else {
+            continue;
+        };
         for k in block.i0..add(block.i0, block.ic) {
-            let i = p.inst(k);
+            let Option::Some(i) = insts_s.try_get(k) else {
+                continue;
+            };
             if i.op == Op::Seq
-                && counted_access(tc.seq_class_cached(in p, in names, p.op(i.a))).is_some()
+                && counted_access(
+                    tc.seq_class_cached(
+                        in p,
+                        in names,
+                        match ops_s.try_get(i.a) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        },
+                    ),
+                ).is_some()
             {
                 return true;
             }
@@ -110,7 +126,12 @@ fn access_of(in p: Program, in names: Names, i: InstRow) -> Option[u64] {
     if i.op != Op::Seq {
         return Option::None;
     }
-    counted_access(seq_class(in p, in names, p.op(i.a)))
+    let ops_s = p.ops.as_slice();
+    let pool = match ops_s.try_get(i.a) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    counted_access(seq_class(in p, in names, pool))
 }
 
 // The label of the hoisted row of the access class `access`: the class
@@ -167,53 +188,115 @@ fn max_plus(m: u64, x: u64) -> u64 {
 
 // The header's value table: (start of its pairs, count).
 fn values_at(in p: Program, fr: FnRow) -> (u64, u64) {
+    let ops_s = p.ops.as_slice();
     let mut x = fr.ha;
-    let np = p.op(x);
-    x = inc(x);
+    let np = match ops_s.try_get(x) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    x = x +% 1;
     for i in 0..np {
-        let k = p.op(add(x, 2));
-        x = add(add(x, 6), k);
+        let k = match ops_s.try_get(x +% 2) {
+            Option::Some(val) => val,
+            Option::None => 0,
+        };
+        x = (x +% 6) +% k;
     }
-    x = add(x, 2);
-    let nb = p.op(x);
-    x = add(inc(x), nb *% 2);
-    let nc = p.op(x);
-    x = add(inc(x), nc);
-    (inc(x), p.op(x))
+    x = x +% 2;
+    let nb = match ops_s.try_get(x) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    x = (x +% 1) +% (nb *% 2);
+    let nc = match ops_s.try_get(x) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    x = (x +% 1) +% nc;
+    let nv = match ops_s.try_get(x) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    (x +% 1, nv)
 }
 
-pub fn fresh_new(in p: Program, fi: u64) -> Fresh {
+pub fn fresh_empty() -> Fresh {
+    Fresh { next_value: 0, next_token: 0, vals: ChunkSeq::new[u64](), tys: ChunkSeq::new[u32]() }
+}
+
+pub fn fresh_init_into(in p: Program, fi: u64, inout fresh: Fresh) {
+    let ops_s = p.ops.as_slice();
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
     let fr = p.function(fi);
     let mut nv: u64 = 0;
     let mut nt: u64 = 0;
     let (va, vn) = values_at(in p, fr);
     for i in 0..vn {
-        nv = max_plus(nv, p.op(add(va, i *% 2)));
+        let v = match ops_s.try_get(add(va, i *% 2)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        nv = max_plus(nv, v);
     }
     for bi in 0..fr.bc {
-        let bk = p.block(add(fr.b0, bi));
+        let Option::Some(bk) = blocks_s.try_get(add(fr.b0, bi)) else {
+            continue;
+        };
         for k in 0..bk.ic {
-            let i = p.inst(add(bk.i0, k));
-            nv = max_plus(nv, w(i.dest));
-            if i.has_token != 0 {
-                nt = max_plus(nt, i.tin);
-                nt = max_plus(nt, i.tout);
+            if let Option::Some(i) = insts_s.try_get(add(bk.i0, k)) {
+                nv = max_plus(nv, w(i.dest));
+                if i.has_token != 0 {
+                    nt = max_plus(nt, i.tin);
+                    nt = max_plus(nt, i.tout);
+                }
             }
         }
         let h = bk.ha;
-        nt = max_plus(nt, p.op(h));
-        let ni = p.op(inc(h));
+        let entry_tok = match ops_s.try_get(h) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        nt = max_plus(nt, entry_tok);
+        let ni = match ops_s.try_get(inc(h)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
         for j in 0..ni {
-            nt = max_plus(nt, p.op(add(add(h, 3), j *% 2)));
+            let itok = match ops_s.try_get(add(add(h, 3), j *% 2)) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            nt = max_plus(nt, itok);
         }
         let po = add(add(h, 2), ni *% 2);
-        nt = max_plus(nt, p.op(po));
-        let np = p.op(inc(po));
+        let out_tok = match ops_s.try_get(po) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
+        nt = max_plus(nt, out_tok);
+        let np = match ops_s.try_get(inc(po)) {
+            Option::Some(x) => x,
+            Option::None => 0,
+        };
         for j in 0..np {
-            nv = max_plus(nv, p.op(add(add(po, 2), j)));
+            let pv = match ops_s.try_get(add(add(po, 2), j)) {
+                Option::Some(x) => x,
+                Option::None => 0,
+            };
+            nv = max_plus(nv, pv);
         }
     }
-    Fresh { next_value: nv, next_token: nt, vals: ChunkSeq::new[u64](), tys: ChunkSeq::new[u32]() }
+    fresh.next_value = nv;
+    fresh.next_token = nt;
+    fresh.vals.clear();
+    fresh.tys.clear();
+}
+
+pub fn fresh_new(in p: Program, fi: u64) -> Fresh {
+    let mut fresh = fresh_empty();
+    fresh_init_into(in p, fi, inout fresh);
+    fresh
 }
 
 impl Fresh {
@@ -233,30 +316,74 @@ impl Fresh {
 }
 
 // Flat dense table: value id -> type + 1 (0 = absent).
-fn value_types(in p: Program, fr: FnRow, in fresh: Fresh) -> ChunkSeq[u32] {
-    let mut table: ChunkSeq[u32] = ChunkSeq::with_capacity[u32](fresh.next_value);
+fn value_types_into(in p: Program, fr: FnRow, in fresh: Fresh, inout table: ChunkSeq[u32]) {
+    let ops_s = p.ops.as_slice();
+    table.clear();
     table.resize(fresh.next_value, 0);
     let (va, vn) = values_at(in p, fr);
     for i in 0..vn {
-        let at = add(va, i *% 2);
-        let v = p.op(at);
+        let at = ((va) +% (i *% 2));
+        let v = match ops_s.try_get(at) {
+            Option::Some(val) => val,
+            Option::None => 0
+        };
         if v >= table.len() {
-            table.resize(inc(v), 0);
+            table.resize(((v) +% 1), 0);
         }
-        if u32_at(in table, v) == 0 {
-            let _ = table.try_set(v, n32(inc(p.op(inc(at)))));
+        if (
+            match table.try_get(v) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        )
+            == 0
+        {
+            let _ = table.try_set(
+                v,
+                wrapping_u32(
+                    (
+                        (
+                            match ops_s.try_get(((at) +% 1)) {
+                                Option::Some(val) => val,
+                                Option::None => 0
+                            }
+                        )
+                            +% 1
+                    )
+                ),
+            );
         }
     }
     for i in 0..fresh.vals.len() {
-        let v = u64_at(in fresh.vals, i);
+        let v = (
+            match fresh.vals.try_get(i) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        );
         if v >= table.len() {
-            table.resize(inc(v), 0);
+            table.resize(((v) +% 1), 0);
         }
-        if u32_at(in table, v) == 0 {
-            let _ = table.try_set(v, u32_at(in fresh.tys, i) +% 1);
+        if (
+            match table.try_get(v) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        )
+            == 0
+        {
+            let _ = table.try_set(
+                v,
+                (
+                    match fresh.tys.try_get(i) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    }
+                )
+                    +% 1,
+            );
         }
     }
-    table
 }
 
 fn typed(in table: ChunkSeq[u32], v: u64, infer: u32) -> u32 {
@@ -429,100 +556,251 @@ struct Head {
 }
 
 fn read_head(in p: Program, bk: BlockRow) -> Head {
+    let ops_s = p.ops.as_slice();
     let h = bk.ha;
-    let ni = p.op(inc(h));
+    let ni = match ops_s.try_get(h +% 1) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    let entry = match ops_s.try_get(h) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
     let mut hd = Head {
-        entry: p.op(h),
+        entry,
         inb: ChunkSeq::new[u64](),
         intok: ChunkSeq::new[u64](),
         r#out: 0,
         params: ChunkSeq::new[u64](),
     };
     for j in 0..ni {
-        hd.inb.push(p.op(add(add(h, 2), j *% 2)));
-        hd.intok.push(p.op(add(add(h, 3), j *% 2)));
+        hd.inb.push(
+            match ops_s.try_get((h +% 2) +% (j *% 2)) {
+                Option::Some(val) => val,
+                Option::None => 0,
+            },
+        );
+        hd.intok.push(
+            match ops_s.try_get((h +% 3) +% (j *% 2)) {
+                Option::Some(val) => val,
+                Option::None => 0,
+            },
+        );
     }
-    let po = add(add(h, 2), ni *% 2);
-    hd.r#out = p.op(po);
-    let np = p.op(inc(po));
+    let po = (h +% 2) +% (ni *% 2);
+    hd.r#out = match ops_s.try_get(po) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
+    let np = match ops_s.try_get(po +% 1) {
+        Option::Some(val) => val,
+        Option::None => 0,
+    };
     for j in 0..np {
-        hd.params.push(p.op(add(add(po, 2), j)));
+        hd.params.push(
+            match ops_s.try_get((po +% 2) +% j) {
+                Option::Some(val) => val,
+                Option::None => 0,
+            },
+        );
     }
     hd
 }
 
-// Writes `hd` as header words; returns (start, length).
-fn put_head(inout p.{ops, tags}: Program, in hd: Head) -> (u64, u64) {
-    let a = p.ops.len();
-    p.put(hd.entry, Tag::Raw);
-    p.put(hd.inb.len(), Tag::Raw);
-    for j in 0..hd.inb.len() {
-        p.put(u64_at(in hd.inb, j), Tag::Block);
-        p.put(u64_at(in hd.intok, j), Tag::Raw);
+fn read_head_into(
+    in p: Program,
+    bk: BlockRow,
+    inout inb: ChunkSeq[u64],
+    inout intok: ChunkSeq[u64],
+    inout params: ChunkSeq[u64],
+) -> (u64, u64) {
+    let ops_s = p.ops.as_slice();
+    let h = bk.ha;
+    let entry = match ops_s.try_get(h) {
+        Option::Some(val) => val,
+        Option::None => 0
+    };
+    let ni = match ops_s.try_get(((h) +% 1)) {
+        Option::Some(val) => val,
+        Option::None => 0
+    };
+    inb.clear();
+    intok.clear();
+    for j in 0..ni {
+        inb.push(match ops_s.try_get(((((h) +% (2))) +% (j *% 2))) {
+            Option::Some(val) => val,
+            Option::None => 0
+        });
+        intok.push(match ops_s.try_get(((((h) +% (3))) +% (j *% 2))) {
+            Option::Some(val) => val,
+            Option::None => 0
+        });
     }
-    p.put(hd.r#out, Tag::Raw);
-    p.put(hd.params.len(), Tag::Raw);
-    for j in 0..hd.params.len() {
-        p.put(u64_at(in hd.params, j), Tag::Value);
+    let po = ((((h) +% (2))) +% (ni *% 2));
+    let r#out = match ops_s.try_get(po) {
+        Option::Some(val) => val,
+        Option::None => 0
+    };
+    let np = match ops_s.try_get(((po) +% 1)) {
+        Option::Some(val) => val,
+        Option::None => 0
+    };
+    params.clear();
+    for j in 0..np {
+        params.push(match ops_s.try_get(((((po) +% (2))) +% (j))) {
+            Option::Some(val) => val,
+            Option::None => 0
+        });
+    }
+    (entry, r#out)
+}
+
+// Writes head fields as header words; returns (start, length).
+fn put_head_parts(
+    inout p.{ops, tags}: Program,
+    entry: u64,
+    in inb: ChunkSeq[u64],
+    in intok: ChunkSeq[u64],
+    r#out: u64,
+    in params: ChunkSeq[u64],
+) -> (u64, u64) {
+    let a = p.ops.len();
+    let inb_s = inb.as_slice();
+    let intok_s = intok.as_slice();
+    let params_s = params.as_slice();
+    p.ops.push(entry);
+    p.tags.push(Tag::Raw);
+    p.ops.push(inb_s.len());
+    p.tags.push(Tag::Raw);
+    for j in 0..inb_s.len() {
+        p.ops.push(match inb_s.try_get(j) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        p.tags.push(Tag::Block);
+        p.ops.push(match intok_s.try_get(j) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        p.tags.push(Tag::Raw);
+    }
+    p.ops.push(r#out);
+    p.tags.push(Tag::Raw);
+    p.ops.push(params_s.len());
+    p.tags.push(Tag::Raw);
+    for j in 0..params_s.len() {
+        p.ops.push(match params_s.try_get(j) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        });
+        p.tags.push(Tag::Value);
     }
     (a, p.ops.len() -% a)
 }
 
-// A dense map from ids to ids; an id with no entry maps to itself.
-fn dmap_set(inout m: IdSlots, k: u64, v: u64) {
-    grow_ids(inout m, inc(k));
-    set_id(inout m, k, n32(v));
+// Writes `hd` as header words; returns (start, length).
+fn put_head(inout p.{ops, tags}: Program, in hd: Head) -> (u64, u64) {
+    put_head_parts(inout p, hd.entry, in hd.inb, in hd.intok, hd.r#out, in hd.params)
 }
 
-fn dmap_get(in m: IdSlots, k: u64) -> u64 {
-    match id_at(in m, k) {
-        Option::Some(v) => w(v),
-        Option::None => k,
+fn dmap_set(inout m: ChunkSeq[u64], k: u64, v: u64) {
+    if k >= m.len() {
+        m.resize(inc(k), NO_MAP);
     }
+    let _ = m.try_set(k, v);
+}
+
+fn dmap_get(in m: ChunkSeq[u64], k: u64) -> u64 {
+    if k < m.len() {
+        let v = u64_at(in m, k);
+        if v != NO_MAP {
+            return v;
+        }
+    }
+    k
+}
+
+fn dmap_get_s(in m: Slice[u64], k: u64) -> u64 {
+    if k < m.len() {
+        let v = match m.try_get(k) {
+            Option::Some(val) => val,
+            Option::None => NO_MAP
+        };
+        if v != NO_MAP {
+            return v;
+        }
+    }
+    k
 }
 
 // Copies words [a, a+n) verbatim without mapping.
-fn copy_words_plain(inout p: Program, a: u64, n: u64) -> u64 {
+fn copy_words_plain(inout p.{ops, tags}: Program, a: u64, n: u64) -> u64 {
     let start = p.ops.len();
     for i in 0..n {
-        p.put(p.op(add(a, i)), p.tag(add(a, i)));
+        let idx = add(a, i);
+        let x = match p.ops.try_get(idx) {
+            Option::Some(val) => val,
+            Option::None => 0
+        };
+        let t = match p.tags.try_get(idx) {
+            Option::Some(val) => val,
+            Option::None => Tag::Raw
+        };
+        p.ops.push(x);
+        p.tags.push(t);
     }
     start
 }
 
-// Copies words [a, a+n) mapping values through `vm` and blocks through
-// `bm` (`bm` keys are original blocks); returns the copy's start.
+// Copies words [a, a+n) mapping values through `vm_s` and blocks through
+// `bm_s` (`bm_s` keys are original blocks); returns the copy's start.
 fn copy_words_dense(
-    inout p: Program,
+    inout p.{ops, tags}: Program,
     a: u64,
     n: u64,
-    in vm: IdSlots,
-    in bm: IdSlots,
+    in vm_s: Slice[u64],
+    in bm_s: Slice[u64],
+    has_bm: bool,
     handle_none: bool,
 ) -> u64 {
     let start = p.ops.len();
     for i in 0..n {
-        let x = p.op(add(a, i));
-        let t = p.tag(add(a, i));
+        let idx = ((a) +% (i));
+        let x = match p.ops.try_get(idx) {
+            Option::Some(val) => val,
+            Option::None => 0
+        };
+        let t = match p.tags.try_get(idx) {
+            Option::Some(val) => val,
+            Option::None => Tag::Raw
+        };
         let y = if t == Tag::Value && !(handle_none && i == 1) {
-            dmap_get(in vm, x)
-        } else if t == Tag::Block {
-            dmap_get(in bm, x)
+            dmap_get_s(in vm_s, x)
+        } else if has_bm && t == Tag::Block {
+            dmap_get_s(in bm_s, x)
         } else {
             x
         };
-        p.put(y, t);
+        p.ops.push(y);
+        p.tags.push(t);
     }
     start
 }
 
 // A block's drop entries in one of the trailer's maps.
 fn skip_drop(in p: Program, x: u64) -> u64 {
-    let kind = drop_kind(p.op(x));
+    let kind = drop_kind(
+        (
+            match p.ops.try_get(x) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        )
+    );
     if kind == 1 || kind == 2 {
-        return add(x, 4);
+        return ((x) +% (4));
     }
-    add(x, 3)
+    ((x) +% (3))
 }
 
 // The new trailer: the old one with the copies' box drops added.
@@ -530,43 +808,78 @@ fn put_trailer(
     inout work.{words}: WorkVectors,
     inout p: Program,
     fr: FnRow,
-    in bm: IdSlots,
-    in vm: IdSlots,
+    in bm: ChunkSeq[u64],
+    in vm: ChunkSeq[u64],
     in copies: ChunkSeq[u64],
 ) -> (u64, u64) {
     let start = p.ops.len();
     let mut x = fr.ta;
     // call slots, join slots: as they are
-    let ns = p.op(x);
-    let mut y = add(inc(x), ns *% 5);
-    let nj = p.op(y);
-    y = inc(y);
+    let ns = (
+        match p.ops.try_get(x) {
+            Option::Some(val) => val,
+            Option::None => 0
+        }
+    );
+    let mut y = ((((x) +% 1)) +% (ns *% 5));
+    let nj = (
+        match p.ops.try_get(y) {
+            Option::Some(val) => val,
+            Option::None => 0
+        }
+    );
+    y = ((y) +% 1);
     for i in 0..nj {
-        let k = p.op(inc(y));
-        y = add(y, 2);
+        let k = (
+            match p.ops.try_get(((y) +% 1)) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        );
+        y = ((y) +% (2));
         for j in 0..k {
-            let m = p.op(add(y, 2));
-            y = add(add(y, 3), m *% 3);
+            let m = (
+                match p.ops.try_get(((y) +% (2))) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                }
+            );
+            y = ((((y) +% (3))) +% (m *% 3));
         }
     }
     let first = copy_words_plain(inout p, x, y -% x);
-    let empty_bm = empty_ids(0);
+    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // the two instruction drop maps, then the terminator map
     for which in 0..3 {
-        let n = p.op(y);
-        let mut z = inc(y);
+        let n = (
+            match p.ops.try_get(y) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }
+        );
+        let mut z = ((y) +% 1);
         // entries: (block, start, end)
         let mut eb = take_vector[u64](inout work.words);
         let mut es = take_vector[u64](inout work.words);
         let mut ee = take_vector[u64](inout work.words);
         for i in 0..n {
             let s0 = z;
-            let b = p.op(z);
-            let k = p.op(inc(z));
-            z = add(z, 2);
+            let b = (
+                match p.ops.try_get(z) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                }
+            );
+            let k = (
+                match p.ops.try_get(((z) +% 1)) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                }
+            );
+            z = ((z) +% (2));
             for j in 0..k {
                 if which < 2 {
-                    z = skip_drop(in p, inc(z));
+                    z = skip_drop(in p, ((z) +% 1));
                 } else {
                     z = skip_drop(in p, z);
                 }
@@ -579,29 +892,67 @@ fn put_trailer(
         let mut extra: u64 = 0;
         if !eb.is_empty() {
             for i in 0..copies.len() {
-                let b = u64_at(in copies, i);
+                let b = (
+                    match copies.try_get(i) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    }
+                );
                 for e in 0..eb.len() {
-                    if u64_at(in eb, e) == b {
-                        extra = inc(extra);
+                    if (
+                        match eb.try_get(e) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        }
+                    )
+                        == b
+                    {
+                        extra = ((extra) +% 1);
                     }
                 }
             }
         }
-        p.put(add(n, extra), Tag::Raw);
-        let body = copy_words_plain(inout p, inc(y), z -% inc(y));
+        p.put(((n) +% (extra)), Tag::Raw);
+        let body = copy_words_plain(inout p, ((y) +% 1), z -% ((y) +% 1));
         if !eb.is_empty() {
             for i in 0..copies.len() {
-                let b = u64_at(in copies, i);
+                let b = (
+                    match copies.try_get(i) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    }
+                );
                 for e in 0..eb.len() {
-                    if u64_at(in eb, e) == b {
-                        let s0 = u64_at(in es, e);
+                    if (
+                        match eb.try_get(e) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        }
+                    )
+                        == b
+                    {
+                        let s0 = (
+                            match es.try_get(e) {
+                                Option::Some(val) => val,
+                                Option::None => 0
+                            }
+                        );
                         p.put(dmap_get(in bm, b), Tag::Block);
+                        let vm_s = vm.as_slice();
+                        let empty_bm_s = empty_bm.as_slice();
                         let rest = copy_words_dense(
                             inout p,
-                            inc(s0),
-                            u64_at(in ee, e) -% inc(s0),
-                            in vm,
-                            in empty_bm,
+                            ((s0) +% 1),
+                            (
+                                match ee.try_get(e) {
+                                    Option::Some(val) => val,
+                                    Option::None => 0
+                                }
+                            )
+                                -% ((s0) +% 1),
+                            in vm_s,
+                            in empty_bm_s,
+                            false,
                             false,
                         );
                     }
@@ -621,14 +972,32 @@ fn put_fn_header(inout p: Program, fr: FnRow, in fresh: Fresh) -> (u64, u64) {
     let (va, vn) = values_at(in p, fr);
     let start = p.ops.len();
     let pre = copy_words_plain(inout p, fr.ha, (va -% 1) -% fr.ha);
-    p.put(add(vn, fresh.vals.len()), Tag::Raw);
+    p.put(((vn) +% (fresh.vals.len())), Tag::Raw);
     let old = copy_words_plain(inout p, va, vn *% 2);
     for i in 0..fresh.vals.len() {
-        p.put(u64_at(in fresh.vals, i), Tag::Value);
-        p.put(w(u32_at(in fresh.tys, i)), Tag::Type);
+        p.put(
+            (
+                match fresh.vals.try_get(i) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                }
+            ),
+            Tag::Value,
+        );
+        p.put(
+            widen_u64(
+                (
+                    match fresh.tys.try_get(i) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    }
+                )
+            ),
+            Tag::Type,
+        );
     }
-    let end = add(va, vn *% 2);
-    let rest = copy_words_plain(inout p, end, add(fr.ha, fr.hn) -% end);
+    let end = ((va) +% (vn *% 2));
+    let rest = copy_words_plain(inout p, end, ((fr.ha) +% (fr.hn)) -% end);
     (start, p.ops.len() -% start)
 }
 
@@ -652,7 +1021,7 @@ impl Convert {
 // `copy_loop`: ends `pre` with the guard and adds the fast copy of `blocks`
 // (headed by `h`) that the guard enters.
 pub fn copy_loop(
-    inout work.{words}: WorkVectors,
+    inout work.{bytes, ids, words}: WorkVectors,
     inout p: Program,
     fi: u64,
     h: u64,
@@ -667,66 +1036,125 @@ pub fn copy_loop(
 ) {
     let fr = p.function(fi);
     let base = fr.bc;
-    let mut bm = empty_ids(base);
+    let empty_block = BlockRow {
+        ha: 0,
+        hn: 0,
+        i0: 0,
+        ic: 0,
+        term: Term::Unreachable,
+        ta: 0,
+        tn: 0,
+    };
+    let empty_inst = InstRow {
+        dest: 0,
+        ty: 0,
+        s0: 0,
+        s1: 0,
+        has_token: 0,
+        tin: 0,
+        tout: 0,
+        fallible: 0,
+        op: Op::Unit,
+        a: 0,
+        n: 0,
+    };
+    let mut bm = take_vector[u64](inout work.words);
+    bm.resize(base, NO_MAP);
     for k in 0..blocks.len() {
-        dmap_set(inout bm, w(u32_at(in blocks, k)), add(base, k));
+        dmap_set(
+            inout bm,
+            widen_u64(match blocks.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => 0
+            }),
+            ((base) +% (k)),
+        );
     }
-    let mut vm = empty_ids(fresh.next_value);
-    let mut tm = empty_ids(fresh.next_token);
-    let empty_bm = empty_ids(0);
-    let types = value_types(in p, fr, in fresh);
+    let mut vm = take_vector[u64](inout work.words);
+    vm.resize(fresh.next_value, NO_MAP);
+    let mut tm = take_vector[u64](inout work.words);
+    tm.resize(fresh.next_token, NO_MAP);
+    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut types = take_vector[u32](inout work.ids);
+    value_types_into(in p, fr, in fresh, inout types);
     let mut copied_insts: u64 = 0;
     let mut copied_ops: u64 = 0;
-    for k in 0..blocks.len() {
-        let b = w(u32_at(in blocks, k));
-        let bk = p.block(add(fr.b0, b));
-        copied_insts = add(copied_insts, bk.ic);
-        copied_ops = add(copied_ops, add(bk.hn, bk.tn));
-        let h_at = bk.ha;
-        let entry_tok = p.op(h_at);
-        let ni = p.op(inc(h_at));
-        let po = add(add(h_at, HEAD_INCOMING_START), ni *% HEAD_PAIR_STRIDE);
-        let np = p.op(inc(po));
-        for j in 0..np {
-            let v = p.op(add(add(po, HEAD_PARAMS_OFFSET), j));
-            let ty = typed(in types, v, infer);
-            let n = fresh.value(ty);
-            dmap_set(inout vm, v, n);
-        }
-        // Every value the copy defines gets a fresh id, as its parameters
-        // do (`copy_loop`, #2022).
-        for q in 0..bk.ic {
-            let i = p.inst(add(bk.i0, q));
-            copied_ops = add(copied_ops, i.n);
-            let v = w(i.dest);
-            let ty = typed(in types, v, infer);
-            let n = fresh.value(ty);
-            dmap_set(inout vm, v, n);
-        }
-        let t0 = fresh.token();
-        dmap_set(inout tm, entry_tok, t0);
-        for q in 0..bk.ic {
-            let i = p.inst(add(bk.i0, q));
-            if i.has_token != 0 && i.tin != i.tout {
-                let t = fresh.token();
-                dmap_set(inout tm, i.tout, t);
+    let _ = {
+        let blocks_s = p.blocks.as_slice();
+        let insts_s = p.insts.as_slice();
+        let ops_s = p.ops.as_slice();
+        for k in 0..blocks.len() {
+            let b = widen_u64(match blocks.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => 0
+            });
+            let Option::Some(bk) = blocks_s.try_get(((fr.b0) +% (b))) else {
+                continue;
+            };
+            copied_insts = ((copied_insts) +% (bk.ic));
+            copied_ops = ((copied_ops) +% (((bk.hn) +% (bk.tn))));
+            let h_at = bk.ha;
+            let entry_tok = match ops_s.try_get(h_at) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let ni = match ops_s.try_get((h_at +% 1)) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            let po = ((((h_at) +% (HEAD_INCOMING_START))) +% (ni *% HEAD_PAIR_STRIDE));
+            let np = match ops_s.try_get((po +% 1)) {
+                Option::Some(val) => val,
+                Option::None => 0
+            };
+            for j in 0..np {
+                let v = match ops_s.try_get(((((po) +% (HEAD_PARAMS_OFFSET))) +% (j))) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                let ty = typed(in types, v, infer);
+                let n = fresh.value(ty);
+                dmap_set(inout vm, v, n);
+            }
+            let t0 = fresh.token();
+            dmap_set(inout tm, entry_tok, t0);
+            // Every value the copy defines gets a fresh id, as its parameters
+            // do (`copy_loop`, #2022).
+            for q in 0..bk.ic {
+                let Option::Some(i) = insts_s.try_get(((bk.i0) +% (q))) else {
+                    continue;
+                };
+                copied_ops = ((copied_ops) +% (i.n));
+                let v = widen_u64(i.dest);
+                let ty = typed(in types, v, infer);
+                let n = fresh.value(ty);
+                dmap_set(inout vm, v, n);
+                if i.has_token != 0 && i.tin != i.tout {
+                    let t = fresh.token();
+                    dmap_set(inout tm, i.tout, t);
+                }
             }
         }
-    }
-    let append_blocks = stage2_heap_mark() == NO_HEAP_MARK && add(fr.b0, base) == p.blocks.len();
-    let pre_ic = p.block(add(fr.b0, pre)).ic;
-    p.insts.reserve(add(copied_insts, add(pre_ic, guards.rows.len())));
-    let ops_reserve = add(
-        add(copied_ops, add(fr.hn, fr.tn)),
-        add(fresh.vals.len() *% HEADER_VALUE_PAIR_WORDS, BRANCH_TERM_WORDS),
-    );
+    };
+    return_vector[u32](inout work.ids, sink types);
+    let append_blocks = stage2_heap_mark() == NO_HEAP_MARK && ((fr.b0) +% (base)) == p.blocks.len();
+    let pre_ic = (
+        match p.blocks.try_get((fr.b0) +% (pre)) {
+            Option::Some(val) => val,
+            Option::None => empty_block,
+        }
+    )
+        .ic;
+    p.insts.reserve(((copied_insts) +% (((pre_ic) +% (guards.rows.len())))));
+    let ops_reserve = ((((copied_ops) +% (((fr.hn) +% (fr.tn)))))
+        +% (((fresh.vals.len() *% HEADER_VALUE_PAIR_WORDS) +% (BRANCH_TERM_WORDS))));
     p.ops.reserve(ops_reserve);
     p.tags.reserve(ops_reserve);
     p.blocks.reserve(
         if append_blocks {
             blocks.len()
         } else {
-            add(base, blocks.len())
+            ((base) +% (blocks.len()))
         }
     );
     // The copies: (header, instructions, terminator) rows, and the exits.
@@ -735,109 +1163,194 @@ pub fn copy_loop(
     let mut exit_s = take_vector[u64](inout work.words);
     let mut exit_from = take_vector[u64](inout work.words);
     let mut exit_tok = take_vector[u64](inout work.words);
-    let mut is_exit: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](base);
+    let mut hd_inb = take_vector[u64](inout work.words);
+    let mut hd_intok = take_vector[u64](inout work.words);
+    let mut hd_params = take_vector[u64](inout work.words);
+    let mut nh_inb = take_vector[u64](inout work.words);
+    let mut nh_intok = take_vector[u64](inout work.words);
+    let mut nh_params = take_vector[u64](inout work.words);
+    let mut is_exit = take_vector[u8](inout work.bytes);
     is_exit.resize(base, 0);
-    for k in 0..blocks.len() {
-        let b = w(u32_at(in blocks, k));
-        let bk = p.block(add(fr.b0, b));
-        let hd = read_head(in p, bk);
-        let mut nh = Head {
-            entry: dmap_get(in tm, hd.entry),
-            inb: ChunkSeq::with_capacity[u64](inc(hd.inb.len())),
-            intok: ChunkSeq::with_capacity[u64](inc(hd.intok.len())),
-            r#out: dmap_get(in tm, hd.r#out),
-            params: ChunkSeq::with_capacity[u64](hd.params.len()),
-        };
-        for j in 0..hd.params.len() {
-            nh.params.push(dmap_get(in vm, u64_at(in hd.params, j)));
-        }
-        for j in 0..hd.inb.len() {
-            let s = u64_at(in hd.inb, j);
-            // Only edges from inside the loop are copied.
-            if has(in blocks, n32(s)) {
-                nh.inb.push(dmap_get(in bm, s));
-                nh.intok.push(dmap_get(in tm, u64_at(in hd.intok, j)));
+    let _ = {
+        let vm_s = vm.as_slice();
+        let tm_s = tm.as_slice();
+        let bm_s = bm.as_slice();
+        let empty_bm_s = empty_bm.as_slice();
+        let has_bm = !bm_s.is_empty();
+        for k in 0..blocks.len() {
+            let b = widen_u64(match blocks.try_get(k) {
+                Option::Some(val) => val,
+                Option::None => 0
+            });
+            let bk = match p.blocks.try_get(((fr.b0) +% (b))) {
+                Option::Some(val) => val,
+                Option::None => empty_block
+            };
+            let (hd_entry, hd_out) = read_head_into(
+                in p,
+                bk,
+                inout hd_inb,
+                inout hd_intok,
+                inout hd_params,
+            );
+            nh_inb.clear();
+            nh_intok.clear();
+            nh_params.clear();
+            let nh_entry = dmap_get_s(in tm_s, hd_entry);
+            let nh_out = dmap_get_s(in tm_s, hd_out);
+            for j in 0..hd_params.len() {
+                nh_params.push(dmap_get_s(
+                    in vm_s,
+                    match hd_params.try_get(j) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    },
+                ));
             }
-        }
-        if b == h {
-            nh.inb.push(pre);
-            nh.intok.push(guard_token);
-        }
-        let (ha, hn) = put_head(inout p, in nh);
-        let i0 = p.insts.len();
-        for q in 0..bk.ic {
-            let mut i = p.inst(add(bk.i0, q));
-            let handle_none = i.op == Op::Handle && p.op(i.a) == 0;
-            let a = copy_words_dense(inout p, i.a, i.n, in vm, in empty_bm, handle_none);
-            if i.op == Op::Seq {
-                let key = if conv.by_value {
-                    w(i.dest)
-                } else {
-                    wrapping_shl_u64(b, BLOCK_KEY_SHIFT) | q
+            for j in 0..hd_inb.len() {
+                let s = match hd_inb.try_get(j) {
+                    Option::Some(val) => val,
+                    Option::None => 0
                 };
-                if let Option::Some(at) = conv.keys.find(key) {
-                    let label = hoisted_label(u64_at(in conv.keys.vals, at));
-                    let e = pool_entry(inout p, POOL_HOISTED, label);
-                    set_word(inout p, a, e);
-                    i.fallible = 0;
+                // Only edges from inside the loop are copied.
+                if has(in blocks, n32(s)) {
+                    nh_inb.push(dmap_get_s(in bm_s, s));
+                    nh_intok.push(dmap_get_s(
+                        in tm_s,
+                        match hd_intok.try_get(j) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        },
+                    ));
                 }
             }
-            i.a = a;
-            i.dest = n32(dmap_get(in vm, w(i.dest)));
-            if i.has_token != 0 {
-                i.tin = dmap_get(in tm, i.tin);
-                i.tout = dmap_get(in tm, i.tout);
+            if b == h {
+                nh_inb.push(pre);
+                nh_intok.push(guard_token);
             }
-            p.insts.push(i);
-        }
-        let ta = copy_words_dense(inout p, bk.ta, bk.tn, in vm, in bm, false);
-        let row = BlockRow { ha, hn, i0, ic: bk.ic, term: bk.term, ta, tn: bk.tn };
-        copy_rows.push(row);
-        let copy_blk = add(base, k);
-        if bk.term == Term::Jump {
-            let s = p.op(ta);
-            if s < base {
-                exit_s.push(s);
-                exit_from.push(copy_blk);
-                exit_tok.push(nh.r#out);
-                let _ = is_exit.try_set(s, 1);
+            let (ha, hn) = put_head_parts(
+                inout p,
+                nh_entry,
+                in nh_inb,
+                in nh_intok,
+                nh_out,
+                in nh_params,
+            );
+            let i0 = p.insts.len();
+            for q in 0..bk.ic {
+                let mut i = match p.insts.try_get(((bk.i0) +% (q))) {
+                    Option::Some(val) => val,
+                    Option::None => empty_inst
+                };
+                let handle_none = i.op == Op::Handle
+                    && (
+                        match p.ops.try_get(i.a) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        }
+                    )
+                        == 0;
+                let a = copy_words_dense(
+                    inout p,
+                    i.a,
+                    i.n,
+                    in vm_s,
+                    in empty_bm_s,
+                    false,
+                    handle_none,
+                );
+                if i.op == Op::Seq {
+                    let key = if conv.by_value {
+                        widen_u64(i.dest)
+                    } else {
+                        wrapping_shl_u64(b, BLOCK_KEY_SHIFT) | q
+                    };
+                    if let Option::Some(at) = conv.keys.find(key) {
+                        let label = hoisted_label(match conv.keys.vals.try_get(at) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        });
+                        let e = pool_entry(inout p, POOL_HOISTED, label);
+                        set_word(inout p, a, e);
+                        i.fallible = 0;
+                    }
+                }
+                i.a = a;
+                i.dest = wrapping_u32(dmap_get_s(in vm_s, widen_u64(i.dest)));
+                if i.has_token != 0 {
+                    i.tin = dmap_get_s(in tm_s, i.tin);
+                    i.tout = dmap_get_s(in tm_s, i.tout);
+                }
+                p.insts.push(i);
             }
-        } else if bk.term == Term::Branch {
-            let s0 = p.op(inc(ta));
-            if s0 < base {
-                exit_s.push(s0);
-                exit_from.push(copy_blk);
-                exit_tok.push(nh.r#out);
-                let _ = is_exit.try_set(s0, 1);
-            }
-            let s1 = p.op(add(ta, 2));
-            if s1 < base {
-                exit_s.push(s1);
-                exit_from.push(copy_blk);
-                exit_tok.push(nh.r#out);
-                let _ = is_exit.try_set(s1, 1);
-            }
-        } else if bk.term == Term::Match {
-            for j in 0..bk.tn {
-                if p.tag(add(ta, j)) == Tag::Block {
-                    let s = p.op(add(ta, j));
-                    if s < base {
-                        exit_s.push(s);
-                        exit_from.push(copy_blk);
-                        exit_tok.push(nh.r#out);
-                        let _ = is_exit.try_set(s, 1);
+            let ta = copy_words_dense(inout p, bk.ta, bk.tn, in vm_s, in bm_s, has_bm, false);
+            let row = BlockRow { ha, hn, i0, ic: bk.ic, term: bk.term, ta, tn: bk.tn };
+            copy_rows.push(row);
+            let copy_blk = ((base) +% (k));
+            if bk.term == Term::Jump {
+                let s = match p.ops.try_get(ta) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                if s < base {
+                    exit_s.push(s);
+                    exit_from.push(copy_blk);
+                    exit_tok.push(nh_out);
+                    let _ = is_exit.try_set(s, 1);
+                }
+            } else if bk.term == Term::Branch {
+                let s0 = match p.ops.try_get((ta +% 1)) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                if s0 < base {
+                    exit_s.push(s0);
+                    exit_from.push(copy_blk);
+                    exit_tok.push(nh_out);
+                    let _ = is_exit.try_set(s0, 1);
+                }
+                let s1 = match p.ops.try_get(((ta) +% (2))) {
+                    Option::Some(val) => val,
+                    Option::None => 0
+                };
+                if s1 < base {
+                    exit_s.push(s1);
+                    exit_from.push(copy_blk);
+                    exit_tok.push(nh_out);
+                    let _ = is_exit.try_set(s1, 1);
+                }
+            } else if bk.term == Term::Match {
+                for j in 0..bk.tn {
+                    let tg = match p.tags.try_get(ta +% j) {
+                        Option::Some(val) => val,
+                        Option::None => 0,
+                    };
+                    if tg == Tag::Block {
+                        let s = match p.ops.try_get(((ta) +% (j))) {
+                            Option::Some(val) => val,
+                            Option::None => 0
+                        };
+                        if s < base {
+                            exit_s.push(s);
+                            exit_from.push(copy_blk);
+                            exit_tok.push(nh_out);
+                            let _ = is_exit.try_set(s, 1);
+                        }
                     }
                 }
             }
         }
-    }
+    };
     // The function's blocks: the originals (some changed), then the copies.
     let b0 = if append_blocks {
         fr.b0
     } else {
         let start = p.blocks.len();
         for bi in 0..base {
-            let bk = p.block(add(fr.b0, bi));
+            let bk = match p.blocks.try_get(((fr.b0) +% (bi))) {
+                Option::Some(val) => val,
+                Option::None => empty_block
+            };
             p.blocks.push(bk);
         }
         start
@@ -845,82 +1358,149 @@ pub fn copy_loop(
     for k in 0..copy_rows.len() {
         let row = match copy_rows.try_get(k) {
             Option::Some(x) => x,
-            Option::None => p.block(0),
+            Option::None => match p.blocks.try_get(0) {
+                Option::Some(val) => val,
+                Option::None => empty_block
+            },
         };
         p.blocks.push(row);
     }
     // Exits gain the copy's edges; the header's edge from `pre` carries the
     // guard's token. Skip read_head for untouched blocks.
     for bi in 0..base {
-        if u8_at(in is_exit, bi) == 0 && bi != h && bi != pre {
+        let exit_flag = match is_exit.try_get(bi) {
+            Option::Some(val) => val,
+            Option::None => 0,
+        };
+        if exit_flag == 0 && bi != h && bi != pre {
             continue;
         }
         let mut touched = false;
-        let bk = p.block(add(b0, bi));
-        let mut hd = read_head(in p, bk);
-        if u8_at(in is_exit, bi) != 0 {
+        let bk = match p.blocks.try_get(((b0) +% (bi))) {
+            Option::Some(val) => val,
+            Option::None => empty_block
+        };
+        let (hd_entry, hd_out_in) = read_head_into(
+            in p,
+            bk,
+            inout hd_inb,
+            inout hd_intok,
+            inout hd_params,
+        );
+        let mut hd_out = hd_out_in;
+        if exit_flag != 0 {
             for j in 0..exit_s.len() {
-                if u64_at(in exit_s, j) == bi {
-                    hd.inb.push(u64_at(in exit_from, j));
-                    hd.intok.push(u64_at(in exit_tok, j));
+                let es = match exit_s.try_get(j) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                };
+                if es == bi {
+                    hd_inb.push(match exit_from.try_get(j) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    });
+                    hd_intok.push(match exit_tok.try_get(j) {
+                        Option::Some(val) => val,
+                        Option::None => 0
+                    });
                     touched = true;
                 }
             }
         }
         if bi == h {
-            for j in 0..hd.inb.len() {
-                if u64_at(in hd.inb, j) == pre {
-                    let ok = hd.intok.try_set(j, guard_token);
+            for j in 0..hd_inb.len() {
+                let hb = match hd_inb.try_get(j) {
+                    Option::Some(val) => val,
+                    Option::None => 0,
+                };
+                if hb == pre {
+                    let ok = hd_intok.try_set(j, guard_token);
                     touched = true;
                 }
             }
         }
         if bi == pre {
-            hd.r#out = guard_token;
+            hd_out = guard_token;
             touched = true;
         }
         if touched {
-            let (ha, hn) = put_head(inout p, in hd);
-            let mut row = p.block(add(b0, bi));
+            let (ha, hn) = put_head_parts(
+                inout p,
+                hd_entry,
+                in hd_inb,
+                in hd_intok,
+                hd_out,
+                in hd_params,
+            );
+            let mut row = match p.blocks.try_get(((b0) +% (bi))) {
+                Option::Some(val) => val,
+                Option::None => empty_block
+            };
             row.ha = ha;
             row.hn = hn;
-            set_block(inout p, add(b0, bi), row);
+            set_block(inout p, ((b0) +% (bi)), row);
         }
     }
     // The preheader: its instructions, the guard's, and the branch.
-    let mut prow = p.block(add(b0, pre));
+    let mut prow = match p.blocks.try_get(((b0) +% (pre))) {
+        Option::Some(val) => val,
+        Option::None => empty_block
+    };
     let i0 = p.insts.len();
     for q in 0..prow.ic {
-        let i = p.inst(add(prow.i0, q));
+        let i = match p.insts.try_get(((prow.i0) +% (q))) {
+            Option::Some(val) => val,
+            Option::None => empty_inst
+        };
         p.insts.push(i);
     }
     for q in 0..guards.rows.len() {
         let i = match guards.rows.try_get(q) {
             Option::Some(x) => x,
-            Option::None => p.inst(0),
+            Option::None => match p.insts.try_get(0) {
+                Option::Some(val) => val,
+                Option::None => empty_inst
+            },
         };
         p.insts.push(i);
     }
     prow.i0 = i0;
-    prow.ic = add(prow.ic, guards.rows.len());
+    prow.ic = ((prow.ic) +% (guards.rows.len()));
     prow.term = Term::Branch;
     prow.ta = p.ops.len();
     p.put(guard, Tag::Value);
     p.put(dmap_get(in bm, h), Tag::Block);
     p.put(h, Tag::Block);
     prow.tn = 3;
-    set_block(inout p, add(b0, pre), prow);
+    set_block(inout p, ((b0) +% (pre)), prow);
     // The function row: new blocks, the trailer with the copies' drops, the
     // header with the new values.
     let mut copies = take_vector[u64](inout work.words);
     for k in 0..blocks.len() {
-        copies.push(w(u32_at(in blocks, k)));
+        copies.push(widen_u64(match blocks.try_get(k) {
+            Option::Some(val) => val,
+            Option::None => 0
+        }));
     }
     let (ta, tn) = put_trailer(inout work, inout p, fr, in bm, in vm, in copies);
     let (ha, hn) = put_fn_header(inout p, fr, in fresh);
-    set_fn(inout p, fi, FnRow { name: fr.name, ha, hn, b0, bc: add(base, blocks.len()), ta, tn });
+    set_fn(
+        inout p,
+        fi,
+        FnRow { name: fr.name, ha, hn, b0, bc: ((base) +% (blocks.len())), ta, tn },
+    );
     return_vector[u64](inout work.words, sink copies);
+    return_vector[u64](inout work.words, sink nh_params);
+    return_vector[u64](inout work.words, sink nh_intok);
+    return_vector[u64](inout work.words, sink nh_inb);
+    return_vector[u64](inout work.words, sink hd_params);
+    return_vector[u64](inout work.words, sink hd_intok);
+    return_vector[u64](inout work.words, sink hd_inb);
     return_vector[u64](inout work.words, sink exit_tok);
     return_vector[u64](inout work.words, sink exit_from);
     return_vector[u64](inout work.words, sink exit_s);
+    return_vector[u64](inout work.words, sink tm);
+    return_vector[u64](inout work.words, sink vm);
+    return_vector[u64](inout work.words, sink bm);
+    return_vector[u8](inout work.bytes, sink is_exit);
 }

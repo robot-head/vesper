@@ -5,6 +5,23 @@
 
 const QUOTE: u8 = 34;
 const BACKSLASH: u8 = 92;
+const CONTROL_LIMIT: u8 = 32;
+const SLASH: u8 = 47;
+// UTF-8 lead/continuation ranges; exclude overlong encodings, surrogate
+// scalars, and values past U+10FFFF before any bytes are decoded.
+const UTF8_TRAIL_FIRST: u8 = 0x80;
+const UTF8_TRAIL_LAST: u8 = 0xbf;
+const UTF8_TWO_FIRST: u8 = 0xc2;
+const UTF8_TWO_LAST: u8 = 0xdf;
+const UTF8_THREE_FIRST: u8 = 0xe0;
+const UTF8_THREE_LAST: u8 = 0xef;
+const UTF8_SURROGATE_LEAD: u8 = 0xed;
+const UTF8_THREE_MIN_SECOND: u8 = 0xa0;
+const UTF8_SURROGATE_MAX_SECOND: u8 = 0x9f;
+const UTF8_FOUR_FIRST: u8 = 0xf0;
+const UTF8_FOUR_LAST: u8 = 0xf4;
+const UTF8_FOUR_MIN_SECOND: u8 = 0x90;
+const UTF8_FOUR_MAX_SECOND: u8 = 0x8f;
 const COMMA: u8 = 44;
 const COLON: u8 = 58;
 const OPEN_BRACE: u8 = 123;
@@ -73,9 +90,101 @@ pub fn skip_space(in b: Slice[u8], at: u64) -> u64 {
     }
 }
 
-// The position after the string that starts at `at`, or None when it does not
-// end.
+// The position after one raw multibyte UTF-8 scalar in a string.
+fn skip_utf8(in b: Slice[u8], at: u64, lead: u8) -> Option[u64] {
+    let (width, second_min, second_max) = if lead >= UTF8_TWO_FIRST && lead <= UTF8_TWO_LAST {
+        (2u64, UTF8_TRAIL_FIRST, UTF8_TRAIL_LAST)
+    } else if lead >= UTF8_THREE_FIRST && lead <= UTF8_THREE_LAST {
+        (
+            3u64,
+            if lead == UTF8_THREE_FIRST {
+                UTF8_THREE_MIN_SECOND
+            } else {
+                UTF8_TRAIL_FIRST
+            },
+            if lead == UTF8_SURROGATE_LEAD {
+                UTF8_SURROGATE_MAX_SECOND
+            } else {
+                UTF8_TRAIL_LAST
+            },
+        )
+    } else if lead >= UTF8_FOUR_FIRST && lead <= UTF8_FOUR_LAST {
+        (
+            4u64,
+            if lead == UTF8_FOUR_FIRST {
+                UTF8_FOUR_MIN_SECOND
+            } else {
+                UTF8_TRAIL_FIRST
+            },
+            if lead == UTF8_FOUR_LAST {
+                UTF8_FOUR_MAX_SECOND
+            } else {
+                UTF8_TRAIL_LAST
+            },
+        )
+    } else {
+        return Option::None;
+    };
+    if width > b.len() -% at {
+        return Option::None;
+    }
+    let second = peek(in b, at +% 1);
+    if second < second_min || second > second_max {
+        return Option::None;
+    }
+    for i in 2..width {
+        let tail = peek(in b, at +% i);
+        if tail < UTF8_TRAIL_FIRST || tail > UTF8_TRAIL_LAST {
+            return Option::None;
+        }
+    }
+    Option::Some(at +% width)
+}
+
+// The position after the JSON escape at the backslash. A surrogate is legal
+// only as a high-low pair; each hex digit must be present and valid.
+fn skip_escape(in b: Slice[u8], at: u64) -> Option[u64] {
+    let e = peek(in b, at +% 1);
+    if e == QUOTE
+        || e == BACKSLASH
+        || e == SLASH
+        || e == LOWER_B
+        || e == LOWER_F
+        || e == LOWER_N
+        || e == LOWER_R
+        || e == LOWER_T
+    {
+        return Option::Some(at +% ESCAPE_PREFIX_BYTES);
+    }
+    if e != LOWER_U || UNICODE_ESCAPE_BYTES > b.len() -% at {
+        return Option::None;
+    }
+    let scalar = four_hex(in b, at +% ESCAPE_PREFIX_BYTES)?;
+    let after = at +% UNICODE_ESCAPE_BYTES;
+    if scalar >= LOW_SURROGATE_FIRST && scalar <= LOW_SURROGATE_LAST {
+        return Option::None;
+    }
+    if scalar >= HIGH_SURROGATE_FIRST && scalar <= HIGH_SURROGATE_LAST {
+        if UNICODE_ESCAPE_BYTES > b.len() -% after
+            || peek(in b, after) != BACKSLASH
+            || peek(in b, after +% 1) != LOWER_U
+        {
+            return Option::None;
+        }
+        let low = four_hex(in b, after +% ESCAPE_PREFIX_BYTES)?;
+        if low < LOW_SURROGATE_FIRST || low > LOW_SURROGATE_LAST {
+            return Option::None;
+        }
+        return Option::Some(after +% UNICODE_ESCAPE_BYTES);
+    }
+    Option::Some(after)
+}
+
+// The position after a lexically valid JSON string that starts at `at`.
 fn skip_string(in b: Slice[u8], at: u64) -> Option[u64] {
+    if peek(in b, at) != QUOTE {
+        return Option::None;
+    }
     let mut i = at +% 1;
     loop {
         if i >= b.len() {
@@ -86,7 +195,11 @@ fn skip_string(in b: Slice[u8], at: u64) -> Option[u64] {
             return Option::Some(i +% 1);
         }
         if c == BACKSLASH {
-            i = i +% ESCAPE_PREFIX_BYTES;
+            i = skip_escape(in b, i)?;
+        } else if c < CONTROL_LIMIT {
+            return Option::None;
+        } else if c >= UTF8_TRAIL_FIRST {
+            i = skip_utf8(in b, i, c)?;
         } else {
             i = i +% 1;
         }
@@ -265,7 +378,16 @@ pub fn boolean(in b: Slice[u8], at: u64) -> Option[bool] {
 }
 
 pub fn is_string(in b: Slice[u8], at: u64) -> bool {
-    peek(in b, at) == QUOTE
+    let Option::Some(after) = skip_string(in b, at) else {
+        return false;
+    };
+    // This is a value, not an object key. Require a complete token before
+    // decoding, rather than accepting a quoted prefix of an invalid value.
+    let end = skip_space(in b, after);
+    end == b.len()
+        || peek(in b, end) == COMMA
+        || peek(in b, end) == CLOSE_BRACE
+        || peek(in b, end) == CLOSE_BRACKET
 }
 
 // The unsigned number at `at`, or None.
@@ -287,24 +409,24 @@ pub fn number(in b: Slice[u8], at: u64) -> Option[u64] {
     Option::Some(n)
 }
 
-fn hex_value(c: u8) -> u64 {
+fn hex_value(c: u8) -> Option[u64] {
     if c >= DIGIT_ZERO && c <= DIGIT_NINE {
-        widen_u64(c -% DIGIT_ZERO)
+        Option::Some(widen_u64(c -% DIGIT_ZERO))
     } else if c >= LOWER_A && c <= LOWER_F {
-        widen_u64(c -% LOWER_A) +% HEX_LETTER_OFFSET
+        Option::Some(widen_u64(c -% LOWER_A) +% HEX_LETTER_OFFSET)
     } else if c >= UPPER_A && c <= UPPER_F {
-        widen_u64(c -% UPPER_A) +% HEX_LETTER_OFFSET
+        Option::Some(widen_u64(c -% UPPER_A) +% HEX_LETTER_OFFSET)
     } else {
-        0
+        Option::None
     }
 }
 
-fn four_hex(in b: Slice[u8], at: u64) -> u64 {
+fn four_hex(in b: Slice[u8], at: u64) -> Option[u64] {
     let mut v: u64 = 0;
     for k in 0..UNICODE_ESCAPE_DIGITS {
-        v = (v *% HEX_BASE) +% hex_value(peek(in b, at +% k));
+        v = (v *% HEX_BASE) +% hex_value(peek(in b, at +% k))?;
     }
-    v
+    Option::Some(v)
 }
 
 // `scalar` as UTF-8.
@@ -332,6 +454,9 @@ fn push_scalar(inout r#out: ChunkSeq[u8], scalar: u64) {
 
 // The string at `at`, decoded, appended to `out`.
 pub fn read_string(in b: Slice[u8], at: u64, inout r#out: ChunkSeq[u8]) {
+    if skip_string(in b, at).is_none() {
+        return;
+    }
     let mut i = at +% 1;
     loop {
         if i >= b.len() {
@@ -359,14 +484,14 @@ pub fn read_string(in b: Slice[u8], at: u64, inout r#out: ChunkSeq[u8]) {
         } else if e == LOWER_T {
             r#out.push(TAB);
         } else if e == LOWER_U {
-            let mut scalar = four_hex(in b, i);
+            let mut scalar = four_hex(in b, i).unwrap_or(0);
             i = i +% UNICODE_ESCAPE_DIGITS;
             if scalar >= HIGH_SURROGATE_FIRST
                 && scalar <= HIGH_SURROGATE_LAST
                 && peek(in b, i) == BACKSLASH
                 && peek(in b, i +% 1) == LOWER_U
             {
-                let low = four_hex(in b, i +% ESCAPE_PREFIX_BYTES);
+                let low = four_hex(in b, i +% ESCAPE_PREFIX_BYTES).unwrap_or(0);
                 if low >= LOW_SURROGATE_FIRST && low <= LOW_SURROGATE_LAST {
                     scalar = ASTRAL_BASE
                         +% (((scalar -% HIGH_SURROGATE_FIRST) *% SURROGATE_BLOCK)
@@ -379,5 +504,126 @@ pub fn read_string(in b: Slice[u8], at: u64, inout r#out: ChunkSeq[u8]) {
             // `\"`, `\\` and `\/` stand for themselves.
             r#out.push(e);
         }
+    }
+}
+
+test {
+    use self::facts::{read_facts, semantic_highlight};
+
+    fn fact_answer(in token: Slice[u8]) -> ChunkSeq[u8] {
+        let mut answer = ChunkSeq::new[u8]();
+        answer.extend(
+            in "{\"facts\":{\"effects\":[],\"field_leaves\":[],\"hovers\":[{\"span\":{\"start\":0,\"end\":2},\"text\":"
+                .as_bytes()
+        );
+        answer.extend(in token);
+        answer.extend(in "}],\"linear_bindings\":[]}}".as_bytes());
+        answer
+    }
+
+    fn fact_string_refused(in token: Slice[u8]) -> bool {
+        let answer = fact_answer(in token);
+        let Option::Some(at) = field(in answer.as_slice(), 0, in "facts") else {
+            return true;
+        };
+        match read_facts(in answer.as_slice(), at) {
+            Option::Some(_) => false,
+            Option::None =>
+                match semantic_highlight(in "fn main() -> u64 { 42 }", in answer.as_slice())
+            {
+                Option::Some(_) => false,
+                Option::None => true,
+            },
+        }
+    }
+
+    fn quoted(in payload: Slice[u8]) -> ChunkSeq[u8] {
+        let mut token = ChunkSeq::new[u8]();
+        token.push(QUOTE);
+        token.extend(in payload);
+        token.push(QUOTE);
+        token
+    }
+
+    fn test_fact_strings_refuse_invalid_escapes_and_value_boundaries() -> bool {
+        for token in [
+            "\"\\q\"", "\"\\u12X4\"", "\"\\ud800\"", "\"\\udc00\"", "\"\\ud800\\u0041\"",
+            "\"\\ud800\\ud800\"", "\"\\u12\"", "\"unterminated",
+        ] {
+            let mut decoded = ChunkSeq::new[u8]();
+            decoded.push(33);
+            read_string(in token.as_bytes(), 0, inout decoded);
+            if is_string(in token.as_bytes(), 0)
+                || decoded.len() != 1
+                || !fact_string_refused(in token.as_bytes())
+            {
+                return false;
+            }
+        }
+        let prefix = "\"valid\"x";
+        let colon = "\"valid\":1";
+        !is_string(in prefix.as_bytes(), 0)
+            && !is_string(in colon.as_bytes(), 0)
+            && fact_string_refused(in prefix.as_bytes())
+            && fact_string_refused(in colon.as_bytes())
+    }
+
+    fn test_fact_strings_refuse_raw_controls_and_invalid_utf8() -> bool {
+        for c in 0..32 {
+            let raw = [wrapping_u8(c)];
+            let token = quoted(in raw[0..raw.len()]);
+            if is_string(in token.as_slice(), 0) || !fact_string_refused(in token.as_slice()) {
+                return false;
+            }
+        }
+        // Malformed lead, overlong forms, encoded surrogate, out-of-range
+        // scalar, truncated sequence, and non-continuation suffix.
+        let bad = [
+            0x80u8, 0xc0, 0x80, 0xc1, 0xbf, 0xe0, 0x9f, 0xbf, 0xed, 0xa0, 0x80, 0xf0, 0x8f, 0xbf,
+            0xbf, 0xf4, 0x90, 0x80, 0x80, 0xf5, 0x80, 0x80, 0x80, 0xe2, 0x82, 0xc2, 0x41,
+        ];
+        let lengths = [1u64, 2, 2, 3, 3, 4, 4, 4, 2, 2];
+        let mut at: u64 = 0;
+        for len in lengths {
+            let end = at +% len;
+            let token = quoted(in bad[at..end]);
+            if is_string(in token.as_slice(), 0) || !fact_string_refused(in token.as_slice()) {
+                return false;
+            }
+            at = end;
+        }
+        at == bad.len()
+    }
+
+    fn test_fact_strings_keep_unicode_and_valid_escapes() -> bool {
+        let token = "\"é😀\\\"\\\\\\/\\b\\f\\n\\r\\t\\u0041\\u00E9\\ud83d\\uDE00\"";
+        let expected = [
+            195u8, 169, 240, 159, 152, 128, 34, 92, 47, 8, 12, 10, 13, 9, 65, 195, 169, 240, 159,
+            152, 128,
+        ];
+        let mut decoded = ChunkSeq::new[u8]();
+        read_string(in token.as_bytes(), 0, inout decoded);
+        if !is_string(in token.as_bytes(), 0)
+            || !decoded.as_slice().eq(in expected[0..expected.len()])
+        {
+            return false;
+        }
+        let answer = fact_answer(in token.as_bytes());
+        let Option::Some(at) = field(in answer.as_slice(), 0, in "facts") else {
+            return false;
+        };
+        let Option::Some(facts) = read_facts(in answer.as_slice(), at) else {
+            return false;
+        };
+        let Option::Some(h) = semantic_highlight(
+            in "fn main() -> u64 { 42 }",
+            in answer.as_slice(),
+        ) else {
+            return false;
+        };
+        facts.texts.as_slice().eq(in expected[0..expected.len()])
+            && h.texts.as_slice().eq(in expected[0..expected.len()])
+            && h.title_start.try_get(0) == Option::Some(0)
+            && h.title_end.try_get(0) == Option::Some(expected.len())
     }
 }

@@ -1,0 +1,169 @@
+// A guest list in a GTK 4 window: one view function builds the whole window
+// from the model, and each event changes the model and shows the view again.
+use @vesper/aura::builder::{VIEW_ROOT, View, button, disable, label, row, text_input, view};
+use @vesper/aura-gtk::{
+    Gtk,
+    UiFault,
+    close,
+    event_text,
+    next_event,
+    open,
+    present,
+    render_view,
+    resolve_close,
+    take_close,
+    wait,
+};
+
+const SESSION: u64 = 1;
+
+// Node keys. Guest `i` has the key `GUEST_KEYS + i`.
+const NAME: u64 = 1;
+const ACTIONS: u64 = 2;
+const ADD: u64 = 3;
+const CLEAR: u64 = 4;
+const GUEST_KEYS: u64 = 100;
+
+// Handlers the view names.
+const ON_NAME: u64 = 1;
+const ON_ADD: u64 = 2;
+const ON_CLEAR: u64 = 3;
+
+// @vesper/aura's default limits: nodes, children, depth, properties,
+// subscriptions, text bytes, total text bytes, patches.
+const MAX_NODES: u64 = 4096;
+const MAX_CHILDREN: u64 = 1024;
+const MAX_DEPTH: u64 = 64;
+const MAX_PROPERTIES: u64 = 8;
+const MAX_SUBSCRIPTIONS: u64 = 8192;
+const MAX_NODE_TEXT: u64 = 65536;
+const MAX_TOTAL_TEXT: u64 = 1048576;
+const MAX_PATCHES: u64 = 16384;
+
+// The list holds no more guests than this.
+const MAX_GUESTS: u64 = 500;
+
+struct Model {
+    // What the name field holds.
+    name: ChunkSeq[u8],
+    // The guests' names, one after another; guest `i` ends at `ends[i]`.
+    names: ChunkSeq[u8],
+    ends: ChunkSeq[u64],
+}
+
+fn model() -> Model {
+    Model { name: ChunkSeq::new[u8](), names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
+}
+
+fn page(in m: Model) -> View {
+    let mut v = view();
+    text_input(inout v, VIEW_ROOT, NAME, in "Name", in m.name.as_slice(), ON_NAME);
+    row(inout v, VIEW_ROOT, ACTIONS, in "Actions");
+    button(inout v, ACTIONS, ADD, in "Add", ON_ADD);
+    button(inout v, ACTIONS, CLEAR, in "Clear", ON_CLEAR);
+    if m.name.is_empty() || m.ends.len() >= MAX_GUESTS {
+        disable(inout v, ADD);
+    }
+    let mut start: u64 = 0;
+    for i in 0..m.ends.len() {
+        let end = m.ends.try_get(i).unwrap_or(start);
+        if let Option::Some(guest) = String::from_utf8(in m.names[start..end]) {
+            label(inout v, VIEW_ROOT, GUEST_KEYS +% i, in guest);
+        }
+        start = end;
+    }
+    v
+}
+
+// Applies the event a handler names; `typed` is the field's new text.
+fn update(inout m.{name, names, ends}: Model, handler: u64, in typed: Slice[u8]) {
+    if handler == ON_NAME {
+        m.name.clear();
+        m.name.extend(in typed);
+    } else if handler == ON_ADD && !m.name.is_empty() && m.ends.len() < MAX_GUESTS {
+        m.names.extend(in m.name.as_slice());
+        m.ends.push(m.names.len());
+        m.name.clear();
+    } else if handler == ON_CLEAR {
+        m.names.clear();
+        m.ends.clear();
+    }
+}
+
+fn limits() -> ChunkSeq[u64] {
+    let mut l = ChunkSeq::new[u64]();
+    l.push(MAX_NODES);
+    l.push(MAX_CHILDREN);
+    l.push(MAX_DEPTH);
+    l.push(MAX_PROPERTIES);
+    l.push(MAX_SUBSCRIPTIONS);
+    l.push(MAX_NODE_TEXT);
+    l.push(MAX_TOTAL_TEXT);
+    l.push(MAX_PATCHES);
+    l
+}
+
+// Shows the window and handles its events until it is closed.
+fn serve(inout ui: Gtk, inout m: Model) -> Result[Unit, UiFault]
+    eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let first = page(in m);
+    render_view(inout ui, in first)?;
+    present(in ui);
+    loop {
+        wait(inout ui);
+        if let Option::Some(decision) = take_close(inout ui)? {
+            resolve_close(inout ui, decision, true)?;
+            return Result::Ok(());
+        }
+        let mut changed = false;
+        loop {
+            match next_event(inout ui) {
+                Option::Some(event) => {
+                    let mut typed = ChunkSeq::new[u8]();
+                    let _ = event_text(in ui, inout typed);
+                    update(inout m, event.handler, in typed.as_slice());
+                    changed = true;
+                },
+                Option::None => break,
+            }
+        }
+        if changed {
+            let next = page(in m);
+            render_view(inout ui, in next)?;
+        }
+    }
+}
+
+fn main() -> i64 eff [Ffi[AuraGtk], Ffi[AuraGlib], Ffi[AuraGobject], Ffi[AuraLibc]] {
+    let l = limits();
+    let mut ui = match open(SESSION, in l.as_slice()) {
+        Result::Ok(ui) => ui,
+        Result::Err(_) => return 1,
+    };
+    let mut m = model();
+    let served = serve(inout ui, inout m);
+    let _ = close(sink ui);
+    match served {
+        Result::Ok(_) => 0,
+        Result::Err(_) => 2,
+    }
+}
+
+test {
+    fn test_adding_a_guest_lists_the_name() -> bool {
+        let mut m = model();
+        update(inout m, ON_NAME, in "Ada".as_bytes());
+        update(inout m, ON_ADD, in "".as_bytes());
+        let shown = page(in m);
+        // The field, the row, its two buttons and one guest.
+        m.name.is_empty() && m.ends.len() == 1 && shown.nodes.len() == 5
+    }
+
+    fn test_clear_empties_the_list() -> bool {
+        let mut m = model();
+        update(inout m, ON_NAME, in "Ada".as_bytes());
+        update(inout m, ON_ADD, in "".as_bytes());
+        update(inout m, ON_CLEAR, in "".as_bytes());
+        m.ends.is_empty() && m.names.is_empty()
+    }
+}

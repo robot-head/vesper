@@ -125,7 +125,37 @@ const READ_PATH: u64 = 1;
 const READ_PROJECTIONS: u64 = 3;
 const LITERAL_LOW: u64 = 1;
 const LITERAL_HIGH: u64 = 2;
-const NO_INDEX: u64 = 18446744073709551615;
+// What the compiler's row and function lookups answer for a name without one.
+@allow(adhoc_sentinel_protocol, reason = "the word is the compiler's own answer")
+pub const UNFOUND_WORD: u64 = 18446744073709551615;
+// The slot of an indexed site whose kind has none.
+const UNUSED_SLOT: u64 = 0;
+
+@allow(adhoc_sentinel_protocol, reason = "decodes the compiler's answer")
+pub fn compiler_row(word: u64) -> Option[u64] {
+    if word == UNFOUND_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
+
+// Entry `i` of one of the compiler's tables, if it has one.
+pub fn compiler_entry(in rows: ChunkSeq[u64], i: u64) -> Option[u64] {
+    match rows.try_get(i) {
+        Option::Some(word) => compiler_row(word),
+        Option::None => Option::None,
+    }
+}
+
+// Entry `i` of a table of optional indices; `Option::None` past its end.
+pub fn present(in rows: ChunkSeq[Option[u64]], i: u64) -> Option[u64] {
+    match rows.try_get(i) {
+        Option::Some(row) => row,
+        Option::None => Option::None,
+    }
+}
+
 const DET_FLOAT: Str = "DetFloat";
 const ALLOC: Str = "Alloc";
 const WRAPPING_PREFIX: Str = "wrapping_";
@@ -238,13 +268,9 @@ pub fn add_finding(
     r#out.push(IdiomFinding { code, function_index: fi, start, end, variant });
 }
 
-fn instruction(in world: L, in definitions: Slice[u64], value: u64) -> Option[InstRow] {
-    let at = definitions.try_get(value).unwrap_or(NO_INDEX);
-    if at == NO_INDEX {
-        Option::None
-    } else {
-        Option::Some(world.program.inst(at))
-    }
+fn instruction(in world: L, in definitions: ChunkSeq[Option[u64]], value: u64) -> Option[InstRow] {
+    let at = present(in definitions, value)?;
+    Option::Some(world.program.inst(at))
 }
 
 fn operand(in world: L, inst: InstRow, offset: u64) -> u64 {
@@ -317,7 +343,7 @@ fn integer_constant(in world: L, inst: InstRow) -> bool {
     kind == Lit::Int || kind == Lit::WideInt
 }
 
-fn constant_nan(in world: L, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
+fn constant_nan(in world: L, in defs: ChunkSeq[Option[u64]], inst: InstRow) -> bool {
     if inst.op == Op::Const && operand(in world, inst, 0) == Lit::Float {
         let f = from_bits_f64(operand(in world, inst, LITERAL_LOW));
         return f != f;
@@ -330,7 +356,7 @@ fn constant_nan(in world: L, in defs: ChunkSeq[u64], inst: InstRow) -> bool {
     if !bits32 && !symbol_is(in world, op, in "from_bits_f64") {
         return false;
     }
-    let value = instruction(in world, in defs.as_slice(), operand(in world, inst, UNARY_VALUE));
+    let value = instruction(in world, in defs, operand(in world, inst, UNARY_VALUE));
     match value {
         Option::Some(bits) => {
             if !integer_constant(in world, bits) {
@@ -393,7 +419,7 @@ fn scan_unary(in world: L, inst: InstRow, fi: u64, inout r#out: ChunkSeq[IdiomFi
 // qualify. A user function named min or max remains an ordinary call.
 fn inverted_clamp(
     in world: L,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     outer_min: bool,
     nested: InstRow,
     bound: InstRow,
@@ -410,7 +436,7 @@ fn inverted_clamp(
     for side in BINARY_LEFT..(BINARY_RIGHT +% 1) {
         if let Option::Some(other) = instruction(
             in world,
-            in defs.as_slice(),
+            in defs,
             operand(in world, nested, side),
         ) {
             if other.op != Op::Const || operand(in world, other, 0) != Lit::Float {
@@ -482,7 +508,7 @@ fn same_constant_tokens(
 
 fn scan_binary(
     in world: L,
-    in defs: ChunkSeq[u64],
+    in defs: ChunkSeq[Option[u64]],
     inst: InstRow,
     fi: u64,
     det_float: bool,
@@ -492,14 +518,14 @@ fn scan_binary(
 ) {
     guard let Option::Some(left) = instruction(
         in world,
-        in defs.as_slice(),
+        in defs,
         operand(in world, inst, BINARY_LEFT),
     ) else {
         return;
     };
     guard let Option::Some(right) = instruction(
         in world,
-        in defs.as_slice(),
+        in defs,
         operand(in world, inst, BINARY_RIGHT),
     ) else {
         return;
@@ -918,8 +944,8 @@ fn is_standard_len_span(in len_spans: Slice[u64], start: u64, end: u64) -> bool 
     let n = len_spans.len() / SPAN_PAIR_WORDS;
     for i in 0..n {
         let base = i *% SPAN_PAIR_WORDS;
-        if len_spans.try_get(base).unwrap_or(NO_INDEX) == start
-            && len_spans.try_get(base +% 1).unwrap_or(NO_INDEX) == end
+        if len_spans.try_get(base) == Option::Some(start)
+            && len_spans.try_get(base +% 1) == Option::Some(end)
         {
             return true;
         }
@@ -1761,12 +1787,12 @@ fn full_copy(in ast: Ast, in world: LintWorld, e: ExprNode) -> bool {
 // rescanning every lifted instruction in each enclosing function.
 pub fn body_rows(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u64] {
     let mut rows = ChunkSeq::new[u64]();
-    let primary = world.rows.try_get(widen_u64(name)).unwrap_or(NO_INDEX);
-    if primary != NO_INDEX {
-        rows.push(primary);
+    let primary = compiler_row(world.rows.try_get(widen_u64(name)).unwrap_or(UNFOUND_WORD));
+    if let Option::Some(row) = primary {
+        rows.push(row);
     }
     for i in world.lifted.as_slice() {
-        if i == primary {
+        if primary == Option::Some(i) {
             continue;
         }
         let f = world.l.ast.function(world.l.ast.fn_index(world.l.program.function(i).name));
@@ -1781,7 +1807,7 @@ pub fn body_rows(in world: LintWorld, name: u32, body: ExprNode) -> ChunkSeq[u64
 }
 
 struct BodyIndex {
-    defs: ChunkSeq[u64],
+    defs: ChunkSeq[Option[u64]],
     len_spans: ChunkSeq[u64],
 }
 
@@ -1796,7 +1822,10 @@ pub fn idiom_findings(
     let mut r#out: ChunkSeq[IdiomFinding] = ChunkSeq::new[IdiomFinding]();
     let mut walk = expression_walk(in ast, false);
     let mut search = expression_walk(in ast, false);
-    let mut index = BodyIndex { defs: ChunkSeq::new[u64](), len_spans: ChunkSeq::new[u64]() };
+    let mut index = BodyIndex {
+        defs: ChunkSeq::new[Option[u64]](),
+        len_spans: ChunkSeq::new[u64](),
+    };
     for fi in 0..sorted.len() {
         let f = lint_fn_node(in ast, sorted.try_get(fi).unwrap_or(none()));
         if f.body == none() {
@@ -1829,9 +1858,9 @@ pub fn idiom_findings(
                     let inst = world.l.program.inst(idx);
                     let id = widen_u64(inst.dest);
                     if id >= index.defs.len() {
-                        index.defs.resize(id +% 1, NO_INDEX);
+                        index.defs.resize(id +% 1, Option::None);
                     }
-                    let _ = index.defs.try_set(id, idx);
+                    let _ = index.defs.try_set(id, Option::Some(idx));
                     if inst.s0 < inst.s1
                         && inst.s0 >= widen_u64(body.start)
                         && inst.s1 <= widen_u64(body.end)
@@ -1926,7 +1955,7 @@ pub fn length_zero_replacement(
     let k = world.l.ctx.world.k;
     for ty in [k.chunk_seq, k.slice, k.string, k.str_] {
         let method = sequence_empty_name(in world.l.ctx.names, ty);
-        if method != none() && world.l.ast.fn_index(method) != NO_INDEX {
+        if method != none() && compiler_row(world.l.ast.fn_index(method)).is_some() {
             return Option::None;
         }
     }
@@ -2272,11 +2301,11 @@ copy struct CompilerSite {
     code: u64,
     variant: u8,
     slot: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 pub struct CompilerIdioms {
-    heads: ChunkSeq[u64],
+    heads: ChunkSeq[Option[u64]],
     sites: ChunkSeq[CompilerSite],
 }
 
@@ -2284,7 +2313,7 @@ pub struct CompilerIdioms {
 // When it does not fit the caller keeps the complete original index instead.
 pub fn compiler_idiom_storage() -> CompilerIdioms {
     CompilerIdioms {
-        heads: ChunkSeq::with_capacity[u64](KEPT_MODULES),
+        heads: ChunkSeq::with_capacity[Option[u64]](KEPT_MODULES),
         sites: ChunkSeq::with_capacity[CompilerSite](KEPT_OPERATORS),
     }
 }
@@ -2322,14 +2351,17 @@ fn index_span(
     if s0 >= s1 || (s1 >> COMPILER_MODULE_SHIFT) != module {
         return;
     }
-    let base = bases.try_get(module).unwrap_or(NO_INDEX);
+    let base = match bases.try_get(module) {
+        Option::Some(base) => base,
+        Option::None => return,
+    };
     let start = widen_u64(wrapping_u32(s0));
     let end = widen_u64(wrapping_u32(s1));
     if start < base {
         return;
     }
-    let next = index.heads.try_get(module).unwrap_or(NO_INDEX);
-    let _ = index.heads.try_set(module, index.sites.len());
+    let next = present(in index.heads, module);
+    let _ = index.heads.try_set(module, Option::Some(index.sites.len()));
     index.sites.push(CompilerSite {
         start: wrapping_u32(start -% base),
         end: wrapping_u32(end -% base),
@@ -2342,11 +2374,11 @@ fn index_span(
 
 fn compiler_sequence_site(
     in low: L,
-    in definitions: ChunkSeq[u64],
+    in definitions: ChunkSeq[Option[u64]],
     inst: InstRow,
 ) -> Option[(u8, u64)] {
     if inst.op == Op::Bind && operand(in low, inst, BIND_KIND) == Pat::Bind {
-        let origin = instruction(in low, in definitions.as_slice(), operand(in low, inst, 0))?;
+        let origin = instruction(in low, in definitions, operand(in low, inst, 0))?;
         if origin.op != Op::Seq
             || origin.s0 != inst.s0
             || origin.s1 != inst.s1
@@ -2366,7 +2398,7 @@ fn compiler_sequence_site(
         }
     } else if inst.op == Op::Seq {
         if standard_length(in low, inst) {
-            return Option::Some((SEQUENCE_LEN, NO_INDEX));
+            return Option::Some((SEQUENCE_LEN, UNUSED_SLOT));
         }
         let pool = low.program.pool_row(operand(in low, inst, 0));
         if (pool.kind != PoolKind::Seq && pool.kind != PoolKind::MakeSeq)
@@ -2377,11 +2409,7 @@ fn compiler_sequence_site(
         {
             return Option::None;
         }
-        let read = instruction(
-            in low,
-            in definitions.as_slice(),
-            operand(in low, inst, RECEIVER_VALUE),
-        )?;
+        let read = instruction(in low, in definitions, operand(in low, inst, RECEIVER_VALUE))?;
         if read.op == Op::Read
             && operand(in low, read, READ_PROJECTIONS) == 0
             && operand(in low, read, READ_PASS) == widen_u64(TyPass::Inout)
@@ -2396,8 +2424,8 @@ fn compiler_sequence_site(
     Option::None
 }
 
-fn simple_scalar(in low: L, in defs: ChunkSeq[u64], value: u64) -> bool {
-    guard let Option::Some(inst) = instruction(in low, in defs.as_slice(), value) else {
+fn simple_scalar(in low: L, in defs: ChunkSeq[Option[u64]], value: u64) -> bool {
+    guard let Option::Some(inst) = instruction(in low, in defs, value) else {
         return false;
     };
     if inst.fallible != 0
@@ -2439,22 +2467,22 @@ copy struct FieldAccess {
 }
 
 struct FieldFootprints {
-    heads: ChunkSeq[u64],
+    // Per slot, its chain of accesses: `Option::None` for a slot that is not
+    // considered, zero for an empty chain.
+    heads: ChunkSeq[Option[u64]],
     accesses: ChunkSeq[FieldAccess],
     touched: ChunkSeq[bool],
 }
 
-// Zero means an empty chain. NO_INDEX excludes a slot from consideration.
 fn add_access(
     inout fields.{accesses, heads}: FieldFootprints,
     slot: u64,
     field: u32,
     written: bool,
 ) {
-    let next = fields.heads.try_get(slot).unwrap_or(NO_INDEX);
-    if next != NO_INDEX {
+    if let Option::Some(next) = present(in fields.heads, slot) {
         fields.accesses.push(FieldAccess { field, written, next });
-        let _ = fields.heads.try_set(slot, fields.accesses.len());
+        let _ = fields.heads.try_set(slot, Option::Some(fields.accesses.len()));
     }
 }
 
@@ -2463,10 +2491,11 @@ fn add_access(
 fn proper_footprint(
     in low: L,
     ty: u32,
-    head: u64,
+    chain: Option[u64],
     inout fields.{touched, accesses}: FieldFootprints,
 ) -> bool {
-    if head == NO_INDEX || head == 0 {
+    let head = chain.unwrap_or(0);
+    if head == 0 {
         return false;
     }
     let node = low.ctx.types.node(ty);
@@ -2518,7 +2547,7 @@ fn compiler_modes(
     inout index: CompilerIdioms,
 ) {
     let owner = low.ast.fn_index(row.name);
-    if owner == NO_INDEX || row.bc == 0 {
+    if compiler_row(owner).is_none() || row.bc == 0 {
         return;
     }
     let f = low.ast.function(owner);
@@ -2536,7 +2565,7 @@ fn compiler_modes(
         {
             let _ = candidates.try_set(widen_u64(p.name), p.pass);
             if p.pass == TyPass::Inout && !address_taken {
-                let _ = fields.heads.try_set(widen_u64(p.name), 0);
+                let _ = fields.heads.try_set(widen_u64(p.name), Option::Some(0));
             }
             any = true;
         }
@@ -2586,7 +2615,7 @@ fn compiler_modes(
                 add_access(inout fields, slot, field, true);
             } else if inst.op == Op::Read {
                 let slot = operand(in low, inst, 0);
-                if fields.heads.try_get(slot).unwrap_or(NO_INDEX) != NO_INDEX {
+                if present(in fields.heads, slot).is_some() {
                     let path = operand(in low, inst, READ_PATH);
                     let field = if low.program.path(path).n == 0
                         || operand(in low, inst, READ_PROJECTIONS) != 0
@@ -2625,8 +2654,8 @@ fn compiler_modes(
         let slot = widen_u64(p.name);
         let mode = candidates.try_get(slot).unwrap_or(TyPass::In);
         let _ = candidates.try_set(slot, TyPass::In);
-        let head = fields.heads.try_get(slot).unwrap_or(NO_INDEX);
-        let _ = fields.heads.try_set(slot, NO_INDEX);
+        let head = present(in fields.heads, slot);
+        let _ = fields.heads.try_set(slot, Option::None);
         if !opaque && proper_footprint(in low, p.ty, head, inout fields) {
             index_span(inout index, in bases, p.s0, p.s1, AUXILIARY_SITE, PARTIAL_PARAMETER, owner);
         }
@@ -2657,7 +2686,7 @@ fn compiler_modes(
 // Original Stage 2 functions store row IDs. Functions loaded through the
 // checked wire and lifted functions carry a Row type instead.
 fn closed_failure_row(in low: L, owner: u64) -> bool {
-    if owner == NO_INDEX {
+    if compiler_row(owner).is_none() {
         return false;
     }
     let f = low.ast.function(owner);
@@ -2685,7 +2714,7 @@ fn closed_failure_row(in low: L, owner: u64) -> bool {
 
 copy struct CallerEdge {
     caller: u64,
-    next: u64,
+    next: Option[u64],
 }
 
 // A reverse call graph solves the may-fail fixed point. Recursion alone
@@ -2698,12 +2727,12 @@ fn compiler_effects(
     inout index: CompilerIdioms,
 ) {
     let count = low.program.fn_count();
-    let mut rows = ChunkSeq::new[u64]();
-    rows.resize(low.ctx.names.len(), NO_INDEX);
+    let mut rows = ChunkSeq::new[Option[u64]]();
+    rows.resize(low.ctx.names.len(), Option::None);
     let mut has_candidate = false;
     for fi in 0..count {
         let row = low.program.function(fi);
-        let _ = rows.try_set(widen_u64(row.name), fi);
+        let _ = rows.try_set(widen_u64(row.name), Option::Some(fi));
         if !has_candidate && row.bc != 0 && closed_failure_row(in low, low.ast.fn_index(row.name)) {
             has_candidate = true;
         }
@@ -2711,8 +2740,8 @@ fn compiler_effects(
     if !has_candidate {
         return;
     }
-    let mut heads = ChunkSeq::new[u64]();
-    heads.resize(count, NO_INDEX);
+    let mut heads = ChunkSeq::new[Option[u64]]();
+    heads.resize(count, Option::None);
     let mut edges = ChunkSeq::new[CallerEdge]();
     let mut blocked = ChunkSeq::new[bool]();
     blocked.resize(count, false);
@@ -2720,7 +2749,7 @@ fn compiler_effects(
         let row = low.program.function(fi);
         let owner = low.ast.fn_index(row.name);
         let mut unknown = row.bc == 0
-            || owner == NO_INDEX
+            || compiler_row(owner).is_none()
             || taken.try_get(widen_u64(row.name)).unwrap_or(true);
         if !unknown {
             let f = low.ast.function(owner);
@@ -2734,13 +2763,12 @@ fn compiler_effects(
                     continue;
                 }
                 if inst.op == Op::Call {
-                    let callee = rows.try_get(operand(in low, inst, 0)).unwrap_or(NO_INDEX);
-                    if callee == NO_INDEX {
-                        unknown = true;
-                    } else {
-                        let next = heads.try_get(callee).unwrap_or(NO_INDEX);
-                        let _ = heads.try_set(callee, edges.len());
+                    if let Option::Some(callee) = present(in rows, operand(in low, inst, 0)) {
+                        let next = present(in heads, callee);
+                        let _ = heads.try_set(callee, Option::Some(edges.len()));
                         edges.push(CallerEdge { caller: fi, next });
+                    } else {
+                        unknown = true;
                     }
                 } else if inst.op == Op::Unary || inst.op == Op::Binary {
                     unknown = inst.has_token != 0
@@ -2766,25 +2794,29 @@ fn compiler_effects(
             let _ = blocked.try_set(fi, true);
         }
     }
-    // The graph now owns every edge. Reuse the name lookup table as a
-    // worklist. Each row is enqueued at most once, when first blocked.
-    rows.resize(count, NO_INDEX);
+    // Each row is enqueued at most once, when first blocked.
+    let mut work = ChunkSeq::new[u64]();
+    work.resize(count, 0);
     let mut tail: u64 = 0;
     for fi in 0..count {
         if blocked.try_get(fi).unwrap_or(false) {
-            let _ = rows.try_set(tail, fi);
+            let _ = work.try_set(tail, fi);
             tail = tail +% 1;
         }
     }
     while tail > 0 {
         tail = tail -% 1;
-        let fi = rows.try_get(tail).unwrap_or(NO_INDEX);
-        let mut at = heads.try_get(fi).unwrap_or(NO_INDEX);
-        while let Option::Some(edge) = edges.try_get(at) {
+        let fi = work.try_get(tail).unwrap_or(0);
+        let mut at = present(in heads, fi);
+        while let Option::Some(i) = at {
+            let edge = match edges.try_get(i) {
+                Option::Some(edge) => edge,
+                Option::None => break,
+            };
             at = edge.next;
             if !blocked.try_get(edge.caller).unwrap_or(true) {
                 let _ = blocked.try_set(edge.caller, true);
-                let _ = rows.try_set(tail, edge.caller);
+                let _ = work.try_set(tail, edge.caller);
                 tail = tail +% 1;
             }
         }
@@ -2802,10 +2834,10 @@ fn compiler_effects(
 pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
     let no_tokens = @vesper/front::lex::tokens_new(0);
     let mut index = CompilerIdioms {
-        heads: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[Option[u64]](),
         sites: ChunkSeq::new[CompilerSite](),
     };
-    index.heads.resize(bases.len(), NO_INDEX);
+    index.heads.resize(bases.len(), Option::None);
     // Function-valued reads pin signatures across module boundaries. Mark
     // before analyzing any owner so source/discovery order is immaterial.
     let mut taken = ChunkSeq::new[bool]();
@@ -2817,13 +2849,13 @@ pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
     }
     compiler_effects(in low, in bases, in taken.as_slice(), inout index);
     let mut fields = FieldFootprints {
-        heads: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[Option[u64]](),
         accesses: ChunkSeq::new[FieldAccess](),
         touched: ChunkSeq::new[bool](),
     };
-    fields.heads.resize(low.ctx.names.len(), NO_INDEX);
+    fields.heads.resize(low.ctx.names.len(), Option::None);
     fields.touched.resize(low.ctx.names.len(), false);
-    let mut defs = ChunkSeq::new[u64]();
+    let mut defs = ChunkSeq::new[Option[u64]]();
     let mut findings = ChunkSeq::new[IdiomFinding]();
     let mut candidates = ChunkSeq::new[u8]();
     candidates.resize(low.ctx.names.len(), TyPass::In);
@@ -2843,9 +2875,9 @@ pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
                 }
                 let id = widen_u64(inst.dest);
                 if id >= defs.len() {
-                    defs.resize(id +% 1, NO_INDEX);
+                    defs.resize(id +% 1, Option::None);
                 }
-                let _ = defs.try_set(id, at);
+                let _ = defs.try_set(id, Option::Some(at));
             }
         }
         for bi in row.b0..(row.b0 +% row.bc) {
@@ -2882,7 +2914,7 @@ pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
                             inst,
                             AUXILIARY_SITE,
                             PURE_OPERATION,
-                            NO_INDEX,
+                            UNUSED_SLOT,
                         );
                     }
                 } else if inst.op == Op::Unary {
@@ -2901,7 +2933,7 @@ pub fn compiler_idiom_index(in low: L, in bases: Slice[u64]) -> CompilerIdioms {
                         inst,
                         finding.code,
                         finding.variant,
-                        NO_INDEX,
+                        UNUSED_SLOT,
                     );
                 }
             }
@@ -2928,13 +2960,13 @@ fn local_sites(
     expressions: u64,
 ) -> CompilerIdioms {
     let mut local = CompilerIdioms {
-        heads: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[Option[u64]](),
         sites: ChunkSeq::new[CompilerSite](),
     };
-    local.heads.resize(expressions +% 1, NO_INDEX);
-    let mut at = index.heads.try_get(module).unwrap_or(NO_INDEX);
-    loop {
-        let mut site = match index.sites.try_get(at) {
+    local.heads.resize(expressions +% 1, Option::None);
+    let mut at = present(in index.heads, module);
+    while let Option::Some(i) = at {
+        let mut site = match index.sites.try_get(i) {
             Option::Some(site) => site,
             Option::None => break,
         };
@@ -2943,10 +2975,14 @@ fn local_sites(
             continue;
         }
         let key = site_key(site.start, site.end, local.heads.len());
-        site.next = local.heads.try_get(key).unwrap_or(NO_INDEX);
+        site.next = present(in local.heads, key);
         let mut previous = site.next;
         let mut duplicate = false;
-        while let Option::Some(other) = local.sites.try_get(previous) {
+        while let Option::Some(j) = previous {
+            let other = match local.sites.try_get(j) {
+                Option::Some(other) => other,
+                Option::None => break,
+            };
             if other.start == site.start
                 && other.end == site.end
                 && other.code == site.code
@@ -2959,15 +2995,15 @@ fn local_sites(
             previous = other.next;
         }
         if !duplicate {
-            let _ = local.heads.try_set(key, local.sites.len());
+            let _ = local.heads.try_set(key, Option::Some(local.sites.len()));
             local.sites.push(site);
         }
     }
     local
 }
 
-fn site_for(in local: CompilerIdioms, e: ExprNode) -> u64 {
-    local.heads.try_get(site_key(e.start, e.end, local.heads.len())).unwrap_or(NO_INDEX)
+fn site_for(in local: CompilerIdioms, e: ExprNode) -> Option[u64] {
+    present(in local.heads, site_key(e.start, e.end, local.heads.len()))
 }
 
 fn auxiliary(in local: CompilerIdioms, e: ExprNode, kind: u8) -> Option[u64] {
@@ -2976,9 +3012,13 @@ fn auxiliary(in local: CompilerIdioms, e: ExprNode, kind: u8) -> Option[u64] {
 
 fn auxiliary_span(in local: CompilerIdioms, start: u32, end: u32, kind: u8) -> Option[u64] {
     let key = site_key(start, end, local.heads.len());
-    let mut at = local.heads.try_get(key).unwrap_or(NO_INDEX);
+    let mut at = present(in local.heads, key);
     let mut matched: Option[u64] = Option::None;
-    while let Option::Some(site) = local.sites.try_get(at) {
+    while let Option::Some(i) = at {
+        let site = match local.sites.try_get(i) {
+            Option::Some(site) => site,
+            Option::None => break,
+        };
         at = site.next;
         if site.start == start
             && site.end == end
@@ -3368,7 +3408,11 @@ pub fn append_compiler_idioms(
                 }
             } else if e.kind == EX_BINARY || e.kind == EX_UNARY || e.kind == EX_CALL {
                 let mut at = site_for(in local, e);
-                while let Option::Some(site) = local.sites.try_get(at) {
+                while let Option::Some(i) = at {
+                    let site = match local.sites.try_get(i) {
+                        Option::Some(site) => site,
+                        Option::None => break,
+                    };
                     at = site.next;
                     if site.start != e.start || site.end != e.end || site.code == AUXILIARY_SITE {
                         continue;

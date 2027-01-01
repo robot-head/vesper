@@ -1,0 +1,239 @@
+"""Standalone replay of wide product reference guest arithmetic policies."""
+
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_USAGE = "aspect proofs ddc-wide-product -- VESPER LEAN"
+_GUEST = "tools/ddc-path-b/guest/src/"
+_PROOF = "tools/ddc-path-b/guest/proofs/DdcWideProductProof.lean"
+_LEAN = "WideProductExtract"
+_LEAF = "full.ves"
+_PROOF_FILE = "DdcWideProductProof.lean"
+_LEAN_VERSION = "4.37.1"
+_LEAN_NAMESPACE = "Vesper.DdcWideProductProof."
+_THEOREMS = ["small_product","word_product","shr32","and32","limb_expansion","carry_expansion","model_exact","low_bound","high_bound","low_model","multiply_exact","multiply_words","rank_bound","product_decomp","product_pair","product_flag","triple_carry","product_payload","product_overflow","maximum_rank","wrap_dispatch","checked_dispatch","sat_dispatch","wrap_policy","checked_policy","sat_policy"]
+_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_AXIOM_MARK = " depends on axioms: ["
+_NO_AXIOMS = " does not depend on any axioms"
+_CONSTANTS = ["pub const V_OVERFLOW:","pub const V_RUNTIME:","pub const V_WRAP:","pub const V_SATURATE:","pub const V_CHECK:","pub const V_ADD:","pub const V_SUB:","pub const V_MUL:","pub const V_DIV:","pub const V_REM:","pub const V_SHL:","pub const V_SHR:","pub const V_AND:","pub const V_OR:","pub const V_XOR:","pub const WORD_BITS:","pub const WORD_MASK:","pub const SIGN_BIT:"]
+_EXPECTED_RESULT = 42
+_FUEL = "200000000"
+_MUTANTS = {
+    "missing-high-high": [
+        "overflow = (a.hi != 0 && b.hi != 0)",
+        "overflow = false",
+        "example : (wide 2 2 false 0 1 0 1 7).1.lo = 0 ∧ (wide 2 2 false 0 1 0 1 7).1.hi = 0 ∧ (wide 2 2 false 0 1 0 1 7).2 = 2 := by decide"
+    ],
+    "missing-cross-high": [
+        "|| x.hi != 0",
+        "|| false",
+        "example : (wide 2 2 false 18446744073709551615 0 0 2 7).1.lo = 0 ∧ (wide 2 2 false 18446744073709551615 0 0 2 7).1.hi = 18446744073709551614 ∧ (wide 2 2 false 18446744073709551615 0 0 2 7).2 = 2 := by decide"
+    ],
+    "missing-first-carry": [
+        "|| high < z.hi",
+        "|| false",
+        "example : (wide 2 2 false 18446744073709551615 0 2 1 7).1.lo = 18446744073709551614 ∧ (wide 2 2 false 18446744073709551615 0 2 1 7).1.hi = 0 ∧ (wide 2 2 false 18446744073709551615 0 2 1 7).2 = 2 := by decide"
+    ],
+    "missing-second-carry": [
+        "|| final_high < high;",
+        "|| false;",
+        "example : (wide 2 2 false 2 1 18446744073709551615 0 7).1.lo = 18446744073709551614 ∧ (wide 2 2 false 2 1 18446744073709551615 0 7).1.hi = 0 ∧ (wide 2 2 false 2 1 18446744073709551615 0 7).2 = 2 := by decide"
+    ],
+    "wrong-fault": [
+        "if overflow && mode == V_CHECK {\n        fault = V_OVERFLOW;",
+        "if overflow && mode == V_CHECK {\n        fault = V_RUNTIME;",
+        "example : (wide 2 2 false 0 1 0 1 7).1.lo = 0 ∧ (wide 2 2 false 0 1 0 1 7).1.hi = 0 ∧ (wide 2 2 false 0 1 0 1 7).2 = 2 := by decide"
+    ],
+    "wrong-clamp": [
+        "return if negative { minimum } else { maximum };",
+        "return if negative { maximum } else { minimum };",
+        "example : (wide 2 1 false 0 1 0 1 7).1.lo = 18446744073709551615 ∧ (wide 2 1 false 0 1 0 1 7).1.hi = 18446744073709551615 ∧ (wide 2 1 false 0 1 0 1 7).2 = 7 := by decide"
+    ]
+}
+_CONSUMER = """const SENTINEL: u32 = 0xdeadbeef;
+const OPERAND_PAIRS: u64 = 4096;
+
+fn packed(lo: u64, hi: u64) -> u128 {
+    (widen_u128(hi) << 64) | widen_u128(lo)
+}
+
+fn checked_mul(a: u128, b: u128) -> Option[u128] {
+    handle Fail[ArithOverflow] in {
+        Option::Some(a * b)
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    }
+}
+
+fn check_pair(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> bool {
+    let a = packed(a_lo, a_hi);
+    let b = packed(b_lo, b_hi);
+    let wrapped = a *% b;
+    let mut fault = SENTINEL;
+    let wrap = wide(V_MUL, V_WRAP, false, a_lo, a_hi, b_lo, b_hi, inout fault);
+    if fault != SENTINEL || packed(wrap.lo, wrap.hi) != wrapped { return false; }
+    fault = SENTINEL;
+    let checked = wide(V_MUL, V_CHECK, false, a_lo, a_hi, b_lo, b_hi, inout fault);
+    if packed(checked.lo, checked.hi) != wrapped { return false; }
+    let ok = match checked_mul(a, b) {
+        Option::Some(v) => fault == SENTINEL && v == wrapped,
+        Option::None => fault == V_OVERFLOW,
+    };
+    if !ok { return false; }
+    fault = SENTINEL;
+    let sat = wide(V_MUL, V_SATURATE, false, a_lo, a_hi, b_lo, b_hi, inout fault);
+    fault == SENTINEL && packed(sat.lo, sat.hi) == (a *| b)
+}
+
+pub fn main() -> i64 {
+    let mut limbs = ChunkSeq::new[u64]();
+    limbs.push(0);
+    limbs.push(1);
+    limbs.push(4294967295);
+    limbs.push(4294967296);
+    limbs.push(9223372036854775807);
+    limbs.push(9223372036854775808);
+    limbs.push(18446744073709551614);
+    limbs.push(18446744073709551615);
+    let mut count: u64 = 0;
+    for a_hi in limbs.as_slice() {
+        for a_lo in limbs.as_slice() {
+            for b_hi in limbs.as_slice() {
+                for b_lo in limbs.as_slice() {
+                    if !check_pair(a_lo, a_hi, b_lo, b_hi) { return 1; }
+                    count = count +% 1;
+                }
+            }
+        }
+    }
+    if count == OPERAND_PAIRS { 42 } else { 2 }
+}
+"""
+
+def _require(value, message):
+    if not value:
+        fail(message)
+
+# Read the exact top-level declarations, with their original constants.
+def _piece(text, head):
+    pieces = ("\n" + text).split("\n" + head)
+    _require(len(pieces) == 2, "Expected one declaration " + head)
+    line, _, rest = pieces[1].partition("\n")
+    first = head + line
+    if not first.endswith("{"):
+        return first
+    body, close, _ = rest.partition("\n}\n")
+    _require(close, "Unterminated declaration " + head)
+    return first + "\n" + body + "\n}"
+
+
+def _constants(ctx, root):
+    text = ctx.std.fs.read_to_string(root + "/" + _GUEST + "lib.ves")
+    return "\n".join([_piece(text, head) for head in _CONSTANTS])
+
+def _source(ctx, root):
+    source = ctx.std.fs.read_to_string(root + "/" + _GUEST + "wide.ves")
+    _, found, rest = source.partition("const WIDE_BITS:")
+    _require(found, "Missing wide-module constants")
+    return _constants(ctx, root) + "\n\n" + found + rest
+
+def _change(source, old, new):
+    _require(source.count(old) == 1, "Expected one source mutation: " + old)
+    return source.replace(old, new)
+
+def _checked(ctx, vesper, work, input):
+    diagnostics = capture(ctx, vesper, ["check", input, "--json"], work).strip()
+    _require(diagnostics == "[]", "Expected clean diagnostics for " + input + ": " + diagnostics)
+
+def _axioms(report):
+    lines = report.splitlines()
+    for theorem in _THEOREMS:
+        name = "'" + _LEAN_NAMESPACE + theorem + "'"
+        matches = [line for line in lines if line.startswith(name)]
+        _require(len(matches) == 1, "Expected one axiom report for " + theorem)
+        tail = matches[0][len(name):]
+        if tail == _NO_AXIOMS:
+            continue
+        _require(tail.startswith(_AXIOM_MARK) and tail.endswith("]"), "Unexpected axiom report: " + matches[0])
+        axioms = [item.strip() for item in tail[len(_AXIOM_MARK):-1].split(",")]
+        _require(all([item in _AXIOMS for item in axioms]), "Unexpected axioms: " + matches[0])
+
+def _emit_and_kernel(ctx, root, vesper, lean, work, source, compare_opt):
+    ctx.std.fs.create_dir_all(work)
+    ctx.std.fs.write(work + "/" + _LEAF, source)
+    ctx.std.fs.copy(root + "/" + _PROOF, work + "/" + _PROOF_FILE)
+    _checked(ctx, vesper, work, _LEAF)
+    generated = capture(ctx, vesper, ["emit", _LEAF, "--emit", "lean"], work)
+    _require(generated, "Empty extraction")
+    if compare_opt:
+        unoptimized = capture(ctx, vesper, ["emit", _LEAF, "--emit", "lean", "--no-opt"], work)
+        _require(generated == unoptimized, "Optimized and unoptimized extraction differ")
+    ctx.std.fs.write(work + "/" + _LEAN + ".lean", generated)
+    env = {"LEAN_PATH": work}
+    check(ctx, lean, ["-o", _LEAN + ".olean", _LEAN + ".lean"], work, env)
+
+
+def _failed_kernel(ctx, lean, work, file):
+    result = command(ctx, lean, [file], work, {"LEAN_PATH": work}).stdout("piped").stderr("piped").spawn().wait_with_output()
+    output = result.stdout + result.stderr
+    _require(not result.status.success and file + ":" in output and "error:" in output and "PANIC" not in output,
+             "Expected kernel rejection for " + file + ": " + output)
+    if file == "MutationControl.lean":
+        _require("decide" in output, "Expected changed-output decision failure: " + output)
+
+def _proof_controls(ctx, root, vesper, lean, work):
+    source = _source(ctx, root)
+    unit = work + "/proof"
+    _emit_and_kernel(ctx, root, vesper, lean, unit, source, True)
+    _axioms(capture(ctx, lean, [_PROOF_FILE], unit, {"LEAN_PATH": unit}))
+    for name, (old, new, control) in _MUTANTS.items():
+        mutant = work + "/" + name
+        _emit_and_kernel(ctx, root, vesper, lean, mutant, _change(source, old, new), False)
+        _failed_kernel(ctx, lean, mutant, _PROOF_FILE)
+        control_file = "MutationControl.lean"
+        control_source = "import " + _LEAN + "\nopen Vesper\n" + control + "\n"
+        ctx.std.fs.write(unit + "/" + control_file, control_source)
+        check(ctx, lean, [control_file], unit, {"LEAN_PATH": unit})
+        ctx.std.fs.write(mutant + "/" + control_file, control_source)
+        _failed_kernel(ctx, lean, mutant, control_file)
+
+def _primary(ctx, root, vesper, work):
+    consumer = work + "/consumer"
+    ctx.std.fs.create_dir_all(consumer + "/src")
+    ctx.std.fs.copy(root + "/" + _GUEST + "wide.ves", consumer + "/src/wide.ves")
+    manifest = """[package]
+name = "@proof/ddc-wide-product"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Fail", "Alloc"]
+"""
+    ctx.std.fs.write(consumer + "/Loom.toml", manifest)
+    ctx.std.fs.write(consumer + "/src/main.ves", "use self::wide::wide;\n" + _constants(ctx, root) + "\n" + _CONSUMER)
+    _checked(ctx, vesper, work, consumer)
+    output = capture(ctx, vesper, ["run", consumer, "--fuel", _FUEL], work).strip()
+    _require(output == str(_EXPECTED_RESULT), "Primary differential evaluator failed: " + output)
+    binary = work + "/product-probe.exe"
+    check(ctx, vesper, ["build", consumer, "-o", binary], work)
+    status = command(ctx, binary, [], work).status()
+    _require(status.code == _EXPECTED_RESULT, "Primary differential native returned " + str(status.code))
+
+def _replay(ctx):
+    args = ctx.args.tool_args
+    _require(len(args) == 2, _USAGE)
+    vesper, lean = [root_path(ctx.std.env.current_dir(), arg) for arg in args]
+    root = ctx.std.env.aspect_root_dir()
+    version = capture(ctx, lean, ["--version"], root)
+    _require("version " + _LEAN_VERSION + "," in version, "Expected Lean " + _LEAN_VERSION)
+    work = scratch_dir(ctx, "vesper-ddc-wide-product-")
+    _proof_controls(ctx, root, vesper, lean, work)
+    _primary(ctx, root, vesper, work)
+    ctx.std.io.stdout.write("Wide product proof and primary differential passed\n")
+    return 0
+
+ddc_wide_product = task(
+    kind = "ddc-wide-product",
+    group = ["proofs"],
+    summary = "Replay wide product reference guest operations proof",
+    implementation = _replay,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)

@@ -5,8 +5,9 @@
 // only top-level functions and closure literals, the frame holds which one it
 // has, with a closure's captures beside it, and the step calls that function
 // by name. The handlers around each step then take what it performs, as they
-// take what any direct call does, so a generator made where a handler for the
-// callback is already in scope is left as it is.
+// take what any direct call does. So a generator made where a handler for the
+// callback is already in scope is left as it is, unless it stays a local of the
+// function that makes it and every step of it takes that same handler.
 //
 // The rewrite runs on the checked AST before lowering. It changes a generator
 // only when every construction and every use of the callback has a form it
@@ -30,6 +31,8 @@ use self::ast::{
     X_CALL,
     X_CLOSURE,
     X_FIELD,
+    X_FOR,
+    X_HANDLE,
     X_INDEX,
     X_LITERAL,
     X_MATCH,
@@ -48,9 +51,11 @@ use self::specialize::{
     capture_param,
     copy_tree,
     has_name,
+    has_node,
     in_scope_at,
     lift_copied_closure,
     name_ex,
+    nodes_of,
     row_with,
 };
 
@@ -65,6 +70,8 @@ const STATEMENT_VALUE: u64 = 2;
 const CALL_PAIR_WORDS: u64 = 2;
 // Between a frame's name and the number of a closure lifted from its callback.
 const LIFTED_INFIX: Str = "$stored";
+// The method that steps a generator.
+const STEP_METHOD: Str = "next";
 
 // One function a frame can hold as its callback.
 struct Callee {
@@ -259,6 +266,103 @@ fn made_under_handler(in l: L, f: FnR, in nodes: ChunkSeq[u64], id: u64, perform
     false
 }
 
+// The expressions that step the frame built at `id`: the `for` it is the source
+// of, or else every `for` and `next` of the local it is bound to. False when the
+// frame is used another way, so another function may step it.
+fn local_steps(
+    inout l: L,
+    in nodes: ChunkSeq[u64],
+    id: u64,
+    in locals: ChunkSeq[u32],
+    inout steps: ChunkSeq[u64],
+) -> bool {
+    let mut name = NONE32;
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        if node.kind == X_FOR && node.b == id {
+            steps.push(id);
+            return true;
+        }
+        if node.kind != X_BLOCK {
+            continue;
+        }
+        for i in 0..node.n {
+            let item = add(node.a, i *% STATEMENT_WORDS);
+            if l.ast.x(item) != LET_ITEM || l.ast.x(add(item, STATEMENT_VALUE)) != id {
+                continue;
+            }
+            let pattern = l.ast.pt(l.ast.x(add(item, STATEMENT_PATTERN)));
+            if pattern.kind == Pat::Bind {
+                name = n32(pattern.a);
+            }
+        }
+    }
+    if name == NONE32 || count_of(in locals, name) != 1 {
+        return false;
+    }
+    let next = l.ctx.names.intern(in STEP_METHOD.as_bytes());
+    let mut mentions: u64 = 0;
+    for n in 0..nodes.len() {
+        let at = u64_at(in nodes, n);
+        let node = l.ast.ex(at);
+        if names(in l, at, name) {
+            mentions = inc(mentions);
+        }
+        if node.kind == X_FOR && names(in l, node.b, name) {
+            steps.push(node.b);
+        } else if node.kind == X_CALL {
+            let callee = l.ast.ex(node.a);
+            if callee.kind == X_FIELD && n32(callee.b) == next && names(in l, callee.a, name) {
+                steps.push(callee.a);
+            }
+        }
+    }
+    mentions == steps.len()
+}
+
+// Whether every step of the frame built at `id` takes the handlers that the
+// construction does for the row `performed`: the frame stays a local, and no
+// handler of that row's effects, and no closure, stands around a step but not
+// around the construction, or the other way round.
+fn stepped_where_made(
+    inout l: L,
+    in nodes: ChunkSeq[u64],
+    id: u64,
+    in locals: ChunkSeq[u32],
+    performed: u32,
+) -> bool {
+    let mut steps = ChunkSeq::new[u64]();
+    if !local_steps(inout l, in nodes, id, in locals, inout steps) {
+        return false;
+    }
+    let row = l.ctx.types.row(performed);
+    for n in 0..nodes.len() {
+        let node = l.ast.ex(u64_at(in nodes, n));
+        let mut body = NONE64;
+        if node.kind == X_CLOSURE {
+            body = node.c;
+        } else if node.kind == X_HANDLE {
+            let handler = l.ast.handler(node.a);
+            for e in 0..w(row.n) {
+                if l.ctx.types.effect_at(add(w(row.a), e)).name == handler.eff_name {
+                    body = handler.body;
+                }
+            }
+        }
+        if body == NONE64 {
+            continue;
+        }
+        let inner = nodes_of(in l, body);
+        let made = has_node(in inner, id);
+        for s in 0..steps.len() {
+            if has_node(in inner, u64_at(in steps, s)) != made {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Whether evaluating `id` can change no local.
 fn writes_nothing(in l: L, id: u64) -> bool {
     guard let Option::Some(nodes) = expression_nodes(in l.ast, id) else {
@@ -342,7 +446,9 @@ fn collect_given(inout l: L, inout slot: Slot) -> bool {
                 return false;
             }
             let performed = l.ast.function(l.ast.fn_index(function)).effects;
-            if made_under_handler(in l, f, in nodes, id, performed) {
+            if made_under_handler(in l, f, in nodes, id, performed)
+                && !stepped_where_made(inout l, in nodes, id, in locals, performed)
+            {
                 return false;
             }
             slot.given.push(id);

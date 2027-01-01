@@ -120,6 +120,7 @@ const KIND_BOOL: u64 = 2;
 const UART_NS16550: u64 = 0;
 // Targets: 0 is riscv64imac, 1 is aarch64.
 const TARGET_RISCV: u64 = 0;
+const TARGET_X86_64: u64 = 2;
 const RUNTIME_FUNCTIONS: u64 = 6;
 const REQUEST_CLIF: u64 = 1;
 const TRAP_DEFINITION_READBACK: Str = ";vesper_definition_readback=traps";
@@ -465,6 +466,7 @@ fn build_putc(
     ids: Ids,
     uart: u64,
     base: u64,
+    board: Option[FuncId],
     inout traps: ChunkSeq[u8],
 ) -> bool {
     let mut builder = match builder_new(in module, ids.sig_one_arg) {
@@ -473,6 +475,19 @@ fn build_putc(
     };
     let entry = start(inout builder, ids.putc);
     let byte = block_param(inout builder, entry, 0);
+    // An x86_64 UART is behind I/O ports, which only the stub's code reaches.
+    if let Option::Some(board_putc) = board {
+        let args = vals1(byte);
+        call(inout builder, in module, board_putc, in args.as_slice());
+        ret(inout builder);
+        return finish_runtime_function(
+            inout module,
+            sink builder,
+            ids.putc,
+            in "vesper_rt_putc".as_bytes(),
+            inout traps,
+        );
+    }
     let wait = create_block(inout builder);
     let send = create_block(inout builder);
     ins_jump0(inout builder, wait);
@@ -968,7 +983,18 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
         sig_two_args,
         sig_three_args,
     };
-    if !build_putc(inout module, ids, spec.uart, spec.uart_base, inout traps) {
+    // Declared last, so the functions above keep their ids.
+    let board_putc = if spec.target == TARGET_X86_64 {
+        Option::Some(declare_function(
+            inout module,
+            in "vesper_board_putc".as_bytes(),
+            linkage_import(),
+            sig_one_arg,
+        ))
+    } else {
+        Option::None
+    };
+    if !build_putc(inout module, ids, spec.uart, spec.uart_base, board_putc, inout traps) {
         return false;
     }
     if !build_puts(inout module, ids, inout traps) {
@@ -1035,6 +1061,12 @@ fn emit(inout module: Module, in req: Slice[u8], in spec: Spec, inout traps: Chu
 
 fn isa_flags(target: u64) -> ChunkSeq[u8] {
     let mut flags: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    // The x86_64 code generator is the hosted one, which records no trap
+    // sites and always keeps frame pointers.
+    if target == TARGET_X86_64 {
+        flags.extend(in "opt_level=speed".as_bytes());
+        return flags;
+    }
     // The ISA settings the stack verifier measures frames under.
     flags.extend(
         in "opt_level=speed;enable_probestack=false;unwind_info=true;preserve_frame_pointers=true"
@@ -1066,6 +1098,8 @@ pub fn freestanding_runtime(in req: Slice[u8]) -> ChunkSeq[u8] {
     let emit_clif = request_flags == REQUEST_CLIF;
     let triple = if spec.target == TARGET_RISCV {
         "riscv64"
+    } else if spec.target == TARGET_X86_64 {
+        "x86_64-unknown-none-elf"
     } else {
         "aarch64"
     };
@@ -1123,12 +1157,13 @@ test {
     const UART_PL011: u64 = 1;
     const EM_RISCV: u16 = 243;
     const EM_AARCH64: u16 = 183;
+    const EM_X86_64: u16 = 62;
     const ELF_MACHINE: u64 = 18;
     const FAIL_INSTANCES: u64 = 3;
 
     // The runtime must preserve one abort site per failure instance plus
     // the unknown-tag site. Machine offsets can differ between encoders.
-    fn runtime_elf(target: u64, uart: u64, machine: u16) -> bool {
+    fn runtime_elf(target: u64, uart: u64, machine: u16, records_traps: bool) -> bool {
         let mut req = ChunkSeq::new[u8]();
         push64(inout req, target);
         push64(inout req, uart);
@@ -1165,7 +1200,7 @@ test {
             let symbol = bytes_of(in bytes, cursor.span(in bytes));
             let main = same(in symbol.as_slice(), in "vesper_freestanding_main".as_bytes());
             let count = cursor.word(in bytes);
-            if cursor.bad || symbol.len() == 0 || (main && count != sites) {
+            if cursor.bad || symbol.len() == 0 || (records_traps && main && count != sites) {
                 return false;
             }
             for _ in 0..count {
@@ -1183,14 +1218,18 @@ test {
                 }
             }
         }
-        seen == wrapping_sub(wrapping_shl_u64(1, wrapping_u32(sites)), 1)
+        !records_traps || seen == wrapping_sub(wrapping_shl_u64(1, wrapping_u32(sites)), 1)
     }
 
     fn test_runtime_riscv64_abort_sites() -> bool {
-        runtime_elf(TARGET_RISCV, UART_NS16550, EM_RISCV)
+        runtime_elf(TARGET_RISCV, UART_NS16550, EM_RISCV, true)
     }
 
     fn test_runtime_aarch64_abort_sites() -> bool {
-        runtime_elf(TARGET_AARCH64, UART_PL011, EM_AARCH64)
+        runtime_elf(TARGET_AARCH64, UART_PL011, EM_AARCH64, true)
+    }
+
+    fn test_runtime_x86_64_object() -> bool {
+        runtime_elf(TARGET_X86_64, UART_NS16550, EM_X86_64, false)
     }
 }

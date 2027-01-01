@@ -29,9 +29,11 @@ use self::{
     symbol_eq,
     type_at,
 };
+use self::ebpf_attrs::kernel_structs;
 use self::lower::push_decimal;
 use self::wire::{Order, carrier, integer};
 use self::wire_consts::{WIRE_CONST_CARRIER, WIRE_CONST_VALUE, wire_const_type};
+use self::wire_grammar::{has_wire_grammar, push_grammar_methods};
 
 // The methods a projection calls, and the one that gives the bytes it reads.
 pub const WIRE_VIEW_METHOD: Str = "view_wire";
@@ -60,6 +62,11 @@ pub const XDP_CONTEXT_NAME: Str = "XdpPacketCtx";
 pub const XDP_VIEW_METHOD: Str = "XdpPacketCtx::view_wire_prefix";
 const XDP_CONTEXT_DECL: Str = "pub struct XdpPacketCtx {}\nimpl XdpPacketCtx {\n    pub fn view_wire_prefix[W](in self) -> Option[W] {\n        Option::None\n    }\n}\n";
 
+// The method of a `@btf_core` struct that views the kernel struct at an
+// address. The body it is declared with answers `None`, which is what `check`
+// reads; the eBPF backend replaces the call.
+pub const KERNEL_VIEW_METHOD: Str = "view_kernel";
+
 // The error a projection returns, and its declaration.
 pub const ERROR_NAME: Str = "WireLayoutError";
 pub const WIRE_VIEW_ERROR_DECL: Str = "pub enum WireLayoutError {\n    ShortBuffer { needed: u64, actual: u64 },\n    ConstMismatch { offset: u64 },\n}\n";
@@ -73,6 +80,8 @@ const RAW_PREFIX: Str = "r#";
 
 // What separates the words of a call that asks for a projection.
 const DOT: u8 = 46;
+const AT_SIGN: u8 = 64;
+const GRAMMAR_WORD: Str = "wire_grammar";
 const COLON: u8 = 58;
 const SLASH: u8 = 47;
 const STAR: u8 = 42;
@@ -99,9 +108,14 @@ const DIGIT_NINE: u8 = 57;
 const UPPER_FIRST: u8 = 65;
 const UPPER_LAST: u8 = 90;
 
-// Whether `source` calls a projection, checked or not: `.view_wire[` or
-// `::view_wire(`, with any whitespace and comments between the words.
+// Whether `source` needs the decoders: it calls a projection, checked or not
+// (`.view_wire[` or `::view_wire(`, with any whitespace and comments between
+// the words), or marks a struct `@wire_grammar`, whose methods are written
+// beside them.
 pub fn calls_wire_view(in source: Slice[u8]) -> bool {
+    if declares_wire_grammar(in source) {
+        return true;
+    }
     for at in 0..source.len() {
         let Option::Some(b) = source.try_get(at) else {
             break;
@@ -124,6 +138,18 @@ pub fn calls_wire_view(in source: Slice[u8]) -> bool {
             {
                 return true;
             }
+        }
+    }
+    false
+}
+
+// Whether `source` marks a struct `@wire_grammar`.
+fn declares_wire_grammar(in source: Slice[u8]) -> bool {
+    for at in 0..source.len() {
+        if source.try_get(at) == Option::Some(AT_SIGN)
+            && spelled_at(in source, skip_trivia(in source, at +% 1), in GRAMMAR_WORD.as_bytes())
+        {
+            return true;
         }
     }
     false
@@ -255,14 +281,47 @@ fn spelled_at(in source: Slice[u8], at: u64, in word: Slice[u8]) -> bool {
     true
 }
 
-// The declarations of the XDP context for a `source` that names it, or nothing
-// when it declares a type of that name itself.
-pub fn xdp_context_items(in source: Slice[u8], in a: Ast) -> String {
+// The declarations a module gets for the eBPF target: the XDP context's for
+// a `source` that names it and declares no type of that name, and the
+// `view_kernel` method of each `@btf_core` struct that writes none.
+pub fn ebpf_target_items(in source: Slice[u8], in a: Ast) -> String {
     let mut items = String::new();
     if names_xdp_context(in source) && !declares_type(in a, XDP_CONTEXT_NAME) {
         items.push_str(in XDP_CONTEXT_DECL);
     }
+    push_kernel_views(inout items, in source, in a);
     items
+}
+
+fn push_kernel_views(inout items: String, in source: Slice[u8], in a: Ast) {
+    let marked = kernel_structs(in source);
+    for k in 0..marked.len() {
+        let Option::Some(row) = marked.try_get(k) else {
+            continue;
+        };
+        for i in 0..a.adts.len() {
+            let Option::Some(adt) = a.adts.at(i) else {
+                continue;
+            };
+            if !a.names.spells(widen_u64(adt.name), in source[row.declared.start..row.declared.end])
+                || has_method(in a, adt, in KERNEL_VIEW_METHOD)
+            {
+                continue;
+            }
+            let mut name = String::new();
+            push_name(inout name, in a, adt.name);
+            items.push_str(in "impl ");
+            items.push_str(in name.as_str());
+            items.push_str(in " {\n    pub fn view_kernel(address: u64) -> Option[");
+            items.push_str(in name.as_str());
+            items.push_str(in "] {\n        Option::None\n    }\n}\n");
+        }
+    }
+}
+
+// Whether `source` has a struct that `ebpf_target_items` gives a method.
+pub fn views_kernel_structs(in source: Slice[u8]) -> bool {
+    !kernel_structs(in source).is_empty()
 }
 
 // Whether a name of `source` is the XDP context's. Tokens are read, so a
@@ -338,7 +397,20 @@ pub fn wire_view_decoders(in a: Ast, in mark: Str) -> String {
 }
 
 // Whether an `impl` of `adt` already writes `method`.
-fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
+// Whether `a` writes its own `view_kernel` for the struct named `name`.
+pub fn writes_kernel_view(in a: Ast, in name: Slice[u8]) -> bool {
+    for i in 0..a.adts.len() {
+        let Option::Some(adt) = a.adts.at(i) else {
+            continue;
+        };
+        if a.names.spells(widen_u64(adt.name), in name) {
+            return has_method(in a, adt, in KERNEL_VIEW_METHOD);
+        }
+    }
+    false
+}
+
+pub fn has_method(in a: Ast, adt: AdtNode, in method: Str) -> bool {
     for k in 0..a.impls.len() {
         let Option::Some(block) = a.impls.at(k) else {
             continue;
@@ -456,12 +528,12 @@ fn ends_with(in text: Slice[u8], in tail: Slice[u8]) -> bool {
 // Where a field starts: the bytes of the fields before it, then the size of
 // each nested struct among them. The sums are wrapping, which raises no
 // failure: a layout is far below the range of `u64`.
-struct Offset {
-    fixed: u64,
-    nested: String,
+pub struct Offset {
+    pub fixed: u64,
+    pub nested: String,
 }
 
-fn push_offset(inout text: String, in at: Offset, more: u64) {
+pub fn push_offset(inout text: String, in at: Offset, more: u64) {
     push_decimal(inout text, at.fixed +% more);
     text.push_str(in at.nested.as_str());
 }
@@ -588,6 +660,9 @@ fn push_decoder(inout text: String, in a: Ast, adt: AdtNode, in mark: Str) {
         in at,
         in body,
     );
+    if has_wire_grammar(in a) {
+        push_grammar_methods(inout methods, in a, adt, in name.as_str(), in constructed.as_str());
+    }
     if methods.is_empty() {
         return;
     }
@@ -865,14 +940,14 @@ fn starts_upper(in name: Str) -> bool {
     }
 }
 
-fn push_name(inout text: String, in a: Ast, sym: u32) {
+pub fn push_name(inout text: String, in a: Ast, sym: u32) {
     let _ = a.names.resolve_into(symbol_from_id(sym), inout text);
 }
 
 // Appends the value of a field of type `ty` that starts `at` bytes into the
 // struct, and moves
 // `at` past it. False for a type with no decoder.
-fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool {
+pub fn push_field(inout text: String, in a: Ast, ty: u32, inout at: Offset) -> bool {
     let node = type_at(in a, ty);
     if node.kind != TYPE_NAMED {
         return false;
