@@ -699,17 +699,42 @@ impl ForkClone {
             Result::Ok(at) => at,
             Result::Err(error) => return Result::Err(error),
         };
-        let mut page = zeros(PAGE_BYTES);
         let mut index = first;
         let mut within = start;
         let mut done: u64 = 0;
         let length = output.len();
         while done < length {
-            match self.load_page(in image, index, inout page.as_slice_mut()) {
-                Result::Ok(_) => (),
-                Result::Err(error) => return Result::Err(error),
-            }
-            let copied = fork_read_page(in page.as_slice(), within, inout output[done..length]);
+            // Read only the requested part of the private or frozen page.
+            // A zero page has no backing bytes: fill just the requested
+            // part of the caller's output rather than creating a whole page.
+            let copied = match self.pages.try_get(index) {
+                Option::Some(Option::Some(slot)) => {
+                    let at = page_start(slot);
+                    fork_read_page(
+                        in self.data[at..at +% PAGE_BYTES],
+                        within,
+                        inout output[done..length],
+                    )
+                },
+                _ => match image.pages.try_get(index) {
+                    Option::Some(Option::Some(slot)) => {
+                        let at = page_start(slot);
+                        fork_read_page(
+                            in image.data[at..at +% PAGE_BYTES],
+                            within,
+                            inout output[done..length],
+                        )
+                    },
+                    Option::Some(Option::None) => {
+                        let room = PAGE_BYTES -% within;
+                        let left = length -% done;
+                        let count = if left < room { left } else { room };
+                        let _ = output.try_fill(done, done +% count, 0);
+                        count
+                    },
+                    Option::None => return Result::Err(CloneError::OutOfSpan),
+                },
+            };
             if copied == 0 {
                 return Result::Err(CloneError::OutOfSpan);
             }
