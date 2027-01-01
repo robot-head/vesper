@@ -7,7 +7,7 @@
 // order of entries is a function of the operations performed and never of
 // hash values or capacity: iterating by position is deterministic.
 //
-// Slot values: 0 is empty, `none_id()` is a tombstone, anything else is an
+// Slot values: 0 is empty, `deleted_slot()` is a tombstone, anything else is an
 // entry position plus one.
 //
 // `V` need not be copy. `vals` holds the values in
@@ -17,10 +17,13 @@
 // `t.with_ref(k, |in v| ..)` and `t.with_mut(k, |inout v| ..)` lend it to a
 // closure; `match t.vals.try_get(t.position(k)) { Some(v) => .., None => .. }`
 // (`try_get_mut` to update) is the same lookup written out. `position` is
-// `none_id()` for an absent key.
+// `None` for an absent key, and `unwrap_or(t.len())` turns that into an index
+// that no `try_get` accepts.
 
+// The slot word of a removed entry.
+@allow(adhoc_sentinel_protocol, reason = "the index's slot word of a removed entry")
 // @verify ensures result == 18446744073709551615
-fn none_id() -> u64 { 18446744073709551615 }
+fn deleted_slot() -> u64 { 18446744073709551615 }
 
 // Largest power of two at which the load test's factor of eight fits u64.
 const MAX_LOAD_TEST_CAPACITY: u64 = 1152921504606846976;
@@ -172,7 +175,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
             let slot = at(in self.slots.as_slice(), i, 0);
             if slot == 0 {
                 empty = true;
-            } else if slot == none_id() {
+            } else if slot == deleted_slot() {
                 tombstones = tombstones +% 1;
             } else {
                 if slot > size {
@@ -190,7 +193,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
             match self.keys.try_get(i) {
                 Option::Some(key) => {
                     if self.hashes.try_get(i) != Option::Some(mix(key.hash()))
-                        || self.position(key) != i
+                        || self.position(key) != Option::Some(i)
                     {
                         return false;
                     }
@@ -201,24 +204,24 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         true
     }
 
-    // The slot holding `k`, or `none_id()`.
-    // @verify ensures result == none_id() || result <= self.mask
-    fn find_slot(in self, k: K, h: u64) -> u64 {
+    // The slot holding `k`.
+    // @verify ensures match result { Option::Some(s) => s <= self.mask, Option::None => true, }
+    fn find_slot(in self, k: K, h: u64) -> Option[u64] {
         let slots = self.slots.as_slice();
         let hashes = self.hashes.as_slice();
         let mut i = h & self.mask;
         loop {
             let s = at(in slots, i, 0);
             if s == 0 {
-                break none_id();
+                break Option::None;
             }
-            if s != none_id() {
+            if s != deleted_slot() {
                 let e = s -% 1;
                 if at(in hashes, e, 0) == h {
                     match self.keys.try_get(e) {
                         Option::Some(x) => {
                             if x.eq(k) {
-                                break i;
+                                break Option::Some(i);
                             }
                         },
                         Option::None => {},
@@ -230,27 +233,28 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     }
 
     // Search for an existing key and remember the first reusable slot along
-    // the same probe path. Tombstones are reusable but do not end a lookup.
-    fn find_insert_slot(in self, k: K, h: u64) -> (u64, u64) {
+    // the same probe path: `Ok` is the slot holding `k`, `Err` the slot an
+    // insertion can use. Tombstones are reusable but do not end a lookup.
+    fn find_insert_slot(in self, k: K, h: u64) -> Result[u64, u64] {
         let slots = self.slots.as_slice();
         let hashes = self.hashes.as_slice();
         let mut i = h & self.mask;
-        let mut free = none_id();
+        let mut free: Option[u64] = Option::None;
         loop {
             let s = at(in slots, i, 0);
             if s == 0 {
-                return (none_id(), if free == none_id() { i } else { free });
+                return Result::Err(free.unwrap_or(i));
             }
-            if s == none_id() {
-                if free == none_id() {
-                    free = i;
+            if s == deleted_slot() {
+                if free.is_none() {
+                    free = Option::Some(i);
                 }
             } else {
                 let e = s -% 1;
                 if at(in hashes, e, 0) == h {
                     match self.keys.try_get(e) {
                         Option::Some(x) => if x.eq(k) {
-                            return (i, none_id());
+                            return Result::Ok(i);
                         },
                         Option::None => {},
                     }
@@ -279,8 +283,8 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         let mut i = h & self.mask;
         loop {
             let s = at(in self.slots.as_slice(), i, 0);
-            if s == 0 || s == none_id() {
-                if s == none_id() {
+            if s == 0 || s == deleted_slot() {
+                if s == deleted_slot() {
                     self.tombs = self.tombs -% 1;
                 }
                 self.slots.try_set(i, e +% 1);
@@ -317,15 +321,19 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify requires forall(|a: K, b: K| a.eq(b) ==> b.eq(a) && a.hash() == b.hash())
     // @verify requires forall(|a: K, b: K, c: K| a.eq(b) && b.eq(c) ==> a.eq(c))
     // @verify ensures self.index_valid()
-    // @verify ensures self.vals.try_get(self.position(k)) =~= Option::Some(old(v))
-    // @verify ensures result =~= old(self.vals.try_get(self.position(k)))
+    // @verify ensures self.vals.try_get(self.position(k).unwrap_or(self.vals.len()))
+    // @verify     =~= Option::Some(old(v))
+    // @verify ensures result
+    // @verify     =~= old(self.vals.try_get(self.position(k).unwrap_or(self.vals.len())))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
         let h = mix(k.hash());
-        let (s, reusable) = self.find_insert_slot(k, h);
-        if s != none_id() {
-            let e = at(in self.slots.as_slice(), s, 1) -% 1;
-            return replace_binding(inout self.vals, e, sink v);
-        }
+        let reusable = match self.find_insert_slot(k, h) {
+            Result::Ok(s) => {
+                let e = at(in self.slots.as_slice(), s, 1) -% 1;
+                return replace_binding(inout self.vals, e, sink v);
+            },
+            Result::Err(slot) => slot,
+        };
         let capacity = self.mask +% 1;
         let grown = rebuild_capacity(capacity, self.keys.len(), self.tombs);
         if grown != KEEP_INDEX {
@@ -336,7 +344,7 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         self.vals.push(sink v);
         self.hashes.push(h);
         if grown == KEEP_INDEX {
-            if self.slots.try_get(reusable) == Option::Some(none_id()) {
+            if self.slots.try_get(reusable) == Option::Some(deleted_slot()) {
                 self.tombs = self.tombs -% 1;
             }
             self.slots.try_set(reusable, e +% 1);
@@ -346,22 +354,21 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
         Option::None
     }
 
-    // The entry position of `k` (its value's index in `vals`), or
-    // `none_id()` when `k` is absent.
-    // @verify ensures !self.contains_key(k) ==> result == none_id()
-    pub fn position(in self, k: K) -> u64 {
+    // The entry position of `k` (its value's index in `vals`), or `None`
+    // when `k` is absent.
+    // @verify ensures !self.contains_key(k) ==> result =~= Option::None
+    pub fn position(in self, k: K) -> Option[u64] {
         let h = mix(k.hash());
-        let s = self.find_slot(k, h);
-        if s == none_id() {
-            return none_id();
-        }
-        (at(in self.slots.as_slice(), s, 1) -% 1)
+        let Option::Some(s) = self.find_slot(k, h) else {
+            return Option::None;
+        };
+        Option::Some(at(in self.slots.as_slice(), s, 1) -% 1)
     }
 
-    // @verify ensures result == (self.find_slot(k, mix(k.hash())) != none_id())
+    // @verify ensures result == self.find_slot(k, mix(k.hash())).is_some()
     pub fn contains_key(in self, k: K) -> bool {
         let h = mix(k.hash());
-        self.find_slot(k, h) != none_id()
+        self.find_slot(k, h).is_some()
     }
 
     // Remove `k`; its value, if it was present. The last entry takes the
@@ -372,17 +379,18 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // @verify requires forall(|a: K, b: K, c: K| a.eq(b) && b.eq(c) ==> a.eq(c))
     // @verify ensures self.index_valid()
     // @verify ensures !self.contains_key(k)
-    // @verify ensures result =~= old(self.vals.try_get(self.position(k)))
-    // @verify ensures forall(|q: K| !q.eq(k) ==> self.vals.try_get(self.position(q))
-    // @verify         =~= old(self.vals.try_get(self.position(q))))
+    // @verify ensures result
+    // @verify     =~= old(self.vals.try_get(self.position(k).unwrap_or(self.vals.len())))
+    // @verify ensures forall(|q: K| !q.eq(k)
+    // @verify         ==> self.vals.try_get(self.position(q).unwrap_or(self.vals.len()))
+    // @verify         =~= old(self.vals.try_get(self.position(q).unwrap_or(self.vals.len()))))
     pub fn remove(inout self, k: K) -> Option[V] {
         let h = mix(k.hash());
-        let s = self.find_slot(k, h);
-        if s == none_id() {
+        let Option::Some(s) = self.find_slot(k, h) else {
             return Option::None;
-        }
+        };
         let e = at(in self.slots.as_slice(), s, 1) -% 1;
-        self.slots.try_set(s, none_id());
+        self.slots.try_set(s, deleted_slot());
         self.tombs = self.tombs +% 1;
         let last = self.keys.len() -% 1;
         if e != last {
@@ -421,9 +429,14 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
     // Call `f` on the value of `k`, read in place, and return its result;
     // `None` (and `f` not called) when `k` is absent. `f` is a lent closure
     // (§4.2): it may read the caller's names, and nothing is copied.
-    // @verify ensures (result =~= Option::None) == (self.position(k) >= self.vals.len())
+    // @verify ensures (result
+    // @verify         =~= Option::None)
+    // @verify     == (self.position(k).unwrap_or(self.vals.len()) >= self.vals.len())
     pub fn with_ref[R, e: eff](in self, k: K, f: fn(in V) -> R eff [e]) -> Option[R] eff [e] {
-        match self.vals.try_get(self.position(k)) {
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
+        match self.vals.try_get(i) {
             Option::Some(v) => Option::Some(f(in v)),
             Option::None => Option::None,
         }
@@ -431,9 +444,13 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
     // Call `f` on the value of `k`, lent `inout` in place, and return its
     // result; `None` (and `f` not called) when `k` is absent.
-    // @verify ensures (result =~= Option::None) == (old(self.position(k)) >= old(self.vals.len()))
+    // @verify ensures (result
+    // @verify         =~= Option::None)
+    // @verify     == (old(self.position(k).unwrap_or(self.vals.len())) >= old(self.vals.len()))
     pub fn with_mut[R, e: eff](inout self, k: K, f: fn(inout V) -> R eff [e]) -> Option[R] eff [e] {
-        let i = self.position(k);
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
         match self.vals.try_get_mut(i) {
             Option::Some(v) => Option::Some(f(inout v)),
             Option::None => Option::None,
@@ -443,9 +460,12 @@ impl [K: mod copy + Eq + Hash, V: mod affine] FlatTable[K, V] {
 
 impl [K: mod copy + Eq + Hash, V: mod copy] FlatTable[K, V] {
     // The value for `k`, if present.
-    // @verify ensures result =~= self.vals.try_get(self.position(k))
+    // @verify ensures result =~= self.vals.try_get(self.position(k).unwrap_or(self.vals.len()))
     pub fn get(in self, k: K) -> Option[V] {
-        self.vals.try_get(self.position(k))
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
+        self.vals.try_get(i)
     }
 
     // The entry at position `i` (0 ..< len), in the deterministic entry
@@ -476,7 +496,7 @@ test {
         if !table.index_valid() || table.insert(0, value) != Option::None {
             return false;
         }
-        let read = table.vals.try_get(table.position(0));
+        let read = table.vals.try_get(table.position(0).unwrap_or(table.len()));
         if read == Option::Some(value) || read.unwrap_or(0.0).to_bits() != bits {
             return false;
         }
@@ -526,7 +546,9 @@ test {
         }
         table.vals.pop();
         let key: u64 = 1;
-        let slot = table.find_slot(key, mix(key.hash()));
+        let Option::Some(slot) = table.find_slot(key, mix(key.hash())) else {
+            return false;
+        };
         table.slots.try_set(slot, 0);
         !table.index_valid()
     }
@@ -675,7 +697,7 @@ test {
                 == Option::Some(20)
                 // Replacing a later key is not insertion into the tombstone.
         && table.tombs == 1
-            && table.slots.try_get(slot) == Option::Some(none_id())
+            && table.slots.try_get(slot) == Option::Some(deleted_slot())
             && table.insert(first, 11) == Option::None
             && table.tombs == 0
             && table.slots.try_get(slot) == Option::Some(2)
