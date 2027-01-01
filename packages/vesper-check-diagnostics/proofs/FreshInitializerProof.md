@@ -629,3 +629,11 @@ Replace with:
 ```
 
 Public source boundaries are in [FreshInitializerPublicReplay.md](FreshInitializerPublicReplay.md).
+
+## Arbitrary direct ordinary product rows
+
+[FreshInitializerNaryProof.md](FreshInitializerNaryProof.md) provides a separate
+actual direct ordinal packing and finite child-trace correspondence for all
+admitted ordinary row widths 1–256; per-child returned result/prefix facts
+remain explicit. The existing binary recursive Shape proof and physical
+model limitations are unchanged.
