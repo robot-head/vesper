@@ -43,6 +43,11 @@ const AVAILABLE_AT: u64 = 128;
 // A ring's first word holds its flags and, above them, its index.
 const RING_INDEX_SHIFT: u32 = 16;
 const USED_AT: u64 = 256;
+// The used ring's entries follow its first word: a descriptor's index, then
+// how many bytes the device wrote.
+const USED_RING_AT: u64 = 4;
+const USED_ENTRY_BYTES: u64 = 8;
+const USED_LENGTH_AT: u64 = 4;
 // The bytes of a queue's memory that `submit` and `describe` use.
 pub const QUEUE_BYTES: u64 = 384;
 const DESCRIPTOR_NEXT: u64 = 1;
@@ -137,17 +142,35 @@ pub fn describe(memory: u64, index: u64, address: u64, length: u64, flags: u64, 
     vesper_board_store32(at +% DESCRIPTOR_LINK_AT, link);
 }
 
-// Makes the request that starts at descriptor 0 available, and waits until the
-// device has used it. The ring's entries are all zero, which names that
-// descriptor, so only the index moves. Its word also holds the flags, which
-// stay zero.
-pub fn submit(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
+// Makes the request that starts at descriptor 0 available. The ring's entries
+// are all zero, which names that descriptor, so only the index moves. Its word
+// also holds the flags, which stay zero.
+pub fn offer(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
     let available = vesper_board_load32(memory +% AVAILABLE_AT) >> RING_INDEX_SHIFT;
     let sent = (available +% 1) & INDEX_MASK;
     vesper_board_store32(memory +% AVAILABLE_AT, sent << RING_INDEX_SHIFT);
     vesper_board_store32(transport +% REG_QUEUE_NOTIFY, queue);
+}
+
+// Whether the device has used every request offered.
+pub fn completed(memory: u64) -> bool eff [Ffi[VesperBoard]] {
+    let offered = vesper_board_load32(memory +% AVAILABLE_AT) >> RING_INDEX_SHIFT;
+    (vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT) == offered
+}
+
+// The bytes the device wrote for the last request it used.
+pub fn used_length(memory: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let index = vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT;
+    let entry = (index -% 1) % QUEUE_SIZE;
+    let at = memory +% USED_AT +% USED_RING_AT +% entry *% USED_ENTRY_BYTES;
+    vesper_board_load32(at +% USED_LENGTH_AT)
+}
+
+// Offers the request and waits until the device has used it.
+pub fn submit(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
+    offer(transport, queue, memory);
     loop {
-        if (vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT) == sent {
+        if completed(memory) {
             break;
         }
     }

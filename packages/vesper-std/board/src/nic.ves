@@ -1,0 +1,129 @@
+//! The board's virtio network device (virtio 1.2, section 5.1): one frame
+//! sent at a time, and one buffer the device receives into.
+use self::sys::board::{
+    vesper_board_copy_in,
+    vesper_board_copy_out,
+    vesper_board_dma,
+    vesper_board_load32,
+    vesper_board_store32,
+};
+use self::virtio::{
+    DESCRIPTOR_WRITE,
+    QUEUE_BYTES,
+    REG_CONFIG,
+    completed,
+    describe,
+    find_device,
+    negotiate,
+    offer,
+    set_queue,
+    start_device,
+    submit,
+    used_length,
+};
+
+const NETWORK_DEVICE: u64 = 1;
+const FEATURE_MAC: u64 = 1 << 5;
+const RECEIVE_QUEUE: u64 = 0;
+const TRANSMIT_QUEUE: u64 = 1;
+// Each frame follows a header of three words, which ask for no offload.
+const HEADER_BYTES: u64 = 12;
+const HEADER_LENGTH_AT: u64 = 4;
+const HEADER_CHECKSUM_AT: u64 = 8;
+// A queue's memory holds the queue, then the header and frame.
+const BUFFER_AT: u64 = QUEUE_BYTES;
+const BUFFER_BYTES: u64 = 2048;
+const QUEUE_MEMORY_BYTES: u64 = BUFFER_AT + BUFFER_BYTES;
+// The most bytes of a frame: its header and an Ethernet payload.
+const FRAME_LIMIT: u64 = 1514;
+// The address is the first six bytes of the configuration, the first lowest
+// in its word. A device without one takes a locally administered address.
+const CONFIG_MAC_BYTES: u64 = 6;
+const CONFIG_WORD_BYTES: u64 = 4;
+const BYTE_SHIFT: u32 = 8;
+const BYTE_MASK: u64 = 0xff;
+const LOCAL_MAC: u64 = 0x0200_0000_0001;
+
+pub copy struct Nic {
+    transport: u64,
+    receive: u64,
+    transmit: u64,
+    pub mac: u64,
+}
+
+fn device_mac(transport: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let mut mac: u64 = 0;
+    for i in 0..CONFIG_MAC_BYTES {
+        let word = vesper_board_load32(
+            transport +% REG_CONFIG +% (i / CONFIG_WORD_BYTES) *% CONFIG_WORD_BYTES,
+        );
+        let shift = wrapping_u32(i % CONFIG_WORD_BYTES) *% BYTE_SHIFT;
+        mac = (mac << BYTE_SHIFT) | (wrapping_shr_u64(word, shift) & BYTE_MASK);
+    }
+    mac
+}
+
+// Gives the device the receive buffer.
+fn post(transport: u64, memory: u64) eff [Ffi[VesperBoard]] {
+    describe(memory, 0, memory +% BUFFER_AT, BUFFER_BYTES, DESCRIPTOR_WRITE, true);
+    offer(transport, RECEIVE_QUEUE, memory);
+}
+
+pub fn open_nic() -> Option[Nic] eff [Ffi[VesperBoard]] {
+    let transport = match find_device(NETWORK_DEVICE) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let features = match negotiate(transport, FEATURE_MAC) {
+        Option::Some(accepted) => accepted,
+        Option::None => return Option::None,
+    };
+    let receive = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    let transmit = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    if receive == 0
+        || transmit == 0
+        || !set_queue(transport, RECEIVE_QUEUE, receive)
+        || !set_queue(transport, TRANSMIT_QUEUE, transmit)
+    {
+        return Option::None;
+    }
+    start_device(transport);
+    post(transport, receive);
+    let mac = if (features & FEATURE_MAC) != 0 {
+        device_mac(transport)
+    } else {
+        LOCAL_MAC
+    };
+    Option::Some(Nic { transport, receive, transmit, mac })
+}
+
+pub fn send_frame(nic: Nic, in frame: Slice[u8]) eff [Ffi[VesperBoard]] {
+    if frame.len() > FRAME_LIMIT {
+        return;
+    }
+    let buffer = nic.transmit +% BUFFER_AT;
+    vesper_board_store32(buffer, 0);
+    vesper_board_store32(buffer +% HEADER_LENGTH_AT, 0);
+    vesper_board_store32(buffer +% HEADER_CHECKSUM_AT, 0);
+    vesper_board_copy_in(buffer +% HEADER_BYTES, in frame);
+    describe(nic.transmit, 0, buffer, HEADER_BYTES +% frame.len(), 0, true);
+    submit(nic.transport, TRANSMIT_QUEUE, nic.transmit);
+}
+
+// The next frame that has arrived, if one has.
+pub fn receive_frame(nic: Nic) -> Option[ChunkSeq[u8]] eff [Ffi[VesperBoard]] {
+    if !completed(nic.receive) {
+        return Option::None;
+    }
+    let written = used_length(nic.receive);
+    let mut frame = ChunkSeq::new[u8]();
+    if written > HEADER_BYTES && written <= BUFFER_BYTES {
+        frame.resize(written -% HEADER_BYTES, 0);
+        vesper_board_copy_out(
+            inout frame.as_slice_mut(),
+            nic.receive +% BUFFER_AT +% HEADER_BYTES,
+        );
+    }
+    post(nic.transport, nic.receive);
+    Option::Some(frame)
+}

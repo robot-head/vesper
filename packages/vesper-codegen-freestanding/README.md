@@ -99,6 +99,30 @@ qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 128M -nographic -semihostin
 The same options attach the disk to `qemu-system-riscv64 -machine virt` and to
 `qemu-system-x86_64 -machine microvm`.
 
+### Network
+
+`with_net` handles `Net` with the board's virtio network device, over
+virtio-mmio. It takes the image's `Interface`: its address, the length of its
+network's prefix and its gateway. `user_network()` is the one QEMU's user
+networking expects, 10.0.2.15/24 behind 10.0.2.2.
+
+UDP sockets work: bind, connect, send and receive. The image answers ARP for
+its address, and finds the hardware address it sends to, while it receives.
+A datagram carries at most 1472 bytes, since the image neither fragments nor
+reassembles. A socket holds 16 unread datagrams and drops the next. TCP and
+name resolution are unsupported.
+
+```sh
+qemu-system-aarch64 -machine virt -cpu cortex-a53 -m 128M -nographic -semihosting \
+    -global virtio-mmio.force-legacy=false \
+    -netdev user,id=net,hostfwd=udp:127.0.0.1:5555-:7 \
+    -device virtio-net-device,netdev=net -kernel service.elf
+```
+
+The same options attach the device to `qemu-system-riscv64 -machine virt` and
+to `qemu-system-x86_64 -machine microvm`. Here a datagram sent to port 5555 of
+the host reaches the image's port 7.
+
 ## Modules
 
 | File | Contents |
