@@ -70,10 +70,52 @@ good/malformed post guard, actual old-snapshot postcondition call,
 post refusal, field invariant and holder publication boundaries. Missing
 holder and returned unknown update refuse without publishing the current
 slot. The unknown update retains its actual returned Prover state. Earlier
-writes are not unwound by this local refusal. A complete arbitrary
-lexical lookup preservation, caller-wide iteration induction, source
-checker derivation of the input declaration and old facts, and physical
-graph representation/custody are not established by this proof.
+writes are not unwound by this local refusal. Complete arbitrary lexical lookup preservation, source checker derivation
+of the input declaration and old facts, and physical graph representation/
+custody remain separate. The admitted finite forward caller-loop proof below
+establishes full ordered publication for each supplied source trace, not an
+inverse classification of every arbitrary return.
+
+## Actual admitted finite writeback trace
+
+The proof separates the actual source loop's exit, erased and read-only
+skips, missing parameter/argument returns, holder lookup/recursive update,
+and early resolution/guard branches. `actual_holder_decision` covers
+actual holder missing, returned unknown update, actual fuel divergence of
+update/post_slot, and publication. Refused source state is not rolled back.
+The two writable modes (inout and out) follow the precise original
+mode branches. `PostPass` is an explicit disjunction of the actual
+present-predicate success using `c.old`, or actual absent predicate
+(not malformed); it does not posit a fresh current-value snapshot.
+`actual_publish_iteration` combines actual source row, root, slot, fresh
+summary, field/post/invariant results, actual recursive update and owed-post
+result, producing the exact next loop and frame publication. The
+`actual_post_refusal_iteration` uses the actual failed postcondition
+on the same old snapshot and returns the current frame, retaining the
+returned summary state.
+
+`PublicationFacts` and `PostRefusalFacts` supply only the exact per-hook
+and metadata computation facts, not an arbitrary final frame or whole-loop
+result. `SourceNext` and `SourceTrace` replay any finite admitted sequence
+of these source publications, skips, and the represented terminal outcomes
+(tail, missing parameter, missing argument, later failed postcondition).
+The proof names exact residual fuel: skips spend nine or eleven blocks,
+publication spends thirty-four, loop exit one. Actual recursive subcalls
+must return at their specified fuel. This is a forward replay over admitted
+traces, not a reserve/totality theorem or a proof that every arbitrary
+actual returned trace is represented. Other local refusal/divergence
+branches are covered by individual cutpoint statements only.
+
+The trace induction proves strictly increasing source event indices,
+exact event count, a true tail reaches the bound with all preceding events
+if the starting index is in range, unchanged names/reach and every untouched
+frame slot. `source_trace_frame` reconstructs the exact terminal frame by
+folding the ordered actual events. In particular
+`source_trace_refusal_preserves_prefix` establishes the actual unknown
+return contains precisely the accumulated prior frame publications, not an
+atomic/rollback semantics. The tail records the frame **before** the actual
+shared-cell/result tail; no frame preservation claim after the tail,
+callee body execution, full source typing or physical custody follows.
 
 ## Replay
 
@@ -98,7 +140,13 @@ Full.olean with the pinned Lean v4.37.1. Replay CallSummaryDirect.lean and
 CallSummarySymbolic.lean against that module; all axiom reports must
 contain only standard propext, Classical.choice, Quot.sound or no axioms.
 The full direct equations use named finite replay fuel; the symbolic
-proof is over arbitrary residual fuel with exact block offsets.
+proof is over arbitrary residual fuel with exact block offsets. Copy
+CallSummarySymbolic.lean to Symbolic.lean, and the added
+CallSummaryStep.lean, CallSummaryHolder.lean, CallSummaryHooks.lean,
+CallSummaryAdmitted.lean, CallSummaryForward.lean to Step.lean, Holder.lean,
+Hooks.lean, Admitted.lean, Forward.lean respectively; compile in that order
+against the same exact Full.olean, and audit every statement. No pending
+proof imports are needed.
 
 The 34 independent expected observations cover:
 
@@ -157,7 +205,7 @@ expected state. The other mutations are native only.
 | 3 | drop old actual snapshots | native only |
 | 4 | force admission shared only | native only |
 | 5 | pre failed no return | native only |
-| 6 | post assume failure ignored | native only |
+| 6 | post assume failure ignored | 15 |
 | 7 | field invariants ignored | native only |
 | 8 | wrong root holder | native only |
 | 9 | skip recursive root update | 0 |
@@ -168,8 +216,8 @@ expected state. The other mutations are native only.
 | 14 | dirty regardless slot | native only |
 | 15 | post malformed ignored | 18 |
 | 16 | fresh refusal predicate fields ignored | native only |
-| 17 | skip second parameter write | native only |
-| 18 | skip output write | native only |
+| 17 | skip second parameter write | 0 |
+| 18 | skip output write | 10 |
 | 19 | skip erased guard | native only |
 | 20 | write shared parameters too | native only |
 | 21 | out not marked moved | 11 |
