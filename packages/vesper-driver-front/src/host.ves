@@ -13,6 +13,7 @@ use @vesper/ast::generators::generator_shells;
 use @vesper/check-collect::{
     SIGNATURE_NAME_QUOTE,
     checked_declarations,
+    constructor_alias_exports,
     decls_bytes_of,
     has_callback_row,
     has_element_slice,
@@ -1297,6 +1298,21 @@ pub fn export_package_interface(
             source_exports(inout marks, in expanded, in bounded.as_slice());
         } else {
             source_exports(inout marks, in parsed, in bounded.as_slice());
+        }
+    }
+    // Constructor aliases have no native item in the world. Record their
+    // source-level owner and member before the interface projection erases
+    // modal annotations. The resolver's root-public list is authoritative.
+    if public_only {
+        let recorded = if needs_model_brands(in parsed) {
+            let mut expanded = ast_clone_in_heap(in parsed);
+            elaborate_model_brands(inout expanded);
+            constructor_alias_exports(inout marks, in expanded, in publics)
+        } else {
+            constructor_alias_exports(inout marks, in parsed, in publics)
+        };
+        if !recorded {
+            return Option::None;
         }
     }
     let parsed = project_interface(sink parsed, in text)?;
@@ -5162,6 +5178,91 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 test {
     use @vesper/check-lower-input::lower_input_words;
     use @vesper/ir-opt::simd::optimize_vectors;
+
+    // Exercise the actual source signature, public filtering, interface
+    // renderer and final logical-name rewriting, not a synthetic JSON mark.
+    fn constructor_interface(
+        in source: Str,
+        in marker: Str,
+        published: bool,
+    ) -> Option[ChunkSeq[u8]] {
+        let mut publics = ChunkSeq::new[u8]();
+        if published {
+            publics.extend(in marker.as_bytes());
+            publics.push(0);
+        }
+        let mut pairs = ChunkSeq::new[u8]();
+        put_u64(inout pairs, 2);
+        put_len_bytes(inout pairs, in "Color".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::hidden::Color".as_bytes());
+        put_len_bytes(inout pairs, in marker.as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::api::R".as_bytes());
+        export_package_interface(
+            in source,
+            sink lower_source(in source).ast,
+            in "@fixture/pkg".as_bytes(),
+            in publics.as_slice(),
+            in pairs.as_slice(),
+            false,
+            in source.as_bytes(),
+            true,
+        )
+    }
+
+    fn interface_has(in bytes: Slice[u8], in needle: Str) -> bool {
+        for i in 0..bytes.len() {
+            if holds_at(in bytes, i, in needle.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    @test
+    fn test_constructor_alias_has_source_contract_without_owner_export() -> bool {
+        let source = "copy enum Color { Red(u64), Blue }";
+        let marker = "$constructor_alias$Color$Red$fixture__pkg__api__R";
+        let Option::Some(yes) = constructor_interface(in source, in marker, true) else {
+            return false;
+        };
+        let Option::Some(no) = constructor_interface(in source, in marker, false) else {
+            return false;
+        };
+        let Option::Some(changed) = constructor_interface(
+            in "copy enum Color { Red(u32), Blue }",
+            in marker,
+            true,
+        ) else {
+            return false;
+        };
+        let Option::Some(redirect) = constructor_interface(
+            in source,
+            in "$constructor_alias$Color$Blue$fixture__pkg__api__R",
+            true,
+        ) else {
+            return false;
+        };
+        let Option::Some(missing) = constructor_interface(
+            in source,
+            in "$constructor_alias$Color$Missing$fixture__pkg__api__R",
+            true,
+        ) else {
+            return false;
+        };
+        interface_has(in yes.as_slice(), in "\"@fixture/pkg::constructor::api::R\"")
+            && interface_has(in yes.as_slice(), in "constructor @fixture/pkg::hidden::Color::Red")
+            && !interface_has(in yes.as_slice(), in "\"@fixture/pkg::type::")
+            && !interface_has(in yes.as_slice(), in "\"@fixture/pkg::fn::api::R\"")
+            && !interface_has(in yes.as_slice(), in "$constructor_alias$")
+            && !interface_has(in no.as_slice(), in "::constructor::")
+            && !yes.as_slice().eq(in changed.as_slice())
+            && interface_has(
+                in redirect.as_slice(),
+                in "constructor @fixture/pkg::hidden::Color::Blue",
+            )
+            && interface_has(in missing.as_slice(), in "\"@fixture/pkg::constructor::api::R\"")
+            && interface_has(in missing.as_slice(), in "\"unsupported\"")
+    }
 
     @test
     fn test_shared_buffer_needs_no_fip_reuse() -> bool {
