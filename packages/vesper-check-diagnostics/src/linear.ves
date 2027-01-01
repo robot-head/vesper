@@ -1109,7 +1109,8 @@ pub fn never_of(in ck: Ck, e: u32) -> bool {
         for i in 0..widen_u64(ex.n) {
             match ck.stmts.try_get(widen_u64(ex.a) +% i) {
                 Option::Some(s) => {
-                    if !s.is_let && never_of(in ck, s.value) {
+                    // A `let` whose value jumps (`let-else`'s failure) does too.
+                    if never_of(in ck, s.value) {
                         return true;
                     }
                 },
@@ -2136,11 +2137,64 @@ fn earlier_in_call(
         {
             continue;
         }
-        if names_binding_inside(in ck, root, ex_site(in ck, e), around.start, moved.start) {
+        if names_lent_inside(in ck, root, e, around) {
             return true;
         }
     }
     false
+}
+
+// `names_binding_inside` of the part of the call `around` before the use `e`,
+// without the names whose statement has finished by then.
+fn names_lent_inside(in ck: Ck, root: u32, e: u32, around: Ex) -> bool {
+    let moved = ck.ex(e);
+    let site = ex_site(in ck, e);
+    let mut next = id_at(in ck.name_heads, widen_u64(root));
+    while let Option::Some(use_id) = next {
+        let i = widen_u64(use_id);
+        next = id_at(in ck.name_previous, i);
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind != E_NAME || ex.x != root || ex.start < around.start || ex.end > moved.start {
+            continue;
+        }
+        let other = ex_site(in ck, wrapping_u32(i));
+        if (site == NONE64 || other == NONE64 || other == site)
+            && !in_finished_statement(in ck, ex, around, moved)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether `used` lies in a statement, of a block inside the call `around`, that
+// finishes before `moved`: a loan it took ended with the statement.
+fn in_finished_statement(in ck: Ck, used: Ex, around: Ex, moved: Ex) -> bool {
+    let mut link = ck.first_around(used.start);
+    loop {
+        let k = ck.next_around(inout link, used.start, used.end);
+        if k == NONE32 {
+            return false;
+        }
+        let block = ck.ex(k);
+        if block.kind != E_BLOCK
+            || block.start < around.start
+            || block.end > around.end
+            || block.start > moved.start
+            || block.end < moved.end
+        {
+            continue;
+        }
+        for i in 0..widen_u64(block.n) {
+            let Option::Some(s) = ck.stmts.try_get(widen_u64(block.a) +% i) else {
+                continue;
+            };
+            let value = ck.ex(s.value);
+            if value.start <= used.start && used.end <= value.end && value.end <= moved.start {
+                return true;
+            }
+        }
+    }
 }
 
 // Whether an expression inside `start..end` names `root` as the binding
