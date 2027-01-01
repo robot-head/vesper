@@ -12148,6 +12148,7 @@ theorem close_never_drops_uncommitted_txn
 enum Msg {
     Named(String),
     Add,
+    Remove(u64),
 }
 
 @view
@@ -12157,8 +12158,12 @@ fn page(in m: Model) -> View[Msg] {
         HStack("Actions") {
             Button("Add", on_press: Msg::Add, enabled: !m.name.is_empty())
         }
-        if m.count == 0 {
+        if m.guests.is_empty() {
             Text("No guests yet")
+        }
+        List(in m.guests, key: guest.id) |in guest| HStack {
+            Text(guest.name.as_str())
+            Button("Remove", on_press: Msg::Remove(guest.id))
         }
     }
 }
@@ -12173,9 +12178,12 @@ The return type is `View[Msg]`, where `Msg` is the type of the messages the wind
     [`Text`], [a string], [a label],
     [`Button`], [a label, `on_press:` a message], [a button],
     [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
+    [`List`], [the items, an optional `key:` and `label:`, then an item template `|in item|` and one element], [the element once for each item, one above another],
 )
 
 Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
+
+A `List` builds its template once for each item, with the item bound by the name between the pipes. The template's element and its children see that name, and so do their messages. `key:` is a `u64` that tells the items apart: a widget and its events follow an item with the same key as other items come and go. Two items of one list must not share a key. Without `key:`, an item's key is its place in the list. A `List` cannot be inside another `List`.
 
 `@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. `packages/vesper-aura-gtk/examples/guest-list` is such an application on GTK 4.
 

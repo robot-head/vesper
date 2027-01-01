@@ -2,7 +2,12 @@
 // function that builds the tree with `@vesper/aura::builder`, and to a second
 // function, named with the suffix `_msg`, that turns the handler of an event
 // back into the message the element names.
+//
+// An element's key is its place in the source, and its handler is its key.
+// Under a `List`, a key also carries the item's key: both functions walk the
+// items and compute it the same way.
 use @vesper-std/sugar::guard;
+use @vesper-std/sugar::when;
 use @vesper/front::kinds::{
     k_colon,
     k_comma,
@@ -41,6 +46,9 @@ const MARK: u8 = 126;
 // an element's argument or an `if` condition (`NodeKind::Expr`).
 const N_VIEW_ELEMENT: u8 = 219;
 const N_ARGUMENT: u8 = 202;
+// The keys between two items of a `List`, so that an item's elements keep
+// their places apart. Places in the source are far below it.
+const ITEM_STRIDE: u64 = 65536;
 
 // What one `@view` function expands to: the replaced span of the source, the
 // new text, and the spans of the source that the text copies, as rows of
@@ -303,6 +311,7 @@ copy enum Widget {
     Text,
     Button,
     TextField,
+    List,
 }
 
 fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
@@ -316,6 +325,8 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
         Option::Some(Widget::Button)
     } else if leaf_is(in cst, in src, leaf, in "TextField") {
         Option::Some(Widget::TextField)
+    } else if leaf_is(in cst, in src, leaf, in "List") {
+        Option::Some(Widget::List)
     } else {
         Option::None
     }
@@ -324,7 +335,7 @@ fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
 fn is_stack(widget: Widget) -> bool {
     match widget {
         Widget::VStack | Widget::HStack => true,
-        Widget::Text | Widget::Button | Widget::TextField => false,
+        Widget::Text | Widget::Button | Widget::TextField | Widget::List => false,
     }
 }
 
@@ -336,14 +347,26 @@ copy struct Arguments {
     on_change: Option[Span],
     enabled: Option[Span],
     hidden: Option[Span],
+    // A `List`'s item key and the name of its group.
+    key: Option[Span],
+    label: Option[Span],
+}
+
+// An element's key in the generated code: its place in the source, plus the
+// item's key when it is in a `List`.
+copy struct Key {
+    site: u64,
+    in_item: bool,
 }
 
 struct Emitter {
     mark: ChunkSeq[u8],
     body: Out,
     messages: Out,
-    // The key of the last element; an element's handler is its key.
-    key: u64,
+    // The place in the source of the last element.
+    site: u64,
+    // Inside a `List`'s item template.
+    in_item: bool,
     failure: Dg,
 }
 
@@ -398,6 +421,8 @@ fn read_arguments(
         on_change: Option::None,
         enabled: Option::None,
         hidden: Option::None,
+        key: Option::None,
+        label: Option::None,
     };
     let leaves = leaves_of(in cst, n);
     let given = children(in cst, n, N_ARGUMENT);
@@ -437,7 +462,19 @@ fn read_arguments(
             Widget::TextField => true,
             _ => false,
         };
-        if leaf_is(in cst, in src, word, in "enabled") {
+        let is_list = match widget {
+            Widget::List => true,
+            _ => false,
+        };
+        if is_list && leaf_is(in cst, in src, word, in "key") {
+            if slot_free(inout failure, in src.as_slice(), r#out.key, label) {
+                r#out.key = Option::Some(span);
+            }
+        } else if is_list && leaf_is(in cst, in src, word, in "label") {
+            if slot_free(inout failure, in src.as_slice(), r#out.label, label) {
+                r#out.label = Option::Some(span);
+            }
+        } else if leaf_is(in cst, in src, word, in "enabled") {
             if slot_free(inout failure, in src.as_slice(), r#out.enabled, label) {
                 r#out.enabled = Option::Some(span);
             }
@@ -466,23 +503,13 @@ fn read_arguments(
             );
         }
     }
-    let is_text = match widget {
-        Widget::Text => true,
-        _ => false,
+    let wanted = match widget {
+        Widget::Text => "needs the text to show",
+        Widget::List => "needs the items to show",
+        _ => "needs a label",
     };
     if r#out.content.is_none() && !is_stack(widget) {
-        fail_named(
-            inout failure,
-            in src.as_slice(),
-            name,
-            in (
-                if is_text {
-                    "needs the text to show"
-                } else {
-                    "needs a label"
-                }
-            ),
-        );
+        fail_named(inout failure, in src.as_slice(), name, in wanted);
     }
     match widget {
         Widget::Button => {
@@ -503,18 +530,26 @@ fn read_arguments(
     r#out
 }
 
+// The key of an element, as an expression of the generated code.
+fn put_key(inout o.{text}: Out, in mark: ChunkSeq[u8], key: Key) {
+    if key.in_item {
+        put_marked(inout o, in mark, in "~item +% ");
+    }
+    if key.site == 0 {
+        put_marked(inout o, in mark, in "~VIEW_ROOT");
+    } else {
+        put_number(inout o, key.site);
+    }
+}
+
 // Start a builder call, as `    ~label(inout ~tree, parent, key`.
-fn put_call(inout o.{text}: Out, in mark: ChunkSeq[u8], in function: Str, parent: u64, key: u64) {
+fn put_call(inout o.{text}: Out, in mark: ChunkSeq[u8], in function: Str, parent: Key, key: Key) {
     put_marked(inout o, in mark, in "    ~");
     put(inout o, in function);
     put_marked(inout o, in mark, in "(inout ~tree, ");
-    if parent == 0 {
-        put_marked(inout o, in mark, in "~VIEW_ROOT");
-    } else {
-        put_number(inout o, parent);
-    }
+    put_key(inout o, in mark, parent);
     put(inout o, in ", ");
-    put_number(inout o, key);
+    put_key(inout o, in mark, key);
 }
 
 // `in (<span>)`, or `in ""` for an absent name.
@@ -534,14 +569,14 @@ fn put_flag(
     condition: Span,
     negate: bool,
     in function: Str,
-    key: u64,
+    key: Key,
 ) {
     put(inout o, in if negate { "    if !(" } else { "    if (" });
     put_copy(inout o, in src, condition);
     put_marked(inout o, in mark, in ") {\n        ~");
     put(inout o, in function);
     put_marked(inout o, in mark, in "(inout ~tree, ");
-    put_number(inout o, key);
+    put_key(inout o, in mark, key);
     put(inout o, in ");\n    }\n");
 }
 
@@ -550,12 +585,12 @@ fn put_message(
     inout o: Out,
     in mark: ChunkSeq[u8],
     in src: Slice[u8],
-    key: u64,
+    key: Key,
     message: Span,
     typed: bool,
 ) {
     put_marked(inout o, in mark, in "    if ~handler == ");
-    put_number(inout o, key);
+    put_key(inout o, in mark, key);
     if typed {
         put_marked(
             inout o,
@@ -579,10 +614,140 @@ fn builder_of(widget: Widget) -> Str {
         Widget::Text => "label",
         Widget::Button => "button",
         Widget::TextField => "text_input",
+        Widget::List => "group",
     }
 }
 
-fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+// The leaf of an element's item template's `|`, after its arguments.
+fn template_leaf(in cst: Cst, in src: ChunkSeq[u8], in leaves: ChunkSeq[u64]) -> Option[u64] {
+    let mut at: u64 = 1;
+    if at < leaves.len() && leaf_k(in cst, at_leaf(in leaves.as_slice(), at)) == k_l_paren() {
+        at = closing_leaf(in cst, in leaves, at) +% 1;
+    }
+    if at < leaves.len() && leaf_is(in cst, in src, at_leaf(in leaves.as_slice(), at), in "|") {
+        Option::Some(at)
+    } else {
+        Option::None
+    }
+}
+
+// The `enabled:` and `hidden:` of the element with `key`.
+fn put_flags(inout o: Out, in mark: ChunkSeq[u8], in src: Slice[u8], given: Arguments, key: Key) {
+    if let Option::Some(condition) = given.enabled {
+        put_flag(inout o, in mark, in src, condition, true, in "disable", key);
+    }
+    if let Option::Some(condition) = given.hidden {
+        put_flag(inout o, in mark, in src, condition, false, in "hide", key);
+    }
+}
+
+// The counter of the `List` at `site`, which numbers its items.
+fn put_index(inout o.{text}: Out, in mark: ChunkSeq[u8], site: u64) {
+    put_marked(inout o, in mark, in "~index");
+    put_number(inout o, site);
+}
+
+// Open the loop over a `List`'s items, which binds `name` and the item's key.
+fn put_loop(
+    inout o: Out,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    given: Arguments,
+    name: Span,
+    site: u64,
+) {
+    let items = match given.content {
+        Option::Some(found) => found,
+        Option::None => return,
+    };
+    // Without `key:`, an item's key is its place in the list.
+    if given.key.is_none() {
+        put(inout o, in "    let mut ");
+        put_index(inout o, in mark, site);
+        put(inout o, in ": u64 = 0;\n");
+    }
+    put(inout o, in "    for ");
+    put_copy(inout o, in src, name);
+    put(inout o, in " in ");
+    put_copy(inout o, in src, items);
+    put_marked(inout o, in mark, in " {\n        let ~item = ((");
+    match given.key {
+        Option::Some(found) => put_copy(inout o, in src, found),
+        Option::None => put_index(inout o, in mark, site),
+    }
+    put(inout o, in ") +% 1) *% ");
+    put_number(inout o, ITEM_STRIDE);
+    put(inout o, in ";\n");
+}
+
+fn put_loop_end(inout o.{text}: Out, in mark: ChunkSeq[u8], given: Arguments, site: u64) {
+    if given.key.is_none() {
+        put(inout o, in "        ");
+        put_index(inout o, in mark, site);
+        put(inout o, in " = ");
+        put_index(inout o, in mark, site);
+        put(inout o, in " +% 1;\n");
+    }
+    put(inout o, in "    }\n");
+}
+
+// A `List`: a group, and in it what the item template builds for each item.
+fn emit_list(
+    inout e: Emitter,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+    given: Arguments,
+    name: Span,
+    parent: Key,
+) {
+    let leaves = leaves_of(in cst, n);
+    let template = children(in cst, n, N_VIEW_ELEMENT);
+    let pipe = match template_leaf(in cst, in src, in leaves) {
+        Option::Some(found) if !template.is_empty() => found,
+        _ => {
+            fail_named(
+                inout e.failure,
+                in src.as_slice(),
+                name,
+                in "needs an item template: `List(items) |in item| element`",
+            );
+            return;
+        },
+    };
+    if e.in_item {
+        fail_named(inout e.failure, in src.as_slice(), name, in "cannot be inside another `List`");
+        return;
+    }
+    let mut word = at_leaf(in leaves.as_slice(), pipe +% 1);
+    if leaf_k(in cst, word) == k_in() {
+        word = at_leaf(in leaves.as_slice(), pipe +% 2);
+    }
+    let binding = Span { start: leaf_s(in cst, word), end: leaf_e(in cst, word) };
+    e.site = e.site +% 1;
+    let site = e.site;
+    let key = Key { site, in_item: false };
+    put_call(inout e.body, in e.mark, in builder_of(Widget::List), parent, key);
+    put_borrowed(inout e.body, in src.as_slice(), given.label);
+    put(inout e.body, in ");\n");
+    put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
+    // The message function walks the items only for a template with events.
+    let events = find_word(in cst, in src, in leaves, pipe, in "on_press") < leaves.len()
+        || find_word(in cst, in src, in leaves, pipe, in "on_change") < leaves.len();
+    put_loop(inout e.body, in e.mark, in src.as_slice(), given, binding, site);
+    if events {
+        put_loop(inout e.messages, in e.mark, in src.as_slice(), given, binding, site);
+    }
+    e.in_item = true;
+    emit_node(inout e, in cst, in src, template.try_get(0).unwrap_or(0), key);
+    e.in_item = false;
+    put_loop_end(inout e.body, in e.mark, given, site);
+    if events {
+        put_loop_end(inout e.messages, in e.mark, given, site);
+    }
+}
+
+fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: Key) {
     let leaves = leaves_of(in cst, n);
     let first = at_leaf(in leaves.as_slice(), 0);
     let name = Span { start: leaf_s(in cst, first), end: leaf_e(in cst, first) };
@@ -593,7 +758,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
                 inout e.failure,
                 in src.as_slice(),
                 name,
-                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button and TextField",
+                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button, TextField and List",
             );
             return;
         },
@@ -602,15 +767,23 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
     if e.failure.failed {
         return;
     }
-    e.key = e.key +% 1;
-    let key = e.key;
+    when let Widget::List = widget {
+        emit_list(inout e, in cst, in src, n, given, name, parent);
+        return;
+    }
+    if template_leaf(in cst, in src, in leaves).is_some() {
+        fail_named(inout e.failure, in src.as_slice(), name, in "takes no item template");
+        return;
+    }
+    e.site = e.site +% 1;
+    let key = Key { site: e.site, in_item: e.in_item };
     put_call(inout e.body, in e.mark, in builder_of(widget), parent, key);
     put_borrowed(inout e.body, in src.as_slice(), given.content);
     match widget {
-        Widget::VStack | Widget::HStack | Widget::Text => {},
+        Widget::VStack | Widget::HStack | Widget::Text | Widget::List => {},
         Widget::Button => {
             put(inout e.body, in ", ");
-            put_number(inout e.body, key);
+            put_key(inout e.body, in e.mark, key);
             if let Option::Some(message) = given.on_press {
                 put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, false);
             }
@@ -618,19 +791,14 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
         Widget::TextField => {
             put_borrowed(inout e.body, in src.as_slice(), given.value);
             put(inout e.body, in ", ");
-            put_number(inout e.body, key);
+            put_key(inout e.body, in e.mark, key);
             if let Option::Some(message) = given.on_change {
                 put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, true);
             }
         },
     }
     put(inout e.body, in ");\n");
-    if let Option::Some(condition) = given.enabled {
-        put_flag(inout e.body, in e.mark, in src.as_slice(), condition, true, in "disable", key);
-    }
-    if let Option::Some(condition) = given.hidden {
-        put_flag(inout e.body, in e.mark, in src.as_slice(), condition, false, in "hide", key);
-    }
+    put_flags(inout e.body, in e.mark, in src.as_slice(), given, key);
     let open = find_word(in cst, in src, in leaves, 1, in "{");
     let inner = children(in cst, n, N_VIEW_ELEMENT);
     if !is_stack(widget) && !inner.is_empty() {
@@ -647,7 +815,7 @@ fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, par
 }
 
 // An `if` over elements: the source's own words around the elements' calls.
-fn emit_branch(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+fn emit_branch(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: Key) {
     let leaves = leaves_of(in cst, n);
     let conditions = children(in cst, n, N_ARGUMENT);
     let condition = node_span(in cst, conditions.try_get(0).unwrap_or(0));
@@ -687,7 +855,7 @@ fn emit_branch(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, pare
     put(inout e.body, in "\n");
 }
 
-fn emit_node(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+fn emit_node(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: Key) {
     let leaves = leaves_of(in cst, n);
     if leaves.is_empty() || e.failure.failed {
         return;
@@ -751,15 +919,17 @@ pub fn expand_view(
         mark: ChunkSeq::new[u8](),
         body: new_out(),
         messages: new_out(),
-        key: 0,
+        site: 0,
+        in_item: false,
         failure: dg_ok(),
     };
     e.mark.extend(in mark.as_slice());
     let inner = children(in cst, body, N_VIEW_ELEMENT);
     for i in 0..inner.len() {
-        emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), 0);
+        let window = Key { site: 0, in_item: false };
+        emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), window);
     }
-    let Emitter { mark: _, body: calls, messages, key: _, failure } = e;
+    let Emitter { mark: _, body: calls, messages, site: _, in_item: _, failure } = e;
     if failure.failed {
         return refused(sink failure);
     }
@@ -832,6 +1002,28 @@ test {
                     && holds(in text, in "fn page_msg(n: u64, ")
                     && holds(in text, in "return Option::Some(Msg::Go);"),
             Option::None => false,
+        }
+    }
+
+    // Both functions walk a list's items and compute the same keys.
+    fn test_a_list_keys_its_items_and_names_their_messages() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    List(in m.items, key: item.id) |in item| Button(item.name, on_press: Msg::Drop(item.id))\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "group(inout ")
+                    && holds(in text, in "for item in m.items {")
+                    && holds(in text, in "item = ((item.id) +% 1) *% 65536;")
+                    && holds(in text, in "item +% 2, in item.name, ")
+                    && holds(in text, in "return Option::Some(Msg::Drop(item.id));"),
+            Option::None => false,
+        }
+    }
+
+    fn test_a_list_without_a_template_is_refused() -> bool {
+        let source = "@view\nfn page(m: M) -> View[Msg] {\n    List(in m.items)\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
         }
     }
 

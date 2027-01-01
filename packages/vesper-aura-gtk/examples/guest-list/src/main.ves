@@ -35,44 +35,29 @@ const MAX_GUESTS: u64 = 500;
 enum Msg {
     Named(String),
     Add,
+    Remove(u64),
     Clear,
+}
+
+struct Guest {
+    // Stays with the guest, so their row keeps its widgets as others leave.
+    id: u64,
+    name: String,
 }
 
 struct Model {
     // What the name field holds.
     name: ChunkSeq[u8],
-    // The guests' names, one after another; guest `i` ends at `ends[i]`.
-    names: ChunkSeq[u8],
-    ends: ChunkSeq[u64],
+    guests: ChunkSeq[Guest],
+    next_id: u64,
 }
 
 fn model() -> Model {
-    Model { name: ChunkSeq::new[u8](), names: ChunkSeq::new[u8](), ends: ChunkSeq::new[u64]() }
-}
-
-// The guests' names, one to a line.
-fn guest_lines(in m: Model) -> ChunkSeq[u8] {
-    let mut lines = ChunkSeq::new[u8]();
-    let mut start: u64 = 0;
-    for i in 0..m.ends.len() {
-        let end = m.ends.try_get(i).unwrap_or(start);
-        lines.extend(in m.names[start..end]);
-        lines.extend(in "\n".as_bytes());
-        start = end;
-    }
-    lines
-}
-
-fn guest_text(in m: Model) -> String {
-    let lines = guest_lines(in m);
-    match String::from_utf8(in lines.as_slice()) {
-        Option::Some(text) => text,
-        Option::None => String::new(),
-    }
+    Model { name: ChunkSeq::new[u8](), guests: ChunkSeq::new[Guest](), next_id: 0 }
 }
 
 fn can_add(in m: Model) -> bool {
-    !m.name.is_empty() && m.ends.len() < MAX_GUESTS
+    !m.name.is_empty() && m.guests.len() < MAX_GUESTS
 }
 
 // The whole window. `page_msg`, which `@view` adds, names an event's message.
@@ -84,29 +69,50 @@ fn page(in m: Model) -> View[Msg] {
             Button("Add", on_press: Msg::Add, enabled: can_add(in m))
             Button("Clear", on_press: Msg::Clear)
         }
-        if !m.ends.is_empty() {
-            Text(guest_text(in m))
+        List(in m.guests, key: guest.id, label: "Guests") |in guest| HStack {
+            Text(guest.name.as_str())
+            Button("Remove", on_press: Msg::Remove(guest.id))
         }
     }
 }
 
-fn update(inout m.{name, names, ends}: Model, sink msg: Msg) {
+fn remove_guest(inout guests: ChunkSeq[Guest], id: u64) {
+    let mut popped = ChunkSeq::new[Guest]();
+    loop {
+        match guests.pop() {
+            Option::Some(guest) => popped.push(sink guest),
+            Option::None => break,
+        }
+    }
+    loop {
+        match popped.pop() {
+            Option::Some(guest) => {
+                if guest.id != id {
+                    guests.push(sink guest);
+                }
+            },
+            Option::None => break,
+        }
+    }
+}
+
+fn update(inout m.{name, guests, next_id}: Model, sink msg: Msg) {
     match msg {
         Msg::Named(typed) => {
             m.name.clear();
             m.name.extend(in typed.as_bytes());
         },
         Msg::Add => {
-            if !m.name.is_empty() && m.ends.len() < MAX_GUESTS {
-                m.names.extend(in m.name.as_slice());
-                m.ends.push(m.names.len());
-                m.name.clear();
+            if !m.name.is_empty() && m.guests.len() < MAX_GUESTS {
+                if let Option::Some(name) = String::from_utf8(in m.name.as_slice()) {
+                    m.guests.push(Guest { id: m.next_id, name });
+                    m.next_id = m.next_id +% 1;
+                    m.name.clear();
+                }
             }
         },
-        Msg::Clear => {
-            m.names.clear();
-            m.ends.clear();
-        },
+        Msg::Remove(id) => remove_guest(inout m.guests, id),
+        Msg::Clear => m.guests.clear(),
     }
 }
 
@@ -180,23 +186,48 @@ test {
         }
     }
 
-    fn test_adding_a_guest_lists_the_name() -> bool {
-        let mut m = model();
-        let typed = typing(in m, "Ada");
+    fn add(inout m: Model, in name: Str) {
+        let typed = typing(in m, in name);
         update(inout m, sink typed);
         update(inout m, Msg::Add);
+    }
+
+    // The handler of a guest's Remove button: the item's key, then the
+    // button's place in the source.
+    fn remove_handler(id: u64) -> u64 {
+        (id +% 1) *% 65536 +% 9
+    }
+
+    fn test_adding_a_guest_lists_the_name() -> bool {
+        let mut m = model();
+        add(inout m, in "Ada");
         let shown = page(in m);
-        // The stack, the field, the row, its two buttons and the guests.
-        m.name.is_empty() && m.ends.len() == 1 && shown.nodes.len() == 6
+        // The stack, the field, the row and its buttons, the list, and the
+        // guest's row, name and button.
+        m.name.is_empty() && m.guests.len() == 1 && shown.nodes.len() == 9
+    }
+
+    fn test_removing_a_guest_keeps_the_others() -> bool {
+        let mut m = model();
+        add(inout m, in "Ada");
+        add(inout m, in "Grace");
+        let removed = match page_msg(in m, remove_handler(0), in "".as_bytes()) {
+            Option::Some(msg) => msg,
+            Option::None => Msg::Clear,
+        };
+        update(inout m, sink removed);
+        let grace_stays = match page_msg(in m, remove_handler(1), in "".as_bytes()) {
+            Option::Some(Msg::Remove(id)) => id == 1,
+            _ => false,
+        };
+        m.guests.len() == 1 && grace_stays
     }
 
     fn test_clear_empties_the_list() -> bool {
         let mut m = model();
-        let typed = typing(in m, "Ada");
-        update(inout m, sink typed);
-        update(inout m, Msg::Add);
+        add(inout m, in "Ada");
         update(inout m, Msg::Clear);
-        m.ends.is_empty() && m.names.is_empty()
+        m.guests.is_empty()
     }
 
     // The keys count the elements in source order: the stack, the field, the

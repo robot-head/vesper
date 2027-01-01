@@ -4573,9 +4573,11 @@ fn view_element(inout at: Atoms, in src: Slice[u8], start: u64, end: u64) {
     // The body itself starts with its `{`, and `else if` stays on a line.
     if akind(in at, start) != K_L_BRACE {
         let before = previous_code(in at, start);
-        if !atom_is(in at, in src, before, in "else") {
+        // An item template stays on the line of its `|in item|`.
+        if !atom_is(in at, in src, before, in "else") && !atom_is(in at, in src, before, in "|") {
             set_gap(inout at, start, G_HARD, 0);
         }
+        view_template_pipes(inout at, start, end);
     }
     for i in (start +% 1)..end {
         if akind(in at, i) != K_R_BRACE || akind(in at, i -% 1) == K_L_BRACE {
@@ -4583,6 +4585,46 @@ fn view_element(inout at: Atoms, in src: Slice[u8], start: u64, end: u64) {
         }
         if i +% 1 == end || atom_is(in at, in src, Option::Some(i +% 1), in "else") {
             set_gap(inout at, i, G_HARD, 0);
+        }
+    }
+}
+
+// `List(..) |in item| element`: the pipes after an element's arguments bind
+// the item as a closure's parameters do, though they follow an operand.
+fn view_template_pipes(inout at: Atoms, start: u64, end: u64) {
+    // An element starts with its name; an `if` branch has no template.
+    if start +% 1 >= end
+        || akind(in at, start) != K_UPPER
+        || akind(in at, start +% 1) != K_L_PAREN
+    {
+        return;
+    }
+    let mut depth: u64 = 0;
+    for i in (start +% 1)..end {
+        let kind = akind(in at, i);
+        if kind == K_L_PAREN {
+            depth = depth +% 1;
+        } else if kind == K_R_PAREN {
+            depth = depth -% 1;
+            if depth == 0 {
+                let open = i +% 1;
+                if open >= end || akind(in at, open) != K_PIPE {
+                    return;
+                }
+                let name = if akind(in at, open +% 1) == K_IN {
+                    open +% 2
+                } else {
+                    open +% 1
+                };
+                set_gap(inout at, open, G_SPACE, 0);
+                set_gap(inout at, open +% 1, G_GLUED, 0);
+                if name != open +% 1 {
+                    set_gap(inout at, name, G_SPACE, 0);
+                }
+                set_gap(inout at, name +% 1, G_GLUED, 0);
+                set_gap(inout at, name +% 2, G_SPACE, 0);
+                return;
+            }
         }
     }
 }
@@ -7750,6 +7792,19 @@ test {
     fn test_view_elements_start_their_own_lines() -> bool {
         let src = "@view fn page()->View[Msg]{VStack{Text(a) if b{Text(c)}else{}}}\n";
         let expected = "@view\nfn page() -> View[Msg] {\n    VStack {\n        Text(a)\n        if b {\n            Text(c)\n        } else {}\n    }\n}\n";
+        handle Fail[FmtFail] in {
+            format(in src, 65536, 65536, 4096, 65536, 64, 1000000)
+                .as_slice()
+                .eq(in expected.as_bytes())
+        } with {
+            return same => same,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_a_view_item_template_follows_its_binding() -> bool {
+        let src = "@view fn page()->View[Msg]{List(in m.items,key:item.id)|in item|HStack{Text(item.name)}}\n";
+        let expected = "@view\nfn page() -> View[Msg] {\n    List(in m.items, key: item.id) |in item| HStack {\n        Text(item.name)\n    }\n}\n";
         handle Fail[FmtFail] in {
             format(in src, 65536, 65536, 4096, 65536, 64, 1000000)
                 .as_slice()
