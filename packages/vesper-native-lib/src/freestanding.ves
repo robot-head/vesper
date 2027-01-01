@@ -28,7 +28,9 @@ pub struct FreestandingLog {
     //   code: length-prefixed bytes,
     //   traps: length-prefixed bytes (module_last_traps layout),
     //   frame_size: u64,
-    //   stack_limit: u64, the bytes of its `@stack_limit`, or 0
+    //   stack_limit: u64, the bytes of stack its `@stack_limit` or `@isr`
+    //     allows, or 0
+    //   isr_budget: u64, 1 when an `@isr` set those bytes
     pub entries: ChunkSeq[u8],
     // The program's `@stack_limit` functions, set before the definitions.
     pub limits: ChunkSeq[StackLimit],
@@ -43,6 +45,7 @@ pub copy struct StackLimit {
     pub name_start: u64,
     pub name_end: u64,
     pub bytes: u64,
+    pub isr: bool,
     pub expanded: bool,
     pub logged: bool,
 }
@@ -57,20 +60,25 @@ pub fn freestanding_log_new(keep: bool) -> FreestandingLog {
     }
 }
 
-// The bytes of the `@stack_limit` on the function named `name`, or 0, noting
-// that the function has code.
-fn limit_of(inout log.{limits, limit_names}: FreestandingLog, in name: Slice[u8]) -> u64 {
+// The smallest budget on the function named `name` and whether an `@isr` set
+// it, or zero bytes, noting that the function has code.
+fn limit_of(inout log.{limits, limit_names}: FreestandingLog, in name: Slice[u8]) -> (u64, bool) {
+    let mut bytes: u64 = 0;
+    let mut isr = false;
     for i in 0..log.limits.len() {
         if let Option::Some(limit) = log.limits.try_get(i) {
             if log.limit_names[limit.name_start..limit.name_end].eq(in name) {
                 let mut logged = limit;
                 logged.logged = true;
                 let _ = log.limits.try_set(i, logged);
-                return limit.bytes;
+                if bytes == 0 || limit.bytes < bytes {
+                    bytes = limit.bytes;
+                    isr = limit.isr;
+                }
             }
         }
     }
-    0
+    (bytes, isr)
 }
 
 // The first `@stack_limit` function that has no code to measure although the
@@ -128,7 +136,7 @@ pub fn freestanding_log_definition(
         return;
     }
     let (name_start, name_end) = name_range(in d, index);
-    let limit = limit_of(inout log, in d.names[name_start..name_end]);
+    let (limit, isr_budget) = limit_of(inout log, in d.names[name_start..name_end]);
     let id = at64(in d.ids, index);
     let (sym_start, sym_end) = symbol_range(in d, index);
     let code = module_last_code(in m);
@@ -143,6 +151,7 @@ pub fn freestanding_log_definition(
     }
     push64(inout log.entries, frame_size);
     push64(inout log.entries, limit);
+    push64(inout log.entries, if isr_budget { 1 } else { 0 });
     log.count = (log.count +% 1);
 }
 

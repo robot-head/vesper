@@ -452,6 +452,7 @@ use @vesper/front::kinds::{
     k_true,
 };
 use @vesper/front::lex::{lex_raw, token_end, token_kind, token_start, trivia_kind};
+use @vesper/front::parse::{ISR_ATTRIBUTE, isr_irq};
 use @vesper/test-runner::attrs::extract_token_attrs;
 use self::ownership::{
     MOVE_CAUSE_WIDTH,
@@ -6119,6 +6120,9 @@ fn checked_core(
             return reason;
         },
     }
+    if isr_refused(in source, in a, inout d) {
+        return ChunkSeq::new[u8]();
+    }
     if tiled_growth_forbidden(in source, in a, inout d) {
         return ChunkSeq::new[u8]();
     }
@@ -7412,6 +7416,15 @@ const TILED_PUSH: Str = "TiledSeq::push";
 const PUSH_METHOD: Str = "push";
 const REALTIME_EFFECT: Str = "Realtime";
 const UNHANDLED_EFFECT_CODE: Str = "E0401";
+const DECLARATION_CODE: Str = "E0002";
+const ASYNC_EFFECT: Str = "Async";
+const DMA_WAIT_EFFECT: Str = "DmaWait";
+const STORAGE_EFFECT: Str = "Storage";
+const ISR_EFFECT_PREFIX: Str = "effect '";
+const ISR_EFFECT_SUFFIX: Str = "' is not allowed in an @isr handler";
+const ISR_UNHANDLED: Str = "an @isr handler has no caller to handle its effects: handle them in its body";
+const ISR_GENERIC: Str = "an @isr handler cannot take type parameters";
+const ISR_TAKEN: Str = "this interrupt already has an @isr handler";
 const CAPABILITY_ESCAPE_CODE: Str = "E0403";
 const TILED_ALLOCATION: Str = "unhandled effect 'Alloc' while growing a heap-backed TiledSeq";
 
@@ -7856,8 +7869,126 @@ fn capped_starts(in a: Ast, in ranges: Slice[u64]) -> ChunkSeq[u64] {
     starts
 }
 
+// An `@isr` handler of the program (§27.3): its index in `a.fns` and the
+// interrupt it serves.
+pub copy struct IsrHandler {
+    function: u64,
+    irq: u64,
+}
+
+pub fn isr_handlers(in source: Str, in a: Ast) -> ChunkSeq[IsrHandler] {
+    let mut handlers = ChunkSeq::new[IsrHandler]();
+    let src = source.as_bytes();
+    // Every spelling of the attribute holds its name, whatever lies after
+    // the `@`.
+    if !contains_text(in src, in ISR_ATTRIBUTE) {
+        return handlers;
+    }
+    for i in 0..a.fns.items.len() {
+        let Some(f) = a.fns.items.try_get(i) else {
+            continue;
+        };
+        if f.body == none() {
+            continue;
+        }
+        let start = w(f.start);
+        let end = w(expr_at(in a, f.body).start);
+        if start < end && end <= src.len() {
+            if let Option::Some(irq) = isr_irq(in src[start..end]) {
+                handlers.push(IsrHandler { function: i, irq });
+            }
+        }
+    }
+    handlers
+}
+
+// Whether `name` is an effect no `@isr` handler may perform: one that suspends
+// the handler, or heap growth, which `allocation_budgets` also follows through
+// its calls. Appends its spelling to `message` when so.
+fn isr_forbidden_effect(in a: Ast, name: u32, inout message: ChunkSeq[u8]) -> bool {
+    if name == symbol(in a, ASYNC_EFFECT) {
+        message.extend(in ASYNC_EFFECT.as_bytes());
+    } else if name == symbol(in a, DMA_WAIT_EFFECT) {
+        message.extend(in DMA_WAIT_EFFECT.as_bytes());
+    } else if name == symbol(in a, STORAGE_EFFECT) {
+        message.extend(in STORAGE_EFFECT.as_bytes());
+    } else if name == symbol(in a, ALLOC_EFFECT) {
+        message.extend(in ALLOC_EFFECT.as_bytes());
+    } else {
+        return false;
+    }
+    true
+}
+
+fn isr_fault(inout d.{rels, rows, text}: Diags, f: FnNode, code: Str, in message: Slice[u8]) {
+    let row = new_diag(inout d, in code.as_bytes(), in message, w(f.start), w(f.end));
+    d.rows.push(row);
+}
+
+// Whether performing `name` asks something of a caller, which hardware is not:
+// failure, or an effect with operations.
+fn needs_a_handler(in a: Ast, name: u32) -> bool {
+    if name == symbol(in a, FAIL_EFFECT) {
+        return true;
+    }
+    for decl in a.effect_decls.items.as_slice() {
+        if decl.name == name && list_len(in a, decl.ops) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+// Whether an `@isr` handler declares what it may not: a suspending or
+// allocating effect, a type parameter, or an interrupt that already has a
+// handler.
+fn isr_refused(in source: Str, in a: Ast, inout d.{rels, rows, text}: Diags) -> bool {
+    let handlers = isr_handlers(in source, in a);
+    let mut irqs = ChunkSeq::new[u64]();
+    for handler in handlers.as_slice() {
+        let Some(f) = a.fns.items.try_get(handler.function) else {
+            continue;
+        };
+        if list_len(in a, f.generics) != 0 {
+            isr_fault(inout d, f, in DECLARATION_CODE, in ISR_GENERIC.as_bytes());
+            return true;
+        }
+        for seen in irqs.as_slice() {
+            if seen == handler.irq {
+                isr_fault(inout d, f, in DECLARATION_CODE, in ISR_TAKEN.as_bytes());
+                return true;
+            }
+        }
+        irqs.push(handler.irq);
+        if let Option::Some(row) = a.effects.at(w(f.effects)) {
+            for j in 0..list_len(in a, row.instances) {
+                let effect = effect_at(in a, list_at(in a, row.instances, j));
+                let mut message = ChunkSeq::new[u8]();
+                message.extend(in ISR_EFFECT_PREFIX.as_bytes());
+                if isr_forbidden_effect(in a, effect.name, inout message) {
+                    message.extend(in ISR_EFFECT_SUFFIX.as_bytes());
+                    isr_fault(inout d, f, in UNHANDLED_EFFECT_CODE, in message.as_slice());
+                    return true;
+                }
+                if needs_a_handler(in a, effect.name) {
+                    let unhandled = ISR_UNHANDLED.as_bytes();
+                    isr_fault(inout d, f, in UNHANDLED_EFFECT_CODE, in unhandled);
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn allocation_budgets(in source: Str, in a: Ast) -> ChunkSeq[u64] {
     let mut starts = zero_alloc_tests(in source);
+    let handlers = isr_handlers(in source, in a);
+    for handler in handlers.as_slice() {
+        if let Option::Some(f) = a.fns.items.try_get(handler.function) {
+            starts.push(w(f.start));
+        }
+    }
     // A generated lazy body has no written function header. Its
     // allocation budget also covers the functions it calls.
     for f in a.fns.items.as_slice() {

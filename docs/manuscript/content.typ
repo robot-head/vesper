@@ -9769,6 +9769,8 @@ fn unmap_and_recycle_user_page(
 }
 ```
 
+`@isr(irq = N, stack_budget_bytes = M)` marks an interrupt handler. `vesper check` rejects a handler whose effect row holds `Async`, `DmaWait`, `Storage` or `Alloc`, one that grows the heap through any call, one with type parameters, and a second handler for the same interrupt. Nothing calls a handler, so it handles every `Fail` and every effect with operations in its own body: its row may hold only effects that have none, such as `Mmio`. `vesper build` compiles every handler, although no code calls it, and measures its worst-case stack depth against `stack_budget_bytes` as it does for `@stack_limit` (#link(<ch-24-5>)[Section 27.5]). No build installs a handler in an interrupt vector table: `irq` records the interrupt the handler is written for.
+
 === 27.4 Lean 4 W1C Register Safety and Physical Frame Conservation Proofs (`vesper verify`)
 <ch-24-4>
 The Lean register model preserves every sibling pending bit under a one-hot write-one-to-clear acknowledgement. The frame model conserves the total across free, held, mapped, pending, and DMA locations after each modeled step.
