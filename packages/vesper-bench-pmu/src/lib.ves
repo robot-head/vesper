@@ -136,6 +136,9 @@ fn eq_str(in s: Slice[u8], a: u64, b: u64, in lit: Str) -> bool {
     true
 }
 
+const FORMAT_RANGE_SEPARATOR: u8 = 44;
+const FORMAT_RANGE_DASH: u8 = 45;
+
 // Parse a sysfs `format/<term>` file such as `config:0-7,21` or `config1:0-15`.
 pub fn parse_format_spec(in text: Slice[u8]) -> Option[FormatSpec] {
     let (a, b) = trim_bounds(in text, 0, text.len());
@@ -153,21 +156,38 @@ pub fn parse_format_spec(in text: Slice[u8]) -> Option[FormatSpec] {
     let mut ranges: ChunkSeq[FormatRange] = ChunkSeq::new[FormatRange]();
     let mut pos = colon +% 1;
     loop {
-        let comma = match find_byte(in text, pos, b, 44) {
-            Option::Some(c) => c,
-            Option::None => b,
-        };
-        let (lo_end, hi_start) = match find_byte(in text, pos, comma, 45) {
-            Option::Some(dash) => (dash, dash +% 1),
-            Option::None => (comma, pos),
-        };
-        let lo = match parse_u32_dec(in text, pos, lo_end) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        let hi = match parse_u32_dec(in text, hi_start, comma) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
+        // Find the next separator and the first range dash together.
+        let mut comma = b;
+        let mut dash: Option[u64] = Option::None;
+        for i in pos..b {
+            let ch = byte(in text, i);
+            if ch == FORMAT_RANGE_SEPARATOR {
+                comma = i;
+                break;
+            }
+            if ch == FORMAT_RANGE_DASH && dash == Option::None {
+                dash = Option::Some(i);
+            }
+        }
+        let (lo, hi) = match dash {
+            Option::Some(d) => {
+                let lo = match parse_u32_dec(in text, pos, d) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                let hi = match parse_u32_dec(in text, d +% 1, comma) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                (lo, hi)
+            },
+            Option::None => {
+                let bit = match parse_u32_dec(in text, pos, comma) {
+                    Option::Some(v) => v,
+                    Option::None => return Option::None,
+                };
+                (bit, bit)
+            },
         };
         if lo > hi || hi > 63 {
             return Option::None;
@@ -276,6 +296,58 @@ pub fn encode_sysfs_event(in text: Slice[u8], in t: FormatTable) -> Option[(u64,
 }
 
 test {
+    fn test_format_ranges_singletons_and_first_dash() -> bool {
+        let spec = match parse_format_spec(in " config1:01,3-4,63 ".as_bytes()) {
+            Option::Some(spec) => spec,
+            Option::None => return false,
+        };
+        if spec.word != 1 || spec.ranges.len() != 3 {
+            return false;
+        }
+        let a = spec.ranges.try_get(0).unwrap_or(FormatRange { lo: 64, hi: 64 });
+        let b = spec.ranges.try_get(1).unwrap_or(FormatRange { lo: 64, hi: 64 });
+        let c = spec.ranges.try_get(2).unwrap_or(FormatRange { lo: 64, hi: 64 });
+        a.lo == 1 && a.hi == 1 && b.lo == 3 && b.hi == 4 && c.lo == 63 && c.hi == 63
+    }
+
+    fn test_format_rejected_rows_do_not_change_table() -> bool {
+        let mut table = format_table_new();
+        if !format_table_add(inout table, in "event".as_bytes(), in "config:0-7".as_bytes()) {
+            return false;
+        }
+        for text in [
+            "config:1--2",
+            "config:1-2-3",
+            "config:1,,2",
+            "config:1,",
+            "config:2-1",
+            "config:64",
+            "config:4294967296",
+            "config:0,1,2,3,4,5,6,7,8",
+        ] {
+            if format_table_add(inout table, in "event".as_bytes(), in text.as_bytes()) {
+                return false;
+            }
+        }
+        if table.names.len() != 5
+            || table.name_ends.len() != 1
+            || table.words.len() != 1
+            || table.range_ends.len() != 1
+            || table.range_lo.len() != 1
+            || table.range_hi.len() != 1
+        {
+            return false;
+        }
+        // The eighth range is allowed. Duplicate terms still use the first.
+        format_table_add(
+            inout table,
+            in "event".as_bytes(),
+            in "config1:0,1,2,3,4,5,6,7".as_bytes(),
+        )
+            && table.range_lo.len() == 9
+            && encode_sysfs_event(in "event=42".as_bytes(), in table) == Option::Some((42, 0))
+    }
+
     fn test_sysfs_encoding_preserves_uppercase_prefix_and_split_words() -> bool {
         let mut table = format_table_new();
         if !format_table_add(inout table, in "event".as_bytes(), in "config:0-7".as_bytes())
