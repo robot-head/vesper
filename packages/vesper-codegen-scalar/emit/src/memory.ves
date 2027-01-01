@@ -6,8 +6,18 @@
 // stands for a volatile one: Cranelift neither removes nor merges it.
 use @vesper/cranelift-native::api::{
     Builder,
+    Data,
+    DataId,
+    Module,
     Ty,
     Value,
+    data_align,
+    data_new,
+    data_zeroinit,
+    declare_data,
+    define_data,
+    import_data,
+    import_data_colocated,
     ins_atomic_cas,
     ins_atomic_load,
     ins_atomic_rmw,
@@ -15,8 +25,14 @@ use @vesper/cranelift-native::api::{
     ins_iadd_imm,
     ins_iconst,
     ins_ireduce,
+    ins_symbol_value,
     ins_uextend,
+    linkage_local,
+    linkage_preemptible,
     mem_trusted,
+    module_jit,
+    module_kind,
+    module_pointer_type,
     ty_i16,
     ty_i32,
     ty_i64,
@@ -29,6 +45,9 @@ use @vesper/vsys::module_memory::{
     ADD_64,
     AND_32,
     AND_64,
+    CLAIMS,
+    CLAIM_SLOTS,
+    CLAIM_SLOT_BYTES,
     COM_RELEASE,
     LINK_INTO,
     LINK_PAIR,
@@ -59,6 +78,10 @@ use @vesper/vsys::module_memory::{
     XOR_64,
 };
 
+// The static memory behind `CLAIMS`, and the alignment of its words.
+const CLAIM_TABLE_SYMBOL: Str = "__vesper_claim_table";
+const CLAIM_TABLE_ALIGN: u64 = 8;
+
 // What a reserved name does, or `MaNone` for a symbol C defines.
 pub copy enum MemoryAccess {
     MaNone,
@@ -84,6 +107,8 @@ pub copy enum MemoryAccess {
     // The release of a COM object: a call of the method its table holds in the
     // release slot, which `release_method` reads.
     MaComRelease,
+    // The address of the program's claim table, which `claim_table` answers.
+    MaClaims,
 }
 
 pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
@@ -145,6 +170,8 @@ pub fn memory_access(in name: Slice[u8]) -> MemoryAccess {
         MemoryAccess::MaRelease
     } else if name.eq(in COM_RELEASE.as_bytes()) {
         MemoryAccess::MaComRelease
+    } else if name.eq(in CLAIMS.as_bytes()) {
+        MemoryAccess::MaClaims
     } else {
         MemoryAccess::MaNone
     }
@@ -186,10 +213,45 @@ pub fn emit_memory_access(inout b.{raw}: Builder, access: MemoryAccess, args: Sl
             ins_atomic_rmw(inout b, op, ty_i64(), mem_trusted(), address, first)
         },
         MemoryAccess::MaFirst | MemoryAccess::MaPair => address,
-        // `MaComRelease` is a call, which `body` emits.
-        MemoryAccess::MaRelease | MemoryAccess::MaComRelease | MemoryAccess::MaNone =>
-            ins_iconst(inout b, ty_i64(), 0),
+        // `body` emits the call of `MaComRelease` and the symbol of `MaClaims`.
+        MemoryAccess::MaRelease
+        | MemoryAccess::MaComRelease
+        | MemoryAccess::MaClaims
+        | MemoryAccess::MaNone => ins_iconst(inout b, ty_i64(), 0),
     }
+}
+
+// The address of the claim table: writable memory, zero at the start, which the
+// module defines at its first use. `None` when the module cannot define it.
+pub fn claim_table(inout b.{raw}: Builder, inout m: Module) -> Option[Value] {
+    let jit = module_kind(in m) == module_jit();
+    let id: DataId = match m.get_data(in CLAIM_TABLE_SYMBOL.as_bytes()) {
+        Some(id) => id,
+        None => {
+            let linkage = if jit {
+                linkage_preemptible()
+            } else {
+                linkage_local()
+            };
+            let id = declare_data(inout m, in CLAIM_TABLE_SYMBOL.as_bytes(), linkage, true);
+            let mut d: Data = match data_new() {
+                Some(d) => d,
+                None => return None,
+            };
+            data_align(inout d, CLAIM_TABLE_ALIGN);
+            data_zeroinit(inout d, CLAIM_SLOTS *% CLAIM_SLOT_BYTES);
+            if !define_data(inout m, id, sink d) {
+                return None;
+            }
+            id
+        },
+    };
+    let gv = if jit {
+        import_data_colocated(inout b, in m, id, false)
+    } else {
+        import_data(inout b, in m, id)
+    };
+    Some(ins_symbol_value(inout b, module_pointer_type(in m), gv))
 }
 
 // The address of the method in the release slot of the COM object at `object`,

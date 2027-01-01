@@ -10,6 +10,7 @@ use self::text::{contains, join, join3, owned};
 const SCRATCH_DIRECTORY: Str = "images";
 const SOURCE_SUFFIX: Str = ".ves";
 const IMAGE_SUFFIX: Str = ".elf";
+const BINARY_SUFFIX: Str = ".bin";
 const RISCV: Str = "riscv64imac-unknown-none-elf";
 const AARCH64: Str = "aarch64-unknown-none";
 const X86_64: Str = "x86_64-unknown-none";
@@ -47,6 +48,49 @@ const SERVICE_PROGRAM: Str = "use @vesper-std/board::with_board;\nuse @vesper-st
 const PACKAGE_MANIFEST: Str = "[package]\nname = \"@vesper-test/image-registers\"\nversion = \"0.1.0\"\nedition = \"2026\"\ncapability_ceiling = [\"Ffi[registers]\"]\n\n[vsys.registers]\npath = \"sys/registers.vsys\"\n";
 const MAPPING_MODULE: Str = "sys module registers;\n\naffine extern mapping Registers (invalid = 0);\n";
 const MAPPING_PROGRAM: Str = "use self::sys::registers::Registers;\n\nfn send(value: u32) -> u64 eff [Ffi[registers], Fail[RuntimeError]] {\n    let mut registers = match Registers::from_raw(268435456, 4096) {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    registers.write_volatile_u32(0, value);\n    widen_u64(registers.read_volatile_u32(24))\n}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    handle Fail[RuntimeError] in {\n        send(79)\n    } with {\n        return v => v,\n        raise(_error) => 2,\n    }\n}\n";
+// A chip of one UART with a data register and a write-clear one, and programs
+// that reach it through `@svd_pac`: the second asks for the `modify` that a
+// write-clear register has not got, the third for a peripheral that is not there.
+const CHIP_FILE: Str = "chip.svd";
+const CHIP: Str = "<device><name>CHIP</name><size>32</size><peripherals><peripheral><name>UART0</name><baseAddress>0x10000000</baseAddress><registers><register><name>DR</name><addressOffset>0x0</addressOffset></register><register><name>ICR</name><addressOffset>0x4</addressOffset><fields><field><name>RXIC</name><bitOffset>4</bitOffset><bitWidth>1</bitWidth><modifiedWriteValues>oneToClear</modifiedWriteValues></field></fields></register></registers></peripheral></peripherals></device>";
+const PERIPHERAL_PROGRAM: Str = "use self::sys::registers::Registers;\n\ncopy struct Reset {}\n\n@svd_pac(\"chip.svd\", peripheral = \"UART0\", mapping = self::sys::registers::Registers, initial = Reset)\nlinear struct Uart0[State] {}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let mut uart = match Uart0::take() {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    uart.dr.write(79);\n    uart.icr.write_clear_mask(UART0_ICR_RXIC_MASK);\n    let value = uart.dr.read();\n    uart.release();\n    widen_u64(value)\n}\n";
+const WRITE_CLEAR_PROGRAM: Str = "use self::sys::registers::Registers;\n\n@svd_pac(\"chip.svd\", peripheral = \"UART0\", mapping = self::sys::registers::Registers)\nlinear struct Uart0 {}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let mut uart = match Uart0::take() {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    uart.icr.modify(0, 16);\n    uart.release();\n    0\n}\n";
+const ABSENT_PROGRAM: Str = "use self::sys::registers::Registers;\n\n@svd_pac(\"chip.svd\", peripheral = \"UART1\", mapping = self::sys::registers::Registers)\nlinear struct Uart1 {}\n\nfn main() -> u64 {\n    0\n}\n";
+// A flattened devicetree with one node, `/uart@10000000`, whose `reg` is
+// 0x100 bytes at 0x10000000. It is binary, so it is written in hex here.
+const DEVICETREE_FILE: Str = "chip.dtb";
+// The value of the hex digit `a`.
+const HEX_LETTER_VALUE: u8 = 10;
+const DEVICETREE_HEX: Str = "d00dfeed000000bb000000380000009c000000280000001100000010000000000000001f000000640000000000000000000000000000000000000001000000000000000300000004000000000000000200000003000000040000000f00000002000000017561727440313030303030303000000000000003000000100000001b0000000010000000000000000000010000000002000000020000000923616464726573732d63656c6c73002373697a652d63656c6c730072656700";
+const DEVICETREE_PROGRAM: Str = "use self::sys::registers::Registers;\n\n@svd_pac(\"chip.dtb\", peripheral = \"/uart@10000000\", mapping = self::sys::registers::Registers)\nlinear struct Uart {}\n\nfn say(inout uart: Uart) -> u64 eff [Ffi[registers], Fail[RuntimeError]] {\n    uart.write_u8(0, 79);\n    0\n}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let mut uart = match Uart::take() {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    let code = handle Fail[RuntimeError] in {\n        say(inout uart)\n    } with {\n        return v => v,\n        raise(_error) => 2,\n    };\n    uart.release();\n    code\n}\n";
+// Takes `UART0` twice, releases it and takes it again. A program exits with 0
+// when only the second `take` is refused.
+const TAKE_TWICE_PROGRAM: Str = "use self::sys::registers::Registers;\n\n@svd_pac(\"chip.svd\", peripheral = \"UART0\", mapping = self::sys::registers::Registers)\nlinear struct Uart0 {}\n\n// Whether the peripheral can be taken, giving it straight back.\nfn free() -> bool eff [Ffi[registers]] {\n    match Uart0::take() {\n        Option::Some(found) => {\n            found.release();\n            true\n        },\n        Option::None => false,\n    }\n}\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let first = match Uart0::take() {\n        Option::Some(found) => found,\n        Option::None => return 1,\n    };\n    let second = free();\n    first.release();\n    if second {\n        return 2;\n    }\n    if !free() {\n        return 3;\n    }\n    0\n}\n";
+
+fn hex_digit(c: u8) -> u8 {
+    if c >= b'a' {
+        c -% b'a' +% HEX_LETTER_VALUE
+    } else {
+        c -% b'0'
+    }
+}
+
+// The bytes `hex` spells, two lower-case digits each.
+fn hex_bytes(in hex: Str) -> ChunkSeq[u8] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new();
+    let mut high: Option[u8] = Option::None;
+    for digit in hex.as_bytes() {
+        match high {
+            Option::Some(first) => {
+                bytes.push((first << 4) | hex_digit(digit));
+                high = Option::None;
+            },
+            Option::None => high = Option::Some(hex_digit(digit)),
+        }
+    }
+    bytes
+}
+
 const LIBRARY_MODULE: Str = "sys module registers;\n\nlink system \"c\";\n\nfn getpid() -> c_int;\n";
 const LIBRARY_PROGRAM: Str = "use self::sys::registers::getpid;\n\nfn main() -> u64 eff [Ffi[registers]] {\n    let _id = getpid();\n    0\n}\n";
 
@@ -89,6 +133,21 @@ fn target_flags(in target: Str) -> ChunkSeq[String] {
     flags
 }
 
+// The package of `program`, the module `module_text` as `sys::registers` and
+// the two descriptions of the chip, in `root`.
+fn write_package(in root: Str, in module_text: Str, in program: Str) eff [Fs, Fail[IoError]] {
+    create_dir_all(in under(in root, in "src").as_str());
+    create_dir_all(in under(in root, in "sys").as_str());
+    write(in under(in root, in "Loom.toml").as_str(), in PACKAGE_MANIFEST.as_bytes());
+    write(in under(in root, in "sys/registers.vsys").as_str(), in module_text.as_bytes());
+    write(in under(in root, in CHIP_FILE).as_str(), in CHIP.as_bytes());
+    write(
+        in under(in root, in DEVICETREE_FILE).as_str(),
+        in hex_bytes(in DEVICETREE_HEX).as_slice(),
+    );
+    write(in under(in root, in "src/main.ves").as_str(), in program.as_bytes());
+}
+
 // `image_case` for a package of `program` and the module `module_text` as
 // `sys::registers`.
 fn package_case(
@@ -103,11 +162,7 @@ fn package_case(
 ) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let stem = join3(in name, in "-", in target);
     let root = under(in directory, in stem.as_str());
-    create_dir_all(in under(in root.as_str(), in "src").as_str());
-    create_dir_all(in under(in root.as_str(), in "sys").as_str());
-    write(in under(in root.as_str(), in "Loom.toml").as_str(), in PACKAGE_MANIFEST.as_bytes());
-    write(in under(in root.as_str(), in "sys/registers.vsys").as_str(), in module_text.as_bytes());
-    write(in under(in root.as_str(), in "src/main.ves").as_str(), in program.as_bytes());
+    write_package(in root.as_str(), in module_text, in program);
     let image = under(in directory, in join(in stem.as_str(), in IMAGE_SUFFIX).as_str());
     build_case(
         inout context,
@@ -245,6 +300,48 @@ fn check_common(inout context: Context, in directory: Str, in target: Str)
         in target,
         true,
         in BUILT,
+    );
+    package_case(
+        inout context,
+        in directory,
+        in "peripheral",
+        in MAPPING_MODULE,
+        in PERIPHERAL_PROGRAM,
+        in target,
+        true,
+        in BUILT,
+    );
+    package_case(
+        inout context,
+        in directory,
+        in "devicetree",
+        in MAPPING_MODULE,
+        in DEVICETREE_PROGRAM,
+        in target,
+        true,
+        in BUILT,
+    );
+    package_case(
+        inout context,
+        in directory,
+        in "write-clear",
+        in MAPPING_MODULE,
+        in WRITE_CLEAR_PROGRAM,
+        in target,
+        false,
+        // `check` refuses a missing method of a struct that holds a mapping
+        // without naming it (issue 12488).
+        in "not yet supported by vesper",
+    );
+    package_case(
+        inout context,
+        in directory,
+        in "absent-peripheral",
+        in MAPPING_MODULE,
+        in ABSENT_PROGRAM,
+        in target,
+        false,
+        in "finds no peripheral UART1",
     );
     package_case(
         inout context,
@@ -387,6 +484,48 @@ fn service_case(inout context: Context, in directory: Str, in target: Str)
     );
 }
 
+// Builds `program` for this machine and runs it, which checks what `take`
+// answers. It must exit with 0.
+fn run_case(inout context: Context, in directory: Str, in name: Str, in program: Str)
+    eff [Env, Fs, Stdio, Process, Fail[IoError]] {
+    let root = under(in directory, in name);
+    write_package(in root.as_str(), in MAPPING_MODULE, in program);
+    let binary = under(in directory, in join(in name, in BINARY_SUFFIX).as_str());
+    remove_if_there(in binary.as_str());
+    let mut args = ChunkSeq::new[String]();
+    args.push(owned(in "build"));
+    args.push(owned(in root.as_str()));
+    args.push(owned(in "-o"));
+    args.push(owned(in binary.as_str()));
+    let built = match spawn(
+        in context.vesper.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in args,
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => answer.code == 0,
+        Option::None => false,
+    };
+    if !built {
+        problem(inout context, in join(in "cannot build ", in name).as_str());
+        return;
+    }
+    let passed = match spawn(
+        in binary.as_str(),
+        in directory,
+        in context.scratch.as_str(),
+        in ChunkSeq::new[String](),
+        in ChunkSeq::new[String](),
+    ) {
+        Option::Some(answer) => answer.code == 0,
+        Option::None => false,
+    };
+    if !passed {
+        problem(inout context, in join(in name, in " did not exit with 0").as_str());
+    }
+}
+
 pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[IoError]] {
     let scratch = under(in context.scratch.as_str(), in SCRATCH_DIRECTORY);
     create_dir_all(in scratch.as_str());
@@ -409,4 +548,5 @@ pub fn check_images(inout context: Context) eff [Env, Fs, Stdio, Process, Fail[I
         false,
         in "no floating-point unit",
     );
+    run_case(inout context, in directory, in "take-twice", in TAKE_TWICE_PROGRAM);
 }
