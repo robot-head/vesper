@@ -10,7 +10,7 @@ When migrating an existing script, update its callers and tests to use the repla
 
 # CI runners
 
-Every CI run waits for a manual approval (`docs/ci-platforms.md`, "Manual approval"), except that a push to `main` builds and deploys the website without one. Matt approves runs; Claude may approve the runs of a pull request that is ready to land, and no other run. A run that waits for approval has not passed.
+Every CI run waits for a manual approval (`docs/ci-platforms.md`, "Manual approval"), except that a push to `main` builds and deploys the website without one, and a wave merge pushed to `main` (a commit titled `Wave N: ...`) is released without one (`docs/releases.md`). Matt approves runs; Claude may approve the runs of a pull request that is ready to land, and no other run. A run that waits for approval has not passed.
 
 Never start the Platforms workflow by hand, for a pull request or a branch. For same-repository pull requests, `Dispatch native checks` in Linux checks starts Platforms after the acceptance, lint and golden replay jobs pass if no other Linux job has failed; the plan skips macOS and Windows for documentation-only or host-independent changes. A hand start takes one of the account's 5 macOS runners, and runs queued behind hand starts have waited hours. Leave reruns and hand dispatches to a maintainer.
 
