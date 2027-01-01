@@ -55,6 +55,7 @@ use @vesper/driver::{
 use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
+    CHECK_FAILED,
     CheckRefusal,
     HostSession,
     dh_build_goes_unchecked,
@@ -98,19 +99,23 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
 use self::assemble::{assembled_words, assembled_words_from, parse_diagnostic_words};
 // The package graph read of the package load.
+use @vesper-std/sugar::guard;
+use @vesper/export-build::{Stage2Front, typer_front};
 use self::load::{
-    GraphRead,
-    SourceOverlay,
     APPEND_BUFFER_CELL_REFUSAL,
     ATOMIC_BOX_CELL_REFUSAL,
+    GENERATED_OVERLAY_PREFIX,
+    GraphRead,
     SHARED_HANDOFF_REFUSAL,
+    SourceOverlay,
+    host_source_triple,
     names_append_buffer_cell,
     names_atomic_box_cell,
     names_shared_handoff,
     read_graph,
-    GENERATED_OVERLAY_PREFIX,
     read_graph_overlays,
     read_script_graph,
+    source_os,
     standalone_vsys_target,
 };
 pub use self::load::{editor_sys_triple};
@@ -486,14 +491,48 @@ pub fn check_refusal(in root: Slice[u8]) -> Option[CheckRefusal] eff [Ffi[StdFs]
         if failure.is_empty() {
             failure = dh_first_diagnostic(in s);
         }
-        return Option::Some(CheckRefusal { file: ChunkSeq::new[u8](), message: failure });
+        return Option::Some(
+            CheckRefusal { file: ChunkSeq::new[u8](), message: failure, typer: false },
+        );
     }
     let answer = if dh_has_vsys(in s) {
         dh_check_libraries(inout s)
     } else {
         check(inout s)
     };
-    dh_check_refusal(in s, answer)
+    guard let Option::Some(refusal) = dh_check_refusal(in s, answer) else {
+        return Option::None;
+    };
+    if !refusal.typer {
+        return Option::Some(refusal);
+    }
+    typer_refusal(in root, dh_has_vsys(in s), sink refusal)
+}
+
+// A decline of `check` that the Stage 2 typer answers: none when the typer
+// accepts the package, its diagnostics when it finds the package wrong, and the
+// decline when it cannot answer either.
+fn typer_refusal(
+    in root: Slice[u8],
+    libraries: bool,
+    sink declined: CheckRefusal,
+) -> Option[CheckRefusal] eff [Ffi[StdFs]] {
+    guard let Option::Some(os) = source_os(false, in "".as_bytes()) else {
+        return Option::Some(declined);
+    };
+    let triple = host_source_triple();
+    match typer_front(in root, in os.as_slice(), in triple.as_slice(), libraries) {
+        Stage2Front::Stage2Clean => Option::None,
+        Stage2Front::Stage2Errors(why) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in CHECK_FAILED.as_bytes());
+            message.extend(in why.as_slice());
+            Option::Some(
+                CheckRefusal { file: ChunkSeq::new[u8](), message, typer: false },
+            )
+        },
+        Stage2Front::Stage2Declined => Option::Some(declined),
+    }
 }
 
 // `packages::load_for_target`: the driver reads the package graph itself
