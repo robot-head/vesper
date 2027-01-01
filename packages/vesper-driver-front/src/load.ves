@@ -177,6 +177,7 @@ use @vesper/loom-calculus::loader::{
     version_matches,
 };
 use @vesper/loom-calculus::manifest_toml::{empty_ceiling, manifest_from_toml};
+use @vesper/silicon-host::mapped::{MappedItems, mapped_apply, mapped_items, mapped_sites};
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
@@ -1702,6 +1703,10 @@ fn segment_end(in path: Slice[u8], start: u64) -> u64 {
     at
 }
 
+// The word that says a module may hold `@svd_pac` structs.
+const SVD_PAC: Str = "svd_pac";
+const SVD_PAC_OUTSIDE: Str = "@svd_pac takes a description inside its package";
+
 // The generated modules among the overlays, as modules of the root package.
 fn add_generated_modules(inout l: Ld) {
     let mut paths = ChunkSeq::new[ChunkSeq[u8]]();
@@ -1861,6 +1866,70 @@ fn add_embed_module(inout l: Ld, index: u64, in dir: Slice[u8], in embeds: Slice
         in source.as_slice(),
         true,
     );
+}
+
+// The bytes of a description: a devicetree blob is not text. Sets `l.failed`
+// when it cannot be read.
+fn read_description(inout l: Ld, in path: Slice[u8]) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    let mut bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    let r = handle Fail[IoError] in {
+        bytes = read_path(in path);
+        IoEnd::IoDone
+    } with {
+        return v => v,
+        raise(e, _k) => IoEnd::IoFailed(e),
+    };
+    match r {
+        IoEnd::IoDone => {},
+        IoEnd::IoFailed(e) => fail_io(inout l, in path, e),
+    }
+    bytes
+}
+
+// `@svd_pac` (§27.1): `text` with the methods each annotated struct gets from
+// its description, or `None` when the module has no such struct. Sets
+// `l.failed` when one cannot be read.
+fn expand_mapped(
+    inout l: Ld,
+    in dir: Slice[u8],
+    in module: Slice[u8],
+    in text: Slice[u8],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !contains(in text, in SVD_PAC.as_bytes()) {
+        return Option::None;
+    }
+    let sites = match mapped_sites(in text) {
+        Result::Ok(found) => found,
+        Result::Err(why) => {
+            fail_at(inout l, in module, in why.as_bytes());
+            return Option::None;
+        },
+    };
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let mut items: ChunkSeq[MappedItems] = ChunkSeq::new();
+    for site in sites.as_slice() {
+        let written = site.file.as_bytes();
+        // As for `[embed]`, a release names no file outside itself.
+        if l.in_registry && !plain_relative(in written, l.windows) {
+            fail_at(inout l, in module, in SVD_PAC_OUTSIDE.as_bytes());
+            return Option::None;
+        }
+        let path = join(in dir, in written, l.windows);
+        let description = read_description(inout l, in path.as_slice());
+        if l.failed {
+            return Option::None;
+        }
+        match mapped_items(in site, in description.as_slice()) {
+            Result::Ok(added) => items.push(sink added),
+            Result::Err(why) => {
+                fail_at(inout l, in module, in why.as_bytes());
+                return Option::None;
+            },
+        }
+    }
+    Option::Some(mapped_apply(in text, in sites, in items))
 }
 
 // What a `sys module` source mounts, or the text of its refusal.
@@ -3143,6 +3212,17 @@ fn package_with_buffers(
                 return Option::None;
             },
         };
+        let mapped = expand_mapped(inout l, in dir, in path_seq.as_slice(), in text.as_slice());
+        if l.failed {
+            return Option::None;
+        }
+        if let Option::Some(expanded) = mapped {
+            // The authored text, unless `include_str` already kept it.
+            if capture && l.lint_authored.is_empty() {
+                l.lint_authored.extend(in text.as_slice());
+            }
+            text = expanded;
+        }
         if names_append_buffer_cell(in text.as_slice()) {
             message.clear();
             message.extend(in path_seq.as_slice());

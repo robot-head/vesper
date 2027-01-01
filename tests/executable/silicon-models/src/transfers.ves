@@ -22,11 +22,11 @@ use @vesper/silicon-host::dma::{
     DmaEngine,
     DmaRegion,
     DmaStatus,
+    DmaSubmitted,
     DmaTransfer,
     Polled,
     SgDmaDescWire,
     StaticDmaBuf,
-    Submitted,
 };
 use @vesper/silicon-host::ledger::{Ledger, OwnerKind};
 use @vesper/silicon-host::platform::{Arch, DmaCoherence};
@@ -534,14 +534,14 @@ fn submit(
         engine.submit_tx(inout ledger, channel, sink buf)
     };
     match submitted {
-        Submitted::DmaStarted(xfer) => {
+        DmaSubmitted::DmaStarted(xfer) => {
             word(inout acc, "started");
             num(inout acc, xfer.channel());
             num(inout acc, xfer.desc_slot());
             end(inout acc);
             Slot::SlotFull(xfer)
         },
-        Submitted::DmaRejected { buf: back, error } => {
+        DmaSubmitted::DmaRejected(back, error) => {
             word(inout acc, "rejected");
             dma_error(inout acc, in error);
             region_line(inout acc, back.dma_region());
@@ -564,13 +564,13 @@ fn poll(
         },
         Slot::SlotFull(xfer) => {
             match engine.poll_complete(inout ledger, sink xfer) {
-                Polled::DmaFinished { status, buf } => {
+                Polled::DmaFinished(status, buf) => {
                     word(inout acc, "finished");
                     status_line(inout acc, in status);
                     region_line(inout acc, buf.dma_region());
                     Slot::SlotEmpty
                 },
-                Polled::DmaPending { xfer: again, error } => {
+                Polled::DmaPending(again, error) => {
                     word(inout acc, "pending");
                     dma_error(inout acc, in error);
                     end(inout acc);
@@ -934,8 +934,8 @@ impl DmaBuffer for WideBuf {
 fn retire(inout engine: DmaEngine, inout ledger: Ledger, sink xfer: DmaTransfer[WideBuf]) {
     let _ = complete(inout engine, 0, 0, Option::None);
     match engine.poll_complete(inout ledger, sink xfer) {
-        Polled::DmaFinished { status: _, buf: _ } => {},
-        Polled::DmaPending { xfer: again, error: _ } => {
+        Polled::DmaFinished(_, _) => {},
+        Polled::DmaPending(again, _) => {
             retire(inout engine, inout ledger, sink again);
         },
     }
@@ -948,11 +948,11 @@ pub fn wide_buffer_refused() -> bool {
             let mut engine = made;
             let submitted = engine.submit_tx(inout ledger, 0, sink WideBuf { phys: WIDE_PHYS });
             match submitted {
-                Submitted::DmaStarted(xfer) => {
+                DmaSubmitted::DmaStarted(xfer) => {
                     retire(inout engine, inout ledger, sink xfer);
                     false
                 },
-                Submitted::DmaRejected { buf: _, error } => match error {
+                DmaSubmitted::DmaRejected(_, error) => match error {
                     DmaError::DmaLengthTooWide(n) => n == WIDE_BYTES,
                     _ => false,
                 },
@@ -984,8 +984,8 @@ fn partial(phase: DmaPhase, phys: u64, len: u64) -> bool {
 // Completes the transfer with the ledger that counts it.
 fn settle(inout engine: DmaEngine, inout ledger: Ledger, sink xfer: DmaTransfer[StaticDmaBuf]) {
     match engine.poll_complete(inout ledger, sink xfer) {
-        Polled::DmaFinished { status: _, buf: _ } => {},
-        Polled::DmaPending { xfer: again, error: _ } => {
+        Polled::DmaFinished(_, _) => {},
+        Polled::DmaPending(again, _) => {
             settle(inout engine, inout ledger, sink again);
         },
     }
@@ -1001,11 +1001,11 @@ pub fn foreign_transfer_refused() -> bool {
             let mut engine = made;
             let buf = StaticDmaBuf::new(WIDE_PHYS, SETTLED_BYTES);
             match engine.submit_tx(inout ledger, 0, sink buf) {
-                Submitted::DmaStarted(xfer) => {
+                DmaSubmitted::DmaStarted(xfer) => {
                     let _ = complete(inout engine, 0, 0, Option::None);
                     match engine.poll_complete(inout other, sink xfer) {
-                        Polled::DmaFinished { status: _, buf: _ } => false,
-                        Polled::DmaPending { xfer: kept, error } => {
+                        Polled::DmaFinished(_, _) => false,
+                        Polled::DmaPending(kept, error) => {
                             let counted = ledger.live(OwnerKind::OwnDmaTransfer) == 1;
                             settle(inout engine, inout ledger, sink kept);
                             let foreign = match error {
@@ -1016,7 +1016,7 @@ pub fn foreign_transfer_refused() -> bool {
                         },
                     }
                 },
-                Submitted::DmaRejected { buf: _, error: _ } => false,
+                DmaSubmitted::DmaRejected(_, _) => false,
             }
         },
         Result::Err(_) => false,

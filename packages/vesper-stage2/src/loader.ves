@@ -82,6 +82,7 @@ use @vesper/preludes::{
     trace_source,
     workers_source,
 };
+use @vesper/silicon-host::mapped::{MappedItems, mapped_apply, mapped_items, mapped_sites};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput,
     FREE_NAME_WORDS,
@@ -2118,6 +2119,38 @@ fn json_string(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// The word that says a module may hold `@svd_pac` structs.
+const SVD_PAC_NAME: Str = "svd_pac";
+
+// `@svd_pac` (§27.1): the module text with the methods each annotated struct
+// gets from its description, or `None` when there is none to add. The check
+// loader refuses a description it cannot read, so this one leaves such a
+// module as written.
+fn expand_mapped(in pkg_dir: Slice[u8], in s: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !contains_word(in s, in SVD_PAC_NAME) {
+        return Option::None;
+    }
+    let sites = match mapped_sites(in s) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return Option::None,
+    };
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let mut items: ChunkSeq[MappedItems] = ChunkSeq::new();
+    for site in sites.as_slice() {
+        let path = join_path(in pkg_dir, in site.file.as_bytes());
+        let Option::Some(description) = try_read_file(in path.as_slice()) else {
+            return Option::None;
+        };
+        match mapped_items(in site, in description.as_slice()) {
+            Result::Ok(added) => items.push(sink added),
+            Result::Err(_) => return Option::None,
+        }
+    }
+    Option::Some(mapped_apply(in s, in sites, in items))
+}
+
 fn collect_mod_files(
     inout index: ModuleKeys,
     pkg_idx: u64,
@@ -2138,6 +2171,11 @@ fn collect_mod_files(
     index.modules.index_row(in index.key.as_slice(), mods.len());
     let expanded = expand_includes(in pkg_dir, in text.as_slice());
     let text = match expanded {
+        Option::Some(t) => t,
+        Option::None => text,
+    };
+    let mapped = expand_mapped(in pkg_dir, in text.as_slice());
+    let text = match mapped {
         Option::Some(t) => t,
         Option::None => text,
     };

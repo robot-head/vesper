@@ -9645,7 +9645,21 @@ The firmware runtime reserves static SRAM stacks for fibers. Stage 5 (`@vesper/s
 
 Acquiring a lock shared with an Interrupt Service Routine (ISR) without masking local CPU interrupts risks single-core self-deadlock, while cross-core synchronization on SMP targets additionally requires hardware atomic spinlocks and interrupt-priority ceilings (such as Cortex-M `BASEPRI` or RISC-V AIA thresholds when non-maskable or higher-priority nested interrupts remain active). Silicon ties local interrupt masking to a `linear + lifo + pinned struct IrqGuard` token (`E0315` on out-of-order release, `!portable` across cores) that restores `DAIF`, `RFLAGS.IF`, or `mstatus.MIE` on `restore_local`, and assigns `@isr` handlers an `AtomicCtx` frame restriction that rejects suspending effects (`Async`, `DmaWait`, `Storage`).
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@svd_pac` compiles CMSIS-SVD and RISC-V Devicetree descriptions into `Mode::Linear` peripheral singletons (`Spi1[Disabled] -> Spi1[MasterReady]`) and field-level access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`). Registers carrying `W1C` or `RC` fields omit whole-word read-modify-write combinators by construction, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags.
+`@svd_pac` turns a `linear struct` with an empty body into a peripheral of a CMSIS-SVD description, or of a node of a flattened devicetree (a `.dtb` file, whose `peripheral` is the node's path). The compiler reads the description, a path from the package's directory, and reaches the peripheral through a mapping of a `[vsys.<name>]` module (#link(<ch-15>)[Chapter 16]), so each method that touches the device has `Ffi[<name>]` in its row:
+
+```
+use self::sys::registers::Registers;
+
+copy struct Reset {}
+copy struct Ready {}
+
+@svd_pac("chip.svd", peripheral = "UART0", mapping = self::sys::registers::Registers, initial = Reset)
+pub linear struct Uart0[State] {}
+```
+
+`Uart0::take()` gives `Option[Uart0[Reset]]`, and `release` gives the struct up. `into_state` moves it to another state, as in `Uart0[Reset] -> Uart0[Ready]`, and is private to the declaring module, so only that module's functions change the state. The registers of a struct with a state parameter are private to that module too. A struct with no state parameter takes no `initial`. One peripheral has one owner: `take` claims the peripheral's base address and gives `None` while that claim is held, and `release` gives it back. Structs that name one base address share the claim, a struct dropped without `release` keeps it, and one program can hold claims on 256 addresses.
+
+Each register is a field with a type of its own, named after the register in lower case, as in `uart.dr`. It has the methods its fields' access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`) allow: `read()`, `write(value)` and `modify(clear, set)` for a plain register, only `read()` or `write(value)` for a read-only or write-only one, `read()` and `write_clear_mask(mask)` for one with write-clear fields, and `consume()` for one whose read has an effect. A register with `W1C` or `RC` fields has no `modify`, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags. `write_clear_mask(mask)` acknowledges the write-clear bits of `mask` and keeps the plain read/write bits. Each field also gives the constants `UART0_<REGISTER>_<FIELD>_SHIFT` and `_MASK`. A devicetree node has an address and a size and no register layout, so its struct reads and writes by offset (`read_u32(offset)`, `write_u32(offset, value)`).
 
 Passing a non-moving static SRAM buffer or a 4 KiB physical `PhysFrame4K` (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]) to a bus-master DMA ring (VirtIO, NVMe, or MCU DMA) via `sink` removes host access and returns a `Mode::Linear` `DmaTransfer[B]` obligation. Relocatable fiber-stack locals never satisfy `DmaBuffer`. The lowering emits architecture cache-coherency barriers (`DC CVAC` / `DSB SY` on non-coherent Arm buses, `FENCE IORW, IORW` on RISC-V). Page-table unmapping returns `(PhysFrame4K, PendingTlbShootdown)`, so physical frame leaks and missed SMP `invlpg` or `tlbi` shootdowns fail type-checking under Theorem 2.
 
