@@ -322,19 +322,15 @@ pub fn migrate_filter_directives(in src: Slice[u8], inout r#out: Slice[u8]) -> u
 
         if !is_directive {
             if skip_depth == 0 {
-                let mut k = line_start;
-                loop {
-                    if k >= line_end {
-                        break;
-                    }
-                    let c = match src.try_get(k) {
-                        Some(v) => v,
-                        None => break
-                    };
-                    let _ = r#out.try_set(w, c);
-                    w = w +% 1;
-                    k = k +% 1;
+                let len = line_end -% line_start;
+                // The old byte writes kept counting past a short destination
+                // and wrote its available prefix. Preserve both behaviors.
+                let room = r#out.len() -| w;
+                let copied = if len < room { len } else { room };
+                if copied != 0 {
+                    let _ = r#out.try_copy_from(w, in src[line_start..line_start +% copied]);
                 }
+                w = w +% len;
             }
         } else {
             // Parse directive name + up to 2 whitespace-separated args.
@@ -1173,6 +1169,35 @@ fn trim_start_ws(in s: Slice[u8], start: u64, end: u64) -> u64 {
 }
 
 test {
+    fn test_c_filter_retained_line_bulk_copy_keeps_prefix_and_count() -> bool {
+        let source = "#ifndef F\n#define F\nint x;\n#endif\n";
+        let expected = "\n\nint x;\n\n";
+        let mut buffer = ChunkSeq::new[u8]();
+        buffer.resize(16, 120);
+        if migrate_filter_directives(in source.as_bytes(), inout buffer.as_slice_mut())
+            != pack(FILTER_OK, expected.len())
+        {
+            return false;
+        }
+        if !buffer.as_slice()[0..expected.len()].eq(in expected.as_bytes())
+            || buffer.try_get(expected.len()) != Option::Some(120)
+        {
+            return false;
+        }
+        buffer.resize(5, 120);
+        buffer.try_set(0, 120);
+        if migrate_filter_directives(in source.as_bytes(), inout buffer.as_slice_mut())
+            != pack(FILTER_OK, expected.len())
+            || !buffer.as_slice().eq(in "\n\nint".as_bytes())
+        {
+            return false;
+        }
+        buffer.resize(3, 120);
+        migrate_filter_directives(in "int x;\n#error\n".as_bytes(), inout buffer.as_slice_mut())
+            == pack(FILTER_UNSUPPORTED_DIRECTIVE, 2)
+            && buffer.as_slice().eq(in "int".as_bytes())
+    }
+
     fn test_projection_review_ignores_comments_literals_and_negation() -> bool {
         let body = "/* expand!(s) */ let text = \"p.add(2)\"; if !(s.a != s.b) { s.a = 1; }";
         migrate_body_review(in body.as_bytes(), true) == BodyReview::Clear

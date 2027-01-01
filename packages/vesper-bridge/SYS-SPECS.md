@@ -53,6 +53,14 @@ element size, alignment, direction and nullability. Read-only slices use a const
 pointer and unique slices a mutable pointer. Neither is a by-value C slice struct, and
 the library does not infer a real API's signature from a header.
 
+A native slice with a separately declared length parameter uses the canonical
+`nocapture-slice-data` tag. `BySliceData` records its scalar element and access;
+`abi_signature` assigns one pointer carrier, not an additional count. The length's
+own parameter supplies its own carrier. The canonical tag does not identify the
+length parameter, so the boundary report cannot authenticate the borrowed byte
+range. `check_arguments` and `prepare_call` refuse this argument shape rather
+than treat it as a single pointee or infer a count from the other parameters.
+
 A borrowed single-element pointer is exactly one C pointer. `in` is a const pointee;
 `out` and `inout` are unique pointees the callee may write (`out` additionally
 declares that the callee writes before reading). Only an optional pointer admits null.
