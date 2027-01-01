@@ -279,4 +279,10 @@ theorem state_89 : «observe$fuel» (m := Option) replayFuel #[65,5,10,13,1,3,2,
 theorem state_90 : «observe$fuel» (m := Option) replayFuel #[129,5,7,7,3,2,2,0,2,0,3,0,2,0,3,0,0,2,3,3,2,1,5,1,5,0,0,6,1,5,2,1,0,3,0,1,3,1,3,1,64,0,1,3,63,3,0,0,0,0,0,4,1,1,63,64,1,128,987,654] = some #[4,0,1,2,987,654,4,0,1] := by decide +kernel
 #print axioms state_90
 
+theorem state_91 : «observe$fuel» (m := Option) replayFuel #[2,2,1,2,0,0,1,0,0,0,1,0,0,2,1,1,0,1,0,1,4,0,777] = some #[0,0,0,1,2,0,0,0] := by decide +kernel
+#print axioms state_91
+
+theorem state_92 : «observe$fuel» (m := Option) replayFuel #[129,2,1,2,0,0,2,0,0,0,1,0,0,2,1,1,0,1,0,128,4,0,555,444] = some #[0,0,0,3,0,0,1,0,0,0] := by decide +kernel
+#print axioms state_92
+
 end Vesper.LinearCfg
