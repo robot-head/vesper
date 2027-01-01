@@ -14,6 +14,7 @@
 // POOL_HOISTED (label: the access) and POOL_GUARD (label: `inclusive`,
 // `negated << 1`, `plus << 8`, `minus << 16`).
 
+use @vesper/check-data::id_slots::{IdSlots, empty_ids, grow_ids, id_at, set_id};
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::{TyPass, Types};
 use @vesper/check-data::util::{WorkVectors, return_vector, stage2_heap_mark, take_vector};
@@ -24,7 +25,6 @@ use self::encode::{POOL_GUARD, POOL_HOISTED, TypeCache, seq_class};
 use self::fun::{Fun, add, counted_access, has, inc, is_vector, n32, u32_at, u64_at, u8_at, w};
 use self::words::SeqWord;
 
-const NO_MAP: u64 = 18446744073709551615;
 const NO_HEAP_MARK: u64 = 0;
 const BLOCK_KEY_SHIFT: u32 = 32;
 const HEAD_INCOMING_START: u64 = 2;
@@ -468,21 +468,17 @@ fn put_head(inout p.{ops, tags}: Program, in hd: Head) -> (u64, u64) {
     (a, p.ops.len() -% a)
 }
 
-fn dmap_set(inout m: ChunkSeq[u64], k: u64, v: u64) {
-    if k >= m.len() {
-        m.resize(inc(k), NO_MAP);
-    }
-    let _ = m.try_set(k, v);
+// A dense map from ids to ids; an id with no entry maps to itself.
+fn dmap_set(inout m: IdSlots, k: u64, v: u64) {
+    grow_ids(inout m, inc(k));
+    set_id(inout m, k, n32(v));
 }
 
-fn dmap_get(in m: ChunkSeq[u64], k: u64) -> u64 {
-    if k < m.len() {
-        let v = u64_at(in m, k);
-        if v != NO_MAP {
-            return v;
-        }
+fn dmap_get(in m: IdSlots, k: u64) -> u64 {
+    match id_at(in m, k) {
+        Option::Some(v) => w(v),
+        Option::None => k,
     }
-    k
 }
 
 // Copies words [a, a+n) verbatim without mapping.
@@ -500,8 +496,8 @@ fn copy_words_dense(
     inout p: Program,
     a: u64,
     n: u64,
-    in vm: ChunkSeq[u64],
-    in bm: ChunkSeq[u64],
+    in vm: IdSlots,
+    in bm: IdSlots,
     handle_none: bool,
 ) -> u64 {
     let start = p.ops.len();
@@ -534,8 +530,8 @@ fn put_trailer(
     inout work.{words}: WorkVectors,
     inout p: Program,
     fr: FnRow,
-    in bm: ChunkSeq[u64],
-    in vm: ChunkSeq[u64],
+    in bm: IdSlots,
+    in vm: IdSlots,
     in copies: ChunkSeq[u64],
 ) -> (u64, u64) {
     let start = p.ops.len();
@@ -554,7 +550,7 @@ fn put_trailer(
         }
     }
     let first = copy_words_plain(inout p, x, y -% x);
-    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let empty_bm = empty_ids(0);
     // the two instruction drop maps, then the terminator map
     for which in 0..3 {
         let n = p.op(y);
@@ -671,16 +667,13 @@ pub fn copy_loop(
 ) {
     let fr = p.function(fi);
     let base = fr.bc;
-    let mut bm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](base);
-    bm.resize(base, NO_MAP);
+    let mut bm = empty_ids(base);
     for k in 0..blocks.len() {
         dmap_set(inout bm, w(u32_at(in blocks, k)), add(base, k));
     }
-    let mut vm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](fresh.next_value);
-    vm.resize(fresh.next_value, NO_MAP);
-    let mut tm: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](fresh.next_token);
-    tm.resize(fresh.next_token, NO_MAP);
-    let empty_bm: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut vm = empty_ids(fresh.next_value);
+    let mut tm = empty_ids(fresh.next_token);
+    let empty_bm = empty_ids(0);
     let types = value_types(in p, fr, in fresh);
     let mut copied_insts: u64 = 0;
     let mut copied_ops: u64 = 0;
