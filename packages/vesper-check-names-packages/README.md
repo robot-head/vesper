@@ -9,6 +9,12 @@ shifts every span to its file's offset in the virtual concatenation, and
 reports E0111 (unknown import), E0112 (private item) and E0113 (ambiguous
 name).
 
+An import `use P::item as _;` checks the same item and visibility as a
+named import but the package resolver records no local name, enum-member
+binding or sugar import. A public exclusion likewise exports no name. An
+excluded name cannot stand for a module alias. Rest imports and downstream
+editor, documentation, and sugar-scope consumers require separate support.
+
 A variant belongs to its enum, so enums may share variant names, while effect
 operation names are unique in the program. Later passes read a bare variant
 name as the program's first variant of it, so the renamer writes a bare name
