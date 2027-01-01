@@ -125,11 +125,18 @@ const OPTION_TAG_WORDS: u64 = 1;
 const MATCH_ARMS: u64 = 2;
 const OPTION_ARMS: u64 = 2;
 // Offsets in a constructor pattern: its name, its field count, and the kind
-// and bound name of its one field's pattern.
+// and bound name of its first field's pattern.
 const PATTERN_NAME: u64 = 3;
 const PATTERN_FIELD_COUNT: u64 = 5;
 const PATTERN_PAYLOAD: u64 = 7;
 const PATTERN_PAYLOAD_NAME: u64 = 10;
+// The bound name's offset in a binding pattern.
+const PATTERN_BIND_NAME: u64 = 3;
+// A constructor instruction is its name and field count, then each field's
+// name and value. Fields are named by their decimal position.
+const DATA_HEAD_WORDS: u64 = 2;
+const DATA_FIELD_WORDS: u64 = 2;
+const FIRST_DIGIT: u8 = 48;
 const BRANCH_WORDS: u64 = 3;
 const TARGET_IF_NO: u64 = 2;
 const JUMP_PREFIX: u64 = 2;
@@ -189,6 +196,7 @@ struct State {
     inductive: bool,
     result_width: u64,
     optional_result: bool,
+    enums: self::word_enum::EnumSignature,
     bound_index: u64,
     arity: u64,
     slice_joins: SliceJoins,
@@ -785,6 +793,7 @@ pub fn return_paths(
     in sequences: ChunkSeq[bool],
     chunk_parameters: u64,
     option_parameters: u64,
+    sink enums: self::word_enum::EnumSignature,
     inout slice_joins: SliceJoins,
     sink mutable_bindings: ChunkSeq[u64],
     sink loops: ChunkSeq[self::word_loop::Spec],
@@ -853,6 +862,51 @@ pub fn return_paths(
             return Option::None;
         }
         let ty = l.program.op(at +% PARAM_TYPE_OFFSET);
+        let position = wrapping_shl_u64(1, wrapping_u32(i));
+        // A helper takes the caller's value for an enum; the selected function
+        // names its enum parameters.
+        let enumeration = if callee == Option::None {
+            if (enums.parameters & position) == 0 {
+                Option::None
+            } else {
+                let ordinal = self::word_option::count(enums.parameters & (position -% 1));
+                Option::Some((enums.ordinals.try_get(ordinal)?, ordinal))
+            }
+        } else {
+            match self::word_enum::typed_in(in l, wrapping_u32(ty), in enums.sums, width, signed) {
+                Option::Some(index) => Option::Some((index, 0)),
+                Option::None => Option::None,
+            }
+        };
+        if let Option::Some((index, ordinal)) = enumeration {
+            if !self::word_enum::typed(in l, wrapping_u32(ty), in enums.sums, index) {
+                return Option::None;
+            }
+            let sum = self::word_enum::at(in enums.sums, index)?;
+            let mut argument = ChunkSeq::new[u64]();
+            if callee == Option::None {
+                argument = self::word_enum::parameter_wires(
+                    in enums.sums,
+                    in enums.ordinals.as_slice(),
+                    ordinal,
+                    i,
+                    arity,
+                    option_parameters,
+                    width,
+                )?;
+            } else {
+                match supplied.try_get(i) {
+                    Option::Some(value) => argument.extend(in value.as_slice()),
+                    Option::None => return Option::None,
+                }
+                if argument.len() != self::word_enum::bits(sum, width) {
+                    return Option::None;
+                }
+            }
+            roots.push(l.program.op(at));
+            slots.push(sink argument);
+            continue;
+        }
         if sequences.try_get(i) == Option::Some(true) {
             if (chunk_parameters & wrapping_shl_u64(1, wrapping_u32(i))) != 0 {
                 if !self::slice_word::chunk_parameter(in l, ty) {
@@ -884,7 +938,6 @@ pub fn return_paths(
                 }
             );
         }
-        let position = wrapping_shl_u64(1, wrapping_u32(i));
         if (option_parameters & position) != 0 {
             // The tag follows the parameter words.
             let before = self::word_option::count(option_parameters & (position -% 1));
@@ -894,6 +947,13 @@ pub fn return_paths(
     }
     let mut writable = ChunkSeq::new[bool]();
     writable.resize(arity, false);
+    let returned_width = if optional {
+        width +% OPTION_TAG_WORDS
+    } else if let Option::Some(index) = enums.result {
+        self::word_enum::bits(self::word_enum::at(in enums.sums, index)?, width)
+    } else {
+        result_width
+    };
     let mut reached_loops = ChunkSeq::new[bool]();
     reached_loops.resize(loops.len(), false);
     let mut state = State {
@@ -910,8 +970,9 @@ pub fn return_paths(
         region_prefixes: ChunkSeq::new[PrefixCharge](),
         region_bound: grade.bound,
         inductive: false,
-        result_width: if optional { width +% 1 } else { result_width },
+        result_width: returned_width,
         optional_result: optional,
+        enums,
         bound_index,
         arity,
         slice_joins,
@@ -1044,6 +1105,7 @@ fn signed_leaf_returns(
         in sequences,
         0,
         0,
+        sink self::word_enum::unnamed(in state.enums.sums),
         inout joins,
         sink ChunkSeq::new[u64](),
         sink ChunkSeq::new[self::word_loop::Spec](),
@@ -1063,16 +1125,18 @@ fn one_word(sink word: ChunkSeq[u64]) -> ChunkSeq[ChunkSeq[u64]] {
     words
 }
 
-// The helper a call names: its symbol, how many words it takes and whether it
-// returns an Option.
+// The helper a call names: its symbol, how many arguments it takes and what it
+// returns.
 copy struct HelperCall {
     callee: u32,
     arity: u64,
     optional: bool,
+    // The enum it returns.
+    enumeration: Option[u64],
 }
 
 // A call whose callee is another function of the projection that takes and
-// returns words or Options of this width.
+// returns words, enums over them or Options of this width.
 fn helper_call(in l: L, in state: State, inst: InstRow) -> Option[HelperCall] {
     if inst.n < EMPTY_CALL_WORDS || l.program.tag(inst.a) != Tag::Name {
         return Option::None;
@@ -1103,17 +1167,36 @@ fn helper_call(in l: L, in state: State, inst: InstRow) -> Option[HelperCall] {
         return Option::None;
     }
     let optional = self::word_option::typed_option(in l, inst.ty, state.width, state.signed);
-    if !optional && !matches_word(in l, widen_u64(inst.ty), state.width, state.signed) {
+    let enumeration = self::word_enum::typed_in(
+        in l,
+        inst.ty,
+        in state.enums.sums,
+        state.width,
+        state.signed,
+    );
+    if !optional
+        && enumeration == Option::None
+        && !matches_word(in l, widen_u64(inst.ty), state.width, state.signed)
+    {
         return Option::None;
     }
     // A callee with other parameter words is left to the leaf interpretation.
     for i in 0..arity {
         let ty = l.program.op((f.ha +% 1) +% (i *% PARAMETER_WORDS) +% PARAM_TYPE_OFFSET);
-        if !matches_word(in l, ty, state.width, state.signed) {
+        if !matches_word(in l, ty, state.width, state.signed)
+            && self::word_enum::typed_in(
+                in l,
+                wrapping_u32(ty),
+                in state.enums.sums,
+                state.width,
+                state.signed,
+            )
+                == Option::None
+        {
             return Option::None;
         }
     }
-    Option::Some(HelperCall { callee: f.name, arity, optional })
+    Option::Some(HelperCall { callee: f.name, arity, optional, enumeration })
 }
 
 // The return paths of a helper. Its body runs on the arguments from its own
@@ -1131,13 +1214,16 @@ fn helper_returns(
 ) -> Option[ChunkSeq[ReturnPath]] {
     let mut arguments = ChunkSeq::new[ChunkSeq[u64]]();
     for i in 0..helper.arity {
-        arguments.push(scalar_call_word(in l, in state, call, i, true)?);
+        // The callee checks each value against its parameter's type.
+        arguments.push(scalar_call_argument(in l, in state, call, i, true)?);
     }
     let start = source_position(in state, widen_u64(call.s0));
     let end = source_position(in state, widen_u64(call.s1));
     let raised = safety.len();
     let mut memory = self::word_memory::empty(g.inputs, opposite(state.falsity));
     let sequences = ChunkSeq::new[bool]();
+    let mut enums = self::word_enum::unnamed(in state.enums.sums);
+    enums.result = helper.enumeration;
     let returns = return_paths(
         in l,
         in "",
@@ -1155,6 +1241,7 @@ fn helper_returns(
         in sequences,
         0,
         0,
+        sink enums,
         inout joins,
         sink ChunkSeq::new[u64](),
         sink ChunkSeq::new[self::word_loop::Spec](),
@@ -1179,6 +1266,8 @@ fn helper_returns(
     }
     let width = if helper.optional {
         state.width +% OPTION_TAG_WORDS
+    } else if let Option::Some(index) = helper.enumeration {
+        self::word_enum::bits(self::word_enum::at(in state.enums.sums, index)?, state.width)
     } else {
         state.width
     };
@@ -1197,13 +1286,9 @@ fn helper_returns(
     Option::Some(returns)
 }
 
-// One word for all the return paths. They are disjoint, so each one selects
-// its own word over the ones after it.
-fn merged_return(
-    inout g: Builder,
-    sink returns: ChunkSeq[ReturnPath],
-    word: u64,
-) -> Option[ChunkSeq[u64]] {
+// One value for all the return paths. They are disjoint, so each one selects
+// its own value over the ones after it.
+fn merged_return(inout g: Builder, sink returns: ChunkSeq[ReturnPath]) -> Option[ChunkSeq[u64]] {
     let mut value = ChunkSeq::new[u64]();
     let mut first = true;
     while let Option::Some(returned) = returns.pop() {
@@ -1211,43 +1296,13 @@ fn merged_return(
             value.extend(in returned.value.as_slice());
             first = false;
         } else {
-            let taken = returned.value.as_slice();
-            let selected = select_return(
-                inout g,
-                returned.guard,
-                in taken,
-                in value.as_slice(),
-                word,
-            )?;
+            let mut taken = ChunkSeq::new[u64]();
+            taken.extend(in returned.value.as_slice());
+            let selected = checked_selection(inout g, returned.guard, in taken, in value)?;
             value = selected;
         }
     }
     Option::Some(value)
-}
-
-// A selection covers one machine word, so an Option's tag is selected apart
-// from its payload.
-fn select_return(
-    inout g: Builder,
-    condition: u64,
-    in yes: Slice[u64],
-    in no: Slice[u64],
-    word: u64,
-) -> Option[ChunkSeq[u64]] {
-    let mut chosen = ChunkSeq::new[u64]();
-    chosen.extend(in yes[0..word]);
-    let mut held = ChunkSeq::new[u64]();
-    held.extend(in no[0..word]);
-    let mut merged = checked_word_selection(inout g, condition, in chosen, in held)?;
-    if yes.len() != word {
-        let mut tag = ChunkSeq::new[u64]();
-        tag.extend(in yes[word..yes.len()]);
-        let mut prior = ChunkSeq::new[u64]();
-        prior.extend(in no[word..no.len()]);
-        let selected = checked_word_selection(inout g, condition, in tag, in prior)?;
-        merged.extend(in selected.as_slice());
-    }
-    Option::Some(merged)
 }
 
 enum LoopStep {
@@ -2645,15 +2700,10 @@ fn option_pattern(in l: L, at: u64) -> Option[bool] {
     }
 }
 
-// The pattern binding that opens an arm of a match on Option. It holds only
-// in the block its own match reaches, so the tag is already known there.
-fn bind_option_arm(
-    in l: L,
-    inout state.{function, keys, roots, slots, width, words, writable}: State,
-    id: u64,
-    block: BlockRow,
-    inst: InstRow,
-) -> Option[bool] {
+// The pattern binding that opens an arm of a match on an Option or an enum. It
+// holds only in the block its own match reaches, so the tag is already known
+// there.
+fn bind_arm(in l: L, inout state: State, id: u64, block: BlockRow, inst: InstRow) -> Option[bool] {
     let f = state.function;
     let value = inst.a;
     let pattern = value +% 1;
@@ -2668,10 +2718,13 @@ fn bind_option_arm(
         return Option::None;
     }
     let matched = l.program.block(f.b0 +% from);
-    let (present, absent) = option_targets(in l, matched)?;
     if l.program.op(matched.ta) != l.program.op(value) {
         return Option::None;
     }
+    if let Option::Some(arms) = enum_targets(in l, in state, matched) {
+        return bind_enum_arm(in l, inout state, id, in arms, value, pattern);
+    }
+    let (present, absent) = option_targets(in l, matched)?;
     let some = option_pattern(in l, pattern)?;
     if id != (if some { present } else { absent }) {
         return Option::None;
@@ -2683,20 +2736,270 @@ fn bind_option_arm(
     if l.program.tag(name) != Tag::Name {
         return Option::None;
     }
-    let root = l.program.op(name);
-    for previous in state.roots {
-        if previous == root {
-            return Option::None;
-        }
-    }
     let mut bits = ssa(in state.keys.as_slice(), in state.words.as_slice(), l.program.op(value))?;
     if bits.len() != (state.width +% OPTION_TAG_WORDS) {
         return Option::None;
     }
     bits.truncate(state.width);
+    bind_field(inout state, l.program.op(name), sink bits)
+}
+
+fn bind_field(
+    inout state.{roots, slots, writable}: State,
+    root: u64,
+    sink bits: ChunkSeq[u64],
+) -> Option[bool] {
+    for previous in state.roots {
+        if previous == root {
+            return Option::None;
+        }
+    }
     state.roots.push(root);
     state.writable.push(false);
     state.slots.push(sink bits);
+    Option::Some(true)
+}
+
+// The constructor of the enum at `enumeration`: the payload words it is given,
+// zero for the others, and its variant's tag.
+fn enum_constructor(
+    in l: L,
+    in state: State,
+    inst: InstRow,
+    enumeration: u64,
+) -> Option[ChunkSeq[u64]] {
+    let sum = self::word_enum::at(in state.enums.sums, enumeration)?;
+    let at = inst.a;
+    let count = at +% 1;
+    if l.program.tag(at) != Tag::Name || l.program.tag(count) != Tag::Raw {
+        return Option::None;
+    }
+    let name = wrapping_u32(l.program.op(at));
+    let spelled = self::word_enum::spelled(in l, name, in state.enums.sums)?;
+    let fields = l.program.op(count);
+    let case = self::word_enum::case_at(in state.enums.sums, spelled)?;
+    if spelled < sum.first
+        || spelled >= (sum.first +% sum.variants)
+        || fields != case.fields
+        || inst.n != (DATA_HEAD_WORDS +% (fields *% DATA_FIELD_WORDS))
+    {
+        return Option::None;
+    }
+    let mut bits = ChunkSeq::new[u64]();
+    bits.resize(self::word_enum::bits(sum, state.width), state.falsity);
+    let mut digits = ChunkSeq::new[u8]();
+    for field in 0..fields {
+        let position = at +% (DATA_HEAD_WORDS +% (field *% DATA_FIELD_WORDS));
+        let value = position +% 1;
+        digits.truncate(0);
+        digits.push(FIRST_DIGIT +% wrapping_u8(field));
+        if l.program.tag(position) != Tag::Name
+            || !l.ctx.names.spells(wrapping_u32(l.program.op(position)), in digits.as_slice())
+            || l.program.tag(value) != Tag::Value
+        {
+            return Option::None;
+        }
+        let word = ssa(in state.keys.as_slice(), in state.words.as_slice(), l.program.op(value))?;
+        if word.len() != state.width {
+            return Option::None;
+        }
+        for bit in 0.. state.width {
+            if !bits.try_set((field *% state.width) +% bit, word.try_get(bit)?) {
+                return Option::None;
+            }
+        }
+    }
+    let tag = (sum.slots *% state.width) +% (spelled -% sum.first);
+    if !bits.try_set(tag, opposite(state.falsity)) {
+        return Option::None;
+    }
+    Option::Some(bits)
+}
+
+// The arms of a match on an enum, in order: each one's block, and the variant it
+// takes, counted from the enum's first. The variant count stands for the rest.
+struct EnumArms {
+    enumeration: u64,
+    blocks: ChunkSeq[u64],
+    variants: ChunkSeq[u64],
+}
+
+// The arm that takes `variant`: its own, or the last one when that catches the
+// rest.
+fn arm_variant(in l: L, in state: State, at: u64, sum: self::word_enum::WordSum) -> Option[u64] {
+    let name = wrapping_u32(l.program.op(at +% PATTERN_NAME));
+    let spelled = self::word_enum::spelled(in l, name, in state.enums.sums)?;
+    let case = self::word_enum::case_at(in state.enums.sums, spelled)?;
+    if spelled < sum.first
+        || spelled >= (sum.first +% sum.variants)
+        || l.program.op(at +% PATTERN_FIELD_COUNT) != case.fields
+    {
+        return Option::None;
+    }
+    // Each field is a name and a binding or wildcard.
+    let mut position = at +% PATTERN_PAYLOAD;
+    for _ in 0..case.fields {
+        let inner = l.program.op(position);
+        if inner != Pat::Bind && inner != Pat::Wild {
+            return Option::None;
+        }
+        position = @vesper/place-ir::pattern_end(in l.program, position) +% 1;
+    }
+    Option::Some(spelled -% sum.first)
+}
+
+// The variants of an enum whose patterns a match names, each once, with at
+// most a last arm for the rest.
+fn enum_targets(in l: L, in state: State, block: BlockRow) -> Option[EnumArms] {
+    if block.term != Term::Match || block.tn < MATCH_ARMS || l.program.tag(block.ta) != Tag::Value {
+        return Option::None;
+    }
+    let count = l.program.op(block.ta +% 1);
+    let mut at = block.ta +% MATCH_ARMS;
+    let mut enumeration: Option[u64] = Option::None;
+    for index in 0..self::word_enum::len(in state.enums.sums) {
+        let sum = self::word_enum::at(in state.enums.sums, index)?;
+        if l.program.op(at) == Pat::Constructor
+            && arm_variant(in l, in state, at, sum) != Option::None
+        {
+            enumeration = Option::Some(index);
+            break;
+        }
+    }
+    let chosen = enumeration?;
+    let sum = self::word_enum::at(in state.enums.sums, chosen)?;
+    if count > (sum.variants +% 1) {
+        return Option::None;
+    }
+    let mut blocks = ChunkSeq::new[u64]();
+    let mut variants = ChunkSeq::new[u64]();
+    for arm in 0..count {
+        let kind = l.program.op(at);
+        let end = @vesper/place-ir::pattern_end(in l.program, at);
+        if end >= (block.ta +% block.tn) || l.program.tag(end) != Tag::Block {
+            return Option::None;
+        }
+        let variant = if kind == Pat::Constructor {
+            arm_variant(in l, in state, at, sum)?
+        } else if (kind == Pat::Wild || kind == Pat::Bind) && (arm +% 1) == count {
+            sum.variants
+        } else {
+            return Option::None;
+        };
+        for prior in 0..variants.len() {
+            if variants.try_get(prior) == Option::Some(variant) {
+                return Option::None;
+            }
+        }
+        variants.push(variant);
+        blocks.push(l.program.op(end));
+        at = end +% 1;
+    }
+    let caught = variants.try_get(variants.len() -% 1) == Option::Some(sum.variants);
+    if !caught && variants.len() != sum.variants {
+        return Option::None;
+    }
+    Option::Some(EnumArms { enumeration: chosen, blocks, variants })
+}
+
+// Each arm of a match on an enum is a path of its own, where its variant's tag
+// is a premise.
+fn enum_paths(
+    in l: L,
+    inout state: State,
+    inout g: Builder,
+    inout memory: self::word_memory::Memory,
+    inout safety: ChunkSeq[Goal],
+    in value: Slice[u64],
+    in arms: EnumArms,
+    enabled: u64,
+    loop_scope: Option[u64],
+    stop: Option[u64],
+) -> Option[bool] {
+    let sum = self::word_enum::at(in state.enums.sums, arms.enumeration)?;
+    let tags = sum.slots *% state.width;
+    if value.len() != self::word_enum::bits(sum, state.width) {
+        return Option::None;
+    }
+    let mut taken = false;
+    let before = path_marks(in state);
+    for arm in 0..arms.blocks.len() {
+        let variant = arms.variants.try_get(arm)?;
+        let guard = if variant < sum.variants {
+            value.try_get(tags +% variant)?
+        } else {
+            let mut rest = opposite(state.falsity);
+            for other in 0..arms.variants.len() {
+                let named = arms.variants.try_get(other)?;
+                if named < sum.variants {
+                    let tag = value.try_get(tags +% named)?;
+                    rest = conjunction(inout g, rest, opposite(tag))?;
+                }
+            }
+            rest
+        };
+        if guard == state.falsity {
+            continue;
+        }
+        let reached = conjunction(inout g, enabled, guard)?;
+        let block = arms.blocks.try_get(arm)?;
+        rewind_path(inout state, in before);
+        let continued = path(
+            in l,
+            inout state,
+            inout g,
+            inout memory,
+            inout safety,
+            block,
+            reached,
+            loop_scope,
+            stop,
+        );
+        if continued != Option::Some(true) {
+            return Option::None;
+        }
+        taken = true;
+    }
+    Option::Some(taken)
+}
+
+// The names an arm's pattern gives the fields of its variant.
+fn bind_enum_arm(
+    in l: L,
+    inout state: State,
+    id: u64,
+    in arms: EnumArms,
+    value: u64,
+    pattern: u64,
+) -> Option[bool] {
+    let sum = self::word_enum::at(in state.enums.sums, arms.enumeration)?;
+    let variant = arm_variant(in l, in state, pattern, sum)?;
+    let mut own = false;
+    for arm in 0..arms.blocks.len() {
+        own = own
+            || arms.variants.try_get(arm) == Option::Some(variant)
+                && arms.blocks.try_get(arm) == Option::Some(id);
+    }
+    let bits = ssa(in state.keys.as_slice(), in state.words.as_slice(), l.program.op(value))?;
+    if !own || bits.len() != self::word_enum::bits(sum, state.width) {
+        return Option::None;
+    }
+    let mut position = pattern +% PATTERN_PAYLOAD;
+    let fields = l.program.op(pattern +% PATTERN_FIELD_COUNT);
+    for field in 0..fields {
+        if l.program.op(position) == Pat::Bind {
+            let name = position +% PATTERN_BIND_NAME;
+            if l.program.tag(name) != Tag::Name {
+                return Option::None;
+            }
+            let mut word = ChunkSeq::new[u64]();
+            word.extend(in bits.as_slice()[(field *% state.width)..((field +% 1) *% state.width)]);
+            if bind_field(inout state, l.program.op(name), sink word) != Option::Some(true) {
+                return Option::None;
+            }
+        }
+        position = @vesper/place-ir::pattern_end(in l.program, position) +% 1;
+    }
     Option::Some(true)
 }
 
@@ -2836,34 +3139,34 @@ pub fn checked_word_selection(
     Option::Some(merged)
 }
 
+// A selection covers one machine word, so an Option or enum value, which can
+// be longer, is selected a word at a time.
 fn checked_selection(
     inout g: Builder,
     condition: u64,
-    width: u64,
     in yes: ChunkSeq[u64],
     in no: ChunkSeq[u64],
 ) -> Option[ChunkSeq[u64]] {
-    if yes.len() != (width +% 1) || no.len() != yes.len() {
+    if yes.len() <= DOUBLE_BITS || no.len() != yes.len() {
         return checked_word_selection(inout g, condition, in yes, in no);
     }
-    // An Option[scalar] has a scalar-width payload and an independent
-    // constructor tag. A u64 payload and tag do not fit one word.
-    let mut a = ChunkSeq::new[u64]();
-    a.resize(width, 0);
-    let mut b = ChunkSeq::new[u64]();
-    b.resize(width, 0);
-    for bit in 0..width {
-        let _ = a.try_set(bit, yes.try_get(bit)?);
-        let _ = b.try_set(bit, no.try_get(bit)?);
+    let mut merged = ChunkSeq::new[u64]();
+    let mut done = 0u64;
+    while done < yes.len() {
+        let end = if yes.len() -% done > DOUBLE_BITS {
+            done +% DOUBLE_BITS
+        } else {
+            yes.len()
+        };
+        let mut a = ChunkSeq::new[u64]();
+        a.extend(in yes.as_slice()[done..end]);
+        let mut b = ChunkSeq::new[u64]();
+        b.extend(in no.as_slice()[done..end]);
+        let word = checked_word_selection(inout g, condition, in a, in b)?;
+        merged.extend(in word.as_slice());
+        done = end;
     }
-    let mut selection = checked_word_selection(inout g, condition, in a, in b)?;
-    a.clear();
-    b.clear();
-    a.resize(1, yes.try_get(width)?);
-    b.resize(1, no.try_get(width)?);
-    let tag = checked_word_selection(inout g, condition, in a, in b)?;
-    selection.push(tag.try_get(0)?);
-    Option::Some(selection)
+    Option::Some(merged)
 }
 
 fn arm_slot(in arm: ArmEnd, in state: State, root: u64) -> Option[ChunkSeq[u64]] {
@@ -2893,12 +3196,12 @@ fn merge_diamond(
         };
         let a = arm_slot(in yes, in state, root)?;
         let b = arm_slot(in no, in state, root)?;
-        let merged = checked_word_selection(inout g, condition, in a, in b)?;
+        let merged = checked_selection(inout g, condition, in a, in b)?;
         state.roots.push(root);
         state.writable.push(true);
         state.slots.push(sink merged);
     }
-    let result = checked_selection(inout g, condition, state.width, in yes.result, in no.result)?;
+    let result = checked_selection(inout g, condition, in yes.result, in no.result)?;
     state.keys.push(parameter);
     state.words.push(sink result);
     Option::Some(true)
@@ -3122,7 +3425,7 @@ fn path(
                 if !apart && (returns.len() > 1 || joins == SliceJoins::UsedSliceJoin) {
                     state.slice_joins = SliceJoins::UsedSliceJoin;
                 }
-                let value = merged_return(inout g, sink returns, state.width)?;
+                let value = merged_return(inout g, sink returns)?;
                 state.keys.push(widen_u64(inst.dest));
                 state.words.push(sink value);
                 continue;
@@ -3313,6 +3616,23 @@ fn path(
             state.words.push(sink option);
             continue;
         }
+        let built = if inst.op == Op::Data {
+            self::word_enum::typed_in(
+                in l,
+                inst.ty,
+                in state.enums.sums,
+                state.width,
+                state.signed,
+            )
+        } else {
+            Option::None
+        };
+        if let Option::Some(enumeration) = built {
+            let value = enum_constructor(in l, in state, inst, enumeration)?;
+            state.keys.push(widen_u64(inst.dest));
+            state.words.push(sink value);
+            continue;
+        }
         if inst.op == Op::Data
             && (state.optional_result
                 || self::word_option::typed_option(in l, inst.ty, state.width, state.signed))
@@ -3398,9 +3718,7 @@ fn path(
             continue;
         }
         if inst.op == Op::Bind && inst.n > 1 && l.program.op(first) == Pat::Constructor {
-            if i != block.i0
-                || bind_option_arm(in l, inout state, id, block, inst) != Option::Some(true)
-            {
+            if i != block.i0 || bind_arm(in l, inout state, id, block, inst) != Option::Some(true) {
                 return Option::None;
             }
             continue;
@@ -3498,6 +3816,22 @@ fn path(
                 Option::Some(v) => v,
                 Option::None => return Option::None,
             };
+            let read = self::word_enum::typed_in(
+                in l,
+                inst.ty,
+                in state.enums.sums,
+                state.width,
+                state.signed,
+            );
+            if let Option::Some(enumeration) = read {
+                let sum = self::word_enum::at(in state.enums.sums, enumeration)?;
+                if bits.len() != self::word_enum::bits(sum, state.width) {
+                    return Option::None;
+                }
+                state.keys.push(widen_u64(inst.dest));
+                state.words.push(sink bits);
+                continue;
+            }
             if bits.len() == MARK_IDENTITY_WORDS && state.width == REGION_WORD_WIDTH {
                 if state.regions.is_empty()
                     || mode != TyPass::Sink
@@ -4140,6 +4474,27 @@ fn path(
             loop_scope,
             stop,
         );
+    }
+    if block.term == Term::Match {
+        if let Option::Some(arms) = enum_targets(in l, in state, block) {
+            let value = ssa(
+                in state.keys.as_slice(),
+                in state.words.as_slice(),
+                l.program.op(block.ta),
+            )?;
+            return enum_paths(
+                in l,
+                inout state,
+                inout g,
+                inout memory,
+                inout safety,
+                in value.as_slice(),
+                in arms,
+                enabled,
+                loop_scope,
+                stop,
+            );
+        }
     }
     // A match on an Option word branches on its tag.
     let matching = block.term == Term::Match;
