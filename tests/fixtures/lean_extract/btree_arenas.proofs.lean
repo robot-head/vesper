@@ -61,12 +61,15 @@ theorem replace_found (values : Array V) (ids : Array UInt64)
 
 -- Exact frame for both cursor links, including the last-leaf sentinel.
 -- Valid allocated indices give ordinary writes. Other slots are preserved.
-theorem split_links (forward backward : Array UInt64) (leaf right next : UInt64) :
+theorem split_links (forward backward : Array UInt64) (leaf right : UInt64)
+    (next : Option UInt64) :
     link_leaf_after forward backward leaf right next =
-      ((), (forward.setIfInBounds right.toNat next).setIfInBounds leaf.toNat right,
+      ((), (forward.setIfInBounds right.toNat (next.getD none_id)).setIfInBounds leaf.toNat right,
         let prev := backward.setIfInBounds right.toNat leaf
-        if next = none_id then prev else prev.setIfInBounds next.toNat right) := by
-  by_cases last : next = none_id <;> simp [link_leaf_after, last, Id.run, pure]
+        match next with
+        | none => prev
+        | some after => prev.setIfInBounds after.toNat right) := by
+  cases next <;> simp [link_leaf_after, «Option::unwrap_or», Id.run, pure]
 -- Reading a leaf follows its dense identifier, exactly the last two
 -- accesses in position/get once the comparison at the leaf succeeds.
 def bindingAt (keys : Array K) (ids : Array UInt64) (vals : Array V) (i : Nat) :

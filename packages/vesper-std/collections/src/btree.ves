@@ -10,9 +10,9 @@
 //
 // Values that are not copy are read in place, as element views of `vals`:
 // `t.with_ref(k, |in v| ..)` and `t.with_mut(k, |inout v| ..)` lend one to a
-// closure, or written out, `match t.vals.try_get(t.position(k)) { Some(v) =>
-// .., None => .. }` and `try_get_mut` to update one. `position` is `none_id()` for an absent key,
-// which no `try_get` accepts. `insert` moves the new value in and the old
+// closure, or written out, `match t.vals.try_get(i) { Some(v) =>
+// .., None => .. }` and `try_get_mut` to update one, where `i` is what
+// `position` answers for a present key. `insert` moves the new value in and the old
 // one out, and `remove` moves the value out. Internal node `n` keeps its separators at `n * 16 ..` of `ikeys`
 // and its children at `n * 17 ..` of `ikids`; child `i` holds the keys `k`
 // with `sep[i - 1] <= k < sep[i]`.
@@ -24,14 +24,15 @@
 // leaf of a tree of height 0 may be empty. Results never depend on node
 // shape, only on the keys present.
 
-// The all-ones identifier denotes an absent node.
+// The link word of an arena slot that names no node or value.
+@allow(adhoc_sentinel_protocol, reason = "the arenas' link word for no node")
 // @verify ensures result == 18446744073709551615
 fn none_id() -> u64 { 18446744073709551615 }
 
 // A position in key order: entry `pos` of leaf `leaf`, or the end when
-// `leaf` is absent.
+// there is no leaf.
 pub copy struct BTreeCursor {
-    leaf: u64,
+    leaf: Option[u64],
     pos: u64,
 }
 
@@ -52,7 +53,7 @@ pub struct CacheBTree[K, V] {
     slots: ChunkSeq[u64],
     split_keys: ChunkSeq[K],
     split_kids: ChunkSeq[u64],
-    root: u64,
+    root: Option[u64],
     height: u64,
     len: u64,
 }
@@ -64,6 +65,16 @@ fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     match s.try_get(i) {
         Option::Some(x) => x,
         Option::None => fallback,
+    }
+}
+
+// The node a link word names.
+// @verify ensures result.is_none() == (word == none_id())
+fn linked(word: u64) -> Option[u64] {
+    if word == none_id() {
+        Option::None
+    } else {
+        Option::Some(word)
     }
 }
 
@@ -117,7 +128,7 @@ fn child_probe[K: mod copy](
 }
 
 // An empty ordered map.
-// @verify ensures result.len == 0 && result.height == 0 && result.root == none_id()
+// @verify ensures result.len == 0 && result.height == 0 && result.root =~= Option::None
 pub fn btree_new[K: mod copy + Ord, V: mod affine]() -> CacheBTree[K, V] {
     CacheBTree {
         lkeys: ChunkSeq::new[K](),
@@ -134,7 +145,7 @@ pub fn btree_new[K: mod copy + Ord, V: mod affine]() -> CacheBTree[K, V] {
         slots: ChunkSeq::new[u64](),
         split_keys: ChunkSeq::new[K](),
         split_kids: ChunkSeq::new[u64](),
-        root: none_id(),
+        root: Option::None,
         height: 0,
         len: 0,
     }
@@ -153,7 +164,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     }
 
     // Remove every entry and release nothing (the arenas are reused).
-    // @verify ensures self.len == 0 && self.height == 0 && self.root == none_id()
+    // @verify ensures self.len == 0 && self.height == 0 && self.root =~= Option::None
     pub fn clear(
         inout self.{
             height,
@@ -181,7 +192,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         self.ikeys.clear();
         self.ikids.clear();
         self.icount.clear();
-        self.root = none_id();
+        self.root = Option::None;
         self.height = 0;
         self.len = 0;
     }
@@ -191,14 +202,16 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         at(in self.lcount.as_slice(), leaf, 0)
     }
 
-    // @verify ensures result == if leaf < self.lnext.len() { self.lnext[leaf] } else { none_id() }
-    fn leaf_next(in self, leaf: u64) -> u64 {
-        at(in self.lnext.as_slice(), leaf, none_id())
+    // @verify ensures result
+    // @verify     =~= linked(if leaf < self.lnext.len() { self.lnext[leaf] } else { none_id() })
+    fn leaf_next(in self, leaf: u64) -> Option[u64] {
+        linked(at(in self.lnext.as_slice(), leaf, none_id()))
     }
 
-    // @verify ensures result == if leaf < self.lprev.len() { self.lprev[leaf] } else { none_id() }
-    fn leaf_prev(in self, leaf: u64) -> u64 {
-        at(in self.lprev.as_slice(), leaf, none_id())
+    // @verify ensures result
+    // @verify     =~= linked(if leaf < self.lprev.len() { self.lprev[leaf] } else { none_id() })
+    fn leaf_prev(in self, leaf: u64) -> Option[u64] {
+        linked(at(in self.lprev.as_slice(), leaf, none_id()))
     }
 
     // @verify ensures result == if wrapping_add(wrapping_mul(node, 17),
@@ -245,10 +258,10 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     }
 
     // The leaf whose range holds `k` (the tree must be non-empty).
-    // @verify ensures if self.height == 0 { result == self.root } else { exists(|node: u64|
-    // @verify             result == self.kid(node, self.child_slot(node, k))) }
+    // @verify ensures if self.height == 0 { result == self.root.unwrap_or(none_id()) } else
+    // @verify     { exists(|node: u64| result == self.kid(node, self.child_slot(node, k))) }
     fn find_leaf(in self, k: K) -> u64 {
-        let mut node = self.root;
+        let mut node = self.root.unwrap_or(none_id());
         let mut h = self.height;
         loop {
             if h == 0 {
@@ -259,45 +272,49 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         }
     }
 
-    // The value position of `k` in `vals`, or `none_id()` when `k` is
-    // absent.
-    // @verify ensures result == none_id()
-    // @verify     || (self.root != none_id()
+    // The value position of `k` in `vals`, or `None` when `k` is absent.
+    // @verify ensures match result { Option::Some(id) => self.root.is_some()
     // @verify         && exists(|i: u64| i < self.lkeys.len() && i < self.lvids.len()
-    // @verify             && self.lkeys[i].cmp(k) == Equal && self.lvids[i] == result))
-    pub fn position(in self, k: K) -> u64 {
-        if self.root == none_id() {
-            return none_id();
+    // @verify             && self.lkeys[i].cmp(k) == Equal
+    // @verify             && self.lvids[i] == id), Option::None => true, }
+    pub fn position(in self, k: K) -> Option[u64] {
+        if self.root.is_none() {
+            return Option::None;
         }
         let leaf = self.find_leaf(k);
         let n = self.leaf_count(leaf);
         let pos = self.leaf_pos(leaf, k);
         if pos >= n {
-            return none_id();
+            return Option::None;
         }
         let i = leaf *% 16 +% pos;
         match self.lkeys.try_get(i) {
             Option::Some(found) => {
                 match found.cmp(k) {
-                    Equal => at(in self.lvids.as_slice(), i, none_id()),
-                    _ => none_id(),
+                    Equal => self.lvids.try_get(i),
+                    _ => Option::None,
                 }
             },
-            Option::None => none_id(),
+            Option::None => Option::None,
         }
     }
 
-    // @verify ensures result == (self.position(k) != none_id())
+    // @verify ensures result == self.position(k).is_some()
     pub fn contains_key(in self, k: K) -> bool {
-        self.position(k) != none_id()
+        self.position(k).is_some()
     }
 
     // Call `f` on the value of `k`, read in place, and return its result;
     // `None` (and `f` not called) when `k` is absent. `f` is a lent closure
     // (§4.2): it may read the caller's names, and nothing is copied.
-    // @verify ensures (result =~= Option::None) == (self.position(k) >= self.vals.len())
+    // @verify ensures (result
+    // @verify         =~= Option::None)
+    // @verify     == (self.position(k).unwrap_or(self.vals.len()) >= self.vals.len())
     pub fn with_ref[R, e: eff](in self, k: K, f: fn(in V) -> R eff [e]) -> Option[R] eff [e] {
-        match self.vals.try_get(self.position(k)) {
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
+        match self.vals.try_get(i) {
             Option::Some(v) => Option::Some(f(in v)),
             Option::None => Option::None,
         }
@@ -305,9 +322,13 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
     // Call `f` on the value of `k`, lent `inout` in place, and return its
     // result; `None` (and `f` not called) when `k` is absent.
-    // @verify ensures (result =~= Option::None) == (old(self.position(k)) >= old(self.vals.len()))
+    // @verify ensures (result
+    // @verify         =~= Option::None)
+    // @verify     == (old(self.position(k).unwrap_or(self.vals.len())) >= old(self.vals.len()))
     pub fn with_mut[R, e: eff](inout self, k: K, f: fn(inout V) -> R eff [e]) -> Option[R] eff [e] {
-        let i = self.position(k);
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
         match self.vals.try_get_mut(i) {
             Option::Some(v) => Option::Some(f(inout v)),
             Option::None => Option::None,
@@ -317,8 +338,11 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
 
 impl [K: mod copy + Ord, V: mod copy] CacheBTree[K, V] {
     // The value for `k`, if present.
-    // @verify ensures result =~= self.vals.try_get(self.position(k))
+    // @verify ensures result =~= self.vals.try_get(self.position(k).unwrap_or(self.vals.len()))
     pub fn get(in self, k: K) -> Option[V] {
-        self.vals.try_get(self.position(k))
+        let Option::Some(i) = self.position(k) else {
+            return Option::None;
+        };
+        self.vals.try_get(i)
     }
 }
