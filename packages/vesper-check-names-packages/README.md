@@ -12,8 +12,21 @@ name).
 An import `use P::item as _;` checks the same item and visibility as a
 named import but the package resolver records no local name, enum-member
 binding or sugar import. A public exclusion likewise exports no name. An
-excluded name cannot stand for a module alias. Rest imports and downstream
-editor, documentation, and sugar-scope consumers require separate support.
+excluded name cannot stand for a module alias.
+
+Private module rest imports use `use P::..;` or
+`use P::{x as y, z as _, ..};`.
+The resolver considers public ordinary items from the resolved module,
+excluding explicitly named source names from every rest of that module
+in the importing scope. Explicit bindings and lexical declarations take
+precedence. Distinct canonical rest definitions are ambiguous only when
+referenced; equal definitions reached through repeated or diamond imports
+are deduplicated. Module rest does not activate unqualified ADT variants,
+sugar rules, foreign authority aliases, or foreign bridge types. A value
+enum's head provides qualified member access without binding bare members.
+
+Public rest, enum-member rest, explicit sugar preludes, and their
+editor/documentation/sugar-scope consumers require separate support.
 
 A variant belongs to its enum, so enums may share variant names, while effect
 operation names are unique in the program. Later passes read a bare variant
