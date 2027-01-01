@@ -13,11 +13,15 @@ use self::proto_descriptor_graph::{
     FILE_SERVICE,
     MESSAGE_FIELD,
     MESSAGE_NAME,
+    MESSAGE_RESERVED_NAME,
+    MESSAGE_RESERVED_RANGE,
     METHOD_CLIENT_STREAMING,
     METHOD_INPUT,
     METHOD_NAME,
     METHOD_OUTPUT,
     METHOD_SERVER_STREAMING,
+    RESERVATION_END,
+    RESERVATION_START,
     SERVICE_METHOD,
     SERVICE_NAME,
     SET_FILE,
@@ -231,6 +235,27 @@ fn message(
             return Option::None;
         }
     }
+    // Keep the source parser's validated reservations in the descriptor that
+    // release audits consume. Protobuf message range ends are exclusive.
+    for range in parsed.reserved_numbers.as_slice() {
+        let mut record = ChunkSeq::new[u8]();
+        if !append_number(inout record, RESERVATION_START, range.first, limit)
+            || !append_number(inout record, RESERVATION_END, range.last +% 1, limit)
+            || !append_field(inout output, MESSAGE_RESERVED_RANGE, in record.as_slice(), limit)
+        {
+            return Option::None;
+        }
+    }
+    for reserved in parsed.reserved_names.as_slice() {
+        if !append_field(
+            inout output,
+            MESSAGE_RESERVED_NAME,
+            in bytes[reserved.start..reserved.end],
+            limit,
+        ) {
+            return Option::None;
+        }
+    }
     Option::Some(output)
 }
 
@@ -396,4 +421,193 @@ pub fn rpc_source_with_origins(
         return Option::None;
     }
     Option::Some(RpcSource { descriptors: output, methods })
+}
+
+test {
+    use self::proto_compat::compatible_descriptor_fields;
+    use self::proto_descriptor_graph::{
+        DescriptorLimits,
+        DescriptorReservationKind,
+        read_descriptor_graph,
+        read_descriptor_reservations,
+    };
+
+    fn reservation_limits() -> DescriptorLimits {
+        DescriptorLimits {
+            max_bytes: 1024,
+            max_fields_per_record: 32,
+            max_messages: 4,
+            max_message_depth: 4,
+            max_references: 4,
+            max_name_bytes: 128,
+            max_name_lookups: 128,
+        }
+    }
+
+    fn test_text_rpc_reservations_match_descriptor_wire() -> bool {
+        let plain = "message M { bool kept = 1; }";
+        let text = "message M { bool kept = 1; reserved 2, 19000 to 19999, 536870911 to max; reserved \"gone\", 'other'; }";
+        guard let Option::Some(before) = rpc_source_descriptors(
+            in plain.as_bytes(),
+            1,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(after) = rpc_source_descriptors(
+            in text.as_bytes(),
+            1,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        let expected_plain: [u8; 21] = [
+            0x0a, 0x13, 0x22, 0x11, 0x0a, 0x01, 0x4d, 0x12, 0x0c, 0x0a, 0x04, 0x6b, 0x65, 0x70,
+            0x74, 0x18, 0x01, 0x20, 0x01, 0x28, 0x08,
+        ];
+        let expected: [u8; 64] = [
+            0x0a, 0x3e, 0x22, 0x3c, 0x0a, 0x01, 0x4d, 0x12, 0x0c, 0x0a, 0x04, 0x6b, 0x65, 0x70,
+            0x74, 0x18, 0x01, 0x20, 0x01, 0x28, 0x08, 0x4a, 0x04, 0x08, 0x02, 0x10, 0x03, 0x4a,
+            0x08, 0x08, 0xb8, 0x94, 0x01, 0x10, 0xa0, 0x9c, 0x01, 0x4a, 0x0c, 0x08, 0xff, 0xff,
+            0xff, 0xff, 0x01, 0x10, 0x80, 0x80, 0x80, 0x80, 0x02, 0x52, 0x04, 0x67, 0x6f, 0x6e,
+            0x65, 0x52, 0x05, 0x6f, 0x74, 0x68, 0x65, 0x72,
+        ];
+        before.as_slice().eq(in expected_plain[..]) && after.as_slice().eq(in expected[..])
+    }
+
+    fn test_text_rpc_reservations_reach_binary_audit() -> bool {
+        let old = "package p; message M { uint64 kept = 1; uint64 gone = 2; reserved 4 to 6; reserved \"old\"; }";
+        let candidate = "package p; message M { uint64 kept = 1; reserved 2, 4, 5 to 6; reserved \"gone\", \"old\"; }";
+        let broken = "package p; message M { uint64 kept = 1; reserved 2, 4, 6; reserved \"gone\", \"old\"; }";
+        let missing_name = "package p; message M { uint64 kept = 1; reserved 2, 4 to 6; reserved \"old\"; }";
+        guard let Option::Some(baseline) = rpc_source_descriptors(
+            in old.as_bytes(),
+            2,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(good) = rpc_source_descriptors(
+            in candidate.as_bytes(),
+            2,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(bad) = rpc_source_descriptors(
+            in broken.as_bytes(),
+            2,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        guard let Option::Some(missing) = rpc_source_descriptors(
+            in missing_name.as_bytes(),
+            2,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        compatible_descriptor_fields(
+            in baseline.as_slice(),
+            in good.as_slice(),
+            reservation_limits(),
+            2,
+            8,
+            128,
+        )
+            && !compatible_descriptor_fields(
+                in baseline.as_slice(),
+                in bad.as_slice(),
+                reservation_limits(),
+                2,
+                8,
+                128,
+            )
+            && !compatible_descriptor_fields(
+                in baseline.as_slice(),
+                in missing.as_slice(),
+                reservation_limits(),
+                2,
+                8,
+                128,
+            )
+    }
+
+    fn test_text_rpc_reservation_parents_and_maximum_tag() -> bool {
+        let text = "message A { bool kept = 1; reserved 536870911 to max; reserved \"old\"; } message B { bool kept = 1; reserved 536870911; reserved \"old\"; }";
+        guard let Option::Some(encoded) = rpc_source_descriptors(
+            in text.as_bytes(),
+            2,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        let bytes = encoded.as_slice();
+        guard let Option::Some(graph) = read_descriptor_graph(in bytes, reservation_limits()) else {
+            return false;
+        };
+        guard let Option::Some(reserved) = read_descriptor_reservations(
+            in bytes,
+            in graph,
+            reservation_limits(),
+            2,
+            4,
+        ) else {
+            return false;
+        };
+        if reserved.len() != 4 {
+            return false;
+        }
+        for index in 0..4 {
+            guard let Option::Some(item) = reserved.try_get(index) else {
+                return false;
+            };
+            if item.parent != wrapping_u32(index / 2) {
+                return false;
+            }
+            match item.kind {
+                DescriptorReservationKind::ReservedTagRange(first, end) => {
+                    if index % 2 != 0 || first != 536870911 || end != 536870912 {
+                        return false;
+                    }
+                },
+                DescriptorReservationKind::ReservedName(name) => {
+                    if index % 2 != 1 || !bytes[name.start..name.end].eq(in "old".as_bytes()) {
+                        return false;
+                    }
+                },
+            }
+        }
+        read_descriptor_reservations(in bytes, in graph, reservation_limits(), 2, 3) == Option::None
+    }
+
+    fn test_text_rpc_reservations_preserve_refusal_and_descriptor_budget() -> bool {
+        let text = "message M{bool x=1;reserved 2,3,4,5,6,7,8,9,10;}";
+        guard let Option::Some(encoded) = rpc_source_descriptors(
+            in text.as_bytes(),
+            1,
+            0,
+            1024,
+        ) else {
+            return false;
+        };
+        let reuse = "message M { bool old = 1; reserved \"old\"; }";
+        let tag_reuse = "message M { reserved 1; bool kept = 1; }";
+        let overlap = "message M { reserved 2 to 5, 4 to 7; bool kept = 1; }";
+        encoded.len() > text.len()
+            && rpc_source_descriptors(in text.as_bytes(), 1, 0, encoded.len()) != Option::None
+            && rpc_source_descriptors(in text.as_bytes(), 1, 0, encoded.len() -% 1) == Option::None
+            && rpc_source_descriptors(in text.as_bytes(), 0, 0, 1024) == Option::None
+            && rpc_source_descriptors(in reuse.as_bytes(), 1, 0, 1024) == Option::None
+            && rpc_source_descriptors(in tag_reuse.as_bytes(), 1, 0, 1024) == Option::None
+            && rpc_source_descriptors(in overlap.as_bytes(), 1, 0, 1024) == Option::None
+    }
 }
