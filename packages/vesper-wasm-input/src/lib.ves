@@ -138,8 +138,6 @@ const DET_FLOAT: Str = "DetFloat";
 const CONST_DENORM: Str = "ConstDenorm";
 const ISA: Str = "Isa";
 
-// A table entry no row holds (`closure_of` and `handler_of`).
-const NO_ROW: u64 = 18446744073709551615;
 const NO_PATH: u64 = 18446744073709551615;
 
 // A row with no tail (an optional name word, zero when absent).
@@ -523,25 +521,22 @@ fn put_handler(inout l: L, h: Hd, in by_sym: ChunkSeq[u32], inout r#out: Words) 
 fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
     let pool = l.program.pool.len();
     let old_pool = l.ast.pool_count;
-    let mut closure_of = take_vector[u64](inout l.ctx.types.work.words);
-    closure_of.reserve(old_pool);
-    let mut handler_of = take_vector[u64](inout l.ctx.types.work.words);
-    handler_of.reserve(old_pool);
-    for _ in 0..old_pool {
-        closure_of.push(NO_ROW);
-        handler_of.push(NO_ROW);
-    }
+    // The closure and the handler of each of the lowering's pool rows.
+    let mut closure_of = ChunkSeq::new[Option[u64]]();
+    closure_of.resize(old_pool, Option::None);
+    let mut handler_of = ChunkSeq::new[Option[u64]]();
+    handler_of.resize(old_pool, Option::None);
     for i in 0..l.ast.exs.len() {
         let e = l.ast.ex(i);
         if e.kind == X_CLOSURE && e.a < old_pool {
-            let _ = closure_of.try_set(e.a, i);
+            let _ = closure_of.try_set(e.a, Option::Some(i));
         }
     }
     for i in 0..l.ast.hds.len() {
         match l.ast.hds.try_get(i) {
             Option::Some(h) => {
                 if h.pool < old_pool {
-                    let _ = handler_of.try_set(h.pool, i);
+                    let _ = handler_of.try_set(h.pool, Option::Some(i));
                 }
             },
             Option::None => {},
@@ -556,11 +551,11 @@ fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
     }
     for i in 0..pool {
         let old = u64_at(in old_of, i);
-        let closure = u64_at(in closure_of, old);
-        let handler = u64_at(in handler_of, old);
+        let closure = closure_of.try_get(old).unwrap_or(Option::None);
+        let handler = handler_of.try_get(old).unwrap_or(Option::None);
         if l.program.pool_row(i).kind != PoolKind::Expr {
             r#out.push(ExprFactKind::None);
-        } else if closure != NO_ROW {
+        } else if let Option::Some(closure) = closure {
             let e = l.ast.ex(closure);
             let body = l.ast.ex(e.c);
             let function = nested_name(inout l, NK_CLOSURE, body.s0, body.s1);
@@ -577,7 +572,7 @@ fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
             for k in 0..captures {
                 r#out.name(u32_at(in params, k));
             }
-        } else if handler != NO_ROW {
+        } else if let Option::Some(handler) = handler {
             match l.ast.hds.try_get(handler) {
                 Option::Some(h) => put_handler(inout l, h, in by_sym, inout r#out),
                 Option::None => r#out.push(ExprFactKind::None),
@@ -586,8 +581,6 @@ fn put_payloads(inout r#out: Words, inout l: L, in old_of: ChunkSeq[u64]) {
             r#out.push(ExprFactKind::None);
         }
     }
-    return_vector[u64](inout l.ctx.types.work.words, sink closure_of);
-    return_vector[u64](inout l.ctx.types.work.words, sink handler_of);
     return_vector[u32](inout l.ctx.types.work.ids, sink by_sym);
 }
 
@@ -1203,8 +1196,7 @@ const CONSTANT_FUNCTION: u8 = 3;
 
 // Whether program function `fi` is a constant the lowering emitted a body for.
 fn is_constant_function(in l: L, fi: u64) -> bool {
-    let index = l.ast.fn_index(l.program.function(fi).name);
-    index != NO_ROW && l.ast.function(index).constant
+    l.ast.is_constant(l.program.function(fi).name)
 }
 
 // Whether uses of constant `fi` read static data: the backend evaluates every
@@ -1228,7 +1220,10 @@ fn is_table(in l: L, inout constants: ChunkSeq[u8], fi: u64) -> bool {
         }
         if inst.op == Op::Call {
             let callee = constant_with_name(in l, in constants, l.program.op(inst.a));
-            if callee == NO_ROW || !is_table(in l, inout constants, callee) {
+            let Option::Some(called) = callee else {
+                return false;
+            };
+            if !is_table(in l, inout constants, called) {
                 return false;
             }
         }
@@ -1238,13 +1233,13 @@ fn is_table(in l: L, inout constants: ChunkSeq[u8], fi: u64) -> bool {
 }
 
 // The index of the program's function named `sym`, if it is a constant.
-fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> u64 {
+fn constant_with_name(in l: L, in constants: ChunkSeq[u8], sym: u64) -> Option[u64] {
     for fi in 0..constants.len() {
         if u8_at(in constants, fi) != NOT_CONSTANT && w(l.program.function(fi).name) == sym {
-            return fi;
+            return Option::Some(fi);
         }
     }
-    NO_ROW
+    Option::None
 }
 
 // What the backend reads for a constant aggregate, as the canonical lowering
@@ -1294,10 +1289,10 @@ fn table_initializers(inout l: L) {
                 if inst.op != Op::Call {
                     continue;
                 }
-                let callee = constant_with_name(in l, in constants, l.program.op(inst.a));
-                if callee == NO_ROW {
+                let found = constant_with_name(in l, in constants, l.program.op(inst.a));
+                let Option::Some(callee) = found else {
                     continue;
-                }
+                };
                 if is_table(in l, inout constants, callee) {
                     let name = l.program.function(callee).name;
                     let mut table = ChunkSeq::new[u8]();
