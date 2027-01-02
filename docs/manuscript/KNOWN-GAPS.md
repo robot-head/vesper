@@ -62,9 +62,15 @@ mutable view can still update two sibling fields.
 `ModalCorrespondence` connects the extracted prefix and branch tests to
 byte accesses for recorded origins with a common backing path. Under those
 checks, `reschedule_origins` preserves the final memory and private worker
-states when a finite trace is reordered. The proof takes the origin table,
-consistent syntax and endpoint reads, and the backend's byte witnesses as
-inputs. Deriving them for every source loan, join and target remains open.
+states when a finite trace is reordered. `WorkerScheduleCorrespondence`
+covers threaded Wasm pool slab sizing, control and lane separation, atomic
+index claiming, self-hosted native SSA record emission, byte and word view
+guards, sequence-loan separation, worker storage reservation, Cranelift
+scope-fork context offsets and touch-record conflict scans, composing each
+backend with `ScopedMemory.Workers`. Deriving origin tables from arbitrary
+source expressions, verifying host thread and futex primitives, and
+proving machine-code simulation for arbitrary lowered worker bodies remain
+open.
 
 `FunctionalBehavior`
 proves facts about small models of capture scaling and destination holes,
@@ -188,11 +194,14 @@ that could differ (§9.2): for example an arm that returns early, or one in a
 function that declares an effect row. No check proves in general that the
 rewritten module means what the source means.
 
-**Scoped memory and worker access.** The Wasm access proofs assume correct
-operands, stable descriptors and backing storage. Symbol decoding, selection
-of calls and operands, local lifetime, allocation stability, and preservation
-of access coverage and independence through each backend's layout, lowering
-and scheduling are open.
+**Scoped memory and worker access.** `ElementCorrespondence` covers selected
+Wasm guards and address saves, and `WorkerScheduleCorrespondence` covers
+threaded Wasm pool slab sizing, control and lane separation and atomic index
+claiming, self-hosted native SSA record emission, byte and word view guards,
+sequence-loan separation and worker storage reservation, and Cranelift
+scope-fork context offsets and touch-record conflict scans. Symbol decoding,
+general source-to-origin elaboration, host thread and futex primitives, and
+machine-code simulation for arbitrary lowered worker bodies remain open.
 
 **Handlers.** The extracted WAL writer synchronizes its frame before
 returning or raising in any lawful monad. For a client that saves this
