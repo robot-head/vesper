@@ -15,7 +15,6 @@ runs, the receipt checker with its runtime, and the standard library's sources
 under `share/vesper`. Unpack it and run `vesper` from that folder, or put the
 folder on `PATH`. `vesper build` needs the host C
 toolchain: GCC or Clang on Linux and macOS, the MSVC build tools on Windows.
-`vesper-anvil`, `vesper-fetch` and `vesper-registry` do not build for Windows.
 
 These releases are separate from the `bootstrap-vesper-N` prereleases, which
 [pin the compiler the build boots from](../bootstrap/README.md#host-compilers).
@@ -30,11 +29,14 @@ The [`Release` workflow](../.github/workflows/release.yml) runs on a push to
 - Linux builds the object of `packages/vesper-cli` for macOS and Windows. Each
   of those hosts links it and builds the tools with the linked compiler.
 - Each host keeps its archive only if the unpacked `vesper` builds and runs
-  [`examples/fibonacci.ves`](../examples/fibonacci.ves). Linux and macOS also
-  run [a script that imports a standard package](../tests/fixtures/release/std_script.ves.in).
+  [`examples/fibonacci.ves`](../examples/fibonacci.ves) and runs
+  [a script that imports a standard package](../tests/fixtures/release/std_script.ves.in).
 - The release is published when the Linux archive exists. A host that fails
   leaves its archive out, a tool that does not build is left out of its
   archive and named in the release text, and either one fails the run.
+- Re-running the failed jobs of that run adds the archives the release lacks,
+  and the checksum of a published archive that has none. Published archives are
+  not replaced.
 
 Start the workflow by hand on `main` to release a commit that has no release
 yet. A commit after the newest wave merge is released as `wave-N-<short sha>`.
