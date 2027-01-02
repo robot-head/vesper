@@ -1,0 +1,219 @@
+//! Slot-promotion regression cases for mixed native-endian scalar views.
+use @vesper/clif::{Func, read_func, w};
+use @vesper/clif::codes::{
+    M_ALIGNED,
+    M_ENDIAN,
+    M_NOTRAP,
+    NONE,
+    OP_BITCAST,
+    OP_LOAD,
+    OP_RETURN,
+    OP_STACK_ADDR,
+    OP_STORE,
+    S_EXPLICIT,
+    TY_F32,
+    TY_F64,
+    TY_I32,
+    TY_I64,
+    TY_OTHER,
+};
+use self::slots::promote_slots;
+
+test {
+    const WORDS_VERSION: u64 = 3;
+    const SLOT_BYTES: u64 = 16;
+    const SLOT_ALIGN: u64 = 3;
+    const PAYLOAD_OFFSET: u64 = 8;
+    const TRUSTED: u64 = M_NOTRAP | M_ALIGNED;
+    const WORD_BYTES: u64 = 8;
+    const BITS_PER_BYTE: u64 = 8;
+    const INVERSE: u64 = 0;
+    const INSERT_CAST: u64 = 1;
+    const REVERSE: u64 = 2;
+    const EXPLICIT: u64 = 3;
+    const ENDIAN_OTHER: u64 = 4;
+    const OVERLAP: u64 = 5;
+    const ESCAPE: u64 = 6;
+    const WIDTH_MISMATCH: u64 = 7;
+    const F32_INVERSE: u64 = 8;
+    const HOMOGENEOUS: u64 = 9;
+
+    fn empty_graph() -> Func {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(WORDS_VERSION);
+        words.push(0); // flags
+        words.push(0); // values
+        words.push(0); // instructions
+        words.push(1); // blocks
+        words.push(TY_I64); // pointer type
+        words.push(0); // signature return types
+        words.push(1); // slots
+        words.push(S_EXPLICIT);
+        words.push(SLOT_BYTES);
+        words.push(SLOT_ALIGN);
+        words.push(1); // layout block count
+        words.push(0); // layout block id
+        words.push(0); // cold
+        words.push(0); // block parameters
+        words.push(0); // block instructions
+        let mut bytes = ChunkSeq::new[u8]();
+        for word in words.as_slice() {
+            for k in 0..WORD_BYTES {
+                bytes.push(wrapping_u8(wrapping_shr_u64(word, wrapping_u32(k *% BITS_PER_BYTE))));
+            }
+        }
+        read_func(in bytes.as_slice())
+    }
+
+    fn args1(value: u32) -> ChunkSeq[u32] {
+        let mut a = ChunkSeq::new[u32]();
+        a.push(value);
+        a
+    }
+
+    fn args2(first: u32, second: u32) -> ChunkSeq[u32] {
+        let mut a = ChunkSeq::new[u32]();
+        a.push(first);
+        a.push(second);
+        a
+    }
+
+    fn control(mode: u64) -> bool {
+        let mut f = empty_graph();
+        let input_ty = if mode == F32_INVERSE {
+            TY_F32
+        } else if mode == INVERSE || mode == REVERSE {
+            TY_F64
+        } else {
+            TY_I64
+        };
+        let input = f.append_param(0, input_ty);
+        let empty = ChunkSeq::new[u32]();
+        let address = f.ins(0, OP_STACK_ADDR, TY_I64, 0, 0, 0, 0, in empty, in empty);
+        let addr = f.result(address, 0);
+        let stored = if mode == INVERSE || mode == F32_INVERSE {
+            let cast_ty = if mode == F32_INVERSE { TY_I32 } else { TY_I64 };
+            let a = args1(input);
+            let cast = f.ins(0, OP_BITCAST, cast_ty, 0, 0, 0, 0, in a, in empty);
+            f.result(cast, 0)
+        } else {
+            input
+        };
+        let pair = args2(stored, addr);
+        let mem = if mode == EXPLICIT {
+            TRUSTED | M_ENDIAN
+        } else {
+            TRUSTED
+        };
+        let store = f.ins(0, OP_STORE, TY_OTHER, 0, 0, PAYLOAD_OFFSET, mem, in pair, in empty);
+        let addr_arg = args1(addr);
+        if mode == ENDIAN_OTHER {
+            let _ = f.ins(0, OP_STORE, TY_OTHER, 0, 0, 0, TRUSTED | M_ENDIAN, in pair, in empty);
+        }
+        if mode == OVERLAP {
+            let _ = f.ins(
+                0,
+                OP_LOAD,
+                TY_I32,
+                0,
+                0,
+                PAYLOAD_OFFSET +% 4,
+                TRUSTED,
+                in addr_arg,
+                in empty,
+            );
+        }
+        let load_ty = if mode == F32_INVERSE || mode == WIDTH_MISMATCH {
+            TY_F32
+        } else if mode == HOMOGENEOUS || mode == REVERSE {
+            TY_I64
+        } else {
+            TY_F64
+        };
+        let load = f.ins(0, OP_LOAD, load_ty, 0, 0, PAYLOAD_OFFSET, TRUSTED, in addr_arg, in empty);
+        let loaded = f.result(load, 0);
+        let args = if mode == ESCAPE {
+            args2(loaded, addr)
+        } else {
+            args1(loaded)
+        };
+        let _ = f.ins(0, OP_RETURN, TY_OTHER, 0, 0, 0, 0, in args, in empty);
+        promote_slots(inout f);
+        let store_live = f.inst(w(store)).block != NONE;
+        let load_live = f.inst(w(load)).block != NONE;
+        if mode == EXPLICIT
+            || mode == ENDIAN_OTHER
+            || mode == OVERLAP
+            || mode == ESCAPE
+            || mode == WIDTH_MISMATCH
+        {
+            return store_live && load_live;
+        }
+        if mode == REVERSE {
+            return !store_live
+                && load_live
+                && f.inst(w(load)).op == OP_BITCAST
+                && f.arg(load, 0) == input
+                && f.value_type(loaded) == TY_I64;
+        }
+        if mode == INSERT_CAST {
+            let value = f.resolve(loaded);
+            let cast = f.def_inst(value);
+            return !store_live
+                && !load_live
+                && cast != NONE
+                && f.inst(w(cast)).op == OP_BITCAST
+                && f.arg(cast, 0) == input
+                && f.value_type(value) == TY_F64;
+        }
+        !store_live && !load_live && f.resolve(loaded) == input
+    }
+
+    @test
+    fn test_slot_inverse() -> bool {
+        control(INVERSE)
+    }
+
+    @test
+    fn test_slot_insert_cast() -> bool {
+        control(INSERT_CAST)
+    }
+
+    @test
+    fn test_slot_reverse() -> bool {
+        control(REVERSE)
+    }
+
+    @test
+    fn test_slot_explicit_endian() -> bool {
+        control(EXPLICIT)
+    }
+
+    @test
+    fn test_slot_other_cell_endian() -> bool {
+        control(ENDIAN_OTHER)
+    }
+
+    @test
+    fn test_slot_overlap() -> bool {
+        control(OVERLAP)
+    }
+
+    @test
+    fn test_slot_escape() -> bool { control(ESCAPE) }
+
+    @test
+    fn test_slot_width_mismatch() -> bool {
+        control(WIDTH_MISMATCH)
+    }
+
+    @test
+    fn test_slot_f32_inverse() -> bool {
+        control(F32_INVERSE)
+    }
+
+    @test
+    fn test_slot_homogeneous() -> bool {
+        control(HOMOGENEOUS)
+    }
+}
