@@ -33,18 +33,22 @@ use @vesper/ast::{
     MODE_SPEC_TYPE_NAME,
     ModelUseNode,
     PRIVATE_METHOD_MARK,
+    TYPE_TUPLE,
     UseNode,
     drop_private_foreign_methods,
     drop_private_methods,
+    effects_at,
     expr_at,
     is_private_method,
     list_at,
     list_len,
     none as ast_none,
+    stmt_at,
+    type_at,
     type_name as ast_type_name,
 };
 use @vesper/ast::dump::dump_ast;
-use @vesper/ast::lower::lower_source;
+use @vesper/ast::lower::{PlainCallCensus, PlainCallSite, lower_source, plain_call_census};
 use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::words::put_ast_words;
 use @vesper/check-data::pack_text;
@@ -2054,6 +2058,210 @@ test {
             && !actual.is_empty()
             && actual.as_slice().eq(in same.as_slice())
             && actual.as_slice().eq(in smaller.as_slice())
+    }
+
+    fn test_plain_rest_pair_covers_all_authored_calls() -> bool {
+        let old_source = "use self::b::..;      fn main() { f(); g(); }";
+        let new_source = "use self::b::{f,g};   fn main() { f(); g(); }";
+        let b = "pub fn f() {} pub fn g() {} pub fn h() {}";
+        let old = public_rest_graph(in old_source, in b, in "", in "");
+        let new = public_rest_graph(in new_source, in b, in "", in "");
+        let Option::Some(census) = plain_call_census(in old_source.as_bytes()) else {
+            return false;
+        };
+        let Option::Some(first) = census.calls.try_get(0) else {
+            return false;
+        };
+        let Option::Some(second) = census.calls.try_get(1) else {
+            return false;
+        };
+        let repeat_old = "use self::b::..;      fn main() { f(); f(); }";
+        let repeat_new = "use self::b::{f};     fn main() { f(); f(); }";
+        let repeat_a = public_rest_graph(in repeat_old, in b, in "", in "");
+        let repeat_b = public_rest_graph(in repeat_new, in b, in "", in "");
+        census.rest
+            && census.calls.len() == 2
+            && first.start == 34
+            && first.end == 35
+            && second.start == 39
+            && second.end == 40
+            && plain_rest_pair_coverage(
+                in old.as_slice(),
+                in new.as_slice(),
+                in old_source.as_bytes(),
+                in new_source.as_bytes(),
+            )
+            && plain_rest_pair_coverage(
+                in repeat_a.as_slice(),
+                in repeat_b.as_slice(),
+                in repeat_old.as_bytes(),
+                in repeat_new.as_bytes(),
+            )
+    }
+
+    fn test_plain_rest_pair_refuses_scope_or_graph_changes() -> bool {
+        let source = "use self::b::..;      fn main() { f(); g(); }";
+        let named = "use self::b::{f,g};   fn main() { f(); g(); }";
+        let b = "pub fn f() {} pub fn g() {} pub fn h() {}";
+        let c = "pub fn f() {} pub fn g() {}";
+        let old = public_rest_graph(in source, in b, in c, in "");
+        let new = public_rest_graph(in named, in b, in c, in "");
+        for candidate in [
+            "use self::c::{f,g};   fn main() { f(); g(); }",
+            "use self::b::{f,g,h}; fn main() { f(); g(); }",
+            "use self::b::{f};     fn main() { f(); g(); }",
+            "use self::b::{f,f,g}; fn main() { f(); g(); }",
+            "use self::b::{f,g};   fn main() { g(); f(); }",
+        ] {
+            let graph = public_rest_graph(in candidate, in b, in c, in "");
+            if plain_rest_pair_coverage(
+                in old.as_slice(),
+                in graph.as_slice(),
+                in source.as_bytes(),
+                in candidate.as_bytes(),
+            ) {
+                return false;
+            }
+        }
+        let stale = public_rest_graph(
+            in named,
+            in "pub fn f() {} pub fn g() {} pub fn z() {}",
+            in c,
+            in "",
+        );
+        !plain_rest_pair_coverage(
+            in old.as_slice(),
+            in new.as_slice(),
+            in source.as_bytes(),
+            in source.as_bytes(),
+        )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in stale.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in new.as_slice(),
+                in old.as_slice(),
+                in named.as_bytes(),
+                in source.as_bytes(),
+            )
+    }
+
+    fn plain_census_declines(in source: Str) -> bool {
+        match plain_call_census(in source.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_plain_rest_census_refuses_unaccounted_source_syntax() -> bool {
+        for source in [
+            "use self::b::..; fn main() { E::A(); }",
+            "use self::b::E::..; fn main() { f(); }",
+            "use self::b::..; use self::c::..; fn main() { f(); g(); }",
+            "pub use self::b::..; fn main() { f(); }",
+            "use sugar self::b::..; fn main() { f(); }",
+            "use self::b::..; fn main() -> u64 { f() }",
+            "use self::b::..; fn main() { f(); } test { fn hidden() { g(); } }",
+            "use self::b::..; fn main() { /* preserve */ f(); }",
+            "use self::b::..; fn main() { f(1); }",
+            "use self::b::..; fn main() { let x = f(); }",
+            "use self::b::..; fn main() { f() }",
+            "use self::b::..; fn main() { f(); } fn other() { g(); }",
+            "use self::b::..; fn main() { f(); } @unknown",
+            "use self::b::..; fn main() { f();",
+        ] {
+            if !plain_census_declines(in source) {
+                return false;
+            }
+        }
+        true
+    }
+
+    // Use exact real graph suffix format from load.ves::decode_bytes,
+    // including valid root source mapping and zero-region sugar map entries.
+    fn plain_special_graph(
+        in root: Str,
+        in display: Str,
+        mapped: bool,
+        expanded: bool,
+    ) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in display);
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 256);
+        fixture_word(inout graph, 2);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(inout graph, 1, in "b", in "pub fn f() {} pub fn g() {}");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        if mapped {
+            fixture_word(inout graph, 1);
+            fixture_word(inout graph, 0);
+            fixture_word(inout graph, 0);
+            fixture_word(inout graph, root.as_bytes().len());
+            fixture_word(inout graph, 0);
+            fixture_word(inout graph, root.as_bytes().len());
+            fixture_word(inout graph, 1);
+        } else {
+            fixture_word(inout graph, 0);
+        }
+        if expanded {
+            fixture_word(inout graph, 0);
+            fixture_word(inout graph, 1);
+            fixture_word(inout graph, 0);
+            fixture_string(inout graph, in "$fixture");
+            fixture_word(inout graph, 0);
+            fixture_word(inout graph, 0);
+        }
+        graph
+    }
+
+    fn test_plain_rest_pair_refuses_real_generated_mapped_or_expanded_root() -> bool {
+        let source = "use self::b::..;      fn main() { f(); g(); }";
+        let named = "use self::b::{f,g};   fn main() { f(); g(); }";
+        let generated_a = plain_special_graph(in source, in "$generated.ves", false, false);
+        let generated_b = plain_special_graph(in named, in "$generated.ves", false, false);
+        let map_a = plain_special_graph(in source, in "lib.ves", true, false);
+        let map_b = plain_special_graph(in named, in "lib.ves", true, false);
+        let sugar_a = plain_special_graph(in source, in "lib.ves", false, true);
+        let sugar_b = plain_special_graph(in named, in "lib.ves", false, true);
+        let mut generated = st_new();
+        let mut mapped = st_new();
+        let mut expanded = st_new();
+        decode_bytes(inout generated, in generated_a.as_slice());
+        decode_bytes(inout mapped, in map_a.as_slice());
+        decode_bytes(inout expanded, in sugar_a.as_slice());
+        is_generated(in generated, 0)
+            && mapped.source_segments.len() == 1
+            && !expanded.sugar_policy_truncated
+            && expanded.sugar_row.contains_key(0)
+            && !plain_rest_pair_coverage(
+                in generated_a.as_slice(),
+                in generated_b.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in map_a.as_slice(),
+                in map_b.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in sugar_a.as_slice(),
+                in sugar_b.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
     }
 
     fn no_reference_snapshot(in graph: Slice[u8], module: u32) -> bool {
@@ -4768,6 +4976,336 @@ pub fn reference_rest_at(
         return Option::None;
     }
     row.rest
+}
+
+// Raw graph text must differ only in the exact root source payload, with
+// no file-table relocation or dependency/metadata/source-map substitution.
+fn plain_pair_graph_range(
+    in old_graph: Slice[u8],
+    in new_graph: Slice[u8],
+    in old_source: Slice[u8],
+    in new_source: Slice[u8],
+) -> bool {
+    if old_graph.len() != new_graph.len()
+        || old_graph.len() > MAX_REFERENCE_GRAPH_BYTES
+        || old_source.len() != new_source.len()
+    {
+        return false;
+    }
+    let mut loader = st_new();
+    decode_bytes(inout loader, in old_graph);
+    if loader.root_mod != 0 || loader.mod_pkg.is_empty() || at32(in loader.mod_file, 0) != 0 {
+        return false;
+    }
+    let (start, end) = text_range(in loader, 0);
+    start <= end
+        && end <= old_graph.len()
+        && old_graph[start..end].eq(in old_source)
+        && new_graph[start..end].eq(in new_source)
+        && old_graph[0..start].eq(in new_graph[0..start])
+        && old_graph[end..old_graph.len()].eq(in new_graph[end..new_graph.len()])
+}
+
+fn plain_same_site(a: PlainCallSite, b: PlainCallSite) -> bool {
+    a.start == b.start && a.end == b.end
+}
+
+fn plain_source_site_eq(
+    in a: Slice[u8],
+    x: PlainCallSite,
+    in b: Slice[u8],
+    y: PlainCallSite,
+) -> bool {
+    a[w(x.start)..w(x.end)].eq(in b[w(y.start)..w(y.end)])
+}
+
+// Named comparator must enumerate exactly the distinct authored call names,
+// with no duplicate, missing or extra explicit entries. No alias/macro path
+// is admitted by the lexical census.
+fn plain_explicit_names(in source: Slice[u8], in census: PlainCallCensus) -> bool {
+    for i in 0..census.imported.len() {
+        let Option::Some(name) = census.imported.try_get(i) else {
+            return false;
+        };
+        let mut found = false;
+        for call in census.calls.as_slice() {
+            if plain_source_site_eq(in source, name, in source, call) {
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+        for j in 0..i {
+            let Option::Some(previous) = census.imported.try_get(j) else {
+                return false;
+            };
+            if plain_source_site_eq(in source, name, in source, previous) {
+                return false;
+            }
+        }
+    }
+    for call in census.calls.as_slice() {
+        let mut found = false;
+        for name in census.imported.as_slice() {
+            if plain_source_site_eq(in source, call, in source, name) {
+                found = true;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+fn plain_pair_word(inout output: ChunkSeq[u8], value: u64) {
+    let at = output.len();
+    output.resize(at +% 8, 0);
+    output.try_write_u64_le(at, value);
+}
+
+fn plain_pair_text(inout output: ChunkSeq[u8], in text: Slice[u8]) {
+    plain_pair_word(inout output, text.len());
+    output.extend(in text);
+}
+
+// Independent original assembly AST census, NOT a second positive observer.
+// All authored calls must be direct EX_CALL/EX_NAME expressions in the exact
+// statement order, no parameter/generic/effect/type/hidden structural surface.
+// Every observed ItemKey must identify a real value item and independently
+// produce the exact canonical callee emitted by the ordinary resolver.
+fn plain_binding_stream(
+    in graph: Slice[u8],
+    in source: Slice[u8],
+    in census: PlainCallCensus,
+    in snapshot: ReferenceSnapshot,
+) -> Option[ChunkSeq[u8]] {
+    let mut assembly = assembly_begin_bytes(in graph);
+    if assembly.loader.root_mod != 0
+        || snapshot.module != 0
+        || snapshot.file != 0
+        || assembly.loader.mod_pkg.is_empty()
+        || assembly.loader.merged.is_some()
+        || is_generated(in assembly.loader, 0)
+        || !assembly.loader.sugar_row.is_empty()
+        || assembly.loader.sugar_policy_truncated
+        || !assembly.loader.source_segments.is_empty()
+        || at32(in assembly.loader.mod_use_len, 0) != 1
+    {
+        return Option::None;
+    }
+    let Option::Some(module) = assemble_next_bytes(inout assembly, in graph) else {
+        return Option::None;
+    };
+    if module.file != 0
+        || module.ast.fns.len() != 1
+        || module.ast.m_items.len() != 1
+        || !module.ast.m_public.is_empty()
+        || module.ast.type_aliases.len() != 0
+        || !module.ast.constants.is_empty()
+        || !module.ast.m_model_uses.is_empty()
+        || !module.ast.m_bounds.is_empty()
+        || !module.ast.generic_defaults.is_empty()
+        || !module.ast.generic_type_defaults.is_empty()
+        || !module.ast.open_enums.is_empty()
+        || !module.ast.private_methods.is_empty()
+    {
+        return Option::None;
+    }
+    let item = item_at(in module.ast, at32(in module.ast.m_items, 0));
+    if item.kind != 2 {
+        return Option::None;
+    }
+    let function = fn_at(in module.ast, item.node);
+    let result = type_at(in module.ast, function.result);
+    let row = effects_at(in module.ast, function.effects);
+    if !module.ast.names.symbol_eq(symbol_from_id(function.name), in "main")
+        || function.fip
+        || list_len(in module.ast, function.generics) != 0
+        || list_len(in module.ast, function.params) != 0
+        || result.kind != TYPE_TUPLE
+        || list_len(in module.ast, result.a) != 0
+        || list_len(in module.ast, row.instances) != 0
+        || row.tail != ast_none()
+    {
+        return Option::None;
+    }
+    let body = expr_at(in module.ast, function.body);
+    if body.kind != EX_BLOCK
+        || body.b != ast_none()
+        || list_len(in module.ast, body.d) != 0
+        || list_len(in module.ast, body.a) != census.calls.len()
+        || module.ast.stmts.len() != census.calls.len()
+        || module.ast.exprs.len() != 1 +% (2 *% census.calls.len())
+    {
+        return Option::None;
+    }
+    // Unexpected observations also decline: all accepted rows must land on
+    // one independently enumerated raw source call site.
+    for observed in snapshot.rows.as_slice() {
+        let mut matched = false;
+        for site in census.calls.as_slice() {
+            if observed.start == site.start
+                && observed.end == site.end
+                && observed.namespace == kind_value()
+            {
+                matched = true;
+            }
+        }
+        if !matched {
+            return Option::None;
+        }
+    }
+    let mut compared = ChunkSeq::new[u8]();
+    for i in 0..census.calls.len() {
+        let site = census.calls.try_get(i)?;
+        let stmt = stmt_at(in module.ast, list_at(in module.ast, body.a, i));
+        let call = expr_at(in module.ast, stmt.value);
+        let callee = expr_at(in module.ast, call.a);
+        if stmt.kind != 2
+            || call.kind != EX_CALL
+            || list_len(in module.ast, call.b) != 0
+            || list_len(in module.ast, call.c) != 0
+            || callee.kind != EX_NAME
+            || module.base > 4294967295
+            || w(callee.start) != module.base +% w(site.start)
+            || w(callee.end) != module.base +% w(site.end)
+        {
+            return Option::None;
+        }
+        let observed = reference_at(
+            in snapshot,
+            in graph,
+            in source,
+            site.start,
+            site.end,
+            kind_value(),
+        )?;
+        if observed.shared_rest {
+            return Option::None;
+        }
+        if census.rest {
+            let origin = reference_rest_at(
+                in snapshot,
+                in graph,
+                in source,
+                site.start,
+                site.end,
+                kind_value(),
+            )?;
+            if observed.origin != REFERENCE_REST
+                || origin.public
+                || origin.written_enum_owner != none()
+                || origin.declaration_start != census.import_start
+                || origin.declaration_end != census.import_end
+                || origin.use_row != w(at32(in assembly.loader.mod_use_first, 0))
+            {
+                return Option::None;
+            }
+        } else if observed.origin != REFERENCE_NAMED_IMPORT || observed.rest.is_some() {
+            return Option::None;
+        }
+        let mut spelling = String::new();
+        if !snapshot.names.resolve_into(symbol_from_id(lo(observed.definition)), inout spelling)
+            || !spelling.as_bytes().eq(in source[w(site.start)..w(site.end)])
+        {
+            // No re-export renaming/aliasing across the provider boundary is
+            // admitted to this first subset.
+            return Option::None;
+        }
+        let target = hi(observed.definition);
+        if w(target) >= assembly.loader.mod_pkg.len() || is_generated(in assembly.loader, target) {
+            return Option::None;
+        }
+        let symbol = intern_str(inout assembly.loader, in spelling.as_str());
+        let key = pair(target, symbol);
+        if assembly.loader.item_kind.get(key) != Option::Some(kind_value())
+            || assembly.loader.variant_member_owner.contains_key(key)
+            || assembly.loader.constant_items.contains_key(key)
+        {
+            return Option::None;
+        }
+        let expected = name_of(inout assembly.loader, key);
+        let mut canonical = String::new();
+        let mut renamed = String::new();
+        if !assembly.loader.interner.resolve_into(symbol_from_id(expected), inout canonical)
+            || !module.ast.names.resolve_into(symbol_from_id(callee.a), inout renamed)
+            || !canonical.as_bytes().eq(in renamed.as_bytes())
+        {
+            return Option::None;
+        }
+        // Module indices are meaningful here only because caller required
+        // identical graph bytes outside the exact root payload. Serialize
+        // full canonical item and actual renamed callee bytes, never symbols
+        // from independent interners, hashes, or source-only spelling.
+        plain_pair_word(inout compared, w(target));
+        plain_pair_text(inout compared, in spelling.as_bytes());
+        plain_pair_text(inout compared, in renamed.as_bytes());
+    }
+    for _ in 1..assembly.loader.mod_pkg.len() {
+        let Option::Some(_) = assemble_next_bytes(inout assembly, in graph) else {
+            return Option::None;
+        };
+    }
+    if assembly_has_diagnostics(in assembly) || assembly_parse_errors(in assembly) != 0 {
+        return Option::None;
+    }
+    Option::Some(compared)
+}
+
+/// Narrow paired resolver evidence, not an edit action or a semantic checker.
+/// The caller provides both exact source/graph snapshots. Refuse everything
+/// except the explicit literal lexer census, same-size root-only replacement,
+/// complete unique ordinary call observations, and independent actual renamed
+/// AST/key equality. No generated, mapped, public, sugar, or shared row access.
+pub fn plain_rest_pair_coverage(
+    in old_graph: Slice[u8],
+    in new_graph: Slice[u8],
+    in old_source: Slice[u8],
+    in new_source: Slice[u8],
+) -> bool {
+    let Option::Some(old) = plain_call_census(in old_source) else {
+        return false;
+    };
+    let Option::Some(new) = plain_call_census(in new_source) else {
+        return false;
+    };
+    if !old.rest
+        || new.rest
+        || !plain_same_site(old.target, new.target)
+        || old.import_start != new.import_start
+        || old.body_start != new.body_start
+        || old.calls.len() != new.calls.len()
+        || !old_source[0..w(old.target.end)].eq(in new_source[0..w(new.target.end)])
+        || !old_source[w(old.body_start)..old_source.len()]
+            .eq(in new_source[w(new.body_start)..new_source.len()])
+        || !plain_pair_graph_range(in old_graph, in new_graph, in old_source, in new_source)
+        || !plain_explicit_names(in new_source, in new)
+    {
+        return false;
+    }
+    for i in 0..old.calls.len() {
+        if !plain_same_site(
+            old.calls.try_get(i).unwrap_or(PlainCallSite { start: 0, end: 0 }),
+            new.calls.try_get(i).unwrap_or(PlainCallSite { start: 0, end: 0 }),
+        ) {
+            return false;
+        }
+    }
+    let Option::Some(a) = reference_snapshot(in old_graph, 0) else {
+        return false;
+    };
+    let Option::Some(b) = reference_snapshot(in new_graph, 0) else {
+        return false;
+    };
+    let Option::Some(left) = plain_binding_stream(in old_graph, in old_source, in old, in a) else {
+        return false;
+    };
+    let Option::Some(right) = plain_binding_stream(in new_graph, in new_source, in new, in b) else {
+        return false;
+    };
+    !left.is_empty() && left.as_slice().eq(in right.as_slice())
 }
 
 // A caller can precede a callee or live in another module. Forward the
