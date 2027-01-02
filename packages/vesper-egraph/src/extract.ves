@@ -200,3 +200,202 @@ impl Extracted {
         true
     }
 }
+
+test {
+    use self::graph::egraph_new;
+
+    // An edit of a random graph. An index names a term added before it.
+    @derive(Arbitrary)
+    copy enum GraphEdit {
+        AddLeaf(u8),
+        AddUnary(bool, u8),
+        AddBinary(u8, u8),
+        Unite(u8, u8),
+        Rebuild,
+    }
+
+    copy struct Term {
+        op: u32,
+        data: i64,
+        child0: u64,
+        child1: u64,
+        // The id the graph gave it.
+        id: u32,
+    }
+
+    const LEAF: u32 = 0;
+    const NEGATE: u32 = 1;
+    const DOUBLE: u32 = 2;
+    const PAIR: u32 = 3;
+    const LEAVES: u8 = 4;
+
+    // The terms, and the class of each: the index of its first member.
+    struct Model {
+        terms: ChunkSeq[Term],
+        class: ChunkSeq[u64],
+    }
+
+    fn class_at(in model: Model, term: u64) -> u64 {
+        model.class.try_get(term).unwrap_or(0)
+    }
+
+    fn unite(inout model: Model, a: u64, b: u64) {
+        let (x, y) = (class_at(in model, a), class_at(in model, b));
+        let (kept, dropped) = if x < y { (x, y) } else { (y, x) };
+        for i in 0..model.class.len() {
+            if class_at(in model, i) == dropped {
+                model.class.try_set(i, kept);
+            }
+        }
+    }
+
+    fn arity(op: u32) -> u64 {
+        if op == LEAF {
+            0
+        } else if op == PAIR {
+            2
+        } else {
+            1
+        }
+    }
+
+    // Whether two terms are the same operator applied to equal children.
+    fn congruent(in model: Model, a: Term, b: Term) -> bool {
+        a.op == b.op
+            && a.data == b.data
+            && (arity(a.op) < 1 || class_at(in model, a.child0) == class_at(in model, b.child0))
+            && (arity(a.op) < 2 || class_at(in model, a.child1) == class_at(in model, b.child1))
+    }
+
+    fn close(inout model: Model) {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 0..model.terms.len() {
+                for j in 0..i {
+                    let Option::Some(a) = model.terms.try_get(i) else {
+                        break;
+                    };
+                    let Option::Some(b) = model.terms.try_get(j) else {
+                        break;
+                    };
+                    if class_at(in model, i) != class_at(in model, j) && congruent(in model, a, b) {
+                        unite(inout model, i, j);
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn id_of(in model: Model, term: u64) -> u32 {
+        match model.terms.try_get(term) {
+            Option::Some(found) => found.id,
+            Option::None => 0,
+        }
+    }
+
+    fn add_term(inout graph: EGraph, inout model: Model, op: u32, data: i64, a: u64, b: u64) {
+        let id = graph.add(op, data, id_of(in model, a), id_of(in model, b));
+        model.class.push(model.terms.len());
+        model.terms.push(Term { op, data, child0: a, child1: b, id });
+    }
+
+    // The least size of a term in each class, by going over every term until
+    // nothing changes. Every class has one, since a term's children came first.
+    fn sizes(in model: Model) -> ChunkSeq[u64] {
+        let mut size = ChunkSeq::new[u64]();
+        size.resize(model.terms.len(), NO_COST);
+        for _ in 0..model.terms.len() {
+            for i in 0..model.terms.len() {
+                if let Option::Some(term) = model.terms.try_get(i) {
+                    let mut total: u64 = 1;
+                    if arity(term.op) >= 1 {
+                        total = total +% u64_at(in size, class_at(in model, term.child0));
+                    }
+                    if arity(term.op) == 2 {
+                        total = total +% u64_at(in size, class_at(in model, term.child1));
+                    }
+                    let class = class_at(in model, i);
+                    if total != 0 && total < u64_at(in size, class) {
+                        size.try_set(class, total);
+                    }
+                }
+            }
+        }
+        size
+    }
+
+    // After any edits a rebuilt graph has the classes of a naive congruence
+    // closure over the same terms, and extraction finds the least size of each.
+    @fuzz_prop(cases = 200)
+    fn prop_classes_and_sizes_match_a_naive_closure(in edits: ChunkSeq[GraphEdit]) -> bool {
+        let mut arities = ChunkSeq::new[u8]();
+        for op in LEAF..=PAIR {
+            arities.push(wrapping_u8(arity(op)));
+        }
+        let mut graph = egraph_new(in arities);
+        let mut model = Model { terms: ChunkSeq::new[Term](), class: ChunkSeq::new[u64]() };
+        add_term(inout graph, inout model, LEAF, 0, 0, 0);
+        for edit in edits {
+            let count = model.terms.len();
+            let pick = |raw: u8| -> u64 {
+                if count == 0 {
+                    0
+                } else {
+                    widen_u64(raw) % count
+                }
+            };
+            match edit {
+                GraphEdit::AddLeaf(name) => {
+                    let data = widen_i64(name % LEAVES);
+                    add_term(inout graph, inout model, LEAF, data, 0, 0);
+                },
+                GraphEdit::AddUnary(double, a) => {
+                    let op = if double { DOUBLE } else { NEGATE };
+                    add_term(inout graph, inout model, op, 0, pick(a), 0);
+                },
+                GraphEdit::AddBinary(a, b) => {
+                    add_term(inout graph, inout model, PAIR, 0, pick(a), pick(b));
+                },
+                GraphEdit::Unite(a, b) => {
+                    let first = model.terms.try_get(pick(a));
+                    let second = model.terms.try_get(pick(b));
+                    if let (Option::Some(x), Option::Some(y)) = (first, second) {
+                        let _ = graph.union(x.id, y.id);
+                        unite(inout model, pick(a), pick(b));
+                    }
+                },
+                GraphEdit::Rebuild => {
+                    let _ = graph.rebuild();
+                },
+            }
+        }
+        let _ = graph.rebuild();
+        close(inout model);
+        let extracted = extractor(in graph);
+        let size = sizes(in model);
+        let mut classes: u64 = 0;
+        for i in 0..model.terms.len() {
+            let Option::Some(a) = model.terms.try_get(i) else {
+                return false;
+            };
+            if class_at(in model, i) == i {
+                classes = classes +% 1;
+            }
+            if extracted.cost_of(in graph, a.id) != u64_at(in size, class_at(in model, i)) {
+                return false;
+            }
+            for j in 0..i {
+                let Option::Some(b) = model.terms.try_get(j) else {
+                    return false;
+                };
+                let same = class_at(in model, i) == class_at(in model, j);
+                if (graph.find(a.id) == graph.find(b.id)) != same {
+                    return false;
+                }
+            }
+        }
+        graph.is_clean() && graph.class_count() == classes && graph.live_count() == classes
+    }
+}

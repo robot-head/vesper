@@ -1,0 +1,156 @@
+// One server loop for each core. `shards_fork` makes the process into several,
+// each of which goes on from the call with a number of its own. Each then makes
+// its own server with `server_listen_shared` on the port all of them serve, and
+// the kernel gives each new connection to one of them. The shards share no
+// memory and take no locks: what one changes, the others do not see.
+//
+//     let shard = shards_fork(core_count());
+//     let mut server = match server_listen_shared(..) { .. };
+//     let mut state = App { .. };
+//     let _ = serve(inout server, inout state, answer);
+//
+// A shard is a process rather than a thread so that it has the whole runtime,
+// with regions of its own. Call `shards_fork` before the program starts a
+// thread: only the calling thread goes on in the new processes. The shards are
+// not pinned to cores.
+use @vesper/ffi::{OsError};
+use self::sys::shard_sys::{
+    CPU_SET_BYTES,
+    CpuSet,
+    PR_SET_PDEATHSIG,
+    SIGKILL,
+    fork,
+    getpid,
+    getppid,
+    kill,
+    leave,
+    prctl,
+    sched_getaffinity,
+    waitpid,
+};
+
+// The calling process, as `sched_getaffinity` names it.
+const THIS_PROCESS: i32 = 0;
+// The status of a shard whose parent ended before it could ask to be told.
+const ORPHANED: i32 = 1;
+
+// What `shards_fork` answers in each shard.
+pub struct Shard {
+    // 0 in the process that called `shards_fork`, then 1, 2 and so on.
+    pub index: u64,
+    // The processes that shard 0 started. Empty in the others.
+    children: ChunkSeq[i32],
+}
+
+fn succeeded(outcome: Result[i32, OsError]) -> bool {
+    match outcome {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn bits(word: u64) -> u64 {
+    let mut left = word;
+    let mut count: u64 = 0;
+    while left != 0 {
+        left = left & (left -% 1);
+        count = count +% 1;
+    }
+    count
+}
+
+// The CPUs the process may run on, and 1 when the kernel does not say.
+pub fn core_count() -> u64 eff [Ffi[ShardSys]] {
+    let mut set = CpuSet {
+        w0: 0,
+        w1: 0,
+        w2: 0,
+        w3: 0,
+        w4: 0,
+        w5: 0,
+        w6: 0,
+        w7: 0,
+        w8: 0,
+        w9: 0,
+        w10: 0,
+        w11: 0,
+        w12: 0,
+        w13: 0,
+        w14: 0,
+        w15: 0,
+    };
+    if !succeeded(sched_getaffinity(THIS_PROCESS, CPU_SET_BYTES, inout set)) {
+        return 1;
+    }
+    let count = bits(set.w0)
+        +% bits(set.w1)
+        +% bits(set.w2)
+        +% bits(set.w3)
+        +% bits(set.w4)
+        +% bits(set.w5)
+        +% bits(set.w6)
+        +% bits(set.w7)
+        +% bits(set.w8)
+        +% bits(set.w9)
+        +% bits(set.w10)
+        +% bits(set.w11)
+        +% bits(set.w12)
+        +% bits(set.w13)
+        +% bits(set.w14)
+        +% bits(set.w15);
+    if count == 0 { 1 } else { count }
+}
+
+// Ask to be killed when the shard that started this one ends.
+fn end_with(parent: i32) eff [Ffi[ShardSys]] {
+    let _ = prctl(PR_SET_PDEATHSIG, wrapping_u64(widen_i64(SIGKILL)));
+    if getppid() != parent {
+        leave(ORPHANED);
+    }
+}
+
+// Go on as `count` processes. Forking stops at the first the system refuses:
+// `shards_running` says in shard 0 how many there are. A shard other than 0 is
+// killed when shard 0 ends.
+pub fn shards_fork(count: u64) -> Shard eff [Ffi[ShardSys]] {
+    let parent = getpid();
+    let mut children = ChunkSeq::new[i32]();
+    let mut index: u64 = 1;
+    while index < count {
+        match fork() {
+            Result::Ok(child) => {
+                if child == 0 {
+                    end_with(parent);
+                    return Shard { index, children: ChunkSeq::new[i32]() };
+                }
+                children.push(child);
+            },
+            Result::Err(_) => break,
+        }
+        index = index +% 1;
+    }
+    Shard { index: 0, children }
+}
+
+// The processes serving, counting shard 0. In the others it is 1.
+pub fn shards_running(in shard: Shard) -> u64 {
+    shard.children.len() +% 1
+}
+
+// Kill the shards that this one started and wait until they are gone. False
+// when one could not be.
+pub fn shards_stop(sink shard: Shard) -> bool eff [Ffi[ShardSys]] {
+    let mut left = shard;
+    let mut stopped = true;
+    loop {
+        let child = match left.children.pop() {
+            Option::Some(child) => child,
+            Option::None => break,
+        };
+        let killed = succeeded(kill(child, SIGKILL));
+        let mut status: i32 = 0;
+        let reaped = succeeded(waitpid(child, inout status, 0));
+        stopped = killed && reaped && stopped;
+    }
+    stopped
+}

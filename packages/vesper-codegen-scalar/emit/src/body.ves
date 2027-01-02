@@ -41,6 +41,9 @@ use @vesper/codegen-seq::{
     SEQ_REPLACE_PRODUCT,
     SEQ_TRUNCATE_DROP,
     SEQ_TRY_SET_DROP,
+    SHAPE_BOX,
+    SHAPE_SEQ,
+    SHAPE_SLICE,
     SHAPE_TEXT,
     mem_code,
     mem_width,
@@ -285,7 +288,7 @@ use @vesper/place-ir::tiled::{
     TILED_RT_REGION_OPEN,
     tiled_runtime_name,
 };
-use self::memory::{MemoryAccess, emit_memory_access, memory_access, release_method};
+use self::memory::{MemoryAccess, claim_table, emit_memory_access, memory_access, release_method};
 use super::{
     BODY_ERROR,
     DECLINED,
@@ -999,6 +1002,8 @@ const HANDLER_HOME: u64 = 131072;
 // A sequence drop slot (`fip::seq_drop_plan`, #2653): freed when it is
 // bound again and at each return.
 const DROP_SLOT: u64 = 262144;
+// The blocks to a word of a drop slot's block set, which ends its words.
+const BLOCK_SET_BITS: u64 = 64;
 // With `DROP_SLOT`, a struct slot (#2909): its size and drop tree follow.
 const FIELDS_SLOT: u64 = 524288;
 // With `DROP_SLOT`, a `sink` parameter the nested graph itself owns.
@@ -2058,6 +2063,11 @@ fn swap_bytes(inout b.{raw}: Builder, a: Value, b_addr: Value, size: u64) {
         ins_store(inout b, PLAIN, first, b_addr, off);
         done = done +% width;
     }
+}
+
+// The words of a set of `nb` blocks (`BLOCK_SET_BITS`).
+fn block_set_words(nb: u64) -> u64 {
+    (nb +% (BLOCK_SET_BITS -% 1)) / BLOCK_SET_BITS
 }
 
 struct Words {
@@ -3145,6 +3155,14 @@ pub struct Body {
     // Where the graph being emitted's own drop slots start in `drops`: a nested
     // graph frees from there on at its `return` (`seq_drop_exit` of its depth).
     drop_base: u64,
+    // (slot as `drops` names it, its block set's place in the plan) of each
+    // drop slot the graphs being emitted declare, the present graph's from
+    // `bound_base` on.
+    bound_slots: ChunkSeq[u64],
+    bound_base: u64,
+    // By slot as `drops` names it, 1 while its graph is in a block that no
+    // binding of the slot reaches.
+    unbound: ChunkSeq[u64],
     // The struct drop slots (#2909): (local, size, tree start, tree
     // length, storage) each, the trees' words in `field_trees`.
     field_slots: ChunkSeq[u64],
@@ -3397,36 +3415,39 @@ impl Body {
     // `emit_drop_glue` of its handle, which tests it again and calls
     // `vesper_seq_free`.
     fn drop_free(inout self, inout b: Builder, inout m: Module, local: u64) {
-        self.ensure_runtime(inout m);
+        let value = self.drop_value(inout b, local);
+        self.drop_free_value(inout b, inout m, local, value);
+    }
+
+    // What `drop_free` tests and frees for slot `local`, read here.
+    fn drop_value(inout self, inout b.{raw}: Builder, local: u64) -> Value {
         let at = self.field_slot(local);
         // A string slot frees its own storage and never reads the slot's
-        // variable: an unused `use_var` shifts value numbers. A `sink`
+        // variable: an unused `use_var` shifts value numbers. The storage is
+        // always there (`seq_drop_free`'s `SeqDrop::Str`). A `sink`
         // parameter's slot has no storage of its own (`OWNED_SLOT_SIZE`):
         // its variable is the header's pointer, read like an owned
         // aggregate parameter's.
-        let string_slot = at != NO_LOCAL
+        if at != NO_LOCAL
             && self.field_slot_is_string(at)
-            && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE;
-        let mut value = if string_slot {
-            Value { id: 0 }
-        } else {
-            self.slot_value(inout b, local)
-        };
+            && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE
+        {
+            return Value {
+                id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE)),
+            };
+        }
+        self.slot_value(inout b, local)
+    }
+
+    // `drop_free` of slot `local`, whose `drop_value` is `value`.
+    fn drop_free_value(inout self, inout b: Builder, inout m: Module, local: u64, value: Value) {
+        self.ensure_runtime(inout m);
+        let at = self.field_slot(local);
         if at != NO_LOCAL {
             // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
             // is empty (0).
             let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
             let len = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE_LEN);
-            // A string slot frees its own storage, which is always there
-            // (`seq_drop_free`'s `SeqDrop::Str`).
-            if string_slot {
-                value = Value {
-                    id: wrapping_u32(at64(
-                        in self.field_slots.as_slice(),
-                        at +% FIELD_SLOT_STORAGE,
-                    )),
-                };
-            }
             let present = ins_icmp_imm(inout b, cc_ne(), value, 0);
             let free = create_block(inout b);
             let done = create_block(inout b);
@@ -3506,9 +3527,7 @@ impl Body {
         let reference = if module_kind(in m) == module_jit() {
             self.libc(inout b, inout m, in BOX_FREE, 1, false)
         } else {
-            if module_kind(in m) == module_freestanding()
-                || !define_box_runtime(inout m, false, true)
-            {
+            if !define_box_runtime(inout m, false, true) {
                 return false;
             }
             match m.get_function(in BOX_FREE.as_bytes()) {
@@ -4275,27 +4294,72 @@ impl Body {
         self.drop_from(inout b, inout m, 0);
     }
 
-    // Frees the drop slots from `from` up.
+    // Notes which of the present graph's drop slots no binding has reached at
+    // its block `bi`.
+    fn enter_block(inout self.{bound_base, bound_slots, unbound}, in w: Words, bi: u64) {
+        let mut k = self.bound_base;
+        loop {
+            if k >= self.bound_slots.len() {
+                break;
+            }
+            let slot = at64(in self.bound_slots.as_slice(), k);
+            let set = w.arg(at64(in self.bound_slots.as_slice(), k +% 1) +% bi / BLOCK_SET_BITS);
+            let bit = wrapping_shr_u64(set, wrapping_u32(bi % BLOCK_SET_BITS)) & 1;
+            loop {
+                if self.unbound.len() > slot {
+                    break;
+                }
+                self.unbound.push(0);
+            }
+            let _ = self.unbound.try_set(slot, 1 -% bit);
+            k = k +% 2;
+        }
+    }
+
+    // Frees the drop slots from `from` up. Every slot is read before the first
+    // free branches: a read in a later block would give each block of the
+    // earlier frees a parameter for it. A slot no binding has reached holds
+    // nothing.
     fn drop_from(inout self, inout b: Builder, inout m: Module, from: u64) {
+        let mut held = checkout(inout self.free_words);
         for k in from..self.drops.len() {
+            let slot = at64(in self.drops.as_slice(), k);
+            held.push(
+                if slot >= REGION_DROP_BASE {
+                    // A region's entry is its record variable.
+                    let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
+                    widen_u64(use_var(inout b, var).id)
+                } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
+                    widen_u64(self.drop_value(inout b, slot).id)
+                } else {
+                    NO_LOCAL
+                }
+            );
+        }
+        for k in from..self.drops.len() {
+            let word = at64(in held.as_slice(), k -% from);
+            if word == NO_LOCAL {
+                continue;
+            }
+            let value = Value { id: wrapping_u32(word) };
             let done = self.unless_resumed(inout b, FRAME_DROPS, k);
             let entry = at64(in self.drops.as_slice(), k);
             if entry >= REGION_DROP_BASE {
                 // The runtime accepts zero on paths that skipped the open
                 // or reached the normal close before this exit.
                 let var = Var { id: wrapping_u32(entry -% REGION_DROP_BASE) };
-                let record = use_var(inout b, var);
                 let close = region_function(inout m, RegionFunction::Close);
                 let reference = m.import_function(inout b, close);
-                let args = vals1(record);
+                let args = vals1(value);
                 let _ = ins_call(inout b, reference, in args.as_slice());
                 let zero = ins_iconst(inout b, ty_i64(), 0);
                 def_var(inout b, var, zero);
             } else {
-                self.drop_free(inout b, inout m, entry);
+                self.drop_free_value(inout b, inout m, entry, value);
             }
             self.close_unless(inout b, done);
         }
+        recycle(inout self.free_words, sink held);
     }
 
     // Emission goes on in a block that runs only while no clause whose frame
@@ -5063,11 +5127,7 @@ impl Body {
     }
 
     // `size` bytes for a record C keeps, zeroed up to its last whole word.
-    // Invalid for a freestanding image, which has no allocator.
     fn heap_record(in self, inout b.{raw}: Builder, inout m: Module, size: u64) -> Value {
-        if module_kind(in m) == module_freestanding() {
-            return Value { id: invalid() };
-        }
         let malloc = self.libc(inout b, inout m, in MALLOC_SYMBOL, 1, true);
         let bytes = ins_iconst(inout b, ty_i64(), wrapping_i64(size));
         let args = vals1(bytes);
@@ -5951,7 +6011,16 @@ impl Body {
         } else {
             let _ = ins_call(inout b, FuncRef { id: callee }, in work.args.as_slice());
         }
-        let mut raw = if accesses {
+        let claims = match access {
+            MemoryAccess::MaClaims => true,
+            _ => false,
+        };
+        let mut raw = if claims {
+            match claim_table(inout b, inout m) {
+                Some(address) => address,
+                None => return Value { id: invalid() },
+            }
+        } else if accesses {
             emit_memory_access(inout b, access, in work.args.as_slice())
         } else if option_pointer || result != FOREIGN_RESULT_UNIT {
             inst_result(inout b, 0)
@@ -8716,10 +8785,7 @@ impl Body {
         let stride = w.next();
         let kind = w.next();
         let tree = w.at;
-        let drops = has_tree && module_kind(in m) != module_freestanding();
-        if has_tree && !drops {
-            skip_drop_tree_words(in w.args.as_slice(), inout w.at);
-        }
+        let drops = has_tree;
         let (handle, start, len) = if slice {
             self.seq_view(inout b, x)
         } else {
@@ -9762,25 +9828,21 @@ impl Body {
         let aggregate = w.next() != 0;
         let ty = w.next();
         let mut pos = w.at;
-        if module_kind(in m) == module_freestanding() {
-            skip_drop_tree_words(in w.args.as_slice(), inout pos);
-        } else {
-            self.ensure_runtime(inout m);
-            let zero = ins_iconst(inout b, ty_i64(), 0);
-            let data = self.seq_elem_addr(inout b, handle, zero, from, stride);
-            emit_drop_elements_tree_words(
-                in w.args.as_slice(),
-                inout pos,
-                inout b,
-                inout m,
-                data,
-                count,
-                wrapping_i64(stride),
-                hash,
-                aggregate,
-                ty,
-            );
-        }
+        self.ensure_runtime(inout m);
+        let zero = ins_iconst(inout b, ty_i64(), 0);
+        let data = self.seq_elem_addr(inout b, handle, zero, from, stride);
+        emit_drop_elements_tree_words(
+            in w.args.as_slice(),
+            inout pos,
+            inout b,
+            inout m,
+            data,
+            count,
+            wrapping_i64(stride),
+            hash,
+            aggregate,
+            ty,
+        );
         w.at = pos;
         true
     }
@@ -11086,11 +11148,13 @@ impl Body {
             // `Codegen::perform` of `Fail::raise` (#2657): the error's
             // `ir_temp` read back, then the handler clause in scope (the
             // value is its entry's parameter) or `fail_exit` (the value is
-            // the unreachable block's zero).
+            // the unreachable block's zero, a float where the raise stands
+            // for one).
             let index = w.next();
             let size = w.next();
             let scalar_kind = w.next();
             let read = w.next();
+            let result = w.next();
             let tv = temp(inout b, x);
             let read_back = body_operand(inout b, tv, read, self.optimize);
             // An aggregate error is read as a copy in fresh storage
@@ -11115,7 +11179,11 @@ impl Body {
                 self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind)
             };
             // The trap after a `Never` raise is the call's (`NEVER_CALL`).
-            raised
+            if result == LANE_F32 || result == LANE_F64 {
+                zero_of(inout b, result)
+            } else {
+                raised
+            }
         } else if kind == INST_INOUT_CALL || kind == INST_VALUE_CALL {
             let supplied_box = self.box_destination(inout b, inout m, inout w, kind_word);
             if (kind_word & BOX_DESTINATION) != 0 && is_invalid(supplied_box) {
@@ -11526,19 +11594,29 @@ impl Body {
                 coerce(inout b, c1, res_kind, self.optimize)
             }
         } else if kind == INST_AGG_EQ {
-            // `ExprKind::Binary` of an aggregate: each operand's `expr`
-            // copies it (`alloc_uninit` on the optimize path), then
-            // `emit_equal`, negated for `!=`, as a word.
+            // An operand in memory is copied (`alloc_uninit` on the optimize
+            // path); a sequence or a box is its word. Then `emit_equal`,
+            // negated for `!=`, as a word.
             let negated = w.next() == EQ_NEGATED;
             let size = w.next();
             let lv = temp(inout b, x);
             let rv = temp(inout b, y);
             let lhs_from = use_var(inout b, lv);
-            let lhs = self.storage(inout b, in m, size);
-            copy_bytes(inout b, lhs_from, lhs, size);
+            let lhs = if size == 0 {
+                lhs_from
+            } else {
+                let copy = self.storage(inout b, in m, size);
+                copy_bytes(inout b, lhs_from, copy, size);
+                copy
+            };
             let rhs_from = use_var(inout b, rv);
-            let rhs = self.storage(inout b, in m, size);
-            copy_bytes(inout b, rhs_from, rhs, size);
+            let rhs = if size == 0 {
+                rhs_from
+            } else {
+                let copy = self.storage(inout b, in m, size);
+                copy_bytes(inout b, rhs_from, copy, size);
+                copy
+            };
             let shape = w.next();
             let eq = emit_equal(inout self.call_args, inout b, inout w, shape, lhs, rhs);
             let flag = if negated {
@@ -12822,7 +12900,8 @@ impl Body {
             let leaf = self.leaf(w.next());
             let wop = w.next();
             let t = temp(inout b, x);
-            let rhs = body_operand(inout b, t, w.next(), self.optimize);
+            let temp_kind = w.next();
+            let rhs = body_operand(inout b, t, temp_kind, self.optimize);
             let store = w.next();
             let stated = w.next();
             let old = use_var(inout b, leaf);
@@ -13140,6 +13219,10 @@ impl Body {
             }
             if w.arg(entry +% 1) != 0 && blk.id != self.tmc_header {
                 seal_block(inout b, blk);
+            }
+            // The step's back edge is no edge of the plan's blocks.
+            if self.tmc_header == invalid() {
+                self.enter_block(in w, bi);
             }
             // The block's parameters define their registers.
             let mut pa = at64(in starts.as_slice(), bi);
@@ -14606,6 +14689,10 @@ impl Body {
                 tree_start = w.at;
                 w.at = w.at +% tree_len;
             }
+            let bound_at = w.at;
+            if (kind_word & DROP_SLOT) != 0 {
+                w.at = w.at +% block_set_words(self.blocks.len());
+            }
             let mut slot = self.lookup(name);
             let fresh = slot == NONE64;
             if slot == NONE64 {
@@ -14642,6 +14729,8 @@ impl Body {
                 self.fn_locals.push(at32(in self.svar.as_slice(), slot));
                 self.fn_addresses.push(at32(in self.saddr.as_slice(), slot));
                 self.drops.push(index);
+                self.bound_slots.push(index);
+                self.bound_slots.push(bound_at);
                 if (kind_word & FIELDS_SLOT) != 0 {
                     self.field_slots.push(index);
                     self.field_slots.push(slot_size);
@@ -14726,6 +14815,9 @@ impl Body {
         let saved_locals = self.fn_locals.len();
         let saved_fields = self.field_slots.len();
         self.drop_base = saved_drops;
+        let saved_bound_base = self.bound_base;
+        let saved_bound = self.bound_slots.len();
+        self.bound_base = saved_bound;
         self.join = join.id;
         let nb = self.graph_prefix(inout b, module_pointer_type(in m), inout w, inout local_names);
         name_pre_views(inout self.pre_views, in local_names);
@@ -14737,6 +14829,8 @@ impl Body {
         self.fn_addresses.truncate(saved_locals);
         self.field_slots.truncate(saved_fields);
         self.drop_base = saved_base;
+        self.bound_slots.truncate(saved_bound);
+        self.bound_base = saved_bound_base;
         swap(inout entry_reads, inout self.entry_reads);
         swap(inout header_words, inout self.header_words);
         swap(inout blocks, inout self.blocks);
@@ -16051,15 +16145,11 @@ fn has_runtime(in m: Module) -> bool {
 // Why `emit_body_words_why` declined a body: the check that did.
 pub const DECLINE_RETURNED_WORDS: u64 = 1;
 pub const DECLINE_EMPTY_HEADER_JIT: u64 = 2;
-pub const DECLINE_EMPTY_HEADER_FREESTANDING: u64 = 3;
 pub const DECLINE_EMPTY_HEADER_NO_RUNTIME: u64 = 4;
-pub const DECLINE_BOX_FREESTANDING: u64 = 5;
-pub const DECLINE_GROWS_FREESTANDING: u64 = 7;
 pub const DECLINE_GROWS_NO_RUNTIME: u64 = 8;
 pub const DECLINE_NO_CALLEE: u64 = 9;
 // A tail-modulo-cons body the emitter cannot loop: no result pointer.
 pub const DECLINE_TMC: u64 = 13;
-pub const DECLINE_FREES_FREESTANDING: u64 = 10;
 pub const DECLINE_FREES_NO_RUNTIME: u64 = 11;
 pub const DECLINE_INLINE_CALL: u64 = 12;
 
@@ -16132,6 +16222,9 @@ fn new_body(
         invariant: ChunkSeq::new[u32](),
         drops: ChunkSeq::new[u64](),
         drop_base: 0,
+        bound_slots: ChunkSeq::new[u64](),
+        bound_base: 0,
+        unbound: ChunkSeq::new[u64](),
         field_slots: ChunkSeq::new[u64](),
         early_temps: ChunkSeq::new[u32](),
         packed_slices: ChunkSeq::new[PackedArraySlice](),
@@ -16424,31 +16517,13 @@ pub fn emit_session_body_words_why(
     // A body that grows one, or reads the empty header first, defines the
     // runtime there when the request gives the runtime's words (#2653,
     // #2909), as the walk does in a hosted object.
-    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit {
-        if module_kind(in m) == module_freestanding() {
-            why = DECLINE_EMPTY_HEADER_FREESTANDING;
-            return DECLINED;
-        }
-        if nruntime == 0 && !has_runtime(in m) {
-            why = DECLINE_EMPTY_HEADER_NO_RUNTIME;
-            return DECLINED;
-        }
-    }
-    // `fip_box_alloc` declines a freestanding image (no box runtime); a
-    // hosted object gets it defined at the first allocation (`box_alloc`).
-    if (runtime & RUNTIME_BOX) != 0 && !jit && module_kind(in m) == module_freestanding() {
-        why = DECLINE_BOX_FREESTANDING;
+    if (runtime & RUNTIME_EMPTY_HEADER) != 0 && !jit && nruntime == 0 && !has_runtime(in m) {
+        why = DECLINE_EMPTY_HEADER_NO_RUNTIME;
         return DECLINED;
     }
-    if (runtime & RUNTIME_GROWS) != 0 && !jit {
-        if module_kind(in m) == module_freestanding() {
-            why = DECLINE_GROWS_FREESTANDING;
-            return DECLINED;
-        }
-        if nruntime == 0 && !has_runtime(in m) {
-            why = DECLINE_GROWS_NO_RUNTIME;
-            return DECLINED;
-        }
+    if (runtime & RUNTIME_GROWS) != 0 && !jit && nruntime == 0 && !has_runtime(in m) {
+        why = DECLINE_GROWS_NO_RUNTIME;
+        return DECLINED;
     }
     for k in 0..nc {
         if at64(in callees.as_slice(), k) == NO_CALLEE && !has_call(in builtin_calls, k) {
@@ -16500,15 +16575,9 @@ pub fn emit_session_body_words_why(
     }
     // A drop slot's free calls the sequence runtime: the JIT's, or the
     // object's own, which the first free defines when the request gives
-    // its words. Without them, or in a freestanding image, the walk frees.
-    let freestanding = module_kind(in m) == module_freestanding();
-    if (runtime & RUNTIME_FREES) != 0 && freestanding {
-        why = DECLINE_FREES_FREESTANDING;
-        return DECLINED;
-    }
+    // its words. Without them the walk frees.
     if (runtime & (RUNTIME_FREES | RUNTIME_DROP_RANGE)) != 0
         && !jit
-        && !freestanding
         && nruntime == 0
         && !has_runtime(in m)
     {
@@ -16543,6 +16612,11 @@ pub fn emit_session_body_words_why(
             for _ in 0..n {
                 s.field_trees.push(w.next());
             }
+        }
+        if (kind_word & DROP_SLOT) != 0 {
+            s.bound_slots.push(k);
+            s.bound_slots.push(w.at);
+            w.at = w.at +% block_set_words(nb);
         }
         let mut address = invalid();
         // A local a handler names keeps its slot on the optimize path too
@@ -16868,6 +16942,16 @@ fn emit_equal(
         switch_to_block(inout b, done);
         return joined;
     }
+    if shape == SHAPE_SEQ || shape == SHAPE_SLICE {
+        return emit_equal_elements(inout args, inout b, inout w, shape == SHAPE_SLICE, a, bv);
+    }
+    if shape == SHAPE_BOX {
+        let lane = w.next();
+        let inner = w.next();
+        let x = load_held(inout b, a, STRIDE_WORD, lane);
+        let y = load_held(inout b, bv, STRIDE_WORD, lane);
+        return emit_equal(inout args, inout b, inout w, inner, x, y);
+    }
     if shape == SHAPE_TEXT {
         let order = emit_str_order(inout b, a, bv);
         ins_icmp_imm(inout b, cc_eq(), order, 0)
@@ -16876,6 +16960,76 @@ fn emit_equal(
     } else {
         ins_icmp(inout b, cc_eq(), a, bv)
     }
+}
+
+// A value held at `addr`: an aggregate is its address, a scalar is loaded.
+fn load_held(inout b.{raw}: Builder, addr: Value, stride: u64, lane: u64) -> Value {
+    if lane == LANE_PRODUCT {
+        addr
+    } else {
+        load_elem(inout b, addr, stride, lane)
+    }
+}
+
+// The length and the first element's address of sequence `x`, or of slice `x`
+// of elements `stride` bytes wide.
+fn elements_of(inout b.{raw}: Builder, slice: bool, x: Value, stride: u64) -> (Value, Value) {
+    if !slice {
+        let len = ins_load(inout b, ty_i64(), PLAIN, x, HEADER_LEN);
+        return (len, ins_load(inout b, ty_i64(), PLAIN, x, HEADER_DATA));
+    }
+    let handle = ins_load(inout b, ty_i64(), PLAIN, x, VIEW_HANDLE);
+    let start = ins_load(inout b, ty_i64(), PLAIN, x, VIEW_START);
+    let len = ins_load(inout b, ty_i64(), PLAIN, x, VIEW_LEN);
+    let data = ins_load(inout b, ty_i64(), PLAIN, handle, HEADER_DATA);
+    let skipped = ins_imul_imm(inout b, start, wrapping_i64(stride));
+    (len, ins_iadd(inout b, data, skipped))
+}
+
+// Two sequences or slices are equal when their lengths are and each pair of
+// elements is. The first pair that differs ends the walk.
+fn emit_equal_elements(
+    inout args: ChunkSeq[u32],
+    inout b: Builder,
+    inout w: Words,
+    slice: bool,
+    a: Value,
+    bv: Value,
+) -> Value {
+    let stride = w.next();
+    let lane = w.next();
+    let shape = w.next();
+    let (a_len, a_data) = elements_of(inout b, slice, a, stride);
+    let (b_len, b_data) = elements_of(inout b, slice, bv, stride);
+    let head = create_block(inout b);
+    let index = append_block_param(inout b, head, ty_i64());
+    let body = create_block(inout b);
+    let done = create_block(inout b);
+    let joined = append_block_param(inout b, done, ty_i8());
+    let first = ins_iconst(inout b, ty_i64(), 0);
+    let unequal = ins_iconst(inout b, ty_i8(), 0);
+    let equal = ins_iconst(inout b, ty_i8(), 1);
+    let first_arg = vals1(first);
+    let unequal_arg = vals1(unequal);
+    let equal_arg = vals1(equal);
+    let none = ChunkSeq::new[u32]();
+    let same_len = ins_icmp(inout b, cc_eq(), a_len, b_len);
+    ins_brif(inout b, same_len, head, in first_arg.as_slice(), done, in unequal_arg.as_slice());
+    switch_to_block(inout b, head);
+    let more = ins_icmp(inout b, cc_ult(), index, a_len);
+    ins_brif(inout b, more, body, in none.as_slice(), done, in equal_arg.as_slice());
+    switch_to_block(inout b, body);
+    let offset = ins_imul_imm(inout b, index, wrapping_i64(stride));
+    let a_at = ins_iadd(inout b, a_data, offset);
+    let b_at = ins_iadd(inout b, b_data, offset);
+    let x = load_held(inout b, a_at, stride, lane);
+    let y = load_held(inout b, b_at, stride, lane);
+    let same = emit_equal(inout args, inout b, inout w, shape, x, y);
+    let next = ins_iadd_imm(inout b, index, 1);
+    let next_arg = vals1(next);
+    ins_brif(inout b, same, head, in next_arg.as_slice(), done, in unequal_arg.as_slice());
+    switch_to_block(inout b, done);
+    joined
 }
 
 // `emit_equal_fields` of `n` fields of `a` and `bv`: each field's address,
@@ -16897,7 +17051,11 @@ fn emit_equal_fields(
         let width = mem_width(word);
         let ap = ins_iadd_imm(inout b, a, offset);
         let bp = ins_iadd_imm(inout b, bv, offset);
-        let (x, y) = if shape == SHAPE_PRODUCT || shape == SHAPE_ENUM || shape == SHAPE_TEXT {
+        let (x, y) = if shape == SHAPE_PRODUCT
+            || shape == SHAPE_ENUM
+            || shape == SHAPE_TEXT
+            || shape == SHAPE_SLICE
+        {
             (ap, bp)
         } else {
             let ty = if shape == SHAPE_WIDE {

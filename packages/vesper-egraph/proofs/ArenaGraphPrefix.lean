@@ -82,7 +82,8 @@ theorem graph_prefix (base : GraphLoop) (blocks : Declare) (branch : BranchSeeds
       state.svar.size ≤ body.svar.size + stop.toNat ∧
       state.snames.size ≤ body.snames.size + stop.toNat ∧
       ∃ bound, ∀ k ≥ bound, «Body::graph_prefix$fuel» (m := Option) k body b ty_i64 ⟨args,i.toUInt64⟩ names =
-        some (count,state,builder,localPacket ty_i64 stop stop.toNat 0 names («Words::next» w).2) := by
+        some (count,state,builder,localPacket (blockStage body b count).1.blocks.size
+          ty_i64 stop stop.toNat 0 names («Words::next» w).2) := by
   intro w stop
   let start : Words := ⟨args,i.toUInt64⟩
   let next : Words := ⟨args,(i+1).toUInt64⟩

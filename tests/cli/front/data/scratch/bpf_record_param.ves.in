@@ -1,0 +1,85 @@
+// A ring buffer record stays in the function that builds it.
+copy enum XdpAction {
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
+}
+
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+wire struct Frame {
+    ether_type: u16be,
+    source: u32be,
+    port: u16be,
+}
+
+wire struct Alert {
+    source: u32be,
+    port: u16be,
+    flags: u8,
+    odd: u32be,
+    pad: u8,
+    count: u64le,
+}
+
+linear struct Slot {
+    ptr: u64,
+}
+
+linear effect Alerts {
+    fn reserve() -> Option[Slot];
+    fn submit(sink slot: Slot, in alert: Alert) -> Unit;
+    fn discard(sink slot: Slot) -> Unit;
+}
+
+effect Events {
+    fn output(alert: Alert) -> Unit;
+}
+
+fn alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 4096 }
+}
+
+fn events_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 4096 }
+}
+
+fn send(alert: Alert) eff [Events] {
+    Events::output(alert);
+}
+
+fn main(in pkt: XdpPacketCtx) -> XdpAction eff [Alerts, Events] {
+    let Some(frame) = pkt.view_wire_prefix[Frame]() else {
+        return XdpAction::Pass;
+    };
+    let alert = Alert {
+        source: frame.source,
+        port: frame.port,
+        flags: 3,
+        odd: 0x01020304,
+        pad: 9,
+        count: 77,
+    };
+    send(alert);
+    match Alerts::reserve() {
+        Some(slot) => {
+            Alerts::submit(sink slot, in alert);
+            XdpAction::Drop
+        },
+        None => XdpAction::Pass,
+    }
+}

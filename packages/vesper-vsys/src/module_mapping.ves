@@ -37,6 +37,10 @@ use self::module_memory::{
     CARRIER_RAW,
     CARRIER_SECOND,
     CARRIER_WRAP,
+    CLAIMS,
+    CLAIM_SLOTS,
+    CLAIM_SLOT_BYTES,
+    CLAIM_STATE_OFFSET,
     DOMAIN_BELOW,
     DOMAIN_DIRECTIVE,
     DOMAIN_LISTED,
@@ -131,6 +135,8 @@ pub fn add_mapping_imports(inout library: Library) eff [Fail[VsysError]] {
     add_memory_import(inout library, in OR_64, in "mem_or_u64__", 1);
     add_memory_import(inout library, in XOR_64, in "mem_xor_u64__", 1);
     add_memory_import(inout library, in XCHG_64, in "mem_xchg_u64__", 1);
+    add_function(inout library, in "mem_claims__".as_bytes(), in CLAIMS.as_bytes(), false);
+    end_word_function(inout library);
     add_function(inout library, in "mem_address__".as_bytes(), in ADDRESS.as_bytes(), false);
     add_slice_parameter(inout library, in "data".as_bytes(), false, "u8", true);
     end_word_function(inout library);
@@ -592,6 +598,62 @@ fn put_raw(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, item: u64, in modul
     put(inout text_out, "sink self);\n        (base, byte_len)\n    }\n");
 }
 
+// The head of a loop over the claim table. A slot is two words: a key plus one,
+// or zero while the slot is empty, and whether that key is held.
+fn put_claim_scan(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(inout text_out, " eff [Ffi[");
+    text_out.extend(in module);
+    put(inout text_out, "]] {\n        let table = ");
+    text_out.extend(in module);
+    put(
+        inout text_out,
+        "::mem_claims__();\n        let tag = key +% 1;\n        let mut slot: u64 = 0;\n        while slot < ",
+    );
+    put_number(inout text_out, CLAIM_SLOTS);
+    put(inout text_out, " {\n            let at = table +% slot *% ");
+    put_number(inout text_out, CLAIM_SLOT_BYTES);
+    put(inout text_out, ";\n            let seen = ");
+    text_out.extend(in module);
+}
+
+// `claim` and `release_claim`, by which a program takes a thing it may own only
+// once. A slot keeps its key for good, so every scan meets the keys in one
+// order and two threads cannot put one key in two slots.
+fn put_claims(inout text_out: ChunkSeq[u8], in module: Slice[u8]) {
+    put(
+        inout text_out,
+        "\n    // Marks `key` as held in the program's claim table, or answers `false` while\n    // it is held or when the table has no slot left for it.\n    pub fn claim(key: u64) -> bool",
+    );
+    put_claim_scan(inout text_out, in module);
+    put(
+        inout text_out,
+        "::mem_cas_u64__(at, 0, tag);\n            if seen == 0 || seen == tag {\n                return ",
+    );
+    text_out.extend(in module);
+    put(inout text_out, "::mem_cas_u64__(at +% ");
+    put_number(inout text_out, CLAIM_STATE_OFFSET);
+    put(
+        inout text_out,
+        ", 0, 1) == 0;\n            }\n            slot = slot +% 1;\n        }\n        false\n    }\n",
+    );
+    put(
+        inout text_out,
+        "\n    // Gives up the claim on `key`.\n    pub fn release_claim(key: u64)",
+    );
+    put_claim_scan(inout text_out, in module);
+    put(
+        inout text_out,
+        "::mem_load_u64__(at);\n            if seen == tag {\n                let _ = ",
+    );
+    text_out.extend(in module);
+    put(inout text_out, "::mem_cas_u64__(at +% ");
+    put_number(inout text_out, CLAIM_STATE_OFFSET);
+    put(
+        inout text_out,
+        ", 1, 0);\n                return;\n            }\n            slot = slot +% 1;\n        }\n    }\n",
+    );
+}
+
 // The struct of the mapping at `item`, the function that makes an `Option` of
 // one, and its accessors.
 pub fn put_mapping_declaration(
@@ -669,6 +731,7 @@ pub fn put_mapping_declaration(
     put_updates(inout text_out, in module, in "u32", 4);
     put_updates(inout text_out, in module, in "u64", 8);
     put_raw(inout text_out, in ir, item, in module);
+    put_claims(inout text_out, in module);
     put(
         inout text_out,
         "\n    pub fn copy_to_slice(in self, byte_offset: u64, inout to: Slice[u8])",

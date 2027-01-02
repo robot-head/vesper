@@ -1,0 +1,307 @@
+// The driver and the software NIC against a list of what was sent: a frame that
+// loops back holds what the application wrote, and no chunk is ever lost or held
+// twice.
+use self::types::{PortError, SoftNicMode, UmemConfig};
+use self::audit::xsk_audit;
+use self::driver::{
+    Device,
+    device_step,
+    soft_nic_new,
+    xsk_abandon_tx,
+    xsk_alloc_tx,
+    xsk_attach,
+    xsk_census,
+    xsk_frame_addr,
+    xsk_harvest_completions,
+    xsk_harvest_rx,
+    xsk_recycle,
+    xsk_replenish_fill,
+    xsk_retire,
+    xsk_submit,
+    xsk_turn_around,
+};
+
+test {
+    const FRAMES: u32 = 8;
+    const FRAME_BYTES: u32 = 2048;
+    const HEADROOM: u32 = 32;
+    // Smaller than the frames, so that each ring fills.
+    const SMALL_RING: u32 = 4;
+    // What a `u128` holds.
+    const LONGEST: u32 = 16;
+    const BYTE_BITS: u32 = 8;
+    // How far a turned frame's data moves at most.
+    const FARTHEST: u32 = 9;
+    const ACTIONS: u8 = 20;
+    const APP_RX: u64 = 2;
+    const APP_TX: u64 = 3;
+
+    @derive(Arbitrary)
+    copy struct Step {
+        action: u8,
+        which: u8,
+        amount: u8,
+    }
+
+    // A run of steps long enough to take frames round the loop.
+    @derive(Arbitrary)
+    copy struct Round {
+        first: (Step, Step, Step, Step),
+        last: (Step, Step, Step, Step),
+    }
+
+    // A frame that the application holds or sent: its bytes, the first in the low
+    // byte of `bytes`.
+    copy struct Held {
+        chunk: u32,
+        offset: u32,
+        length: u32,
+        bytes: u128,
+    }
+
+    struct Bench {
+        device: Device,
+        memory: ChunkSeq[u8],
+        received: ChunkSeq[Held],
+        written: ChunkSeq[Held],
+        // The chunks submitted and not yet given back.
+        submitted: ChunkSeq[u32],
+        // All that was submitted, and how much of it came back or was dropped.
+        wire: ChunkSeq[Held],
+        passed: u64,
+        tag: u8,
+    }
+
+    fn config() -> UmemConfig {
+        UmemConfig {
+            frame_count: FRAMES,
+            frame_size: FRAME_BYTES,
+            headroom: HEADROOM,
+            fill_size: FRAMES,
+            rx_size: SMALL_RING,
+            tx_size: SMALL_RING,
+            completion_size: SMALL_RING,
+        }
+    }
+
+    fn taken[T: mod copy](inout items: ChunkSeq[T], which: u8) -> Option[T] {
+        let count = items.len();
+        if count == 0 {
+            return Option::None;
+        }
+        let at = widen_u64(which) % count;
+        let last = items.pop()?;
+        match items.try_get(at) {
+            Option::Some(item) => {
+                let _ = items.try_set(at, last);
+                Option::Some(item)
+            },
+            Option::None => Option::Some(last),
+        }
+    }
+
+    // What memory holds of a frame.
+    fn seen(in memory: ChunkSeq[u8], at: u64, length: u32) -> u128 {
+        let mut bytes: u128 = 0;
+        for i in 0..length {
+            let byte = memory.try_get(at +% widen_u64(i)).unwrap_or(0);
+            bytes = bytes | (widen_u128(byte) <<% (i *% BYTE_BITS));
+        }
+        bytes
+    }
+
+    fn allocates(inout bench: Bench, amount: u8) -> bool {
+        let length = widen_u32(amount) % LONGEST +% 1;
+        let free = xsk_census(in bench.device).free;
+        match xsk_alloc_tx(inout bench.device, inout bench.memory.as_slice_mut(), length) {
+            Result::Err(PortError::NoFreeFrame) => free == 0,
+            Result::Err(_) => false,
+            Result::Ok((chunk, offset)) => {
+                let Result::Ok(at) = xsk_frame_addr(in bench.device, chunk, offset, APP_TX) else {
+                    return false;
+                };
+                if seen(in bench.memory, at, length) != 0 {
+                    return false;
+                }
+                bench.tag = bench.tag +% 1;
+                for i in 0..length {
+                    let byte = bench.tag *% 16 +% wrapping_u8(i);
+                    let _ = bench.memory.try_set(at +% widen_u64(i), byte);
+                }
+                let bytes = seen(in bench.memory, at, length);
+                bench.written.push(Held { chunk, offset, length, bytes });
+                true
+            },
+        }
+    }
+
+    fn submits(inout bench: Bench, which: u8) -> bool {
+        let Option::Some(held) = taken(inout bench.written, which) else {
+            return true;
+        };
+        let number = widen_u64(held.chunk);
+        match xsk_submit(inout bench.device, held.chunk, held.offset, held.length, number) {
+            Option::None => {
+                bench.submitted.push(held.chunk);
+                bench.wire.push(held);
+                true
+            },
+            Option::Some(PortError::TxRingFull) => {
+                bench.written.push(held);
+                true
+            },
+            Option::Some(_) => false,
+        }
+    }
+
+    // The next frame that came back holds one that was sent, in the order sent.
+    // The NIC may have dropped those before it.
+    fn receives(inout bench: Bench) -> bool {
+        let (chunk, offset, length) = match xsk_harvest_rx(inout bench.device) {
+            Result::Ok(Option::Some(frame)) => frame,
+            Result::Ok(Option::None) => return true,
+            Result::Err(_) => return false,
+        };
+        let Result::Ok(at) = xsk_frame_addr(in bench.device, chunk, offset, APP_RX) else {
+            return false;
+        };
+        let bytes = seen(in bench.memory, at, length);
+        loop {
+            let Option::Some(sent) = bench.wire.try_get(bench.passed) else {
+                return false;
+            };
+            bench.passed = bench.passed +% 1;
+            if sent.length == length && sent.bytes == bytes {
+                break;
+            }
+        }
+        bench.received.push(Held { chunk, offset, length, bytes });
+        true
+    }
+
+    // A received frame becomes one to send, its data starting at another offset
+    // with another length: the bytes that both windows hold stay.
+    fn turns(inout bench: Bench, which: u8, amount: u8) -> bool {
+        let Option::Some(held) = taken(inout bench.received, which) else {
+            return true;
+        };
+        let offset = HEADROOM +% widen_u32(amount) % FARTHEST;
+        let length = widen_u32(amount) / FARTHEST % LONGEST +% 1;
+        let refused = xsk_turn_around(
+            inout bench.device,
+            inout bench.memory.as_slice_mut(),
+            held.chunk,
+            held.offset,
+            held.length,
+            offset,
+            length,
+        );
+        let Result::Ok(at) = xsk_frame_addr(in bench.device, held.chunk, offset, APP_TX) else {
+            return false;
+        };
+        let mut bytes: u128 = 0;
+        for i in 0..length {
+            let from = offset +% i;
+            if from >= held.offset && from < held.offset +% held.length {
+                let byte = (held.bytes >>% ((from -% held.offset) *% BYTE_BITS)) & 255;
+                bytes = bytes | (byte <<% (i *% BYTE_BITS));
+            }
+        }
+        let turned = Held { chunk: held.chunk, offset, length, bytes };
+        bench.written.push(turned);
+        refused.is_none() && seen(in bench.memory, at, length) == bytes
+    }
+
+    fn acts(inout bench: Bench, step: Step) -> bool {
+        let few = widen_u32(step.amount) % FRAMES;
+        match step.action % ACTIONS {
+            0 | 1 => xsk_replenish_fill(inout bench.device, few) <= few,
+            2 | 3 | 4 => allocates(inout bench, step.amount),
+            5 | 6 | 7 | 8 => submits(inout bench, step.which),
+            9 | 10 | 11 => {
+                let _ = device_step(
+                    inout bench.device,
+                    inout bench.memory.as_slice_mut(),
+                    FRAMES,
+                    few,
+                    0,
+                );
+                true
+            },
+            12 | 13 | 14 => receives(inout bench),
+            15 => match taken(inout bench.received, step.which) {
+                Option::Some(held) => xsk_recycle(inout bench.device, held.chunk).is_none(),
+                Option::None => true,
+            },
+            16 | 17 => turns(inout bench, step.which, step.amount),
+            18 => {
+                let report = xsk_harvest_completions(inout bench.device, few);
+                report.invalid == 0 && report.leaked == 0
+            },
+            _ => if step.amount % 2 == 0 {
+                match taken(inout bench.submitted, step.which) {
+                    Option::Some(chunk) => match xsk_retire(inout bench.device, chunk) {
+                        Result::Ok(_) => true,
+                        Result::Err(_) => false,
+                    },
+                    Option::None => true,
+                }
+            } else {
+                match taken(inout bench.written, step.which) {
+                    Option::Some(held) => xsk_abandon_tx(inout bench.device, held.chunk).is_none(),
+                    Option::None => true,
+                }
+            },
+        }
+    }
+
+    // The driver's census agrees with what the application holds.
+    fn agrees(inout bench: Bench) -> bool {
+        let census = xsk_census(in bench.device);
+        let conserved = match xsk_audit(inout bench.device) {
+            Result::Ok(_) => true,
+            Result::Err(_) => false,
+        };
+        conserved
+            && widen_u64(census.app_rx) == bench.received.len()
+            && widen_u64(census.app_tx) == bench.written.len()
+    }
+
+    fn holds(in rounds: Slice[Round]) -> bool eff [Fail[PortError]] {
+        let mut memory = ChunkSeq::new[u8]();
+        memory.resize(widen_u64(FRAMES *% FRAME_BYTES), 0);
+        let mut bench = Bench {
+            device: soft_nic_new(config(), SoftNicMode::Loopback),
+            memory,
+            received: ChunkSeq::new[Held](),
+            written: ChunkSeq::new[Held](),
+            submitted: ChunkSeq::new[u32](),
+            wire: ChunkSeq::new[Held](),
+            passed: 0,
+            tag: 0,
+        };
+        if xsk_attach(inout bench.device, config()).is_some() {
+            return false;
+        }
+        for round in rounds {
+            let (a, b, c, d) = round.first;
+            let (e, f, g, h) = round.last;
+            for step in [a, b, c, d, e, f, g, h] {
+                if !acts(inout bench, step) || !agrees(inout bench) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    @fuzz_prop(cases = 200)
+    fn prop_frames_loop_back_whole(in rounds: ChunkSeq[Round]) -> bool {
+        handle Fail[PortError] in {
+            holds(in rounds.as_slice())
+        } with {
+            return ok => ok,
+            raise(_, _) => false,
+        }
+    }
+}

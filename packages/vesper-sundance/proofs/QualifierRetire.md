@@ -256,18 +256,12 @@ cmp QualifierRetireExtract.lean QualifierRetireNoOpt.lean
 LEAN_PATH=. "$LEAN" QualifierRetire.lean
 ```
 
-Observed: exact source check passed; optimized/no-opt emitted
-Lean matched byte-for-byte; the generated module compiled; the
-combined proof kernel-checked all 16 source/model theorems and
-seven concrete controls. One theorem (`check_exact`) uses no
-axioms; the others report only `propext`, `Classical.choice`,
-and `Quot.sound`, or a subset of those standard axioms.
-Source SHA-256:
-`2a9b7bf034c507a040fd030ae481d011c62aa90c07b36f1976143ff227eb4ef6`;
-both emitted inputs:
-`acc35a1a736bcf92919200276472325f815ced014d80ff0dfb723faaa8a7bf5e`;
-combined proof:
-`41bc9808b03d307dc7c519cc7a73367025958d6d1bd32fb68214adcb6901601b`.
+A run succeeds when the source checks, the optimized and
+no-opt Lean match byte for byte, and Lean accepts the generated
+module and the proof. The proof states the source and model
+theorems above and the concrete controls below. `check_exact`
+uses no axioms; the others use only `propext`,
+`Classical.choice`, `Quot.sound` or a subset of them.
 
 Concrete controls cover mixed valid/unknown/dead/refused/invalid
 rows, all-valid and all-dead sweeps, a prior changed flag,
@@ -292,9 +286,8 @@ the mutant witness.
 | `retired = retired +% 1;` → `retired = retired +% 2;` | `some (6,#[1,0,0,0,0],true,3,2,true)` |
 | `if !is_alive(in inf, i) {` → `if is_alive(in inf, i) {` | `some (1,#[1,1,0,1,1],false,3,2,true)` |
 
-Observed for all four real mutations: source checked, Lean
-extraction and generated module compilation passed, the unchanged
-concrete theorem was rejected as false by `decide`, and the
-changed witness passed with only the standard three axioms.
-This is concrete source mutation sensitivity, not full symbolic
-mutation replay.
+For each mutation the source checks, extraction and the
+generated module compile, Lean's `decide` rejects the unchanged
+theorem as false, and the changed observation is provable with
+only the standard three axioms. This is concrete source mutation
+sensitivity, not full symbolic mutation replay.

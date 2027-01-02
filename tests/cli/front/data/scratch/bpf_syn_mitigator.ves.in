@@ -1,0 +1,141 @@
+// Chapter 28's SYN-flood mitigator: a wire struct ring buffer record and the
+// user-space reader of the same struct.
+// Ethernet, IPv4 without options and TCP: 54 bytes, no padding.
+wire struct EthIpv4TcpWire {
+    dst_mac: ByteArray[6],
+    src_mac: ByteArray[6],
+    ether_type: u16be,
+    ver_ihl: u8,
+    tos: u8,
+    total_len: u16be,
+    ident: u16be,
+    frag_off: u16be,
+    ttl: u8,
+    proto: u8,
+    ip_checksum: u16be,
+    src_ipv4: u32be,
+    dst_ipv4: u32be,
+    src_port: u16be,
+    dst_port: u16be,
+    seq_num: u32be,
+    ack_num: u32be,
+    data_offset_flags: u16be,
+    window_size: u16be,
+    tcp_checksum: u16be,
+    urgent_ptr: u16be,
+}
+
+// The event the kernel sends to user space: 16 bytes, no padding.
+wire struct SynDropAlertWire {
+    src_ipv4: u32be,
+    dst_port: u16be,
+    tcp_flags: u16be,
+    observed_syns: u64le,
+}
+
+copy enum XdpAction {
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
+}
+
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+// A reserved ring buffer record.
+linear struct BpfRingSlot {
+    ring_ptr_id: u64,
+}
+
+// SYN packets seen per source address, on each CPU.
+effect SynCounts {
+    fn add(key: u32, delta: u64) -> Unit;
+    fn lookup(key: u32) -> Option[u64];
+}
+
+fn syn_counts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::PerCpuHash, max_entries: 65536 }
+}
+
+linear effect SynAlerts {
+    fn reserve() -> Option[BpfRingSlot];
+    fn submit(sink slot: BpfRingSlot, in alert: SynDropAlertWire) -> Unit;
+    fn discard(sink slot: BpfRingSlot) -> Unit;
+}
+
+fn syn_alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 65536 }
+}
+
+const ETH_P_IPV4: u16 = 0x0800;
+// IPv4 (version 4) with the fixed 20-byte header (IHL = 5 words).
+const IPV4_VER_IHL_NO_OPTS: u8 = 0x45;
+const IPPROTO_TCP: u8 = 6;
+const TCP_FLAG_SYN: u16 = 0x0002;
+const TCP_FLAG_ACK: u16 = 0x0010;
+const TCP_FLAG_MASK: u16 = 0x003F;
+const SYN_THRESHOLD: u64 = 50_000;
+
+// 1. The kernel program: no heap, at most 512 bytes of stack.
+@xdp_prog(section = "xdp", stack_budget_bytes = 512)
+fn mitigate_syn_flood(in pkt: XdpPacketCtx) -> XdpAction eff [SynCounts, SynAlerts] {
+    // Emits the `data + 54 <= data_end` guard the verifier requires.
+    let Some(hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
+        return XdpAction::Pass;
+    };
+    // A packet with IPv4 options has its TCP header elsewhere: pass it on.
+    if hdr.ether_type != ETH_P_IPV4
+        || hdr.ver_ihl != IPV4_VER_IHL_NO_OPTS
+        || hdr.proto != IPPROTO_TCP
+    {
+        return XdpAction::Pass;
+    }
+    let flags = hdr.data_offset_flags & TCP_FLAG_MASK;
+    if (flags & TCP_FLAG_SYN) == 0 || (flags & TCP_FLAG_ACK) != 0 {
+        return XdpAction::Pass;
+    }
+    let source = hdr.src_ipv4;
+    SynCounts::add(source, 1);
+    let seen = match SynCounts::lookup(source) {
+        Some(n) => n,
+        None => 0,
+    };
+    if seen <= SYN_THRESHOLD {
+        return XdpAction::Pass;
+    }
+    // `vesper check` refuses a path that neither submits nor discards the slot.
+    match SynAlerts::reserve() {
+        Some(slot) => {
+            let alert = SynDropAlertWire {
+                src_ipv4: source,
+                dst_port: hdr.dst_port,
+                tcp_flags: flags,
+                observed_syns: seen,
+            };
+            SynAlerts::submit(sink slot, in alert);
+            XdpAction::Drop
+        },
+        None => XdpAction::Drop,
+    }
+}
+
+// 2. User space reads each ring record through the same wire struct.
+fn alert_source(in record: Slice[u8]) -> Option[u32] {
+    match record.view_wire[SynDropAlertWire]() {
+        Result::Ok(alert) => Option::Some(alert.src_ipv4),
+        Result::Err(_) => Option::None,
+    }
+}

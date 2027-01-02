@@ -2,8 +2,6 @@
 // `CacheBTree[K, V]` (the layout is described in `btree.ves`).
 use self::btree::{CacheBTree, BTreeCursor};
 
-fn none_id() -> u64 { 18446744073709551615 }
-
 fn at[T: mod copy](in s: Slice[T], i: u64, fallback: T) -> T {
     match s.try_get(i) {
         Option::Some(x) => x,
@@ -17,23 +15,23 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         let mut leaf = c.leaf;
         let mut pos = c.pos;
         loop {
-            if leaf == none_id() {
-                break BTreeCursor { leaf: none_id(), pos: 0 };
+            let Option::Some(l) = leaf else {
+                break BTreeCursor { leaf: Option::None, pos: 0 };
+            };
+            if pos < self.leaf_count(l) {
+                break BTreeCursor { leaf: Option::Some(l), pos };
             }
-            if pos < self.leaf_count(leaf) {
-                break BTreeCursor { leaf, pos };
-            }
-            leaf = self.leaf_next(leaf);
+            leaf = self.leaf_next(l);
             pos = 0;
         }
     }
 
     // The cursor at the smallest entry (the end when empty).
     pub fn cursor_first(in self) -> BTreeCursor {
-        if self.root == none_id() {
-            return BTreeCursor { leaf: none_id(), pos: 0 };
-        }
-        let mut node = self.root;
+        let Option::Some(root) = self.root else {
+            return BTreeCursor { leaf: Option::None, pos: 0 };
+        };
+        let mut node = root;
         let mut h = self.height;
         loop {
             if h == 0 {
@@ -42,33 +40,36 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             node = self.kid(node, 0);
             h = h -% 1;
         }
-        self.settle(BTreeCursor { leaf: node, pos: 0 })
+        self.settle(BTreeCursor { leaf: Option::Some(node), pos: 0 })
     }
 
     // The cursor at the first entry whose key is not below `k`.
     pub fn lower_bound(in self, k: K) -> BTreeCursor {
-        if self.root == none_id() {
-            return BTreeCursor { leaf: none_id(), pos: 0 };
+        if self.root.is_none() {
+            return BTreeCursor { leaf: Option::None, pos: 0 };
         }
         let leaf = self.find_leaf(k);
-        self.settle(BTreeCursor { leaf, pos: self.leaf_pos(leaf, k) })
+        self.settle(BTreeCursor { leaf: Option::Some(leaf), pos: self.leaf_pos(leaf, k) })
     }
 
     // The key and value position (in `vals`) at `c`, or `None` at the end.
     pub fn entry_position(in self, c: BTreeCursor) -> Option[(K, u64)] {
-        if c.leaf == none_id() {
+        let Option::Some(leaf) = c.leaf else {
             return Option::None;
-        }
-        let i = c.leaf *% 16 +% c.pos;
+        };
+        let i = leaf *% 16 +% c.pos;
         match self.lkeys.try_get(i) {
-            Option::Some(k) => Option::Some((k, at(in self.lvids.as_slice(), i, none_id()))),
+            Option::Some(k) => match self.lvids.try_get(i) {
+                Option::Some(id) => Option::Some((k, id)),
+                Option::None => Option::None,
+            },
             Option::None => Option::None,
         }
     }
 
     // The cursor after `c`.
     pub fn advance(in self, c: BTreeCursor) -> BTreeCursor {
-        if c.leaf == none_id() {
+        if c.leaf.is_none() {
             return c;
         }
         self.settle(BTreeCursor { leaf: c.leaf, pos: (c.pos +% 1) })
@@ -96,10 +97,10 @@ impl [K: mod copy + Ord, V: mod copy] CacheBTree[K, V] {
 
     // The largest entry.
     pub fn last(in self) -> Option[(K, V)] {
-        if self.root == none_id() {
+        let Option::Some(root) = self.root else {
             return Option::None;
-        }
-        let mut node = self.root;
+        };
+        let mut node = root;
         let mut h = self.height;
         loop {
             if h == 0 {
@@ -108,15 +109,16 @@ impl [K: mod copy + Ord, V: mod copy] CacheBTree[K, V] {
             node = self.kid(node, at(in self.icount.as_slice(), node, 0));
             h = h -% 1;
         }
+        let mut leaf = Option::Some(node);
         loop {
-            if node == none_id() {
+            let Option::Some(l) = leaf else {
                 break Option::None;
-            }
-            let n = self.leaf_count(node);
+            };
+            let n = self.leaf_count(l);
             if n > 0 {
-                break self.entry(BTreeCursor { leaf: node, pos: (n -% 1) });
+                break self.entry(BTreeCursor { leaf: Option::Some(l), pos: (n -% 1) });
             }
-            node = self.leaf_prev(node);
+            leaf = self.leaf_prev(l);
         }
     }
 
@@ -128,16 +130,16 @@ impl [K: mod copy + Ord, V: mod copy] CacheBTree[K, V] {
         let mut c = self.cursor_first();
         let mut left = i;
         loop {
-            if c.leaf == none_id() {
+            let Option::Some(leaf) = c.leaf else {
                 break Option::None;
-            }
-            let n = self.leaf_count(c.leaf);
+            };
+            let n = self.leaf_count(leaf);
             let room = n -% c.pos;
             if left < room {
                 break self.entry(BTreeCursor { leaf: c.leaf, pos: (c.pos +% left) });
             }
             left = left -% room;
-            c = self.settle(BTreeCursor { leaf: self.leaf_next(c.leaf), pos: 0 });
+            c = self.settle(BTreeCursor { leaf: self.leaf_next(leaf), pos: 0 });
         }
     }
 
@@ -282,5 +284,154 @@ test {
             }
         }
         keys.try_get(0) == Option::Some(88) && values.try_get(0) == Option::Some(99)
+    }
+
+    // One edit of a map whose keys are bytes. A run covers consecutive keys,
+    // so that a few edits split leaves and empty them.
+    @derive(Arbitrary)
+    enum MapEdit {
+        InsertOne(u8, u64),
+        RemoveOne(u8),
+        InsertRun(u8, u8),
+        RemoveRun(u8, u8),
+        ClearAll,
+    }
+
+    const KEYS: u64 = 256;
+
+    // The model: the value of each key, by key.
+    fn apply(
+        inout tree: CacheBTree[u64, u64],
+        inout model: ChunkSeq[Option[u64]],
+        key: u64,
+        value: Option[u64],
+    ) -> bool {
+        let before = model.try_get(key).unwrap_or(Option::None);
+        let seen = match value {
+            Option::Some(v) => tree.insert(key, v),
+            Option::None => tree.remove(key),
+        };
+        model.try_set(key, value);
+        seen == before
+    }
+
+    // Every ordered read answers what the model does.
+    fn reads_match(in tree: CacheBTree[u64, u64], in model: ChunkSeq[Option[u64]]) -> bool {
+        let mut cursor = tree.cursor_first();
+        let mut rank: u64 = 0;
+        let mut first: Option[(u64, u64)] = Option::None;
+        let mut last: Option[(u64, u64)] = Option::None;
+        for key in 0..KEYS {
+            let value = model.try_get(key).unwrap_or(Option::None);
+            if tree.get(key) != value || tree.contains_key(key) != value.is_some() {
+                return false;
+            }
+            if tree.entry(tree.lower_bound(key)) != tree.entry(cursor) {
+                return false;
+            }
+            if let Option::Some(found) = value {
+                let entry = Option::Some((key, found));
+                if tree.entry(cursor) != entry || tree.nth(rank) != entry {
+                    return false;
+                }
+                if rank == 0 {
+                    first = entry;
+                }
+                last = entry;
+                rank = rank +% 1;
+                cursor = tree.advance(cursor);
+            }
+        }
+        tree.entry(cursor) == Option::None
+            && tree.nth(rank) == Option::None
+            && tree.len() == rank
+            && tree.is_empty() == (rank == 0)
+            && tree.first() == first
+            && tree.last() == last
+    }
+
+    // Any edits leave the map with the entries of a plain table.
+    @fuzz_prop
+    fn prop_edits_match_a_table(in edits: ChunkSeq[MapEdit]) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        let mut model = ChunkSeq::new[Option[u64]]();
+        model.resize(KEYS, Option::None);
+        for i in 0..edits.len() {
+            let agreed = match edits.try_get(i) {
+                Option::Some(edit) => match edit {
+                    MapEdit::InsertOne(key, value) => {
+                        apply(inout tree, inout model, widen_u64(key), Option::Some(value))
+                    },
+                    MapEdit::RemoveOne(key) => {
+                        apply(inout tree, inout model, widen_u64(key), Option::None)
+                    },
+                    MapEdit::InsertRun(start, count) => {
+                        let mut same = true;
+                        for k in 0..widen_u64(count) {
+                            let key = (widen_u64(start) +% k) % KEYS;
+                            same = apply(inout tree, inout model, key, Option::Some(k)) && same;
+                        }
+                        same
+                    },
+                    MapEdit::RemoveRun(start, count) => {
+                        let mut same = true;
+                        for k in 0..widen_u64(count) {
+                            let key = (widen_u64(start) +% k) % KEYS;
+                            same = apply(inout tree, inout model, key, Option::None) && same;
+                        }
+                        same
+                    },
+                    MapEdit::ClearAll => {
+                        tree.clear();
+                        model.clear();
+                        model.resize(KEYS, Option::None);
+                        true
+                    },
+                },
+                Option::None => true,
+            };
+            if !agreed {
+                return false;
+            }
+        }
+        reads_match(in tree, in model)
+    }
+
+    // A range read is the entries of the keys in it, up to the limit.
+    @fuzz_prop
+    fn prop_range_reads_the_keys_between(
+        in inserted: ChunkSeq[u8],
+        low: u8,
+        high: u8,
+        limit: u8,
+    ) -> bool {
+        let mut tree = btree_new[u64, u64]();
+        for i in 0..inserted.len() {
+            tree.insert(widen_u64(inserted.try_get(i).unwrap_or(0)), i);
+        }
+        let mut keys = ChunkSeq::new[u64]();
+        let mut values = ChunkSeq::new[u64]();
+        let count = tree.range_into(
+            widen_u64(low),
+            widen_u64(high),
+            widen_u64(limit),
+            inout keys,
+            inout values,
+        );
+        let mut at: u64 = 0;
+        for key in low..high {
+            if at == widen_u64(limit) {
+                break;
+            }
+            if let Option::Some(value) = tree.get(widen_u64(key)) {
+                if keys.try_get(at) != Option::Some(widen_u64(key))
+                    || values.try_get(at) != Option::Some(value)
+                {
+                    return false;
+                }
+                at = at +% 1;
+            }
+        }
+        count == at && keys.len() == at && values.len() == at
     }
 }

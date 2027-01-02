@@ -31,7 +31,8 @@ use @vesper/check-core-typing::methods::{
     text_view_base,
     view_base,
 };
-use @vesper/check-core-typing::opfacts::{arg_at, arm_at, stmt_at};
+use @vesper/check-core-typing::opfacts::{E_UNARY, arg_at, arm_at, stmt_at};
+use @vesper/check-data::names::BLACK_BOX_WORD;
 use @vesper/check-data::types::{TyKind, TyMode};
 use @vesper/check-data::util::{return_vector, take_vector, u32_at};
 use self::linear::{ex_type, iterated_place, mode_at, pattern_binds_at, place_root};
@@ -228,6 +229,55 @@ fn break_sources(in ck: Ck, ex: Ex, inout sources: ViewSources) {
             view_sources(in ck, exit.x, inout sources);
         }
     }
+}
+
+// Appends every expression that may be the view `e` answers: `e` itself, or what
+// a block, `if`, `match`, `loop` or `handle` gives. The handled body gives its
+// value to the return clause, so it counts beside the clauses.
+pub fn answered_views(in ck: Ck, e: u32, inout views: ChunkSeq[u32]) {
+    if e == NONE32 {
+        return;
+    }
+    let ex = ck.ex(e);
+    if ex.kind == E_BLOCK {
+        answered_views(in ck, ex.x, inout views);
+    } else if ex.kind == E_IF {
+        answered_views(in ck, ex.y, inout views);
+        answered_views(in ck, ex.z, inout views);
+    } else if ex.kind == E_MATCH {
+        for i in 0..widen_u64(ex.n) {
+            answered_views(in ck, arm_at(in ck, ex, i).body, inout views);
+        }
+    } else if ex.kind == E_LOOP {
+        let body = ck.ex(ex.x);
+        let mut inside = ck.inside(ex.start, ex.end);
+        while let Option::Some(i) = ck.step_inside(inout inside) {
+            let e = wrapping_u32(i);
+            if ck.ex_kind(e) == E_BREAK
+                && ck.ex(e).y != 0
+                && !in_loop_between(in ck, e, body.start, body.end)
+            {
+                answered_views(in ck, ck.ex_x(e), inout views);
+            }
+        }
+    } else if ex.kind == E_UNARY && ex.y == BLACK_BOX_WORD {
+        answered_views(in ck, ex.x, inout views);
+    } else if ex.kind == E_HANDLE {
+        answered_views(in ck, ex.x, inout views);
+        for c in 0..widen_u64(ex.n) {
+            if let Option::Some(clause) = ck.clauses.try_get(widen_u64(ex.a) +% c) {
+                answered_views(in ck, clause.body, inout views);
+            }
+        }
+    } else {
+        views.push(e);
+    }
+}
+
+// Whether the storage of the binding at `site`, which the assignment `ex`
+// views, lasts as long as the binding at `view` it is assigned to.
+pub fn outlives(in ck: Ck, site: u64, view: u64, ex: Ex) -> bool {
+    scope_end(in ck, site, ex.start) >= scope_end(in ck, view, ex.start)
 }
 
 // The name a place starts from, or NONE32.

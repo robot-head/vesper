@@ -40,9 +40,46 @@ What an image can hold differs by target:
 | `f32` and `f64` | Supported; the stub enables the floating-point unit | Refused; the core has none | Supported; the stub enables SSE |
 | Trap report | `unexpected exception` with the program counter, status 4: the AArch64 code generator records no trap sites | `<reason>` and the program counter, status 3 | `unexpected exception` with the program counter, QEMU status 9: the x86_64 code generator records no trap sites |
 
-An image has no libc, allocator or Pulse runtime, so a program that allocates or
-calls a foreign function does not build. The build also refuses recursion, an
-indirect call and a `main` that needs more than the stack.
+An image has a heap, from its end to the end of RAM, so strings, boxes and
+sequences work. A request that does not fit fails as it does on a hosted target.
+The runtime object defines the C library routines that compiled code calls:
+`malloc`, `free`, `calloc`, `realloc`, `memcpy`, `memmove`, `memset`, `exit`,
+and `write`, whose standard output and standard error are the serial port
+(`runtime/src/heap.ves`). There is no other C library and no Pulse runtime, so a
+program that starts threads or calls a foreign function does not build. The build
+also refuses recursion, an indirect call and a `main` that needs more than the
+stack.
+
+## The board
+
+A service reaches the image's board through
+[`@vesper-std/board`](../vesper-std/board). `with_board` handles its `Stdio`
+effect with the serial port and its `Clock` effect with a counter: the
+time-stamp counter on x86_64, whose rate it measures against the PIT, the generic
+timer on AArch64 and the `time` register on RISC-V. Standard input is at its end,
+and `sleep_ns` waits on the counter.
+
+```vesper
+use @vesper-std/board::with_board;
+use @vesper-std/io::{IoError, Stdio, println_str};
+
+fn service() -> u64 eff [Stdio, Fail[IoError]] {
+    println_str(in "ready");
+    0
+}
+
+fn main() -> u64 eff [Ffi[VesperBoard]] {
+    handle Fail[IoError] in {
+        with_board(inout || service())
+    } with {
+        return v => v,
+        raise(_error) => 1,
+    }
+}
+```
+
+A bare-metal build links no library. The `vesper-board` link of this package is
+the exception: it names routines that the image itself defines.
 
 ## Modules
 

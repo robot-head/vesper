@@ -1,6 +1,6 @@
 use @vesper-std/sugar::guard;
 use @vesper/vasm::bindings::Imports;
-use self::verifier_source::{declares_stack_limit, verifier_source};
+use self::verifier_source::{stack_budgets, verifier_source};
 // Bootstrap switch slice 3d (#2659): @vesper/native-lib's calls input from
 // Stage 2's own front end, for a package whose library roots are given.
 //
@@ -1086,8 +1086,18 @@ fn calls_input_from_lowered(
     sink err: ChunkSeq[u8],
 ) -> CallsInput {
     let mut o: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    // The roots, interned before the names are written.
-    let root_syms = intern_roots(inout lw.low.ctx.names, in roots);
+    // The roots, interned before the names are written: the ones asked for,
+    // then each `@isr` handler.
+    let budgets = stack_budgets(in lw);
+    let mut rooted = ChunkSeq::new[u8]();
+    rooted.extend(in roots);
+    if !budgets.handlers.is_empty() {
+        if !rooted.is_empty() {
+            rooted.push(NEWLINE);
+        }
+        rooted.extend(in budgets.handlers.as_slice());
+    }
+    let root_syms = intern_roots(inout lw.low.ctx.names, in rooted.as_slice());
     if root_syms.is_empty() {
         return CallsInput {
             declined: CALLS_NO_ROOT,
@@ -1124,10 +1134,10 @@ fn calls_input_from_lowered(
     }
     let views = element_view_spans(in lw);
     let det_float = names_effect(in lw, in DET_FLOAT);
-    // The verifiers that read effect rows. Stack limits are measured on the
+    // The verifiers that read effect rows. Stack budgets are measured on the
     // machine code and read none.
     let reads_rows = requested != 0 || !policy.is_empty() || needs_verifiers(in lw, det_float);
-    let verified = reads_rows || declares_stack_limit(in lw);
+    let verified = reads_rows || budgets.declared;
     let mut refusal = ChunkSeq::new[u8]();
     let source_section = if verified {
         verifier_source(inout lw, det_float, in verifier_path, requested, in policy, inout refusal)
@@ -1150,7 +1160,8 @@ fn calls_input_from_lowered(
     } else {
         RowTrim::Operationless
     };
-    let effect_types = effect_types(inout lw, trimmed);
+    let handler_syms = intern_roots(inout lw.low.ctx.names, in budgets.handlers.as_slice());
+    let effect_types = effect_types(inout lw, trimmed, in handler_syms);
     drop_callee_types(inout lw);
     put_names(inout o, in lw.low.ctx.names);
     put_types(inout o, in lw.low.ctx.types);
@@ -1710,6 +1721,9 @@ fn without_operation_free(
 fn effect_types(
     inout lw.{low.ast, low.ctx.names, low.ctx.types, low.program}: Lowered,
     trim: RowTrim,
+    // Functions hardware calls, which are compiled standalone whatever the
+    // trim.
+    in handlers: ChunkSeq[u32],
 ) -> ChunkSeq[u32] {
     let mut r#out: ChunkSeq[u32] = ChunkSeq::new[u32]();
     let mut by_name = take_vector[u32](inout lw.low.ctx.types.work.ids);
@@ -1718,9 +1732,17 @@ fn effect_types(
             Option::Some(f) => (f.name, f.effects),
             Option::None => (0, 0),
         };
-        let abi = match trim {
-            RowTrim::KeepRows => row,
-            _ => without_operation_free(inout lw, row, trim),
+        let mut handler = false;
+        for symbol in handlers.as_slice() {
+            handler = handler || symbol == name;
+        }
+        let abi = if handler {
+            without_operation_free(inout lw, row, RowTrim::Operationless)
+        } else {
+            match trim {
+                RowTrim::KeepRows => row,
+                _ => without_operation_free(inout lw, row, trim),
+            }
         };
         let ty = lw.low.ctx.types.row_type(abi);
         r#out.push(ty);
@@ -1755,7 +1777,8 @@ fn effect_types(
 pub fn lint_replay_program(sink checked: Lowered, in os: Slice[u8]) -> ChunkSeq[u8] {
     let mut lw = checked;
     let views = element_view_sites(in lw);
-    let rows = effect_types(inout lw, RowTrim::KeepRows);
+    let no_handlers = ChunkSeq::new[u32]();
+    let rows = effect_types(inout lw, RowTrim::KeepRows, in no_handlers);
     guard let Option::Some(facts) = replay_facts(inout lw, in os) else {
         return ChunkSeq::new[u8]();
     };

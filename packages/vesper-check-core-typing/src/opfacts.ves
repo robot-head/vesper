@@ -105,7 +105,7 @@ const E_STRUCT: u8 = 7;
 const E_BLOCK: u8 = 8;
 const E_CALL: u8 = 9;
 const E_FIELD: u8 = 10;
-const E_UNARY: u8 = 11;
+pub const E_UNARY: u8 = 11;
 const E_BINARY: u8 = 12;
 const E_IF: u8 = 13;
 const E_MATCH: u8 = 14;
@@ -214,7 +214,13 @@ fn call_range_rows_clone(in rows: Slice[CallRange]) -> ChunkSeq[CallRange] {
     let mut copy = ChunkSeq::with_capacity[CallRange](rows.len());
     for i in 0..rows.len() {
         match rows.try_get(i) {
-            Option::Some(r) => copy.push(CallRange { state: r.state, lo: r.lo, hi: r.hi }),
+            // A shared bound would stay in the heap that a compaction frees.
+            Option::Some(r) =>
+                copy.push(CallRange {
+                    state: r.state,
+                    lo: V { neg: r.lo.neg, mag: r.lo.mag, big: r.lo.big },
+                    hi: V { neg: r.hi.neg, mag: r.hi.mag, big: r.hi.big },
+                }),
             Option::None => {},
         }
     }
@@ -2099,6 +2105,24 @@ fn havoc(in ck: Ck, inout fw: Fw, body: u32) {
     return_vector[u32](inout fw.buffers, sink written);
 }
 
+// A closure literal passed to a call may run any number of times, and one
+// lent `inout` writes its captures in place (§4.2). So neither a run of its
+// body nor the code after the call can use the earlier facts of a binding
+// that the body writes.
+fn forget_closure_writes(in ck: Ck, inout fw: Fw, body: u32) {
+    let mut written = take_vector[u32](inout fw.buffers);
+    let _calls = visit_written(in ck, body, false, inout written, inout fw.buffers);
+    for i in 0..fw.env.len() {
+        match fw.env.try_get(i) {
+            Option::Some(b) => if contains_name(in written, b.name) {
+                forget(inout fw, i);
+            },
+            Option::None => {},
+        }
+    }
+    return_vector[u32](inout fw.buffers, sink written);
+}
+
 // `loop_body`: a `loop` (`value`) or `for` body. `pat` is the `for`
 // pattern (NONE32 for `loop`), bound with `nonzero_index` and `range`.
 fn loop_body(
@@ -2689,6 +2713,10 @@ fn ev_call(in ck: Ck, inout fw: Fw, e: Ex) {
     }
     for i in 0..w(e.n) {
         let arg = arg_at(in ck, e, i);
+        let value = ck.ex(arg.expr);
+        if value.kind == E_CLOSURE {
+            forget_closure_writes(in ck, inout fw, value.x);
+        }
         let _n = ev(in ck, inout fw, arg.expr);
         if arg.pass == P_INOUT {
             let root = place_root(in ck, arg.expr);

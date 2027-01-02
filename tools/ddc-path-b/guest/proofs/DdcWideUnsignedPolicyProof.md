@@ -8,7 +8,6 @@ fidelity or release acceptance proof.
 
 ## Actual source route
 
-Tested on main `15bbfbc004ab9d867bdd96fa0b03bf9687771f74`.
 `tools/ddc-path-b/core/src/ops.ves::arithmetic` emits
 `v_wop(operation,mode,sign,left,right)` for wide operands.
 Its behavior selector maps `+|` and `-|` to V_SATURATE, and ordinary
@@ -49,25 +48,22 @@ Use official `bootstrap-vesper-4` x86_64 Linux executable SHA-256
 `9221ead24b110205e5bc3f95bb6f670cf85be9a3c60835004060acae90adec38`
 and Lean 4.37.1 commit `6be762c4573d467cf3159beda61a8e74cc269a36`.
 
-To reproduce `full.ves` in a scratch directory, copy the original
-constants and complete wide.ves source, omitting only the module's
-`use self::{...}` import because those constants are supplied locally.
-The following scratch-file preparation uses the exact checkout source;
-it does not alter the repository. Set `REPO` to the tested checkout's
-root before running:
+The scratch file supplies the constants that `wide.ves` imports, so it
+omits the module's `use self::{...}` import.
+
+Write `full.ves` from these two parts of
+`tools/ddc-path-b/guest/src`, separated by a blank line:
+
+1. From `lib.ves`, the `pub const` lines for `WORD_BITS`, `WORD_MASK`,
+   `SIGN_BIT`, `V_WRAP`, `V_SATURATE`, `V_CHECK`, `V_OVERFLOW`,
+   `V_RUNTIME`, `V_ADD`, `V_SUB`, `V_MUL`, `V_DIV`, `V_REM`, `V_SHL`,
+   `V_SHR`, `V_AND`, `V_OR` and `V_XOR`, in file order.
+2. From `wide.ves`, everything from the `const WIDE_BITS` line to the
+   end of the file.
+
+Then run in the scratch directory:
 
 ```sh
-python - "$REPO" <<'PY'
-from pathlib import Path
-import re, sys
-guest = Path(sys.argv[1]) / "tools/ddc-path-b/guest/src"
-lib = (guest / "lib.ves").read_text()
-wide = (guest / "wide.ves").read_text()
-constants = "\n".join(line for line in lib.splitlines()
-    if re.match(r"^pub const (WORD_BITS|WORD_MASK|SIGN_BIT|V_(WRAP|SATURATE|CHECK|OVERFLOW|RUNTIME|ADD|SUB|MUL|DIV|REM|SHL|SHR|AND|OR|XOR))\b", line))
-Path("full.ves").write_text(constants + "\n\n" + wide[wide.index("const WIDE_BITS"):])
-PY
-
 vesper check full.ves --json
 vesper emit full.ves --emit lean > WidePolicyExtract.lean
 vesper emit full.ves --emit lean --no-opt > WidePolicyNoOpt.lean
@@ -76,17 +72,15 @@ LEAN_PATH=. lean -o WidePolicyExtract.olean WidePolicyExtract.lean
 LEAN_PATH=. lean DdcWideUnsignedPolicyProof.lean
 ```
 
-Check returned empty diagnostics. Full emitted modules were identical
-SHA-256 `856b64d743be8b922052f34e7c6eee7bda673a5850be7f060e45fe18199180bb`.
-All 17 theorems and 12 actual dispatch boundary controls passed.
-The carry-value theorem is axiom-free; the others use only
-`propext`, `Classical.choice`, `Quot.sound`. No native-decision
+The check prints empty diagnostics and the two emitted modules are
+identical. Lean accepts the 17 theorems and 12 dispatch boundary
+controls. The carry-value theorem is axiom-free and the others use only
+`propext`, `Classical.choice`, `Quot.sound`, with no native-decision
 axioms or admitted goals.
 
-Each of these source mutations uses an independent fresh copy of
-full.ves. All four checked, emitted and kernel-compiled their generated
-module, then failed the unchanged theorem suite and concrete
-changed-output `decide` controls:
+Apply each of these mutations to a fresh copy of full.ves. Each mutant
+checks and emits, its generated module compiles, and the unchanged
+theorem suite and changed-output `decide` controls reject it:
 
 1. Replace `less(result, a)` in the addition overflow check with
    `less(a, result)`.
@@ -215,8 +209,8 @@ vesper build consumer -o consumer_bin
 ./consumer_bin
 ```
 
-Check returned empty diagnostics; evaluator output 42 and Linux x86_64
-native exit 42. The 8-element limb boundary set gives 4,096 ordered
+The check prints empty diagnostics, and both the evaluator and the Linux
+x86_64 native binary give 42. The 8-element limb boundary set gives 4,096 ordered
 pairs of full-width operands. Each is tested in four actual guest
 branches, 16,384 operations total. The real primary `Fail[ArithOverflow]`
 handler supplies checked success/failure evidence. The actual guest

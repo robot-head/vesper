@@ -5277,7 +5277,7 @@ The standard zero-GC collection and runtime library suite (`@vesper-std/*`) buil
   - *Byte scans:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.sum_be16()`, the sum modulo $2^64$ of its big-endian 16-bit words `s[2k] << 8 | s[2k + 1]`, where an odd last byte counts as `s[n - 1] << 8` (folding the sum gives the RFC 1071 one's-complement checksum); `s.eq(in t)`, whether the byte slice `t` has the same length and bytes as `s` (`==` and `!=` are refused on a type that holds a sequence or a slice, except against a variant without a payload such as `Option::None`: `E0200`); `s.cmp(in t)`, the three-way lexicographic order of the bytes of `s` and `t` as an `i32` that is `-1`, `0` or `1`, where a proper prefix orders first (C `memcmp` over the shorter length, then the lengths); and `s.find_byte(b)`, the index of the first byte equal to `b` as an `Option[u64]`. All four are total and only read, so `t` may be a view of `s`'s own sequence. Byte slices have no `<` operators: `s.cmp(in t)` answers a three-way question with one scan.
   - *Byte classes and ASCII case:* A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.find_either(a, b)`, the index of the first byte equal to `a` or to `b`; `s.find_not_in(lo, hi, high)`, the index of the first byte outside a byte class, where a byte `x < 64` is in the class when bit `x` of the `u64` `lo` is set, a byte `64 <= x < 128` when bit `x - 64` of the `u64` `hi` is set, and a byte `x >= 128` when the `bool` `high` holds (so `s.find_not_in(lo, hi, high)` is `None` exactly when every byte is in the class; optimized code on x86-64 without SSSE3 tests one byte at a time but skips a run of one repeated class byte 16 bytes per step, so `s.find_not_in(1, 0, false)`, the all-zero test, reads 16 bytes per step on every native target); and `s.eq_ignore_ascii_case(in t)`, whether `t` has the same length and the same bytes as `s` once ASCII `A`-`Z` are mapped to `a`-`z` (no other byte changes). The two searches return an `Option[u64]`. A `ChunkSeq[u8]` `out` has `out.extend_ascii_lowercase(in src)`, which appends the bytes of the slice `src` with `A`-`Z` mapped to `a`-`z`. All four are total; `t` may be a view of `s`'s own sequence, while `src` may not be a view of `out`'s (`E0301`), as for `extend`. A `ChunkSeq[u8]` or `Slice[u8]` `s` also has `s.make_ascii_lowercase(lo, hi)`, which maps `A`-`Z` to `a`-`z` in `s[lo..hi]` where they are (lowercasing part of a sequence in place); it checks `lo <= hi <= s.len()` once, raises `IndexOutOfBounds` before writing anything otherwise, and `try_make_ascii_lowercase` is its total form (`false`, nothing written).
 - *`String` and `Str` (UTF-8 text, built in):* `String` is an owned, growable `ChunkSeq[u8]` that always holds valid UTF-8; it is `affine`. `Str` is a read-only view of a byte range of a string with the same invariant. Like `Slice`, `Str` is second class: it appears only as the whole type of an `in` parameter or of a function result (`E1530`), and a view (`s.as_str()`, `s.as_bytes()` as a `Slice[u8]`, or `s[a..b]`) is written only as an `in` call argument or as the initializer of a bound view (`E1531`). Like a slice, `Str` is never a type argument or a component of another type (`ChunkSeq[Str]`, `Option[Str]`, `Fail[Str]`), even for static text (`E1530`), except the array of string literals a `for` loop iterates, and a type parameter takes `Str` only where it may take `Slice[T]`. _Bound views:_ an immutable `let b = v;` may bind a string or slice view `v` (`s.as_bytes()`, `s.as_str()`, `s[a..b]`, `s.as_slice()`) of a place: an `in` parameter, an `inout` `Slice` parameter, an immutable binding that is itself a `Str` or `Slice`, or a place of an owned or `inout` binding (a `let` or `let mut` local, or an `inout` or `sink` parameter, holding a `String`, a `ChunkSeq` or an aggregate of them, such as `name.as_bytes()`, `w.text[a..b]` or `l.words.as_slice()`). The view borrows its source `in` until the end of the view's block (a `for` over a view borrows its source only for the loop, `E0301`): while the view is in scope, no place that overlaps the source may be written, lent `inout`, moved or rebound by a `let` in the same block, including `let xs = xs.as_slice();` (`E1531`; an immutable binding cannot be written or lent `inout` at all, `E0313`), so the bytes the view reads stay put, and disjoint places (`l.n = 3` beside a view of `l.words`) stay usable. A view of a view keeps its source's loan. An exclusive view (`let mut v = s.as_slice_mut();`), a binding whose value is a view that a block, `if`, `match`, `loop` or `handle` answers, and a `match` arm that binds a view its scrutinee holds each borrow every place they may view under the same rule, and an assignment to an exclusive view borrows the places of its new value too. The binding is a read-only view with the second-class rules of a view parameter (it is never returned, stored, moved or passed by `sink`), so it cannot outlive its source; a mutable binding of a view (`let mut b = v;`) stays refused (`E1521` for a slice, `E1531` for text), and so does a view of a value that is not a place (`make_seq().as_slice()`). A `handle` cannot answer a view of a binding of its own block (`E1531`). Because a view cannot be returned inside an `Option`, splitting uses offsets: `@vesper-std/bytes::views` provides `find`, `rfind`, `starts_with`, `ends_with`, `split_once` and `rsplit_once` (the end of the head and the start of the tail), `strip_prefix` and `strip_suffix` (where the rest starts or ends), and the caller binds `s[at..s.len()]`; `Interner::lookup_view` and `Interner::lookup_span` (`@vesper-std/intern`) look such a view up without copying it. _Static text:_ string literals are static bytes that never change, so `let w = ".ves".as_bytes();` and `let n = ".ves".as_str();` bind views of a literal, and a function whose result type is `Str` returns static text: every value it returns (its tail and every `return e`) must be a string literal, a call of a function whose result is `Str`, or an `if`, `match` or block whose results are static text (`E1530` otherwise). Such a call is a static view the caller may pass `in`, call methods on, compare, or bind with `let` (it is never stored or moved), so a table of names is `fn kind_name(k: u8) -> Str { match k { 0 => "Whitespace", ... } }` with no allocation. A result of a type that merely contains `Str` (`Option[Str]`, a tuple) stays refused. A `String` passes to an `in` `Str` parameter as its whole view, so string literals and owned strings both pass to `in s: Str`. The compiler provides `len`, `byte_at` (raising `IndexOutOfBounds`), the total `try_byte_at`, the views, `push_str`, `push_char` (which returns `false` and appends nothing for a surrogate or a value past `0x10FFFF`), `clear` and `reserve`; the comparison operators borrow their operands and order strings by their bytes, which is code-point order. Everything that needs UTF-8 knowledge is Vesper source in the string prelude: `next_char` (`Option[(u32, u64)]`: the code point and the next byte offset), `char_at` (raising `IndexOutOfBounds` off a char start), `char_count`, `is_char_boundary`, `concat`, `String::new`, `String::with_capacity`, and the checked conversion `String::from_utf8(in bytes: Slice[u8]) -> Option[String]`, which rejects overlong encodings, surrogates and values past `0x10FFFF` (RFC 3629). No operation can break the invariant: bytes enter a string only as a literal, another string or a whole encoded char. A view interval outside the string, or with an end off a char boundary, is a run-time fault like a sequence interval (status 71). Natively a string or view is `{len, cap, data}`; a literal is borrowed static bytes (capacity 0) that are copied before the first write. Integer and float formatting and parsing are `@vesper-std` library code over these operations. Lean extraction models string byte length, UTF-8 byte views, optional byte reads, string append and checked scalar append. Reserving capacity leaves the modeled contents unchanged. String slices that require UTF-8 boundary checks remain unsupported.
-- *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths; module `ascii`, the ASCII bytes by name), `@vesper-std/num` (`WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK` and `DECIMAL_BASE`, with `capability_ceiling = []`) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each except `@vesper-std/num` declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull nodes in place rather than merging them, unlinking a leaf or node that empties and moving the last one into its slot; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` names the value's slot in the dense `vals` sequence (the absent position `u64::MAX` for a missing key), and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(t.position(k))`), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces regenerate byte for byte from these implementations.
+- *Standard library packages (implemented in Vesper, `packages/vesper-std/`):* `@vesper-std/core` (`min`, `max`, `clamp`, `swap`, ordering helpers; modules `option` and `result` with the usual combinators), `@vesper-std/collections` (modules `btree`, `btree_cursor`, `btree_edit`, `flat_table`, `sets`, `radix_seq`), `@vesper-std/fmt` (integer formatting into `ChunkSeq[u8]`, integer parsing with `ParseIntError`, FNV-1a 64), `@vesper-std/bytes` (little- and big-endian integer reads, appends and in-place writes over `Slice[u8]`/`ChunkSeq[u8]`; module `ct` with `all_zero` and `ct_eq`, a comparison whose time depends only on the lengths; module `ascii`, the ASCII bytes by name), `@vesper-std/num` (`WORD_BYTES`, `BYTE_BITS`, `BYTE_MASK` and `DECIMAL_BASE`, with `capability_ceiling = []`) and `@vesper-std/sort` (module `unstable`: the in-place introsort `sort` and `is_sorted`, allocation free; `stable`: the merge sort `stable_sort`, which allocates one scratch sequence; `keyed`: `sort_by_key(in keys, inout order)`, which orders a `Slice[u32]` of indices by a parallel key slice with ties broken by index, and `sort_pairs`, a stable sort of two parallel slices by the first; `floats`: `sort_f64`, `stable_sort_f64` and `is_sorted_f64` under the IEEE 754 total order through the named model `TotalOrderF64`, and `sort_f32_bits` over `f32` bit patterns). Every sort takes an `inout Slice[T]` of a copy `T: Ord` and is total and `O(n log n)`. `@vesper-std/core` also has module `saturating`: `saturating_add_k`, `saturating_sub_k` and `saturating_mul_k` for `k` in `u8`, `u16`, `u32`, `u64`, `i8`, `i16`, `i32`, `i64`. Each except `@vesper-std/num` declares `capability_ceiling = ["Fail", "Alloc"]` and is pure Vesper over `ChunkSeq`. Current revision: `CacheBTree[K, V]` is a B+tree with 16 keys per node in flat `u64`-indexed arenas (SIMD rank search and the `B` parameter are future work), and removal leaves underfull nodes in place rather than merging them, unlinking a leaf or node that empties and moving the last one into its slot; `FlatTable[K, V]` stores entries densely in insertion order (removal moves the last entry into the hole) behind a linear-probing index keyed by the builtin `Hash`, so no public result depends on hash values; keys are copy, while values need not be: `insert` moves the value in and returns the one it replaced, `remove` moves the value out, `position(k)` is the value's slot in the dense `vals` sequence as an `Option[u64]`, `None` for a missing key, and a non-copy value is read in place through an element view of `vals` (`match t.vals.try_get(i)`, where `i` is that slot), while `get`, `entry` and the other copying reads need a copy value type; `OrderedSet[K]` and `FlatSet[K]` wrap them; `RadixSeq[T]` is the 32-way radix sequence with `O(1)` `freeze` snapshots (`SeqSnapshot`), `thaw`, and path-copying edits, whose nodes are reclaimed only with the sequence. The Strata conformance traces regenerate byte for byte from these implementations.
 - *Standard I/O packages (`@vesper-std/fs`, `@vesper-std/process`, `@vesper-std/env`):* the operating-system edge a compiler driver needs, written in Vesper over one `.vsys` module each (capabilities `StdFs`, `StdProcess`, `StdEnv`, #link(<ch-15-3>)[Section 16.3]) that imports the operating system's own C API: the C library on Linux and macOS, `kernel32` on Windows, and WASI 0.2 on `wasm32-wasip2`. _Effects:_ every operation performs the Bridge capability of its library, `Ffi[StdFs]`, `Ffi[StdProcess]` or `Ffi[StdEnv]`. A `.vsys` capability names one module and Loom confines it, so a package that touches files declares `"Ffi[StdFs]"` in its `capability_ceiling` and pure code cannot reach them. A failure raises `Fail[IoError]`, a copy struct of a stable `kind` code (`not_found`, `permission_denied`, `already_exists`, `not_a_directory`, `is_a_directory`, `directory_not_empty`, `invalid_input`, `interrupted`, `unexpected_eof`, `write_zero`, `unsupported`, `out_of_memory`, `other`) and the raw OS error. `@vesper-std/fs` reads and writes whole files (`read` to a `ChunkSeq[u8]`, `read_string`, `write`, `append`, `create_new`), replaces a file atomically (`replace`: a temporary file in the same directory, flushed, renamed over the target, then the directory flushed), creates and removes directories, renames, and reports `metadata` (size, modification time, kind); module `walk` lists a directory (`list_dir`) or a whole tree (`walk`) as `Entries`, one byte arena of `/`-separated relative paths sorted by their bytes, so the order is identical on every platform. Open files and directory listings are `linear extern resource` handles that never leave the package. `@vesper-std/process` builds a command (program, arguments, environment, directory, standard streams), spawns it, waits, captures stdout and stderr, and `exit`s; the command and the child are linear handles, a child released without a wait is killed and reaped, and functions that take a live handle return a `Result` instead of raising, since a linear handle may not stay live across an unhandled `Fail`. `@vesper-std/env` reads arguments, variables and the current directory. Paths, arguments and names cross the boundary as byte slices, never NUL-terminated strings: any bytes but NUL on Unix, UTF-8 on Windows. Text results use a copy-out protocol (the host returns the length and copies only into a large enough buffer).
 - *I/O effects (`@vesper-std/io`):* the effects `Stdio`, `Env`, `Fs`, `Process`, `Net` and `Storage`, and the types they share (`IoError`, `ExitStatus`, `Metadata`, `SocketAddr`, and linear tokens for open files, children and sockets). The package imports no `.vsys` module, so code written against it needs no capability and runs under whatever handler is installed. An operation takes owned sequences and `u64` handle tokens; the functions of the package take borrowed paths and typed handles. Each effect has a deterministic in-memory handler for tests: `with_captured_stdio`, `with_memory_env`, `with_memory_fs`, `with_mock_process`, `with_loopback_net` and `with_memory_storage`. The host handlers answer an effect from the operating system: `with_host_stdio` and `with_host_fs` (`@vesper-std/fs`, capability `HostFs`), `with_host_env` (`@vesper-std/env`, `HostEnv`) and `with_host_process` (`@vesper-std/process`, `HostProcess`). `Net` and `Storage` have no host handler in the standard packages. `vesper check` accepts every handler, while `vesper build` refuses some of them, the host handlers for standard streams among them (#link("https://github.com/robot-head/vesper/issues/10881")[issue 10881]).
 - *CPU instructions (`@vesper-std/cpu`):* instructions Cranelift has no instruction for, over the assembly library `StdCpu` (`src/cpu.vasm`, #link(<ch-15-7>)[Section 16.7]). `x86_cpuid(leaf, subleaf)` (the four registers, with `x86_has_rdrand`), `x86_rdtsc` (`lfence; rdtsc`), `x86_rdpmc(index)` (`lfence; rdpmc; lfence`), `x86_rdrand64`, the protection-key register `x86_rdpkru`/`x86_wrpkru(value)` (with `x86_has_pku`, CPUID `OSPKE`) and the fences `x86_lfence`, `x86_mfence` and `x86_sfence` on `x86_64`; `aarch64_cntvct` (`isb; mrs cntvct_el0`), `aarch64_pmccntr`, `aarch64_pmevcntr(index)` (reads `pmevcntr<index>_el0` by its name for `0 <= index < 31`, returning `0` when `index >= 31`), `aarch64_rndr`, the permission-overlay register `aarch64_rdpor`/`aarch64_wrpor(value)` (`POR_EL0`, FEAT_S1POE; the write ends with `isb`) and the barriers `aarch64_isb`, `aarch64_dmb_ish` and `aarch64_dsb_sy` on `AArch64`. The random reads return `None` when the generator had no word ready. _Effects:_ every operation performs `Ffi[StdCpu]`, so only a package whose `capability_ceiling` lists it reaches the CPU. Each is a routine of `cpu.vasm` for System V or Win64 `x86_64`, or for `AArch64`, so objects and executables link nothing else for it. A build that reaches a function of the other architecture fails, and the evaluator, `vesper run` and `vesper jit` refuse them. The performance-counter, protection-key and permission-overlay accesses trap unless hardware and the operating system enable user-space access (`CR4.PCE` for `RDPMC`, `PMUSERENR_EL0` on `AArch64`, `x86_has_pku` for `PKRU`, and OS `FEAT_S1POE` / `HWCAP2_POE` for `POR_EL0`); callers check that first.
@@ -8811,7 +8811,7 @@ theorem paired_additive_drift_difference (a b commonDrift : Int) :
 <ch-tempest>
 #chapter-deck[Symmetry-Reduced Actor Exploration, Pure Fault Generators, WGL Linearizability, and Elle Cycle Detection]
 
-*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster. `vesper test --tempest` selects the tests marked for Tempest (#link(<ch-tempest-5>)[Section 25.5]). Running unmodified production modules under interchangeable handlers remains part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
+*Vesper Tempest* (`@vesper-test/tempest`) specifies a distributed protocol model checker, deterministic fault-injection framework, and black-box consistency oracles. The native Vesper package in `packages/vesper-tempest` implements the bounded model checks, history checks, replay capsules and Maelstrom node described in Section 25.5, and `vesper tempest check` and `vesper tempest serve` expose them on the command line. `packages/vesper-tempest-coordinator` runs a live Chorus and Quarry process cluster, and `packages/vesper-tempest-replica-sim` runs that cluster's replica code in one process under state-space and chaos handlers. `packages/vesper-tempest-replica-maelstrom` runs it as a Maelstrom node. `vesper test --tempest` selects the tests marked for Tempest (#link(<ch-tempest-5>)[Section 25.5]). Running one module typed against Tempest's network, storage and clock effects under all three tiers remains part of the design. Tempest connects single-process property and DPOR schedule testing in *Vesper Crucible* (#link(<ch-21>)[Chapter 22]), multi-process scenario replay in `vesper-sim-session` (#link(<ch-14-6>)[Section 15.6]), and mechanized local invariants in `packages/vesper-lean-extract` (#link(<ch-8>)[Chapter 9]). Exploring bounded state spaces or validating finite client histories exposes protocol, crash-recovery, and isolation counterexamples; neither mode proves unbounded correctness across arbitrary cluster topologies or physical storage media.
 
 Distributed systems verification has historically split across two incompatible approaches. Embedded white-box model checkers such as #link("https://docs.rs/stateright")[Stateright `0.31.0`] (#link("https://github.com/stateright/stateright")[GitHub]) improve on standalone specification languages (#link("https://www.stateright.rs/comparison-with-tlaplus.html")[TLA+/TLC]) by verifying executable Rust #link("https://docs.rs/stateright/latest/stateright/trait.Model.html")[`Model`] and #link("https://docs.rs/stateright/latest/stateright/actor/index.html")[`ActorModel`] code via exhaustive BFS/DFS and canonical #link("https://docs.rs/stateright/latest/stateright/trait.Representative.html")[`Representative`] symmetry reduction. In Rust, however, actors must be rewritten around copy-on-write state (`&mut Cow<Self::State>`) and deferred #link("https://docs.rs/stateright/latest/stateright/actor/struct.Out.html")[`Out<Self>`] command buffers because ambient network and disk effects cannot be intercepted transparently. Explicit-state exploration also blows up past 3–5 replicas, nondeterministic `HashMap` iteration corrupts action-index counterexample paths, and Stateright `0.31.0`'s acyclic bitset tracker (#link("https://docs.rs/stateright/latest/stateright/struct.Property.html")[`Property::eventually`]) silently misses liveness violations along cycle-closing edges (#link("https://docs.rs/stateright/latest/src/stateright/checker.rs.html")[`checker.rs`]).
 
@@ -9132,9 +9132,11 @@ The history module classifies errors and encodes the 40-byte little-endian wire 
 
 `vesper tempest serve` runs the Maelstrom node over standard input and output. `vesper tempest check register HISTORY` and `vesper tempest check list-append HISTORY [--model MODEL]` judge a JSON-lines client history. The exit status is 0 for a consistent history, 1 for a violation, 2 for a usage or input error and 3 when the check cannot decide.
 
-`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover and Quarry's write-ahead log on `NightmareFs`. `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect.
+`packages/vesper-tempest-suite` holds the workloads: a five-replica SimChaos run driven by a choice tape, a three-replica Chorus failover, and Quarry's write-ahead log and store and Chorus's durable log on Nightmare disks (#link(<ch-tempest-6>)[Section 25.6]). `packages/vesper-tempest-simchaos` builds the seeded swarm. Its executable exits 0 when all `CHAOS_CASES` seeds pass and the same seeds catch a stale-snapshot defect. It also runs `STORAGE_CASES` seeds of storage faults over Quarry's log: each seed draws the cache policy, whether the sync of the log's name fails, and at most one fault for each commit. The writer that rewrites a commit after a failed sync must keep every acknowledged commit, and the writer that only syncs again must lose one. The first failing seed is shrunk toward a healthy run and sealed as a capsule that replays it.
 
-`vesper test --tempest PATH` runs only the tests whose `@test` carries a `tempest = ...` plan, and fails when it finds none. The plan marks a test and is otherwise not read: each test calls its own checker. Plan settings such as `cases` and `shrink_vchrono`, and running an unmodified production module under the three tiers, remain part of the design.
+The replica of the live swarm receives its requests and sends its replies through a `NodeLink` effect. The replica binary handles it with its loopback socket. `packages/vesper-tempest-replica-sim` handles it in memory, with each replica's Chorus log and Quarry store on Nightmare disks, so three replicas recover, persist and answer in one process. The state-space tier explores the orders of delivery and restarts with the Tempest explorer, keeping each state as the choices that reach it. The chaos tier adds lost messages, partitions and torn writes drawn from a choice tape. After every request both tiers check that no term has two leaders, that no committed entry is replaced or missing from a new leader, and that a restarted replica keeps its term, vote and applied rows. Both must also catch disks that come back empty. `packages/vesper-tempest-replica-maelstrom` handles the same effect for Maelstrom: a node built from the replica's code, with its own election and heartbeat timers, serves the `lin-kv` workload over standard input and output, and Maelstrom checks that its history stays linearizable through network partitions.
+
+`vesper test --tempest PATH` runs only the tests whose `@test` carries a `tempest = ...` plan, and fails when it finds none. The plan marks a test and is otherwise not read: each test calls its own checker. Plan settings such as `cases` and `shrink_vchrono`, and running one unmodified module under all three tiers, remain part of the design.
 
 === 25.6 Nightmare-Mode Storage Fault Injection: Inode Amnesia, `fsyncgate`, and Correlated Power Cuts
 <ch-tempest-6>
@@ -9285,7 +9287,7 @@ theorem poisoned_lease_recovers_durable_page (page : PageCacheSlot) (injectEio :
 ```
 ]
 
-The native `nightmare` module models one directory with caller-assigned names, durable and visible entries, and inode and page quotas. A parked write applies selected 512-byte sectors until its deadline. Warm restart preserves the cache, while eviction removes poisoned clean pages and a power cut restores durable state. The linear fenced API consumes a poisoned token to restore durable bytes and close the descriptor; its leases must be used with the filesystem that issued them. `packages/vesper-tempest-suite` runs Quarry's write-ahead log on `NightmareFs` with a failed sync and with a power cut at each commit. Automatic I/O scheduling and a seeded swarm over storage faults remain proposed.
+The native `@vesper/nightmare` package models one directory with caller-assigned names, durable and visible entries, and inode and page quotas. A file has a length in bytes over its pages, and a successful sync makes the length durable. A parked write applies selected 512-byte sectors until its deadline. Warm restart preserves the cache, while eviction removes poisoned clean pages and a power cut restores durable state. The linear fenced API consumes a poisoned token to restore durable bytes and close the descriptor; its leases must be used with the filesystem that issued them. Quarry's `Device` and Chorus's durable `Disk` each have a Nightmare backend, so their own write, sync and recovery code meets these faults. `packages/vesper-tempest-suite` runs Quarry's write-ahead log with a failed sync and with a power cut at each commit, Quarry's store with a failed sync, and Chorus's log with a failed sync, a cut append and a failed directory sync. It also runs the seeded swarm over storage faults described in #link(<ch-tempest-5>)[Section 25.5]. Automatic I/O scheduling remains proposed.
 
 == 26. Vesper Anvil: Unified Test Harness, Black-Box Suites, and Container CI
 <ch-anvil>
@@ -9645,7 +9647,21 @@ The firmware runtime reserves static SRAM stacks for fibers. Stage 5 (`@vesper/s
 
 Acquiring a lock shared with an Interrupt Service Routine (ISR) without masking local CPU interrupts risks single-core self-deadlock, while cross-core synchronization on SMP targets additionally requires hardware atomic spinlocks and interrupt-priority ceilings (such as Cortex-M `BASEPRI` or RISC-V AIA thresholds when non-maskable or higher-priority nested interrupts remain active). Silicon ties local interrupt masking to a `linear + lifo + pinned struct IrqGuard` token (`E0315` on out-of-order release, `!portable` across cores) that restores `DAIF`, `RFLAGS.IF`, or `mstatus.MIE` on `restore_local`, and assigns `@isr` handlers an `AtomicCtx` frame restriction that rejects suspending effects (`Async`, `DmaWait`, `Storage`).
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@svd_pac` compiles CMSIS-SVD and RISC-V Devicetree descriptions into `Mode::Linear` peripheral singletons (`Spi1[Disabled] -> Spi1[MasterReady]`) and field-level access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`). Registers carrying `W1C` or `RC` fields omit whole-word read-modify-write combinators by construction, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags.
+`@svd_pac` turns a `linear struct` with an empty body into a peripheral of a CMSIS-SVD description, or of a node of a flattened devicetree (a `.dtb` file, whose `peripheral` is the node's path). The compiler reads the description, a path from the package's directory, and reaches the peripheral through a mapping of a `[vsys.<name>]` module (#link(<ch-15>)[Chapter 16]), so each method that touches the device has `Ffi[<name>]` in its row:
+
+```
+use self::sys::registers::Registers;
+
+copy struct Reset {}
+copy struct Ready {}
+
+@svd_pac("chip.svd", peripheral = "UART0", mapping = self::sys::registers::Registers, initial = Reset)
+pub linear struct Uart0[State] {}
+```
+
+`Uart0::take()` gives `Option[Uart0[Reset]]`, and `release` gives the struct up. `into_state` moves it to another state, as in `Uart0[Reset] -> Uart0[Ready]`, and is private to the declaring module, so only that module's functions change the state. The registers of a struct with a state parameter are private to that module too. A struct with no state parameter takes no `initial`. One peripheral has one owner: `take` claims the peripheral's base address and gives `None` while that claim is held, and `release` gives it back. Structs that name one base address share the claim, a struct dropped without `release` keeps it, and one program can hold claims on 256 addresses.
+
+Each register is a field with a type of its own, named after the register in lower case, as in `uart.dr`. It has the methods its fields' access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`) allow: `read()`, `write(value)` and `modify(clear, set)` for a plain register, only `read()` or `write(value)` for a read-only or write-only one, `read()` and `write_clear_mask(mask)` for one with write-clear fields, and `consume()` for one whose read has an effect. A register with `W1C` or `RC` fields has no `modify`, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags. `write_clear_mask(mask)` acknowledges the write-clear bits of `mask` and keeps the plain read/write bits. Each field also gives the constants `UART0_<REGISTER>_<FIELD>_SHIFT` and `_MASK`. A devicetree node has an address and a size and no register layout, so its struct reads and writes by offset (`read_u32(offset)`, `write_u32(offset, value)`).
 
 Passing a non-moving static SRAM buffer or a 4 KiB physical `PhysFrame4K` (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]) to a bus-master DMA ring (VirtIO, NVMe, or MCU DMA) via `sink` removes host access and returns a `Mode::Linear` `DmaTransfer[B]` obligation. Relocatable fiber-stack locals never satisfy `DmaBuffer`. The lowering emits architecture cache-coherency barriers (`DC CVAC` / `DSB SY` on non-coherent Arm buses, `FENCE IORW, IORW` on RISC-V). Page-table unmapping returns `(PhysFrame4K, PendingTlbShootdown)`, so physical frame leaks and missed SMP `invlpg` or `tlbi` shootdowns fail type-checking under Theorem 2.
 
@@ -9769,6 +9785,8 @@ fn unmap_and_recycle_user_page(
 }
 ```
 
+`@isr(irq = N, stack_budget_bytes = M)` marks an interrupt handler. `vesper check` rejects a handler whose effect row holds `Async`, `DmaWait`, `Storage` or `Alloc`, one that grows the heap through any call, one with type parameters, and a second handler for the same interrupt. Nothing calls a handler, so it handles every `Fail` and every effect with operations in its own body: its row may hold only effects that have none, such as `Mmio`. `vesper build` compiles every handler, although no code calls it, and measures its worst-case stack depth against `stack_budget_bytes` as it does for `@stack_limit` (#link(<ch-24-5>)[Section 27.5]). No build installs a handler in an interrupt vector table: `irq` records the interrupt the handler is written for.
+
 === 27.4 Lean 4 W1C Register Safety and Physical Frame Conservation Proofs (`vesper verify`)
 <ch-24-4>
 The Lean register model preserves every sibling pending bit under a one-hot write-one-to-clear acknowledgement. The frame model conserves the total across free, held, mapped, pending, and DMA locations after each modeled step.
@@ -9837,16 +9855,41 @@ fn pass_group_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
 }
 ```
 
+`@lsm_prog(hook = "...")` marks the function an LSM program runs. It takes no parameters and returns an enum `LsmAction` declared with the variants `Allow` and `Deny`, in that order: `Deny` refuses the operation with `-EPERM`. The object's section is `lsm/<hook>`, and the loader attaches it to the kernel function `bpf_lsm_<hook>` found in the running kernel's BTF, which needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in its list of active LSMs for the hook to call it. The program does not read the hook's arguments; it decides from maps and from the current task, as here, where a `file_open` program refuses every process that user space puts in the `denied` map. It uses `Task` and `Bpf` from the listing above and the map declarations of #link(<ch-25-2>)[Section 28.2]:
+
+```
+copy enum LsmAction { Allow, Deny }
+
+effect Denied {
+    fn lookup(key: u32) -> Option[u8];
+}
+
+fn denied_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::Hash, max_entries: 1024 }
+}
+
+@lsm_prog(hook = "file_open")
+fn deny_listed() -> LsmAction eff [Bpf, Denied] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => match Denied::lookup(task.tgid) {
+            Option::Some(_) => LsmAction::Deny,
+            Option::None => LsmAction::Allow,
+        },
+        Option::None => LsmAction::Allow,
+    }
+}
+```
+
 Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
 Stage 5 (`packages/vesper-ebpf`) runs a pre-flight abstract interpreter over emitted eBPF bytecode to track scalar intervals, `PTR_TO_PACKET` validated byte ranges, call-graph depth, and live reference IDs before ELF emission; user-space loading invokes `bpf()` directly through `.vsys`. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) maps `@xdp_prog` and `@lsm_prog` functions to `BitVec` specifications to check filter accuracy and absence of false-positive drops.
 
 === 28.2 Zero-Copy `wire struct` Packet Views and Linear `BpfRingSlot` Protocol
 <ch-25-2>
-Vesper eBPF models kernel map lookups, per-CPU counters, and lock-free ring-buffer reservations under `linear effect BpfMaps`, sharing padding-free `wire struct` network headers (#link(<ch-15-2>)[Section 16.2]) directly with XDP DMA descriptors:
+Each map is one effect, and padding-free `wire struct`s (#link(<ch-15-2>)[Section 16.2]) describe both the packet headers the program reads and the events it sends. These declarations serve the program of #link(<ch-25-3>)[Section 28.3]:
 
 ```
-// Exact 54-byte Ethernet + IPv4 (no options) + TCP wire header (0 implicit padding):
+// Ethernet, IPv4 without options and TCP: 54 bytes, no padding.
 wire struct EthIpv4TcpWire {
     dst_mac: ByteArray[6],
     src_mac: ByteArray[6],
@@ -9871,107 +9914,131 @@ wire struct EthIpv4TcpWire {
     urgent_ptr: u16be,
 }
 
-// Shared kernel -> user-space security telemetry event (16 bytes exact, 0 implicit padding):
+// The event the kernel sends to user space: 16 bytes, no padding.
 wire struct SynDropAlertWire {
     src_ipv4: u32be,
     dst_port: u16be,
     tcp_flags: u16be,
-    observed_pps: u64le,
+    observed_syns: u64le,
 }
 
 copy enum XdpAction {
-    Aborted = 0,
-    Drop = 1,
-    Pass = 2,
-    Tx = 3,
-    Redirect = 4,
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
 }
 
-// Mode::Linear kernel ringbuf reservation: MUST call submit or discard before returning XdpAction!
-linear struct BpfRingSlot[T] {
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+// A reserved ring buffer record.
+linear struct BpfRingSlot {
     ring_ptr_id: u64,
 }
 
-linear effect BpfMaps {
-    fn percpu_increment_u64(map_id: u32, key: u32be) -> u64;
-    fn reserve_ringbuf[T: WireFrame](ring_id: u32) -> Option[BpfRingSlot[T]];
-    fn submit_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T], in val: T) -> Unit;
-    fn discard_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T]) -> Unit;
+// SYN packets seen per source address, on each CPU.
+effect SynCounts {
+    fn add(key: u32, delta: u64) -> Unit;
+    fn lookup(key: u32) -> Option[u64];
+}
+
+fn syn_counts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::PerCpuHash, max_entries: 65536 }
+}
+
+linear effect SynAlerts {
+    fn reserve() -> Option[BpfRingSlot];
+    fn submit(sink slot: BpfRingSlot, in alert: SynDropAlertWire) -> Unit;
+    fn discard(sink slot: BpfRingSlot) -> Unit;
+}
+
+fn syn_alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 65536 }
 }
 ```
 
-`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
+`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, or a `wire struct` of 1 to 512 bytes whose fields are unsigned integers or `i64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. A `wire struct` record is built by a struct literal, each field written in its declared byte order, in the function that sends it: it is not a parameter or a result, and the kernel program does not read its fields back. A wire struct that is a record is not also viewed in a packet. Generic operations and map ids are not implemented: each ring buffer and each map has its own effect.
 
 === 28.3 Line-Rate XDP SYN-Flood Mitigator and Zero-Copy User-Space Consumer
 <ch-25-3>
-Keeping the kernel XDP filter and the user-space Vesper Pulse consumer in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
+Keeping the kernel XDP filter and the user-space reader of its events in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
 
 ```
 const ETH_P_IPV4: u16 = 0x0800;
-const IPV4_VER_IHL_NO_OPTS: u8 = 0x45; // IPv4 (version 4) with fixed 20-byte header (IHL = 5 words)
+// IPv4 (version 4) with the fixed 20-byte header (IHL = 5 words).
+const IPV4_VER_IHL_NO_OPTS: u8 = 0x45;
 const IPPROTO_TCP: u8 = 6;
 const TCP_FLAG_SYN: u16 = 0x0002;
 const TCP_FLAG_ACK: u16 = 0x0010;
-const DEFAULT_SYN_PPS_THRESHOLD: u64 = 50_000;
+const TCP_FLAG_MASK: u16 = 0x003F;
+const SYN_THRESHOLD: u64 = 50_000;
 
-// 1. Kernel XDP Program: single-context XDP ABI (`xdp_md*` in R1), <= 512B stack, zero heap:
+// 1. The kernel program: no heap, at most 512 bytes of stack.
 @xdp_prog(section = "xdp", stack_budget_bytes = 512)
-fn mitigate_syn_flood(
-    in pkt: XdpPacketCtx,
-) -> XdpAction eff [BpfMaps] {
-    // Emits canonical `data + 54 <= data_end` verifier guard:
-    let Some(in hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
+fn mitigate_syn_flood(in pkt: XdpPacketCtx) -> XdpAction eff [SynCounts, SynAlerts] {
+    // Emits the `data + 54 <= data_end` guard the verifier requires.
+    let Some(hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
         return XdpAction::Pass;
     };
-
-    // Match fixed 20-byte IPv4 header (`ver_ihl == 0x45`) so TCP flags lie at byte offset 46
-    // (IPv4 packets carrying options take the slow-path offset parser or pass to the host stack):
-    if hdr.ether_type.to_native() != ETH_P_IPV4
+    // A packet with IPv4 options has its TCP header elsewhere: pass it on.
+    if hdr.ether_type != ETH_P_IPV4
         || hdr.ver_ihl != IPV4_VER_IHL_NO_OPTS
         || hdr.proto != IPPROTO_TCP
     {
         return XdpAction::Pass;
     }
-
-    let flags = hdr.data_offset_flags.to_native() & 0x003F;
-    let is_syn_only = (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0;
-    if !is_syn_only {
+    let flags = hdr.data_offset_flags & TCP_FLAG_MASK;
+    if (flags & TCP_FLAG_SYN) == 0 || (flags & TCP_FLAG_ACK) != 0 {
         return XdpAction::Pass;
     }
-
-    let src_count = BpfMaps::percpu_increment_u64(0, hdr.src_ipv4);
-    if src_count <= DEFAULT_SYN_PPS_THRESHOLD {
+    let source = hdr.src_ipv4;
+    SynCounts::add(source, 1);
+    let seen = match SynCounts::lookup(source) {
+        Some(n) => n,
+        None => 0,
+    };
+    if seen <= SYN_THRESHOLD {
         return XdpAction::Pass;
     }
-
-    // Reserve linear ringbuf slot; compiler REJECTS returning XdpAction::Drop without submit/discard!
-    match BpfMaps::reserve_ringbuf[SynDropAlertWire](1) {
+    // `vesper check` refuses a path that neither submits nor discards the slot.
+    match SynAlerts::reserve() {
         Some(slot) => {
             let alert = SynDropAlertWire {
-                src_ipv4: hdr.src_ipv4,
+                src_ipv4: source,
                 dst_port: hdr.dst_port,
-                tcp_flags: flags.to_be(),
-                observed_pps: src_count.to_le(),
+                tcp_flags: flags,
+                observed_syns: seen,
             };
-            BpfMaps::submit_ringbuf(sink slot, in alert);
+            SynAlerts::submit(sink slot, in alert);
             XdpAction::Drop
-        }
+        },
         None => XdpAction::Drop,
     }
 }
 
-// 2. User-Space Vesper Pulse Consumer: polls mmap'd BPF ring buffer via io_uring epoll_ctl (`0` Alloc!):
-fn drain_syn_drop_alerts(
-    inout ring: UserBpfRingReader[SynDropAlertWire],
-    inout metrics: EdgeMetricsShard,
-) eff [Storage, Trace] {
-    while let Some(in alert) = ring.peek_next_wire() {
-        metrics.blocked_syn_packets += 1;
-        metrics.last_blocked_ipv4 = alert.src_ipv4.to_native();
-        ring.advance_consumer();
+// 2. User space reads each ring record through the same wire struct.
+fn alert_source(in record: Slice[u8]) -> Option[u32] {
+    match record.view_wire[SynDropAlertWire]() {
+        Result::Ok(alert) => Option::Some(alert.src_ipv4),
+        Result::Err(_) => Option::None,
     }
 }
 ```
+
+The counts are kept per CPU and never reset, so the threshold is a total for each CPU rather than a rate. In user space, `MappedRing` (`@vesper/ebpf-load`) maps the ring buffer and `RingBufReader` (`@vesper/ebpf-host`) yields each record's bytes for `alert_source`.
 
 === 28.4 Lean 4 Firewall Safety Proofs (`vesper verify`)
 <ch-25-4>
@@ -11329,7 +11396,7 @@ Routes are data: a program registers each method and path pattern, such as `/v1/
 Prism encodes RFC 9110 HTTP and RFC 6455 WebSocket state machines directly into substructural modal types:
 
 + `linear struct Responder[S]` is parameterized by typestate `S` (`HeadersPending` or `StreamingBody`). Consuming transitions such as `res.json(status, in payload)`, `res.problem(status, msg)`, or `res.upgrade_websocket(in req)` discharge `Responder[HeadersPending]` and return the `ResponseSent` receipt required by the router signature. Omitting a reply on an error branch or dropping a WebSocket session without a close handshake fails compilation under Theorem 2 (Total Linear Exhaustion).
-+ Socket disconnects and request deadlines use *Pulse*'s abortable `Cancel` effect (`q = affine`), while `TenantDb`, `Storage`, and socket DMA flushes (`Net`) are `linear effect` (`q = linear`). Before a linear `DbTxn` is acquired, `Cancel::check()?` may return through the connection handler's unwind boundary. Once `let mut db_tx: DbTxn = TenantDb::begin_write(...)` is live, `[T-Let]` rejects `linear ⊑ res(Cancel)` because `linear ⊑ affine` is false. Under this baseline rule, timeout or disconnect aborts wait until `db_tx.commit()` or `db_tx.rollback()` discharges the transaction.
++ Socket disconnects and request deadlines use *Pulse*'s abortable `Cancel` effect (`q = affine`), while `TenantDb`, `Storage`, and socket DMA flushes (`Net`) are `linear effect` (`q = linear`). A handler holds a linear `Responder`, so an abort cannot leave the handler itself: work that may be cancelled runs in `res.until_cancelled`, whose `Cancel::check()` gives it up and returns to the handler. Once `let mut db_tx: DbTxn = TenantDb::begin_write(...)` is live, `[T-Let]` rejects `linear ⊑ res(Cancel)` because `linear ⊑ affine` is false. Under this baseline rule, timeout or disconnect aborts wait until `db_tx.commit()` or `db_tx.rollback()` discharges the transaction.
 
 === 36.3 Middleware as Lexical Effect Handlers and Disjoint Shard State
 <ch-33-3>
@@ -11566,24 +11633,28 @@ A handler asks about its client and its time through the response it holds. `res
 
 `@vesper/prism-region` (`packages/vesper-prism-region`) gives a handler a region for each request. The program implements `RequestHandler` for its state, whose `handle` has the region `req`, and serves it through a function of one line that calls `answer_in_region`. The region holds 64 KiB and is freed when the call returns; taking more from it is a region fault, which ends the program. Natively it builds on x86-64 Linux.
 
-The `Cancel` effect is not implemented; #link("https://github.com/robot-head/vesper/issues/11065")[issue 11065] tracks the server.
+`@vesper/prism-shards` (`packages/vesper-prism-shards`) runs one server loop for each core, on Linux. `shards_fork(core_count())` makes the process into that many, each of which goes on from the call with a number of its own, makes its own state, and listens with `server_listen_shared` on the port all of them serve, where the kernel gives each new connection to one. The shards share no memory and take no locks, so what one changes the others do not see. A shard is a process rather than a thread so that it has regions of its own, which a thread that C started does not (`E0832`). The program calls `shards_fork` before it starts a thread. Shard 0 ends the others with `shards_stop`, and they are killed if it ends without. The shards are not pinned to cores.
+
+`@vesper/prism-uring` (`packages/vesper-prism-uring`) serves a `Server` over `io_uring`, on Linux. `uring_new` makes a ring, and `uring_serve` repeats a turn that waits for completions and for the listener, accepts, calls the handler and asks the kernel for the next reads and writes. A connection's bytes go through its pipe, as they do under `@vesper/prism-tls`, and `server_pump` lends the pipes to the layer that fills and drains them, which for plain HTTP is `uring_plain`. The ring accepts with `accept`, keeps one read and one write of a connection in the kernel at a time, and cancels them before it closes a connection that the server has let go. The kernel reads into and writes from buffers that the driver owns, so bytes are copied between them and the pipe. A shard makes its own ring. For TLS, `secure_pump` of `@vesper/prism-tls` is the layer: a turn is `uring_receive`, `secure_pump`, `server_answer`, `secure_pump` and `uring_send` on `secure.server`. `serve`, without a ring, waits with `poll`.
+
+`res.until_cancelled(inout state, work)` runs `work` with a handler for Pulse's `Cancel`: the first `Cancel::check()` made after the request is past its deadline, or its client has closed or reset the connection, gives the work up, and the call returns `None`. What the work had changed stays changed, and the handler still holds its responder. `work` can perform no effect besides `Cancel` (#link("https://github.com/robot-head/vesper/issues/12164")[issue 12164]). A handler whose work has other effects handles `Cancel` itself, asking `peer_stream_reset` and `deadline_passed` in its clause. Nothing cancels work that does not ask.
 
 
 == 37. Vesper Chorus: Choreographic Consensus and Zero-Copy RDMA
 <ch-34>
 #chapter-deck[Session Endpoints, RDMA Lifetimes, Protocol Projection, and Quorum Models]
 
-*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects `@choreography` protocols into dual `Session` endpoints. `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
+*Vesper Chorus* (`@vesper/chorus`, Vesper-only in `packages/vesper-chorus`) covers consensus, session-typed RPC, and RDMA (`ibverbs`, RoCEv2, and CXL). Drawing on _Choreographic Programming_ (PLDI 2026, #link(<ch-1>)[Chapter 1]) and multiparty session types, it projects a `@choreography` protocol into one function for each role (#link(<ch-34-3>)[Section 37.3]). `RdmaRegion` and `InFlightRdmaWrite` track memory-registration obligations, and Lean 4 models check Raft/Paxos quorum intersection. Endpoint typing and quorum lemmas do not by themselves establish distributed liveness or safe hardware revocation.
 
 === 37.1 Deadlock-Free Session Typing, RDMA Registration, and Consensus Guarantees
 <ch-34-1>
-`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The WASI macro runs with `macro_emits_effects = []` (#link(<ch-6-4>)[Section 7.4]) and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
+`@choreography` generates role-local code from one global protocol via endpoint projection (EPP). The compiler builds the projection in, and rejects unmergeable branches when an uninvolved participant cannot tell which path was taken. Deadlock freedom still depends on the protocol fragment, projection theorem, and communication assumptions; dual endpoint types alone do not establish it for a deployed system.
 
 Chorus types every protocol channel as a `Mode::Linear` `Session[P]` obligation stepping through `Send[Msg, Next]`, `Recv[Msg, Next]`, `Select[L, R]`, `Offer[L, R]`, and `End`. Under Theorem 2 and #link(<ch-4>)[Chapter 4]'s `[T-Let]` Resumption Frame Condition, every channel must reach `End` or transition explicitly onto a fault-recovery handler on transport failure (`NetFail`). Dropped mid-handshake streams and out-of-order replies fail at compile time.
 
 In Rust `ibverbs` wrappers, registering a memory region (`ibv_reg_mr`) and posting one-sided `IBV_WR_RDMA_WRITE` work requests requires `unsafe` or heap `Arc` guards because mutating or dropping host buffers before the RNIC posts a Completion Queue Entry (`ibv_wc`) causes DMA corruption or PCIe faults. Chorus allocates registered regions in Hardware Domain 1 (`DmaSlab` 2 MiB hugepages, #link(<ch-12-3>)[Section 13.3]) and returns a `Mode::Linear` `InFlightRdmaOp[B]` token on Queue Pair submission so host memory stays live and unaliased until *Vesper Pulse* harvests the RNIC completion.
 
-Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed.
+Because `ChorusNet` and `RdmaQp` are ordinary lexical effects (`eff [...]`), `vesper test --sim` (#link(<ch-14-6>)[Section 15.6]) runs unmodified 5-node and 7-node Raft/Paxos clusters in a single OS thread, replaying asymmetric network partitions, reordered RPC frames, stale-leader clock drift, and silent RNIC responder timeouts from one 64-bit PRNG seed. `@vesper/chorus-sim` runs such clusters on the SimPulse scheduler: `run_cluster` for Raft and `run_paxos` for Multi-Paxos.
 
 Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) translates projected Chorus roles into `EffM` state machines and checks *Election Safety* (at most one leader per term) and *Log-Matching* via quorum-intersection arithmetic (`omega`).
 
@@ -11665,7 +11736,7 @@ linear effect RdmaQp {
 
 === 37.3 Endpoint Projection (`@choreography`) for Zero-Copy Quorum Replication
 <ch-34-3>
-A single `@choreography` block lets Vesper Forge (`@vesper/loom-host`) project synchronized `Leader` and `Follower` functions without global-heap allocation:
+A single `@choreography` function is projected into synchronized `Leader` and `Follower` functions:
 
 ```
 copy struct AppendAck {
@@ -11675,13 +11746,21 @@ copy struct AppendAck {
     accepted: WireFlag8,
 }
 
-// Global choreography: verified mergeable & projected to `Leader` and `Follower` endpoints in <80us!
-@choreography(roles = [Leader, Follower])
+// The transport is an effect: the program declares it and handles it.
+effect ReplicaLink {
+    fn write_ring_va(to: u64, hdr: RaftAppendWireHeader, batch_dma: DmaSlice);
+    fn await_ring_va(from: u64, ring_va: RemoteSlotGrant);
+    fn send_ack(to: u64, ack: AppendAck);
+    fn recv_ack(from: u64) -> AppendAck;
+}
+
+// Lowered to `raft_replicate_slot_leader` and `raft_replicate_slot_follower`.
+@choreography(roles = [Leader, Follower], via = ReplicaLink)
 fn raft_replicate_slot(
     Leader.hdr: RaftAppendWireHeader,
     Leader.batch_dma: DmaSlice,
     Follower.ring_va: RemoteSlotGrant,
-) -> Leader.AppendAck {
+) -> Leader.AppendAck eff [ReplicaLink] {
     // 1. One-sided RDMA WRITE_WITH_IMM delivers payload into Follower's dedicated single-flight slot
     //    and posts a CQ completion fence before Follower snapshots/revokes the Type-2 Memory Window:
     rdma_write_imm Leader.(hdr, batch_dma) -> Follower.ring_va;
@@ -11689,7 +11768,17 @@ fn raft_replicate_slot(
     let Follower.ack: AppendAck = Follower.fence_snapshot_persist_and_ack(sink ring_va);
     comm Follower.ack -> Leader
 }
+```
 
+`@choreography(roles = [..], via = E)` lowers the function once for each role. Role `R`'s function is named `f_r`, takes the `R.` parameters and returns a value only if the result type is `-> R.T`. Every statement of the body names the role that runs it, and each function keeps its own:
+
+- `comm A.x -> B;` calls `E::send_x` in `A` and binds `x` to `E::recv_x` in `B`. Both pass the other role's place in `roles`. As the body's last statement, what `B` receives is its result.
+- `rdma_write_imm A.(x, y) -> B.z;` calls `E::write_z` in `A` and `E::await_z` in `B`.
+- `if A.condition { .. } else { .. }` is a choice that `A` makes. `select A -> B;` at the start of both branches tells `B` which way it went (`E::choose` and `E::chosen`). A role that is not told has to do the same in both branches, or the compiler rejects the choreography.
+
+Any handler of `E` is a transport, so one protocol runs over RDMA, a session, or a scripted test.
+
+```
 // Projected Leader quorum driver combining local WAL write (Section 1.4) + parallel RDMA fan-out:
 fn commit_quorum_batch(
     inout node.{term, commit_index, peers}: RaftLeaderState,
@@ -11764,7 +11853,7 @@ theorem election_safety (bs : Ballots) (c₁ c₂ : Nat)
 
 === 37.5 Self-Hosted Endpoint Projection and Mergeability Verifier (`@vesper/chorus`)
 <ch-34-5>
-`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, and deterministic `SimNet` fault injection.
+`@vesper/chorus` (`packages/vesper-chorus`) is a pure Vesper package implementing the `@choreography` front end, Endpoint Projection (EPP) into role-local `Session[P]` state machines, knowledge-of-choice branch mergeability verification (`Offer`-tree structural merging for uninvolved third roles), binary session duality checking (`raft_replicate_slot_session_dual`), Raft log/election engines, a Multi-Paxos server (module `paxos`), and deterministic `SimNet` fault injection. A Multi-Paxos server turns messages and timeouts into messages; `run_paxos` in `@vesper/chorus-sim` runs a seeded cluster of them under lost, repeated and reordered messages, two-way and one-way partitions, skewed clocks and crashes, reports a slot for which two servers learn different values, and replays a run from its journal.
 
 
 == 38. Vesper Quarry: Hermetic SQL, Buffer Pools, and AoSoA Execution
@@ -12179,7 +12268,7 @@ linear enum Msg {
 }
 
 // 1. Declarative view over shared `in` projections—compiles to WinUI 3, GTK 4, and SwiftUI!
-@view // WASI wasm32-wasip2 Vesper Forge macro (emits_effects = [], <50us expansion)
+@view // expanded by the compiler; Section 40.12 gives the elements it accepts
 fn app_view(in app.{topics, selected_topic, filter_query, records}: InspectorApp)
     -> impl View[InspectorApp, Msg] eff [Theme]
 {
@@ -12718,6 +12807,45 @@ end Vesper.AuraWeb
 
 `@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
+
+=== 40.12 The `@view` Attribute
+<ch-37-12>
+`@view` turns a function whose body describes a window into ordinary code over `@vesper/aura::builder`. The compiler expands it, in a package that depends on `@vesper/aura`:
+
+```vesper
+enum Msg {
+    Named(String),
+    Add,
+}
+
+@view
+fn page(in m: Model) -> View[Msg] {
+    VStack("Guest list") {
+        TextField("Name", value: m.name.as_slice(), on_change: Msg::Named)
+        HStack("Actions") {
+            Button("Add", on_press: Msg::Add, enabled: !m.name.is_empty())
+        }
+        if m.count == 0 {
+            Text("No guests yet")
+        }
+    }
+}
+```
+
+The return type is `View[Msg]`, where `Msg` is the type of the messages the window sends. The body holds elements and `if` statements, with `else` and `else if`, over more elements.
+
+#table(
+    columns: 3,
+    [*Element*], [*Arguments*], [*Shows*],
+    [`VStack`, `HStack`], [an optional name; elements in braces], [its elements one above another, or side by side],
+    [`Text`], [a string], [a label],
+    [`Button`], [a label, `on_press:` a message], [a button],
+    [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
+)
+
+Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
+
+`@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. `packages/vesper-aura-gtk/examples/guest-list` is such an application on GTK 4.
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
 <ch-38>
@@ -15301,6 +15429,8 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [A separate model pairs exports by position and checks target and layout metadata as well. Every old slot must pass. The check composes across releases and permits additional slots at the end.],
   [#_evidence("ExportCorrespondence", "Catalogue.ordered_signatures", "Catalogue.table_preserved", "Catalogue.lookups", "Catalogue.slot_client")],
   [For numbered slots, any sequence of known lookups retains its signatures, including repeated requests. The passing mode, field access bounds and client predicate hold for each matched slot. The caller supplies the metadata and the address limit.],
+  [#_evidence("LoomCorrespondence", "is_some_eq", "is_none_eq", "slot_entry", "entry_some", "entry_slot", "cx_entry", "fx_entry", "set_slot_size", "set_slot_read")],
+  [The emitted table reads return the entry a slot holds, absent past the end of the table. An emitted write inside the table changes the slot it selects and no other.],
   [#_evidence("LoomCorrespondence", "Step.before", "enter", "seed_step", "seeded", "done", "pop")],
   [At each queue boundary, the extracted executable equations and fuel companion advance to the same next state or return the exhausted queue.],
   [#_evidence("LoomCorrespondence", "visit", "visited", "bit_step", "next_parent")],
@@ -15355,7 +15485,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [From valid forward records, initial rows and declaration spans, the emitted reverse index, worklist and scans recover finite-path uses and the ceiling and budget decision.],
   [#_evidence("LoomCorrespondence", "inactive_node", "inactive_edge", "node_call", "edge_call", "NodeRun.unique", "EdgeRun.unique")],
   [At the report boundary, inactive checks leave the state unchanged and live checks invoke the collector with the selected row and span. Each result is unique.],
-  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "live_name", "selected_dependency", "live_link")],
+  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "selected_dependency", "live_link")],
   [For valid packed records, the emitted selectors recover each chosen manifest and every live occurrence of a dependency.],
   [#_evidence("LoomCorrespondence", "view_span", "view_scratch", "view_active", "view_accept")],
   [Indexing and propagation preserve the declaration data, scratch space and meaning of a successful scan.],

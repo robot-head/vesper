@@ -348,15 +348,16 @@ struct Traps {
     offsets: ChunkSeq[u64],
     messages: ChunkSeq[u64],
     codes: ChunkSeq[u64],
-    // The `@stack_limit` functions: each one's symbol (a span of the log)
-    // and the bytes it allows.
+    // The functions with a stack budget: each one's symbol (a span of the
+    // log), the bytes it allows, and whether an `@isr` set them (1).
     limited: ChunkSeq[Span],
     limits: ChunkSeq[u64],
+    budgeted_isr: ChunkSeq[u64],
 }
 
 // Read the per-function log of `freestanding_object`: per function its id,
-// symbol, code, trap words (offset and raw code pairs), frame size and
-// `@stack_limit` bytes (0 without one).
+// symbol, code, trap words (offset and raw code pairs), frame size, stack
+// budget in bytes (0 without one) and whether an `@isr` set it.
 fn read_traps(in log: Slice[u8], count: u64, inout bad: bool) -> Traps {
     let mut traps = Traps {
         entry_id: 0,
@@ -367,6 +368,7 @@ fn read_traps(in log: Slice[u8], count: u64, inout bad: bool) -> Traps {
         codes: ChunkSeq::new[u64](),
         limited: ChunkSeq::new[Span](),
         limits: ChunkSeq::new[u64](),
+        budgeted_isr: ChunkSeq::new[u64](),
     };
     let mut r = Reply { pos: 0, bad: false };
     for _ in 0..count {
@@ -402,9 +404,11 @@ fn read_traps(in log: Slice[u8], count: u64, inout bad: bool) -> Traps {
         }
         let _frame_size = r.word(in log);
         let limit = r.word(in log);
+        let isr = r.word(in log);
         if limit != 0 {
             traps.limited.push(symbol);
             traps.limits.push(limit);
+            traps.budgeted_isr.push(isr);
         }
     }
     bad = r.bad;
@@ -417,6 +421,7 @@ fn runtime_request(in board: Board, in result: (u64, u64), in traps: Traps) -> C
     push64(inout q, board.target);
     push64(inout q, board.uart);
     push64(inout q, board.uart_base);
+    push64(inout q, board.ram_base +% RAM_BYTES);
     put_str(inout q, in ENTRY_NAME.as_bytes());
     push64(inout q, traps.entry_id);
     push64(inout q, kind);
@@ -515,6 +520,7 @@ fn linked(
         let function = traps.limited.try_get(i).unwrap_or(Span { start: 0, end: 0 });
         put_str(inout s, in log[function.start..function.end]);
         push64(inout s, traps.limits.try_get(i).unwrap_or(0));
+        push64(inout s, traps.budgeted_isr.try_get(i).unwrap_or(0));
     }
     let stack_reply = freestanding_stack(in s.as_slice());
     let mut depth = Reply { pos: 0, bad: false };
