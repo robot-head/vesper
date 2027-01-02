@@ -497,6 +497,185 @@ impl Facts {
         (0, 0, 0)
     }
 
+    // The inequality a successful branch of this comparison establishes.
+    fn comparison_edge(in self, from: u32, to: u32, op: u64, a: u32, b: u32, truth: bool) -> Edge {
+        let swapped = op == B_GT || op == B_GE;
+        let strict = op == B_LT || op == B_GT;
+        let (l, r) = if swapped { (b, a) } else { (a, b) };
+        if truth {
+            Edge { from, to, lhs: l, rhs: r, strict }
+        } else {
+            Edge { from, to, lhs: r, rhs: l, strict: !strict }
+        }
+    }
+
+    // A comparison exactly at the end of its block, not a guessed value
+    // of a read or an arbitrary phi argument.
+    fn last_comparison(in self, in f: Fun, block: u32, v: u32) -> (u64, u32, u32) {
+        let k = f.block(w(block));
+        if k.ic == 0 {
+            return (0, 0, 0);
+        }
+        let at = add(w(k.i0), w(k.ic)) -% 1;
+        let d = f.inst(at);
+        if self.def(v) != Option::Some(at)
+            || d.dest != v
+            || d.op != OP_BINARY
+            || d.sub < B_LT
+            || d.sub > B_GE
+            || !unsigned_word(in f, d.a)
+            || !unsigned_word(in f, d.b)
+        {
+            return (0, 0, 0);
+        }
+        (d.sub, d.a, d.b)
+    }
+
+    // Only scalar reads, constants and pure arithmetic in the evaluated
+    // arm. Reject moves of nonword values, indirect effects, and drops.
+    fn scalar_arm(in self, in f: Fun, b: u32) -> bool {
+        let k = f.block(w(b));
+        for j in 0..w(k.ic) {
+            let i = f.inst(add(w(k.i0), j));
+            if f.has_call_slot(i.dest) {
+                return false;
+            }
+            if i.op == OP_READ {
+                if !unsigned_word(in f, i.dest)
+                    || (wrapping_u8(i.sub) != TyPass::In && wrapping_u8(i.sub) != TyPass::Sink)
+                {
+                    return false;
+                }
+            } else if i.op != OP_INT && i.op != OP_BINARY {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The short-circuit arm and the evaluated arm jump to the exact same
+    // single-parameter join. The join branches on that parameter, and only
+    // the edge opposite the constant arm implies both comparisons.
+    fn short_circuit_from(
+        inout self,
+        in f: Fun,
+        join: u32,
+        k: Blk,
+        constant: u32,
+        right: u32,
+    ) -> bool {
+        if constant == right || constant == join || right == join {
+            return false;
+        }
+        let ck = f.block(w(constant));
+        let rk = f.block(w(right));
+        if ck.term != T_JUMP
+            || ck.yes != join
+            || ck.tn != 1
+            || ck.pn != 0
+            || ck.ic != 1
+            || rk.term != T_JUMP
+            || rk.yes != join
+            || rk.tn != 1
+            || rk.pn != 0
+        {
+            return false;
+        }
+        let ci = f.inst(w(ck.i0));
+        if (ci.op != Word::BoolFalse && ci.op != Word::BoolTrue)
+            || ci.dest != f.at(w(ck.t0))
+            || self.def(ci.dest) != Option::Some(w(ck.i0))
+            || f.has_call_slot(ci.dest)
+            || self.g.npreds(w(constant)) != 1
+        {
+            return false;
+        }
+        let left = self.g.pred(w(constant), 0);
+        if left == constant || left == right || left == join || !self.g.only_pred(w(right), left) {
+            return false;
+        }
+        let lk = f.block(w(left));
+        let truth = ci.op == Word::BoolFalse;
+        if lk.term != T_BRANCH
+            || (
+                if truth {
+                    lk.no != constant || lk.yes != right
+                } else {
+                    lk.yes != constant || lk.no != right
+                }
+            )
+        {
+            return false;
+        }
+        let target = if truth { k.yes } else { k.no };
+        if target == join
+            || target == left
+            || target == right
+            || target == constant
+            || !self.g.only_pred(w(target), join)
+            || f.join_slots(w(left))
+            || f.join_slots(w(constant))
+            || f.join_slots(w(right))
+            || f.join_slots(w(join))
+            || !self.scalar_arm(in f, right)
+        {
+            return false;
+        }
+        for b in f.drop_b.as_slice() {
+            if b == left || b == constant || b == right || b == join {
+                return false;
+            }
+        }
+        let (lop, la, lb) = self.last_comparison(in f, left, lk.tv);
+        let (rop, ra, rb) = self.last_comparison(in f, right, f.at(w(rk.t0)));
+        if lop == 0 || rop == 0 {
+            return false;
+        }
+        // Keep the original comparison sites for all stability/path queries.
+        // The common edge target is reached only from this branch, so its
+        // dominator subtree is exactly where both facts hold.
+        let left_edge = self.comparison_edge(left, target, lop, la, lb, truth);
+        let right_edge = self.comparison_edge(right, target, rop, ra, rb, truth);
+        self.edges.push(left_edge);
+        self.edges.push(right_edge);
+        true
+    }
+
+    fn short_circuit_edges(inout self, in f: Fun, join: u32, k: Blk) {
+        if k.ic != 0
+            || k.pn != 1
+            || f.at(w(k.p0)) != k.tv
+            || self.param_block(k.tv) != Option::Some(join)
+            || self.param_index(k.tv) != 0
+            || self.g.npreds(w(join)) != 2
+        {
+            return;
+        }
+        let first = self.g.pred(w(join), 0);
+        let second = self.g.pred(w(join), 1);
+        if !self.short_circuit_from(in f, join, k, first, second) {
+            let added = self.short_circuit_from(in f, join, k, second, first);
+        }
+    }
+
+    // The synthetic edges prove direct accesses; loop versioning still
+    // uses only the adjacent comparison edges from find_edges.
+    pub fn add_short_circuit_edges(inout self, in f: Fun) {
+        for j in 0..self.g.order.len() {
+            let join = u32_at(in self.g.order, j);
+            let k = f.block(w(join));
+            if k.term == T_BRANCH && k.yes != k.no {
+                self.short_circuit_edges(in f, join, k);
+            }
+        }
+    }
+
+    pub fn retain_original_edges(inout self.{edges}, count: u64) {
+        if count < self.edges.len() {
+            self.edges.resize(count, Edge { from: 0, to: 0, lhs: 0, rhs: 0, strict: false });
+        }
+    }
+
     fn find_edges(inout self, in f: Fun) {
         for j in 0..self.g.order.len() {
             let d = u32_at(in self.g.order, j);

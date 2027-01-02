@@ -1,0 +1,154 @@
+// Exact typed Program rows; tests both normal wire encoder+decoder and
+// the direct Program-to-Fun path used by native bounds hoisting.
+use self::encode::{build_fun_direct, encode_fun, type_cache};
+use @vesper/check-data::input::ctx_new;
+use @vesper/place-ir::{BlockRow, FnRow, InstRow, Lit, Op, Program, Tag, Term, program_new};
+use self::fun::{Fun, read_fun};
+use self::words::Word;
+
+test {
+    fn word(inout p.{ops, tags}: Program, value: u64, tag: u8) {
+        p.ops.push(value);
+        p.tags.push(tag);
+    }
+
+    fn literal(inout p: Program, dest: u32, ty: u32, kind: u64, payload: u64, payload_tag: u8) {
+        let at = p.ops.len();
+        word(inout p, kind, Tag::Raw);
+        word(inout p, payload, payload_tag);
+        word(inout p, 0, Tag::Raw);
+        p.insts.push(InstRow {
+            dest,
+            ty,
+            s0: 0,
+            s1: 0,
+            has_token: 0,
+            tin: 0,
+            tout: 0,
+            fallible: 0,
+            op: Op::Const,
+            a: at,
+            n: 3,
+        });
+    }
+
+    const BOOL_TRUE_WIRE: u8 = 18;
+    const BOOL_FALSE_WIRE: u8 = 17;
+
+    fn literal_rows(in f: Fun) -> bool {
+        f.nblocks() == 1
+            && f.block(0).ic == 5
+            && f.inst(0).dest == 0
+            && f.inst(0).op == BOOL_TRUE_WIRE
+            && f.inst(1).dest == 1
+            && f.inst(1).op == BOOL_FALSE_WIRE
+            && f.inst(2).op == Word::Int
+            && f.inst(2).lo == 42
+            && f.inst(2).hi == 0
+            && !f.inst(2).neg
+            && f.inst(3).op == Word::Other
+            && f.inst(4).op == Word::Other
+    }
+
+    fn encoder_result() -> u64 {
+        let mut c = ctx_new();
+        let no_items = ChunkSeq::new[u32]();
+        let bool_name = c.names.intern(in "bool".as_bytes());
+        let str_name = c.names.intern(in "Str".as_bytes());
+        let word_name = c.types.s_u64;
+        let bool_ty = c.types.named(bool_name, in no_items);
+        let str_ty = c.types.named(str_name, in no_items);
+        let u64_ty = c.types.named(word_name, in no_items);
+        let fn_name = c.names.intern(in "literal_rows".as_bytes());
+        let string = c.names.intern(in "text".as_bytes());
+        let mut p = program_new();
+
+        // Header: no parameters; result, effects, bounds, captures, five values.
+        let header = p.ops.len();
+        word(inout p, 0, Tag::Raw);
+        word(inout p, widen_u64(u64_ty), Tag::Type);
+        word(inout p, widen_u64(c.types.empty_row), Tag::Raw);
+        word(inout p, 0, Tag::Raw);
+        word(inout p, 0, Tag::Raw);
+        word(inout p, 5, Tag::Raw);
+        word(inout p, 0, Tag::Value);
+        word(inout p, widen_u64(bool_ty), Tag::Type);
+        word(inout p, 1, Tag::Value);
+        word(inout p, widen_u64(bool_ty), Tag::Type);
+        word(inout p, 2, Tag::Value);
+        word(inout p, widen_u64(u64_ty), Tag::Type);
+        word(inout p, 3, Tag::Value);
+        word(inout p, widen_u64(str_ty), Tag::Type);
+        word(inout p, 4, Tag::Value);
+        word(inout p, widen_u64(bool_ty), Tag::Type);
+        let header_len = p.ops.len() -% header;
+
+        // Block header: entry token, zero incoming tokens, outgoing token,
+        // zero block parameters.
+        let block_header = p.ops.len();
+        for _ in 0..4 {
+            word(inout p, 0, Tag::Raw);
+        }
+        let block_header_len = p.ops.len() -% block_header;
+
+        literal(inout p, 0, bool_ty, Lit::Bool, 1, Tag::Raw);
+        literal(inout p, 1, bool_ty, Lit::Bool, 0, Tag::Raw);
+        literal(inout p, 2, u64_ty, Lit::Int, 42, Tag::Raw);
+        literal(inout p, 3, str_ty, Lit::String, widen_u64(string), Tag::Name);
+        // Malformed internal boolean word is deliberately opaque.
+        literal(inout p, 4, bool_ty, Lit::Bool, 2, Tag::Raw);
+        let term = p.ops.len();
+        word(inout p, 2, Tag::Value);
+        p.blocks.push(BlockRow {
+            ha: block_header,
+            hn: block_header_len,
+            i0: 0,
+            ic: 5,
+            term: Term::Return,
+            ta: term,
+            tn: 1,
+        });
+
+        // No call/join slots or box drops.
+        let trailer = p.ops.len();
+        for _ in 0..5 {
+            word(inout p, 0, Tag::Raw);
+        }
+        p.fns.push(FnRow {
+            name: fn_name,
+            ha: header,
+            hn: header_len,
+            b0: 0,
+            bc: 1,
+            ta: trailer,
+            tn: p.ops.len() -% trailer,
+        });
+
+        let mut cache = type_cache(in c.names, in c.types);
+        let symbols = cache.symbols;
+        let encoded = encode_fun(in p, inout c.types, in c.names, inout cache, symbols, 0);
+        let decoded = read_fun(in encoded.as_slice());
+        let mut direct_cache = type_cache(in c.names, in c.types);
+        let direct_symbols = direct_cache.symbols;
+        let direct = build_fun_direct(
+            in p,
+            inout c.types,
+            in c.names,
+            inout direct_cache,
+            direct_symbols,
+            0,
+        );
+        if !literal_rows(in decoded) {
+            1
+        } else if !literal_rows(in direct) {
+            2
+        } else {
+            42
+        }
+    }
+
+    @test
+    fn test_bool_literals_use_exact_encoder_rows() -> bool {
+        encoder_result() == 42
+    }
+}
