@@ -141,7 +141,10 @@ use self::assemble::{FileMap, HOLE, PLACE, SugarOrigins, no_sugar_origins};
 use @vesper/check-names-packages::{
     Assembly,
     GraphKeys,
+    PlainRestCandidate,
     graph_keys,
+    plain_rest_candidate,
+    plain_rest_pair_coverage,
     assembly_begin_tests_bytes,
     assembly_failed_modules,
     assembly_parse_errors,
@@ -3809,6 +3812,18 @@ fn listed(in words: Slice[u64], word: u64) -> bool {
 // module a range of the arena) the modules' texts are those instead of
 // their files'.
 fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
+    assembly_envelope_with_root(in l, in texts, false, in "".as_bytes())
+}
+
+// Same actual source writer; only the checked preview path supplies a root
+// replacement. The normal and sugar callers keep exactly their old file
+// table and text paths. No graph bytes are modified after serialization.
+fn assembly_envelope_with_root(
+    in l: Ld,
+    in texts: ChunkSeq[u64],
+    replace_root: bool,
+    in replacement: Slice[u8],
+) -> ChunkSeq[u8] {
     let t = l.t.as_slice();
     let mut o: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let np = l.pkgs.len() / PKG;
@@ -3839,13 +3854,27 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
     }
     let nf = l.files.len() / FILE;
     put(inout o, nf);
+    let mut root_overlay_base: u64 = 0;
     for f in 0..nf {
         let a = f *% FILE;
         put_str(
             inout o,
             in t[w(in l.files.as_slice(), a)..w(in l.files.as_slice(), a +% FILE_DISPLAY_END)],
         );
-        put(inout o, w(in l.files.as_slice(), a +% FILE_BASE));
+        if replace_root {
+            put(inout o, root_overlay_base);
+            let length = if f == 0 {
+                replacement.len()
+            } else {
+                w(in l.files.as_slice(), a +% FILE_TEXT_END)
+                    -% w(in l.files.as_slice(), a +% FILE_TEXT)
+            };
+            // Same source-base recurrence as the ordinary loader and
+            // rebase_sugar_files, never the padded wire length.
+            root_overlay_base = root_overlay_base +% length +% 1;
+        } else {
+            put(inout o, w(in l.files.as_slice(), a +% FILE_BASE));
+        }
     }
     let nm = l.mods.len() / MODULE;
     put(inout o, nm);
@@ -3869,6 +3898,10 @@ fn assembly_envelope(in l: Ld, in texts: ChunkSeq[u64]) -> ChunkSeq[u8] {
         let file = w(in l.mods.as_slice(), a +% MOD_FILE);
         put(inout o, file);
         let fa = file *% FILE;
+        if replace_root && m == 0 {
+            put_str(inout o, in replacement);
+            continue;
+        }
         if !texts.is_empty() {
             let r = m *% RANGE;
             put_str(inout o, in t[w(in texts.as_slice(), r)..w(in texts.as_slice(), r +% 1)]);
@@ -3952,6 +3985,324 @@ fn foreign_type_rows(in l: Ld, np: u64) -> ChunkSeq[u64] {
         }
     }
     rows
+}
+
+// Use the already-loaded Ld and the actual ordinary source writer for
+// both graphs. The immutable argument makes restoration unnecessary:
+// no source/arena/file-base/session mutation or filesystem write occurs.
+// A caller may display the returned declaration only as a suggestion, not
+// an edit. The pending editor-host route must additionally verify the live
+// document/path and fresh package session before presenting it.
+fn plain_rest_loaded_preview(
+    in l: Ld,
+    in graph: Slice[u8],
+    in source: Slice[u8],
+    position: u64,
+) -> Option[PlainRestCandidate] {
+    if l.failed
+        || l.manifest_errors != 0
+        || l.tests
+        || !l.originals.is_empty()
+        || !l.contracts.is_empty()
+        || !l.lint_includes.is_empty()
+        || l.files.len() < FILE
+        || l.mods.len() < MODULE
+        || w(in l.mods.as_slice(), 0) != ROOT_PACKAGE
+        || w(in l.mods.as_slice(), MOD_FILE) != 0
+        || w(in l.mods.as_slice(), MOD_SEGS) != 0
+    {
+        return Option::None;
+    }
+    // No expanded, mapped, hole-declared or stale graph is substituted for
+    // the ordinary source envelope of these actual loaded tables.
+    let original = assembly_input(in l);
+    if !original.as_slice().eq(in graph) {
+        return Option::None;
+    }
+    let first = w(in l.files.as_slice(), FILE_TEXT);
+    let last = w(in l.files.as_slice(), FILE_TEXT_END);
+    if first > last || last > l.t.len() || !l.t.as_slice()[first..last].eq(in source) {
+        return Option::None;
+    }
+    let candidate = plain_rest_candidate(in graph, in source)?;
+    if position < widen_u64(candidate.marker_start) || position >= widen_u64(candidate.marker_end) {
+        return Option::None;
+    }
+    let mut proposed = assembly_envelope_with_root(
+        in l,
+        in ChunkSeq::new[u64](),
+        true,
+        in candidate.source.as_slice(),
+    );
+    put(inout proposed, 0);
+    if !plain_rest_pair_coverage(
+        in graph,
+        in proposed.as_slice(),
+        in source,
+        in candidate.source.as_slice(),
+    ) {
+        return Option::None;
+    }
+    Option::Some(candidate)
+}
+
+test {
+    fn plain_preview_fixture_module(
+        inout l: Ld,
+        package: u64,
+        in path: Str,
+        in display: Str,
+        in text: Str,
+    ) {
+        let first_segment = l.segs.len() / RANGE;
+        if !path.is_empty() {
+            let (a, b) = keep(inout l, in path.as_bytes());
+            l.segs.push(a);
+            l.segs.push(b);
+        }
+        let (ds, de) = keep(inout l, in display.as_bytes());
+        let (ts, te) = keep(inout l, in text.as_bytes());
+        let file = l.files.len() / FILE;
+        let base = if file == 0 {
+            0
+        } else {
+            let last = (file -% 1) *% FILE;
+            w(in l.files.as_slice(), last +% FILE_BASE)
+                +% (w(in l.files.as_slice(), last +% FILE_TEXT_END)
+                    -% w(in l.files.as_slice(), last +% FILE_TEXT))
+                +% 1
+        };
+        l.files.push(ds);
+        l.files.push(de);
+        l.files.push(ts);
+        l.files.push(te);
+        l.files.push(base);
+        l.mods.push(package);
+        l.mods.push(file);
+        l.mods.push(first_segment);
+        l.mods.push((l.segs.len() / RANGE) -% first_segment);
+    }
+
+    fn plain_preview_fixture(in root: Str) -> Ld {
+        let mut l = new_ld(false, false, ChunkSeq::new[u8](), false);
+        for name in ["@fixture/pkg", "@fixture/dep"] {
+            let (start, end) = keep(inout l, in name.as_bytes());
+            l.pkgs.push(start);
+            l.pkgs.push(end);
+            for _ in 2..PKG {
+                l.pkgs.push(0);
+            }
+            l.dep_rows.push(ChunkSeq::new[u64]());
+            l.opt_rows.push(ChunkSeq::new[u64]());
+        }
+        let (ds, de) = keep(inout l, in "@fixture/dep".as_bytes());
+        add_dependency(inout l, 0, ds, de, 1);
+        let (os, oe) = keep(inout l, in "@fixture/optional".as_bytes());
+        l.opts.push(0);
+        l.opts.push(os);
+        l.opts.push(oe);
+        if let Option::Some(rows) = l.opt_rows.try_get_mut(0) {
+            rows.push(0);
+        }
+        let (fs, fe) = keep(inout l, in "Foreign".as_bytes());
+        l.foreign.push(1);
+        l.foreign.push(fs);
+        l.foreign.push(fe);
+        plain_preview_fixture_module(inout l, 0, in "", in "lib.ves", in root);
+        plain_preview_fixture_module(
+            inout l,
+            0,
+            in "b",
+            in "b.ves",
+            in "pub fn f() {} pub fn g() {}",
+        );
+        plain_preview_fixture_module(inout l, 1, in "", in "dep/lib.ves", in "pub fn dep() {}");
+        l
+    }
+
+    // Independent literal oracle only for the ordinary existing writer's
+    // fixture. The proposed graph itself is never produced by this oracle.
+    fn plain_preview_expected(in root: Str, base_root_length: u64) -> ChunkSeq[u8] {
+        let b = "pub fn f() {} pub fn g() {}";
+        let mut graph = ChunkSeq::new[u8]();
+        put(inout graph, 2);
+        put_str(inout graph, in "@fixture/pkg".as_bytes());
+        put(inout graph, 1);
+        put_str(inout graph, in "@fixture/dep".as_bytes());
+        put(inout graph, 1);
+        put(inout graph, 1);
+        put_str(inout graph, in "@fixture/optional".as_bytes());
+        put_str(inout graph, in "@fixture/dep".as_bytes());
+        put(inout graph, 0);
+        put(inout graph, 0);
+        put(inout graph, 3);
+        put_str(inout graph, in "lib.ves".as_bytes());
+        put(inout graph, 0);
+        put_str(inout graph, in "b.ves".as_bytes());
+        put(inout graph, base_root_length +% 1);
+        put_str(inout graph, in "dep/lib.ves".as_bytes());
+        put(inout graph, base_root_length +% 1 +% b.as_bytes().len() +% 1);
+        put(inout graph, 3);
+        put(inout graph, 0);
+        put(inout graph, 0);
+        put(inout graph, 0);
+        put_str(inout graph, in root.as_bytes());
+        put(inout graph, 0);
+        put(inout graph, 1);
+        put_str(inout graph, in "b".as_bytes());
+        put(inout graph, 1);
+        put_str(inout graph, in b.as_bytes());
+        put(inout graph, 1);
+        put(inout graph, 0);
+        put(inout graph, 2);
+        put_str(inout graph, in "pub fn dep() {}".as_bytes());
+        put(inout graph, 1);
+        put(inout graph, 1);
+        put_str(inout graph, in "Foreign".as_bytes());
+        put(inout graph, 0);
+        graph
+    }
+
+    fn plain_preview_words_eq(in a: Slice[u64], in b: Slice[u64]) -> bool {
+        if a.len() != b.len() {
+            return false;
+        }
+        for i in 0..a.len() {
+            if a.try_get(i) != b.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_plain_preview_actual_writer_preserves_default_and_owned_tables() -> bool {
+        let root = "use self::b::..; fn main() { g(); f(); g(); }";
+        let named = "use self::b::{g, f}; fn main() { g(); f(); g(); }";
+        let l = plain_preview_fixture(in root);
+        let before = assembly_input(in l);
+        let expected = plain_preview_expected(in root, root.as_bytes().len());
+        if !before.as_slice().eq(in expected.as_slice()) {
+            return false;
+        }
+        let mut text_before = ChunkSeq::new[u8]();
+        text_before.extend(in l.t.as_slice());
+        let mut files_before = ChunkSeq::new[u64]();
+        files_before.extend(in l.files.as_slice());
+        let mut modules_before = ChunkSeq::new[u64]();
+        modules_before.extend(in l.mods.as_slice());
+        let Option::Some(preview) = plain_rest_loaded_preview(
+            in l,
+            in before.as_slice(),
+            in root.as_bytes(),
+            14,
+        ) else {
+            return false;
+        };
+        let independently_loaded = plain_preview_fixture(in named);
+        let independently_written = assembly_input(in independently_loaded);
+        let expected_named = plain_preview_expected(in named, named.as_bytes().len());
+        let mut proposed = assembly_envelope_with_root(
+            in l,
+            in ChunkSeq::new[u64](),
+            true,
+            in preview.source.as_slice(),
+        );
+        put(inout proposed, 0);
+        let after = assembly_input(in l);
+        preview.marker_start == 13
+            && preview.marker_end == 15
+            && preview.declaration.as_slice().eq(in "use self::b::{g, f};".as_bytes())
+            && preview.source.as_slice().eq(in named.as_bytes())
+            && independently_written.as_slice().eq(in expected_named.as_slice())
+            && proposed.as_slice().eq(in independently_written.as_slice())
+            && before.as_slice().eq(in after.as_slice())
+            && text_before.as_slice().eq(in l.t.as_slice())
+            && plain_preview_words_eq(in files_before.as_slice(), in l.files.as_slice())
+            && plain_preview_words_eq(in modules_before.as_slice(), in l.mods.as_slice())
+    }
+
+    fn test_plain_preview_default_writer_retains_existing_text_override_semantics() -> bool {
+        let root = "use self::b::..; fn main() { f(); }";
+        let named = "use self::b::{f}; fn main() { f(); }";
+        let mut l = plain_preview_fixture(in root);
+        let (a, b) = keep(inout l, in named.as_bytes());
+        let mut texts = ChunkSeq::new[u64]();
+        texts.push(a);
+        texts.push(b);
+        for m in 1..3 {
+            let file = w(in l.mods.as_slice(), m *% MODULE +% MOD_FILE);
+            texts.push(w(in l.files.as_slice(), file *% FILE +% FILE_TEXT));
+            texts.push(w(in l.files.as_slice(), file *% FILE +% FILE_TEXT_END));
+        }
+        // Existing nonempty texts override leaves the file table exactly as
+        // supplied by the loader; this control is not preview eligibility.
+        let emitted = assembly_envelope(in l, in texts);
+        let expected = plain_preview_expected(in named, root.as_bytes().len());
+        emitted.as_slice().eq(in expected.as_slice()[0..expected.len() -% 8])
+    }
+
+    fn plain_loaded_preview_declines(
+        in l: Ld,
+        in graph: Slice[u8],
+        in source: Str,
+        position: u64,
+    ) -> bool {
+        match plain_rest_loaded_preview(in l, in graph, in source.as_bytes(), position) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_plain_preview_declines_stale_forged_or_nonordinary_graph_without_mutation() -> bool {
+        let root = "use self::b::..; fn main() { f(); }";
+        let l = plain_preview_fixture(in root);
+        let graph = assembly_input(in l);
+        let mut changed = ChunkSeq::new[u8]();
+        changed.extend(in graph.as_slice());
+        // Append a real mapping row to the actual ordinary source stream.
+        put(inout changed, 1);
+        put(inout changed, 0);
+        put(inout changed, 0);
+        put(inout changed, 1);
+        put(inout changed, 0);
+        put(inout changed, 1);
+        put(inout changed, 1);
+        let unsupported = "use self::b::..; fn main() { E::A(); }";
+        let not_plain = plain_preview_fixture(in unsupported);
+        let unsupported_graph = assembly_input(in not_plain);
+        let mut corrupt = plain_preview_fixture(in root);
+        let _ = corrupt.files.try_set(FILE +% FILE_BASE, 123);
+        let corrupt_graph = assembly_input(in corrupt);
+        let other = plain_preview_fixture(in "use self::b::..; fn main() { g(); }");
+        let stale = assembly_input(in other);
+        let mut text_before = ChunkSeq::new[u8]();
+        text_before.extend(in l.t.as_slice());
+        let mut files_before = ChunkSeq::new[u64]();
+        files_before.extend(in l.files.as_slice());
+        if !plain_loaded_preview_declines(in l, in graph.as_slice(), in root, 15)
+            || !plain_loaded_preview_declines(
+                in l,
+                in graph.as_slice(),
+                in "use self::b::..; fn main() { g(); }",
+                14,
+            )
+            || !plain_loaded_preview_declines(in l, in stale.as_slice(), in root, 14)
+            || !plain_loaded_preview_declines(in l, in changed.as_slice(), in root, 14)
+            || !plain_loaded_preview_declines(
+                in not_plain,
+                in unsupported_graph.as_slice(),
+                in unsupported,
+                14,
+            )
+            || !plain_loaded_preview_declines(in corrupt, in corrupt_graph.as_slice(), in root, 14)
+        {
+            return false;
+        }
+        let after = assembly_input(in l);
+        after.as_slice().eq(in graph.as_slice())
+            && text_before.as_slice().eq(in l.t.as_slice())
+            && plain_preview_words_eq(in files_before.as_slice(), in l.files.as_slice())
+    }
 }
 
 // The graph's bytes `HostSession::assembled` takes: the input, then the `.vsys` libraries, the
