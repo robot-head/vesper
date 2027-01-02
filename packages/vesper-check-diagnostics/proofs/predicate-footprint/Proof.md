@@ -1,0 +1,132 @@
+# Source-linked symbolic predicate protected state
+
+The selected symbolic checker routines maintain the source product/pending pools,
+loan path, owned locals, unpacking state, and marker through predicate encoding,
+checking, and assumption. The correspondence concerns returned states of the
+normally emitted finite-fuel routines, including semantic refusal. A fuel
+exhaustion returns no state. The checker can legitimately change its Context,
+wire arena, wide-literal storage, proof status and proof budget.
+
+The source projection retains actual recursive `encode`, `constant_term`,
+`encode_pred`, `assume_pred`, and `check` bodies, the selected guards and
+scalar helpers, and the fresh/field product routines. The finite AST/metadata
+read adapters supply explicit resolved type, name, field, constant, expression
+and enum queries without changing Prover. The Context-only solver adapters
+supply explicit response data, not an assertion of actual SAT soundness.
+A Context result is copied into Prover only at the original projected
+assignment; the recursive full-Prover encoder response is derived by finite
+fuel induction, not assumed. The protected projection is not full Prover
+equality. No parser, arbitrary source typing, source semantic contract truth,
+or backend runtime equivalence is established.
+
+`CheckPredCommon_check` is the actual emitted check preservation theorem.
+Its proof uses each of the 44 emitted successor blocks and a finite fuel
+induction, together with the actual recursive encoder proof. The original
+bounded solver calls retain their Context state and actual branching on verdict.
+`ScalarCommon` establishes the same nonliteral scalar shape fit/settle
+identity and term read congruence. `FreshPublish` establishes exact successful
+finite product publication, append-only arena prefix and ordinal read,
+and pending prefix rollback by the actual product routines. The fresh
+producer's recursive full-state theorem and arbitrary field summary
+correctness are not established.
+
+## Source locks
+
+The projection uses the selected declarations from these current source files.
+The explicit read-only AST and Context adapters are independent fixture
+interfaces; matching source declarations do not imply the entire linked checker
+is extracted.
+
+| Path | Blob |
+|---|---|
+| packages/vesper-check-diagnostics/src/source_proof.ves | 50c405dba5d549578633d4dd3bfd522c913bd22a |
+| packages/vesper-ast/src/lib.ves | b24f4e8beccbee99e3bfaebefe87494698969822 |
+| packages/vesper-ast/src/generators.ves | 03f4c107561db525f508dc47fab6816103708c6a |
+| packages/vesper-ast/src/refined_values.ves | ad16687ab103ebe14a5b89e7b1f531be7608b549 |
+| packages/vesper-check-diagnostics/src/source_contracts.ves | a99ec19764a78386f7e7873bdd01b7460d2ec433 |
+| packages/vesper-sundance/src/terms.ves | 8eb32f8458b5b8628ffb0c13115de59a33daa8d8 |
+| packages/vesper-sundance/src/refine.ves | de92306f314063fea8d3fd0ddb50a49c459ea939 |
+| packages/vesper-sundance/src/word_proof.ves | e9680323a219be36458e138767885a87cd10f6cc |
+| packages/vesper-sundance/src/bitvec.ves | 842a70e2903d9f88bc9e3c81e88f2cdae2370911 |
+| packages/vesper-check-data/src/util.ves | f59de950d6c3d7f6269e5cef8f6536c6ac6b8f25 |
+
+## Replay
+
+Copy the Vesper block in `Replay.md` to a scratch `Native.ves` file,
+preserving the source bytes. Use bootstrap-4 (executable SHA-256
+`9221ead24b110205e5bc3f95bb6f670cf85be9a3c60835004060acae90adec38`) and
+Lean 4.37.1. Run the ordinary Vesper check and native build on this scratch
+unit; the entry returns 42 if all fixture controls pass. Its SHA-256 is
+`093db3421b970a4392c0acbc18b0971da637994b3437d5f71cea2043128a7921`. The fixtures cover explicit type and solver
+responses, field guards and ordinary/special product construction. They are
+not a full checker validation.
+
+For the proof input retain the exact source prefix before `fn fixture_type(`
+and append `fn main()->i32 {42}` followed by one LF. This only omits the
+fixture harness, leaving the selected source definitions unchanged. Save
+as `Common.ves` (SHA-256 `53a9551117f04530c73b23d21753fd4e20e0153b2aa13dff0204063c6b58cfd6`). Use the pinned
+`vesper check Common.ves --json` and
+`vesper emit Common.ves --emit lean`, writing the emitted text to
+`CommonHooks.lean` (SHA-256 `6ff774be46b114d57a73852cb36751700863915ace29db3462eeaf68b836df17`).
+
+To keep the Lean module memory bounded, partition the exact generated
+namespace body into twelve consecutive units; preserve every source line,
+including its LF. The body is the text immediately following the complete
+line `namespace «Vesper»` (and its LF), ending immediately before the final
+complete line `end «Vesper»`. The character counts below are Unicode
+characters, not UTF-8 byte offsets. Each partition ends on a declaration
+boundary, and a mutual block remains indivisible.
+
+| Module | Body characters | Body SHA-256 |
+|---|---:|---|
+| CHChunk0 | 169710 | 93f3c9a18ce83a8942f9e2b85aedfd6f2b16bffe58fa05f695ddcb0f7f47de59 |
+| CHChunk1 | 169950 | c3728b7bdc651d091ac2c4e3a98509142e0dbca18bd02ece83a48527f34a3f6e |
+| CHChunk2 | 169815 | cfed36d296c5bb4156ef76ec335d7a16290696765ccbbad00218ff9abcf99411 |
+| CHChunk3 | 169893 | b83be481a06f364da93a66da5a190800dc08c95f7f6a9e42c9152c0fcbe7611f |
+| CHChunk4 | 167724 | 3692140e68b1f93572bc9dc1e2694ecebe10a900a45ace48fa26443ca85d72ad |
+| CHChunk5 | 169989 | d0eae775574733dd41f8507d9e0e2212b3c54244cea1e387a6cace43a15ceedd |
+| CHChunk6 | 169708 | c6f9819d3452c352f35c5f02487b6bfed692cbcaf2eabd78b78bca5ec02305d7 |
+| CHChunk7 | 169678 | f622e692a4cd59a5c11831d586cba2fdaa63965b3fb95f44ecccb4dbc36bdc9a |
+| CHChunk8 | 100448 | bff9a6fa4ef85c3ff05c54a18314e6deaca22f1306fa185cbd553da6389ddf1c |
+| CHChunk9 | 169831 | 8d6771ca3e3ea1d3f4feaf265c9e8ecc16198e6207315d13d67bba2bdce06dde |
+| CHChunk10 | 153904 | ec6d4532e8e45956a83f1e69b9ba50db4057bbfce47ecdf6012cb3c3969406b5 |
+| CHChunk11 | 16590 | cc82745eca54ea8f243fed914bd121d11d476c2c66e6583a36cd5913b8fd48f5 |
+
+For each partition, add its header consisting of `import «Std»` for
+CHChunk0, otherwise `import CHChunk<i-1>`, then
+`set_option linter.unusedVariables false`, then `namespace «Vesper»`
+(each on its own line, LF). Append the exact body partition, then
+`end «Vesper»` and LF. After the namespace line of CHChunk4 only,
+insert the explicit proof-only existing-constructor witness
+`instance : Nonempty FieldDecl := ⟨FieldDecl.FieldPlain⟩`, followed by LF.
+No emitted routine body is altered. The original hash for that body is
+checked before inserting this witness. Compile CHChunk0 through CHChunk11
+in sequence with Lean `--trust=0 -DmaxRecDepth=32000`, writing each module's
+olean. Define `CommonHooksSplit.lean` in scratch with the single line
+`import CHChunk11` and LF, and compile it.
+
+Copy the adjacent Lean proof modules to that scratch directory (their
+basenames are their module names), and compile in the following order, with
+the scratch directory on `LEAN_PATH` and the same trust/depth settings.
+The module `#print axioms` reports expose dependencies of each named proof.
+
+- `EncoderComposition.lean`
+- `ConstantFootprint.lean`
+- `RecursiveFootprint.lean`
+- `PredCommon.lean`
+- `AssumePredCommon.lean`
+- `ScalarCommon.lean`
+- `CheckCommonSpec.lean`
+- `CheckCommonSteps0.lean`
+- `CheckCommonSteps1.lean`
+- `CheckCommonSteps2.lean`
+- `CheckCommonSteps3.lean`
+- `CheckCommonSteps4.lean`
+- `CheckCommonSteps5.lean`
+- `CheckCommonSteps6.lean`
+- `CheckCommonSteps7.lean`
+- `CheckCommonJoin.lean`
+- `FreshPublish.lean`
+
+The proof set is standalone, imports no other Chapter 1 proof branch, and
+does not change the manuscript acceptance gate.
