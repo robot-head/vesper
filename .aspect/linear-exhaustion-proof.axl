@@ -1,0 +1,995 @@
+"""Replay Chapter 1 criterion 18 linear generator exhaustion proofs and controls."""
+
+load("./lib/lean-audit.axl", "audit_code", "report_lines")
+load("./lib/lean-modules.axl", "LEAN_JOB_RESERVE_MIB", "LEAN_SINGLE_THREAD_FLAG", "MIB_PER_LEAN_JOB", "lean_file_imports", "lean_order", "run_lean_dag")
+load("./lib/process.axl", "capture", "check", "command", "exit_code", "memory_capped_workers", "root_path", "scratch_dir")
+load("./model-audit.axl", "audit_artifacts")
+
+_USAGE = "aspect manuscript linear-exhaustion-replay -- LEAN VESPER [WASMTIME]"
+_MIN_TOOLS = 2
+_MAX_TOOLS = 3
+_SUCCESS = 42
+_NON_SUCCESS_CHECK_EXIT = 1
+_STANDARD_AXIOMS = ["propext", "Classical.choice", "Quot.sound"]
+_NO_AXIOMS = " does not depend on any axioms"
+_AXIOM_LIST = " depends on axioms: ["
+
+_RESUMPTION_FIXTURE = "tests/vesper/for_sequences/linear_generator_transfers_linear_items_across_resumption.ves"
+_LINEAR_TRANSFER = "packages/vesper-stage2/src/linear_transfer.ves"
+_LINEAR_WALK = "packages/vesper-stage2/src/linear.ves"
+_OBSERVE = "packages/vesper-run/src/observe.ves"
+_UTIL = "packages/vesper-check-data/src/util.ves"
+_NAMES = "packages/vesper-check-data/src/names.ves"
+_TYPES = "packages/vesper-check-data/src/types.ves"
+_WORLD = "packages/vesper-check-data/src/world.ves"
+_OPS = "packages/vesper-place-ir-lower/src/ops.ves"
+_LINEAR_CORRESPONDENCE = "packages/vesper-stage2/proofs/LinearCorrespondence.lean"
+
+_LEAN_DIR = "lean/"
+_LEAN_EXT = ".lean"
+_OLEAN_EXT = ".olean"
+_PROOFS_DIR = "packages/vesper-stage2/proofs/"
+_LEAN_SCRATCH_PREFIX = "linear-exhaustion-"
+_MAX_IMPORT_DISCOVERY_STEPS = 512
+
+_FUEL_SUFFIX = "$fuel"
+_BLOCK_PREFIX = "$block_"
+_PARTIAL_DEF = "partial def "
+_TOTAL_DEF_PREFIXES = ["def ", "@[simp] def "]
+_DEF_PREFIXES = _TOTAL_DEF_PREFIXES + ["abbrev ", _PARTIAL_DEF]
+
+_KEEP_FUNCTIONS = [
+    "main",
+    "consume",
+    "tickets",
+    "delegated",
+    "_generator_frame_tickets::next",
+    "_generator_frame_tickets::$generator_exhaust",
+    "_generator_frame_delegated::next",
+    "_generator_frame_delegated::$generator_exhaust",
+]
+
+_PROOF_MODULES = [
+    ("LinearGeneratorCustody", 22),
+    ("LinearGeneratorResumptionProof", 6),
+    ("LinearGeneratorExtractProof", 2),
+    ("LinearGeneratorObserveProof", 7),
+    ("LinearGeneratorWitnessProof", 7),
+]
+
+_TRUNK_ROOT_PROOFS = [
+    _PROOFS_DIR + "LinearGeneratorCustody.lean",
+    _LINEAR_CORRESPONDENCE,
+    _PROOFS_DIR + "LinearGeneratorObserveProof.lean",
+    _PROOFS_DIR + "LinearGeneratorWitnessProof.lean",
+]
+
+_SPELLS_ORIGINAL = "start <= end && end <= self.text.len() && self.text[start..end].eq(in bytes)"
+_SPELLS_PROJECTED = """if start > end || end > self.text.len() { return false; }
+        for i in 0..bytes.len() {
+            if self.text.try_get(start +% i).unwrap_or(0) != bytes.try_get(i).unwrap_or(0) { return false; }
+        }
+        true"""
+
+_EQUAL_VALUED_TICKETS = """linear struct Ticket {
+    amount: u64,
+}
+
+fn consume(sink ticket: Ticket) -> u64 {
+    let Ticket { amount } = ticket;
+    amount
+}
+
+linear gen fn tickets(sink last: Ticket) -> Ticket {
+    let mut i: u64 = 0;
+    while i < 2 {
+        yield Ticket { amount: 14 };
+        i = wrapping_add(i, 1);
+    }
+    yield last;
+}
+
+linear gen fn delegated(sink last: Ticket) -> Ticket {
+    yield from tickets(sink last);
+}
+
+pub fn main() -> u64 {
+    let mut cursor = delegated(sink Ticket { amount: 14 });
+    let mut total: u64 = 0;
+    for ticket in inout cursor {
+        total = consume(sink ticket);
+        break;
+    }
+    for ticket in cursor {
+        total = wrapping_add(total, consume(sink ticket));
+    }
+    total
+}
+"""
+
+_WITNESSLESS_BORROWED_STREAM = """linear struct Src { n: u64 }
+impl Src {
+    fn next(inout self) -> Option[u64] {
+        if self.n == 0 { return Option::None; }
+        let v = self.n;
+        self.n = 0;
+        Option::Some(v)
+    }
+}
+pub fn main() -> u64 {
+    let mut s = Src { n: 42 };
+    let mut total: u64 = 0;
+    for x in inout s { total = total +% x; }
+    let Src { n } = s;
+    total +% n
+}
+"""
+
+_CHAINED_DELEGATION = """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn leaf(sink last: Ticket) -> Ticket {
+    yield Ticket { amount: 10 };
+    yield Ticket { amount: 11 };
+    yield last;
+}
+linear gen fn mid(sink last: Ticket) -> Ticket {
+    yield from leaf(sink last);
+}
+linear gen fn top(sink last: Ticket) -> Ticket {
+    yield from mid(sink last);
+}
+pub fn main() -> u64 {
+    let mut c = top(sink Ticket { amount: 21 });
+    let mut total: u64 = 0;
+    for t in inout c {
+        total = total +% spend(sink t);
+        break;
+    }
+    for t in c {
+        total = total +% spend(sink t);
+    }
+    total
+}
+"""
+
+_RESUMPTIVE_EFFECT_GENERATOR = """linear effect Bonus {
+    fn bonus() -> u64;
+}
+linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn amounts(sink last: Ticket) -> u64 eff [Bonus] {
+    yield 10u64 +% Bonus::bonus();
+    yield spend(sink last) +% Bonus::bonus();
+}
+pub fn main() -> u64 {
+    let mut c = amounts(sink Ticket { amount: 18 });
+    let first = match handle Bonus in {
+        (inout c).next()
+    } with {
+        return x => x,
+        bonus(k) => k(7u64),
+    } {
+        Option::Some(v) => v,
+        Option::None => 0u64,
+    };
+    let second = match handle Bonus in {
+        (inout c).next()
+    } with {
+        return x => x,
+        bonus(k) => k(7u64),
+    } {
+        Option::Some(v) => v,
+        Option::None => 0u64,
+    };
+    handle Bonus in {
+        (sink c).drain()
+    } with {
+        return x => x,
+        bonus(k) => k(7u64),
+    };
+    first +% second
+}
+"""
+
+_DIRECT_EQUAL_TICKETS = """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+pub fn main() -> u64 {
+    let a = Ticket { amount: 14 };
+    let b = Ticket { amount: 14 };
+    let c = Ticket { amount: 14 };
+    spend(sink a) +% spend(sink b) +% spend(sink c)
+}
+"""
+
+_NEGATIVE_CONTROLS = [
+    ("omitted_sink_call", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 10 }; yield Ticket { amount: 32 }; }
+pub fn main() -> u64 {
+    let mut c = tickets();
+    let mut total: u64 = 0;
+    for t in inout c { total = total +% spend(t); break; }
+    for t in c { total = total +% spend(sink t); }
+    total
+}
+""", ["E0314"]),
+    ("unconsumed_borrowed_ticket", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 10 }; yield Ticket { amount: 32 }; }
+pub fn main() -> u64 {
+    let mut c = tickets();
+    let mut total: u64 = 0;
+    for t in inout c { break; }
+    for t in c { total = total +% spend(sink t); }
+    total
+}
+""", ["E0302", "E0302"]),
+    ("omitted_cursor_resumption", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 10 }; yield Ticket { amount: 32 }; }
+pub fn main() -> u64 {
+    let mut c = tickets();
+    let mut total: u64 = 0;
+    for t in inout c { total = total +% spend(sink t); break; }
+    total
+}
+""", ["E0302"]),
+    ("owned_loop_break", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 10 }; yield Ticket { amount: 32 }; }
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for t in tickets() { total = total +% spend(sink t); break; }
+    total
+}
+""", ["E0302"]),
+    ("double_use_ticket", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 21 }; }
+pub fn main() -> u64 {
+    let mut total: u64 = 0;
+    for t in tickets() { total = spend(sink t) +% spend(sink t); }
+    total
+}
+""", ["E0303"]),
+    ("double_use_cursor", """linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket { yield Ticket { amount: 42 }; }
+pub fn main() -> u64 {
+    let c = tickets();
+    let mut total: u64 = 0;
+    for t in c { total = total +% spend(sink t); }
+    for t in c { total = total +% spend(sink t); }
+    total
+}
+""", ["E0303"]),
+    ("witnessless_owned_linear_stream", """linear struct Src { n: u64 }
+impl Src {
+    fn next(inout self) -> Option[u64] {
+        if self.n == 0 { return Option::None; }
+        let v = self.n;
+        self.n = 0;
+        Option::Some(v)
+    }
+}
+pub fn main() -> u64 {
+    let s = Src { n: 42 };
+    let mut total: u64 = 0;
+    for x in s { total = total +% x; }
+    let Src { n } = s;
+    total +% n
+}
+""", ["E0302"]),
+    ("abort_across_live_linear_cursor", """effect Abort {
+    fn fail() -> Never;
+}
+linear struct Ticket { amount: u64 }
+fn spend(sink t: Ticket) -> u64 { let Ticket { amount } = t; amount }
+linear gen fn tickets() -> Ticket {
+    yield Ticket { amount: 10 };
+    yield Ticket { amount: 32 };
+}
+pub fn main() -> u64 {
+    handle Abort in {
+        let mut c = tickets();
+        let mut total: u64 = 0;
+        for t in inout c {
+            total = total +% spend(sink t);
+            Abort::fail();
+        }
+        for t in c {
+            total = total +% spend(sink t);
+        }
+        total
+    } with {
+        return x => x,
+        fail(k) => 42u64,
+    }
+}
+""", ["E0402"]),
+]
+
+_OBSERVE_HARNESS = """
+const HARNESS_KIND_TICKET: u32 = 101;
+const HARNESS_KIND_CURSOR: u32 = 102;
+const HARNESS_SUCCESS: u64 = 42;
+const HARNESS_FAIL_MINT: u64 = 1;
+const HARNESS_FAIL_SINK: u64 = 2;
+const HARNESS_FAIL_CONSUME: u64 = 3;
+const HARNESS_FAIL_IDEMPOTENT: u64 = 4;
+const HARNESS_FAIL_CURSOR: u64 = 5;
+
+fn empty_obs() -> Obs {
+    Obs {
+        chrono: false,
+        span: Option::None,
+        history: ChunkSeq::new[Observation](),
+        places: ChunkSeq::new[u64](),
+        sequences: ChunkSeq::new[u64](),
+        changed_sequence: Option::None,
+        on: false,
+        selective: false,
+        kinds: ChunkSeq::new[u32](),
+        borrow_func: Option::None,
+        matched: ChunkSeq::new[u64](),
+        borrowed: ChunkSeq::new[u64](),
+        borrowed_names: ChunkSeq::new[u32](),
+        entry_kinds: ChunkSeq::new[u32](),
+        states: ChunkSeq::new[u8](),
+        events: 0,
+        truncated: false,
+    }
+}
+
+pub fn main() -> u64 {
+    let mut o = empty_obs();
+    begin_chrono(inout o);
+    let ticket = obs_mint(inout o, HARNESS_KIND_TICKET);
+    let cursor = obs_mint(inout o, HARNESS_KIND_CURSOR);
+    if ticket != 1 || cursor != 2 || !obs_entry_live(in o, 0) || !obs_entry_live(in o, 1) {
+        return HARNESS_FAIL_MINT;
+    }
+    obs_sink(inout o, cursor);
+    if !obs_entry_live(in o, 1) || o.events != 2 {
+        return HARNESS_FAIL_SINK;
+    }
+    obs_consume(inout o, ticket);
+    if obs_entry_live(in o, 0) {
+        return HARNESS_FAIL_CONSUME;
+    }
+    let after_first = o.events;
+    obs_consume(inout o, ticket);
+    if o.events != after_first {
+        return HARNESS_FAIL_IDEMPOTENT;
+    }
+    obs_consume(inout o, cursor);
+    if obs_entry_live(in o, 1) || o.truncated {
+        return HARNESS_FAIL_CURSOR;
+    }
+    HARNESS_SUCCESS
+}
+"""
+
+_WITNESS_HARNESS = """
+const HARNESS_SLOTS: u64 = 16;
+const HARNESS_SUCCESS: u64 = 42;
+const HARNESS_FAIL_BORROW: u64 = 1;
+const HARNESS_FAIL_MOVE: u64 = 2;
+const HARNESS_FAIL_WITNESSLESS: u64 = 3;
+const HARNESS_FAIL_LINEAR_FRAME: u64 = 4;
+const HARNESS_FAIL_AFFINE_FRAME: u64 = 5;
+const HARNESS_FAIL_BORROW_BREAK: u64 = 6;
+const HARNESS_FAIL_OWNED_BREAK: u64 = 7;
+
+pub fn main() -> u64 {
+    let (s1, reuse1) = use_whole(Own::Live, false);
+    if s1 != Own::Live || reuse1 || !state_debt(s1, false) {
+        return HARNESS_FAIL_BORROW;
+    }
+    let (s2, reuse2) = use_whole(Own::Live, true);
+    let (_, reuse3) = use_whole(s2, true);
+    if s2 != Own::Moved || reuse2 || state_debt(s2, false) || !reuse3 {
+        return HARNESS_FAIL_MOVE;
+    }
+    let mut names = names_sized(HARNESS_SLOTS);
+    let sym_state = names.intern(in "$generator_state".as_bytes());
+    let sym_n = names.intern(in "n".as_bytes());
+    let sym_src = names.intern(in "Src".as_bytes());
+    let sym_lin = names.intern(in "_generator_frame_tickets".as_bytes());
+    let sym_aff = names.intern(in "_generator_frame_affine".as_bytes());
+    let mut adts = ChunkSeq::new[Adt]();
+    adts.push(Adt { name: sym_src, mode: TyMode::Linear, ga: 0, gn: 0, va: 0, vn: 1, is_enum: false, tile: 0, span_zero: false });
+    adts.push(Adt { name: sym_lin, mode: TyMode::Linear, ga: 0, gn: 0, va: 1, vn: 1, is_enum: false, tile: 0, span_zero: false });
+    adts.push(Adt { name: sym_aff, mode: TyMode::Affine, ga: 0, gn: 0, va: 2, vn: 1, is_enum: false, tile: 0, span_zero: false });
+    let mut variants = ChunkSeq::new[Variant]();
+    variants.push(Variant { name: sym_src, fa: 0, fc: 1, named: true });
+    variants.push(Variant { name: sym_lin, fa: 1, fc: 1, named: true });
+    variants.push(Variant { name: sym_aff, fa: 2, fc: 1, named: true });
+    let mut fields = ChunkSeq::new[Field]();
+    fields.push(Field { name: sym_n, ty: 0, modality: 0, temperature: 0 });
+    fields.push(Field { name: sym_state, ty: 0, modality: 0, temperature: 0 });
+    fields.push(Field { name: sym_state, ty: 0, modality: 0, temperature: 0 });
+    let mut by_name = ChunkSeq::new[u32]();
+    by_name.resize(names.hashes.len() +% 1, 0);
+    by_name.try_set(w(sym_src), 1);
+    by_name.try_set(w(sym_lin), 2);
+    by_name.try_set(w(sym_aff), 3);
+    let world = World { adts, variants, fields, by_name };
+    if generator_cursor(in names, in world, sym_src) || linear_generator_cursor(in names, in world, sym_src) {
+        return HARNESS_FAIL_WITNESSLESS;
+    }
+    if !generator_cursor(in names, in world, sym_lin) || !linear_generator_cursor(in names, in world, sym_lin) {
+        return HARNESS_FAIL_LINEAR_FRAME;
+    }
+    if !generator_cursor(in names, in world, sym_aff) || linear_generator_cursor(in names, in world, sym_aff) {
+        return HARNESS_FAIL_AFFINE_FRAME;
+    }
+    let mut b_loops = ChunkSeq::new[Lp]();
+    b_loops.push(Lp { must_exhaust: false });
+    let mut lc_b = Lc { dead: false, loops: b_loops, fault: no_fault(), func: 0 };
+    leave_loop(inout lc_b, true, Ex { s0: 0, s1: 1 });
+    if lc_b.fault.code != LinearCode::None {
+        return HARNESS_FAIL_BORROW_BREAK;
+    }
+    let mut o_loops = ChunkSeq::new[Lp]();
+    o_loops.push(Lp { must_exhaust: true });
+    let mut lc_o = Lc { dead: false, loops: o_loops, fault: no_fault(), func: 0 };
+    leave_loop(inout lc_o, true, Ex { s0: 0, s1: 1 });
+    if lc_o.fault.code != LinearCode::StreamExit {
+        return HARNESS_FAIL_OWNED_BREAK;
+    }
+    HARNESS_SUCCESS
+}
+"""
+
+_MUTANT_OBSERVE_PRELUDE = """import ObserveExtract
+open Vesper
+namespace Mutant
+def obsConsumeCheck : Bool :=
+  let o0 := (begin_chrono default).2
+  let (ticket, o1) := obs_mint o0 101
+  let o2 := (obs_consume o1 ticket).2
+  !(obs_entry_live o2 0)
+"""
+
+_MUTANT_WITNESS_PRELUDE = """import StreamWitnessExtract
+open Vesper
+namespace Mutant
+def witnessFuel : Nat := 120
+def initialNameSlots : UInt64 := 16
+def asciiBytes (s : String) : Array UInt8 :=
+  (s.toList.map fun c => UInt8.ofNat c.toNat).toArray
+def checkWitnessCatalog : Bool :=
+  match «names_sized$fuel» (m := Option) witnessFuel initialNameSlots with
+  | none => false
+  | some n0 =>
+    match «Names::intern$fuel» (m := Option) witnessFuel n0 (asciiBytes "$generator_state") with
+    | none => false
+    | some (symState, n1) =>
+      match «Names::intern$fuel» (m := Option) witnessFuel n1 (asciiBytes "n") with
+      | none => false
+      | some (symN, n2) =>
+        match «Names::intern$fuel» (m := Option) witnessFuel n2 (asciiBytes "Src") with
+        | none => false
+        | some (symSrc, n3) =>
+          match «Names::intern$fuel» (m := Option) witnessFuel n3 (asciiBytes "_generator_frame_tickets") with
+          | none => false
+          | some (symLin, n4) =>
+            match «Names::intern$fuel» (m := Option) witnessFuel n4 (asciiBytes "_generator_frame_affine") with
+            | none => false
+            | some (symAff, n5) =>
+              let byName0 := Array.replicate (n5.hashes.size + 1) (0 : UInt32)
+              let byName1 := byName0.setIfInBounds symSrc.toNat 1
+              let byName2 := byName1.setIfInBounds symLin.toNat 2
+              let byName3 := byName2.setIfInBounds symAff.toNat 3
+              let world : World := {
+                adts := #[
+                  { name := symSrc, mode := 2, ga := 0, gn := 0, va := 0, vn := 1, is_enum := false, tile := 0, span_zero := false },
+                  { name := symLin, mode := 2, ga := 0, gn := 0, va := 1, vn := 1, is_enum := false, tile := 0, span_zero := false },
+                  { name := symAff, mode := 1, ga := 0, gn := 0, va := 2, vn := 1, is_enum := false, tile := 0, span_zero := false }
+                ],
+                variants := #[
+                  { name := symSrc, fa := 0, fc := 1, named := true },
+                  { name := symLin, fa := 1, fc := 1, named := true },
+                  { name := symAff, fa := 2, fc := 1, named := true }
+                ],
+                fields := #[
+                  { name := symN, ty := 0, modality := 0, temperature := 0 },
+                  { name := symState, ty := 0, modality := 0, temperature := 0 },
+                  { name := symState, ty := 0, modality := 0, temperature := 0 }
+                ],
+                by_name := byName3
+              }
+              («generator_cursor$fuel» (m := Option) witnessFuel n5 world symSrc == some false) &&
+              («linear_generator_cursor$fuel» (m := Option) witnessFuel n5 world symSrc == some false) &&
+              («generator_cursor$fuel» (m := Option) witnessFuel n5 world symLin == some true) &&
+              («linear_generator_cursor$fuel» (m := Option) witnessFuel n5 world symLin == some true) &&
+              («generator_cursor$fuel» (m := Option) witnessFuel n5 world symAff == some true) &&
+              («linear_generator_cursor$fuel» (m := Option) witnessFuel n5 world symAff == some false)
+def ownedBreakCheck : Bool :=
+  let lc : Lc := { dead := false, loops := #[⟨true⟩], fault := no_fault, func := 0 }
+  (leave_loop lc true ⟨0, 1⟩).2.fault.code == (10 : UInt8)
+"""
+
+_TOOL_FACTS_SCHEMA = "vesper.tool-facts/1"
+_TOOL_FACTS_FUEL = "100000"
+_CHRONO_STRIDE = 3
+_CHRONO_TAG_MINT = 0
+_CHRONO_TAG_UNPACK = 3
+_WASM_TARGET = "wasm32-wasip2"
+_WASM_INVOKE = "main()"
+
+def _require(ok, message):
+    if not ok:
+        fail(message)
+
+def _between(text, start, end):
+    _require(text.count(start) == 1 and text.count(end) == 1, "Missing or ambiguous boundary: " + start + " .. " + end)
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition(end)
+    _require(stop, "Reversed boundary: " + start + " .. " + end)
+    return start + body
+
+def _fn_block(text, start):
+    _require(text.count(start) == 1, "Missing or ambiguous definition: " + start)
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition("\n}")
+    _require(stop, "Unterminated definition: " + start)
+    return start + body + stop
+
+def _m_block(text, start):
+    _require(text.count(start) == 1, "Missing or ambiguous method: " + start)
+    _, _, tail = text.partition(start)
+    body, stop, _ = tail.partition("\n    }")
+    _require(stop, "Unterminated method: " + start)
+    return start + body + stop
+
+def _function_header(line):
+    stripped = line.lstrip()
+    for prefix in _DEF_PREFIXES:
+        if stripped.startswith(prefix + "«"):
+            name, closing, body = stripped.removeprefix(prefix + "«").partition("» ")
+            _require(closing and name and " := " in body, "Unexpected generated definition header: " + stripped[:80])
+            return prefix, name
+    return "", ""
+
+def _total_fuel_projection(source):
+    if _PARTIAL_DEF not in source:
+        return source
+    rows = [(line, _function_header(line)) for line in source.splitlines()]
+    owners = {}
+    for _, (prefix, name) in rows:
+        if name.endswith(_FUEL_SUFFIX):
+            owner = name[:-len(_FUEL_SUFFIX)]
+            _require(owner and prefix in _TOTAL_DEF_PREFIXES and owner not in owners, "Invalid fuel companion: " + name)
+            owners[owner] = True
+    omitted = {}
+    proof = []
+    for line, (prefix, name) in rows:
+        if name.endswith(_FUEL_SUFFIX):
+            proof.append(line)
+            continue
+        owner = name
+        if name.startswith(_BLOCK_PREFIX):
+            fn, _, index = name[len(_BLOCK_PREFIX):].rpartition("_")
+            if fn and index.isdigit():
+                owner = fn
+        if owner in owners:
+            _require(name not in omitted, "Duplicate executable declaration: " + name)
+            omitted[name] = True
+            continue
+        _require(prefix != _PARTIAL_DEF, "Missing total fuel companion for: " + name)
+        if line == "end" and proof and proof[-1] == "mutual":
+            proof.pop()
+        else:
+            proof.append(line)
+    _require(all([owner in omitted for owner in owners]), "Fuel companion lacks executable definition")
+    model = "\n".join(proof) + "\n"
+    _require(_PARTIAL_DEF not in model, "Unsupported partial declaration after projection")
+    return model
+
+def _audit_axioms(text, expected, label):
+    count = 0
+    for line in report_lines(text):
+        if line.endswith(_NO_AXIOMS):
+            count += 1
+        elif _AXIOM_LIST in line:
+            _, found, rest = line.partition(_AXIOM_LIST)
+            _require(found and rest.endswith("]"), "Malformed axiom report in " + label + ": " + line)
+            for axiom in rest[:-1].split(", "):
+                _require(axiom in _STANDARD_AXIOMS, "Unapproved axiom in " + label + ": " + line)
+            count += 1
+        elif line.strip():
+            fail("Unexpected Lean output in " + label + ": " + line)
+    _require(count == expected, "%s: %d axiom reports, expected %d" % (label, count, expected))
+
+def _compile_checked_lean(ctx, lean, cwd, env, src_rel, out_path, expected_axioms, reject_warnings):
+    args = ["-o", out_path, src_rel]
+    result = command(ctx, lean, args, cwd, env).stdout("piped").stderr("piped").spawn().wait_with_output()
+    combined = result.stdout + result.stderr
+    _require(result.status.success, "Lean compile failed for " + src_rel + "\n" + combined)
+    if reject_warnings:
+        _require(result.stderr.strip() == "" and "warning:" not in combined, "Unexpected Lean warnings in " + src_rel + "\n" + combined)
+    if expected_axioms != None:
+        _audit_axioms(result.stdout, expected_axioms, src_rel)
+
+def _observe_source(ctx, root):
+    util = ctx.std.fs.read_to_string(root + "/" + _UTIL)
+    obs = ctx.std.fs.read_to_string(root + "/" + _OBSERVE)
+    return "\n".join([
+        _fn_block(util, "pub fn inc("),
+        _fn_block(util, "pub fn w("),
+        _fn_block(util, "pub fn n32("),
+        _fn_block(util, "pub fn u32_at("),
+        _fn_block(util, "pub fn u8_at("),
+        _between(obs, "pub const MAX_RESOURCES:", "const FNV_OFFSET:"),
+        _between(obs, "pub copy struct Observation {", "pub fn obs_copy("),
+        _between(obs, "pub fn obs_mint(", "// A source binding is identified"),
+    ])
+
+def _witness_source(ctx, root, project_spells):
+    util = ctx.std.fs.read_to_string(root + "/" + _UTIL)
+    names = ctx.std.fs.read_to_string(root + "/" + _NAMES)
+    types = ctx.std.fs.read_to_string(root + "/" + _TYPES)
+    world = ctx.std.fs.read_to_string(root + "/" + _WORLD)
+    ops = ctx.std.fs.read_to_string(root + "/" + _OPS)
+    lt = ctx.std.fs.read_to_string(root + "/" + _LINEAR_TRANSFER)
+    lin = ctx.std.fs.read_to_string(root + "/" + _LINEAR_WALK)
+    spells = _m_block(names, "    pub fn spells(in self")
+    if project_spells:
+        _require(spells.count(_SPELLS_ORIGINAL) == 1, "Missing Names::spells slice equality")
+        spells = spells.replace(_SPELLS_ORIGINAL, _SPELLS_PROJECTED)
+    leave_guard = _between(lin, "fn leave_loop(inout lc: Lc, to_exit: bool, at: Ex) {", "            check_live(inout lc, frame.outer);") + "            let _ = frame;\n        }\n        Option::None => {}\n    }\n}"
+    return "\n".join([
+        lt,
+        "pub const NONE32: u32 = 4294967295;",
+        "const NO_ADT: u32 = 4294967295;",
+        "const NO_NAME: u32 = 4294967295;",
+        'pub const GENERATOR_STATE_FIELD: Str = "$generator_state";',
+        'const STREAM_RESULT: Str = "Option";',
+        _fn_block(util, "pub fn add("),
+        _fn_block(util, "pub fn inc("),
+        _fn_block(util, "pub fn inc32("),
+        _fn_block(util, "pub fn w("),
+        _fn_block(util, "pub fn n32("),
+        _fn_block(util, "pub fn u32_at("),
+        _between(names, "pub struct Names {", "pub fn names_new("),
+        _between(names, "pub fn names_sized(", "test {"),
+        "impl Names {\n" + "\n".join([
+            _m_block(names, "    pub fn start(in self"),
+            _m_block(names, "    pub fn end(in self"),
+            spells,
+            _m_block(names, "    fn grow(inout self"),
+            _m_block(names, "    fn grow_to(inout self"),
+            _m_block(names, "    pub fn lookup(in self"),
+            _m_block(names, "    pub fn intern(inout self"),
+            _m_block(names, "    fn intern_hashed(inout self"),
+        ]) + "\n}",
+        _fn_block(types, "pub enum TyKind:"),
+        _fn_block(types, "pub enum TyMode:"),
+        _fn_block(types, "pub copy struct TypeNode"),
+        _fn_block(types, "pub copy struct RowNode"),
+        "pub struct Types {\n    nodes: ChunkSeq[TypeNode],\n    items: ChunkSeq[u32],\n    rows: ChunkSeq[RowNode],\n}",
+        "impl Types {\n" + "\n".join([
+            _m_block(types, "    pub fn node(in self"),
+            _m_block(types, "    pub fn kind(in self"),
+            _m_block(types, "    pub fn name(in self"),
+            _m_block(types, "    pub fn arity(in self"),
+            _m_block(types, "    pub fn arg(in self"),
+            _m_block(types, "    pub fn row(in self"),
+        ]) + "\n}",
+        _fn_block(world, "pub copy struct Adt"),
+        _fn_block(world, "pub copy struct Variant"),
+        _fn_block(world, "pub copy struct Field"),
+        "pub struct World {\n    adts: ChunkSeq[Adt],\n    variants: ChunkSeq[Variant],\n    fields: ChunkSeq[Field],\n    by_name: ChunkSeq[u32],\n}",
+        "impl World {\n" + "\n".join([
+            _m_block(world, "    pub fn adt(in self"),
+            _m_block(world, "    pub fn variant(in self"),
+            _m_block(world, "    pub fn field(in self"),
+            _m_block(world, "    pub fn lookup(in self"),
+            _m_block(world, "    pub fn find_field(in self"),
+        ]) + "\n}",
+        _fn_block(ops, "pub fn generator_cursor("),
+        _fn_block(ops, "pub fn linear_generator_cursor("),
+        _fn_block(ops, "pub fn stream_item("),
+        _fn_block(ops, "fn pure_row("),
+        _fn_block(lin, "pub enum LinearCode:"),
+        _fn_block(lin, "pub copy struct LinearFault"),
+        _fn_block(lin, "fn no_fault()"),
+        "pub copy struct Ex {\n    s0: u64,\n    s1: u64,\n}",
+        "pub copy struct Lp {\n    must_exhaust: bool,\n}",
+        "pub struct Lc {\n    dead: bool,\n    loops: ChunkSeq[Lp],\n    fault: LinearFault,\n    func: u32,\n}",
+        _fn_block(lin, "fn report_stream_abort("),
+        _fn_block(lin, "fn report_stream_control("),
+        leave_guard,
+    ])
+
+def _build_trunk_dag(ctx, root, lean, olean_dir):
+    modules = {}
+    roots = []
+    pending = []
+    for path in _TRUNK_ROOT_PROOFS:
+        for imp in lean_file_imports(ctx, root + "/" + path):
+            rel = _LEAN_DIR + imp.replace(".", "/") + _LEAN_EXT
+            if ctx.std.fs.try_metadata(root + "/" + rel) != None:
+                roots.append(imp)
+                pending.append(imp)
+    for _ in range(_MAX_IMPORT_DISCOVERY_STEPS):
+        if not pending:
+            break
+        mod = pending.pop()
+        if mod in modules:
+            continue
+        rel = _LEAN_DIR + mod.replace(".", "/") + _LEAN_EXT
+        deps = []
+        for imp in lean_file_imports(ctx, root + "/" + rel):
+            dep_rel = _LEAN_DIR + imp.replace(".", "/") + _LEAN_EXT
+            if imp != mod and ctx.std.fs.try_metadata(root + "/" + dep_rel) != None:
+                deps.append(imp)
+                if imp not in modules:
+                    pending.append(imp)
+        modules[mod] = struct(tree = root, relative = rel, imports = deps)
+    _require(not pending, "Trunk Lean import discovery exceeded step bound")
+    order = lean_order(modules, roots)
+    workers = memory_capped_workers(ctx, root, MIB_PER_LEAN_JOB, LEAN_JOB_RESERVE_MIB)
+
+    def build_job(mod, single_thread):
+        out = olean_dir + "/" + mod.replace(".", "/") + _OLEAN_EXT
+        ctx.std.fs.create_dir_all(out.rpartition("/")[0])
+        argv = ["-o", out]
+        if single_thread:
+            argv.append(LEAN_SINGLE_THREAD_FLAG)
+        argv.append(modules[mod].relative)
+        return command(ctx, lean, argv, root, {"LEAN_PATH": olean_dir})
+
+    outcome = run_lean_dag(ctx, modules, order, workers, build_job, keep_going = False)
+    if outcome.failed:
+        name = outcome.failed[0]
+        entry = outcome.results[name]
+        fail("Trunk Lean module failed: " + name + "\n" + entry.stdout + entry.stderr)
+    return order
+
+def _check_positive_fixture(ctx, vesper, wasmtime, name, source, expected):
+    work = scratch_dir(ctx, "linex-pos-" + name + "-")
+    ctx.std.fs.write(work + "/fixture.ves", source)
+    _require(capture(ctx, vesper, ["check", "fixture.ves", "--json"], work).strip() == "[]", "Unexpected diagnostics in " + name)
+    _require(capture(ctx, vesper, ["run", "fixture.ves"], work).strip() == str(expected), "run failed in " + name)
+    _require(capture(ctx, vesper, ["run", "--no-opt", "fixture.ves"], work).strip() == str(expected), "run --no-opt failed in " + name)
+    _require(capture(ctx, vesper, ["jit", "fixture.ves"], work).strip() == str(expected), "jit failed in " + name)
+    check(ctx, vesper, ["build", "fixture.ves", "-o", "fixture.bin"], work)
+    _require(command(ctx, work + "/fixture.bin", [], work).status().code == expected, "native exit mismatch in " + name)
+    check(ctx, vesper, ["build", "fixture.ves", "--target", _WASM_TARGET, "-o", "fixture.wasm"], work)
+    _require(capture(ctx, wasmtime, ["run", "--invoke", _WASM_INVOKE, "fixture.wasm"], work).strip() == str(expected), "wasm failed in " + name)
+
+def _check_tool_facts_chrono(ctx, vesper, name, source):
+    work = scratch_dir(ctx, "linex-chrono-" + name + "-")
+    ctx.std.fs.write(work + "/fixture.ves", source)
+    check(ctx, vesper, ["tool-facts", "top", "--source", "fixture.ves", "--out", "facts.json", "--entry", "main", "--fuel", _TOOL_FACTS_FUEL, "--chrono"], work)
+    facts = json.decode(ctx.std.fs.read_to_string(work + "/facts.json"))
+    _require(facts["schema"] == _TOOL_FACTS_SCHEMA, "Unexpected tool-facts schema in " + name)
+    _require(facts["observer_truncated"] == False, "Observer truncated in " + name)
+    _require(facts["obligations"] == [], "Non-empty obligations in " + name + ": " + str(facts["obligations"]))
+    chrono = facts["chrono"]
+    _require(len(chrono) % _CHRONO_STRIDE == 0, "Malformed Chrono stride in " + name)
+    mints = []
+    unpacks = []
+    for idx in range(0, len(chrono), _CHRONO_STRIDE):
+        tag = chrono[idx]
+        target = chrono[idx + 1]
+        if tag == _CHRONO_TAG_MINT:
+            mints.append(target)
+        elif tag == _CHRONO_TAG_UNPACK:
+            unpacks.append(target)
+    _require(bool(mints), "Expected non-empty MINT serials in " + name)
+    _require(sorted(mints) == sorted(unpacks), "MINT/UNPACK mismatch in " + name + ": " + str(mints) + " vs " + str(unpacks))
+
+def _check_negative_control(ctx, vesper, name, source, expected_codes):
+    work = scratch_dir(ctx, "linex-neg-" + name + "-")
+    ctx.std.fs.write(work + "/control.ves", source)
+    chk = command(ctx, vesper, ["check", "control.ves", "--json"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(exit_code(chk.status) == _NON_SUCCESS_CHECK_EXIT, "Expected check refusal on " + name)
+    actual_codes = [diag["code"] for diag in json.decode(chk.stdout)]
+    _require(actual_codes == expected_codes, "Unexpected diagnostics on " + name + ": " + str(actual_codes))
+    run_res = command(ctx, vesper, ["run", "control.ves"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(not run_res.status.success, "Expected run refusal on " + name)
+    bld_res = command(ctx, vesper, ["build", "control.ves", "-o", "control.bin"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(not bld_res.status.success, "Expected native build refusal on " + name)
+    wasm_res = command(ctx, vesper, ["build", "control.ves", "--target", _WASM_TARGET, "-o", "control.wasm"], work).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(not wasm_res.status.success, "Expected wasm build refusal on " + name)
+
+def _check_native_harness(ctx, vesper, name, source, expected, check_interpreters):
+    work = scratch_dir(ctx, "linex-harness-" + name + "-")
+    ctx.std.fs.write(work + "/harness.ves", source)
+    _require(capture(ctx, vesper, ["check", "harness.ves", "--json"], work).strip() == "[]", "Unexpected diagnostics in harness " + name)
+    if check_interpreters:
+        _require(capture(ctx, vesper, ["run", "harness.ves"], work).strip() == str(expected), "run failed in harness " + name)
+        _require(capture(ctx, vesper, ["jit", "harness.ves"], work).strip() == str(expected), "jit failed in harness " + name)
+    check(ctx, vesper, ["build", "harness.ves", "-o", "harness.bin"], work)
+    _require(command(ctx, work + "/harness.bin", [], work).status().code == expected, "Unexpected native exit in harness " + name)
+
+def _run_mutant(ctx, lean, vesper, name, base_src, old, new, extract_mod, project_fuel, lean_prelude, expr, harness, expected_exit):
+    _require(base_src.count(old) == 1, "Mutation is not one exact occurrence: " + name)
+    mutated = base_src.replace(old, new)
+    work = scratch_dir(ctx, "linex-mut-" + name + "-")
+    ctx.std.fs.write(work + "/unit.ves", mutated)
+    _require(capture(ctx, vesper, ["check", "unit.ves", "--json"], work).strip() == "[]", "Unexpected mutant diagnostics: " + name)
+    check(ctx, vesper, ["emit", "unit.ves", "--emit", "lean", "-o", extract_mod + ".raw.lean"], work)
+    emitted = ctx.std.fs.read_to_string(work + "/" + extract_mod + ".raw.lean")
+    ctx.std.fs.write(work + "/" + extract_mod + ".lean", _total_fuel_projection(emitted) if project_fuel else emitted)
+    _compile_checked_lean(ctx, lean, work, {"LEAN_PATH": work}, extract_mod + ".lean", work + "/" + extract_mod + _OLEAN_EXT, None, False)
+    mutant_proof = lean_prelude + "\ntheorem rejected : " + expr + " = false := by decide +kernel\n#print axioms rejected\nend Mutant\n"
+    ctx.std.fs.write(work + "/MutantProof.lean", mutant_proof)
+    _compile_checked_lean(ctx, lean, work, {"LEAN_PATH": work}, "MutantProof.lean", work + "/MutantProof.olean", 1, True)
+    _check_native_harness(ctx, vesper, "mut-" + name, mutated + harness, expected_exit, False)
+
+def _run(ctx: TaskContext) -> int:
+    raw = ctx.args.tool_args
+    _require(len(raw) >= _MIN_TOOLS and len(raw) <= _MAX_TOOLS, _USAGE)
+    _require(ctx.std.env.os() == "linux" and ctx.std.env.arch() == "x86_64", "Expected Linux x86-64 for native replay")
+    root = ctx.std.env.aspect_root_dir()
+    cwd = ctx.std.env.current_dir()
+    lean = root_path(cwd, raw[0]) if "/" in raw[0] or "\\" in raw[0] else raw[0]
+    vesper = root_path(cwd, raw[1]) if "/" in raw[1] or "\\" in raw[1] else raw[1]
+    if len(raw) == _MAX_TOOLS:
+        wasmtime = root_path(cwd, raw[2]) if "/" in raw[2] or "\\" in raw[2] else raw[2]
+    else:
+        wasmtime = ctx.std.env.var("VESPER_WASMTIME") or ctx.std.process.which("wasmtime")
+    _require(bool(wasmtime), "Cannot find wasmtime (pass as third arg or set VESPER_WASMTIME)")
+
+    # 1. Static source audit of LinearCorrespondence and all 5 proof modules.
+    audit_errors = []
+    for rel in [_LINEAR_CORRESPONDENCE] + [_PROOFS_DIR + name + _LEAN_EXT for name, _ in _PROOF_MODULES]:
+        audit_code(rel, ctx.std.fs.read_to_string(root + "/" + rel), audit_errors)
+    _require(not audit_errors, "Lean static audit failed: " + "; ".join(audit_errors))
+
+    work = scratch_dir(ctx, _LEAN_SCRATCH_PREFIX)
+    olean_dir = work + "/olean"
+    ctx.std.fs.create_dir_all(olean_dir)
+    lean_env = {"LEAN_PATH": olean_dir}
+
+    # 2. Build transitive trunk lean/ dependency DAG.
+    trunk_order = _build_trunk_dag(ctx, root, lean, olean_dir)
+
+    # 3. Fresh compiler extractions and HIR/IR emission.
+    resumption_src = ctx.std.fs.read_to_string(root + "/" + _RESUMPTION_FIXTURE)
+    _require(resumption_src.count("fn main() -> u64 {") == 1, "Missing main in resumption fixture")
+    resumption_pub = resumption_src.replace("fn main() -> u64 {", "pub fn main() -> u64 {")
+    ctx.std.fs.write(work + "/resumption.ves", resumption_pub)
+    ctx.std.fs.write(work + "/equal_valued_tickets.ves", _EQUAL_VALUED_TICKETS)
+
+    check(ctx, vesper, ["emit", root + "/" + _LINEAR_TRANSFER, "--emit", "lean", "-o", work + "/LinearExtracted.lean"], work)
+    _compile_checked_lean(ctx, lean, work, lean_env, "LinearExtracted.lean", olean_dir + "/LinearExtracted.olean", None, False)
+
+    check(ctx, vesper, ["emit", root + "/" + _RESUMPTION_FIXTURE, "--emit", "lean", "-o", work + "/ResumptionGeneratorExtract.raw.lean"], work)
+    res_gen_raw = ctx.std.fs.read_to_string(work + "/ResumptionGeneratorExtract.raw.lean")
+    ctx.std.fs.write(work + "/ResumptionGeneratorExtract.lean", _total_fuel_projection(res_gen_raw))
+    _compile_checked_lean(ctx, lean, work, lean_env, "ResumptionGeneratorExtract.lean", olean_dir + "/ResumptionGeneratorExtract.olean", None, False)
+
+    res_hir = capture(ctx, vesper, ["emit", "resumption.ves", "--emit", "hir"], work)
+    res_ir = capture(ctx, vesper, ["emit", "resumption.ves", "--emit", "ir"], work)
+    eq_hir = capture(ctx, vesper, ["emit", "equal_valued_tickets.ves", "--emit", "hir"], work)
+    eq_ir = capture(ctx, vesper, ["emit", "equal_valued_tickets.ves", "--emit", "ir"], work)
+    keep_literal = json.encode(_KEEP_FUNCTIONS)
+    compiled_ir = "\n".join([
+        "import LinearGeneratorCustody",
+        "",
+        "namespace Vesper.CompiledResumptionIR",
+        "",
+        "open Vesper.LinearGeneratorCustody",
+        "",
+        "def resumptionProgram : CustodyProgram :=",
+        "  custodyProgram% " + json.encode(res_hir) + " " + json.encode(res_ir) + " " + keep_literal,
+        "",
+        "def equalTicketsProgram : CustodyProgram :=",
+        "  custodyProgram% " + json.encode(eq_hir) + " " + json.encode(eq_ir) + " " + keep_literal,
+        "",
+        "end Vesper.CompiledResumptionIR",
+        "",
+    ])
+    ctx.std.fs.write(work + "/CompiledResumptionIR.lean", compiled_ir)
+
+    observe_src = _observe_source(ctx, root)
+    ctx.std.fs.write(work + "/ObserveExtract.ves", observe_src)
+    _require(capture(ctx, vesper, ["check", "ObserveExtract.ves", "--json"], work).strip() == "[]", "Unexpected ObserveExtract diagnostics")
+    check(ctx, vesper, ["emit", "ObserveExtract.ves", "--emit", "lean", "-o", "ObserveExtract.lean"], work)
+    _compile_checked_lean(ctx, lean, work, lean_env, "ObserveExtract.lean", olean_dir + "/ObserveExtract.olean", None, False)
+
+    witness_src_orig = _witness_source(ctx, root, False)
+    witness_src_proj = _witness_source(ctx, root, True)
+    ctx.std.fs.write(work + "/StreamWitnessExtract.ves", witness_src_proj)
+    _require(capture(ctx, vesper, ["check", "StreamWitnessExtract.ves", "--json"], work).strip() == "[]", "Unexpected StreamWitnessExtract diagnostics")
+    check(ctx, vesper, ["emit", "StreamWitnessExtract.ves", "--emit", "lean", "-o", "StreamWitnessExtract.raw.lean"], work)
+    wit_raw = ctx.std.fs.read_to_string(work + "/StreamWitnessExtract.raw.lean")
+    ctx.std.fs.write(work + "/StreamWitnessExtract.lean", _total_fuel_projection(wit_raw))
+    _compile_checked_lean(ctx, lean, work, lean_env, "StreamWitnessExtract.lean", olean_dir + "/StreamWitnessExtract.olean", None, False)
+
+    # 4. Compile proof modules, verify zero warnings and exact axiom reports, and run ModelAudit.
+    _compile_checked_lean(ctx, lean, root, lean_env, _LINEAR_CORRESPONDENCE, olean_dir + "/LinearCorrespondence.olean", None, False)
+    _compile_checked_lean(ctx, lean, root, lean_env, _PROOFS_DIR + "LinearGeneratorCustody.lean", olean_dir + "/LinearGeneratorCustody.olean", 22, True)
+    _compile_checked_lean(ctx, lean, work, lean_env, "CompiledResumptionIR.lean", olean_dir + "/CompiledResumptionIR.olean", None, True)
+    _compile_checked_lean(ctx, lean, root, lean_env, _PROOFS_DIR + "LinearGeneratorResumptionProof.lean", olean_dir + "/LinearGeneratorResumptionProof.olean", 6, True)
+    _compile_checked_lean(ctx, lean, root, lean_env, _PROOFS_DIR + "LinearGeneratorExtractProof.lean", olean_dir + "/LinearGeneratorExtractProof.olean", 2, True)
+    _compile_checked_lean(ctx, lean, root, lean_env, _PROOFS_DIR + "LinearGeneratorObserveProof.lean", olean_dir + "/LinearGeneratorObserveProof.olean", 7, True)
+    _compile_checked_lean(ctx, lean, root, lean_env, _PROOFS_DIR + "LinearGeneratorWitnessProof.lean", olean_dir + "/LinearGeneratorWitnessProof.olean", 7, True)
+
+    all_modules = trunk_order + [
+        "LinearExtracted",
+        "ResumptionGeneratorExtract",
+        "ObserveExtract",
+        "StreamWitnessExtract",
+        "LinearCorrespondence",
+        "LinearGeneratorCustody",
+        "CompiledResumptionIR",
+        "LinearGeneratorResumptionProof",
+        "LinearGeneratorExtractProof",
+        "LinearGeneratorObserveProof",
+        "LinearGeneratorWitnessProof",
+    ]
+    audit_artifacts(ctx, lean, olean_dir, all_modules)
+
+    # 5. Extracted unit native harnesses (including unmodified Names::spells) and mutation controls.
+    _check_native_harness(ctx, vesper, "observe", observe_src + _OBSERVE_HARNESS, _SUCCESS, True)
+    _check_native_harness(ctx, vesper, "witness-orig", witness_src_orig + _WITNESS_HARNESS, _SUCCESS, True)
+    _check_native_harness(ctx, vesper, "witness-proj", witness_src_proj + _WITNESS_HARNESS, _SUCCESS, True)
+
+    _run_mutant(
+        ctx, lean, vesper, "observe_consume_live", observe_src,
+        "o.states.try_set(at, ENTRY_CONSUMED);",
+        "o.states.try_set(at, ENTRY_LIVE);",
+        "ObserveExtract", False, _MUTANT_OBSERVE_PRELUDE, "obsConsumeCheck", _OBSERVE_HARNESS, 3,
+    )
+    _run_mutant(
+        ctx, lean, vesper, "witness_mode_bypass", witness_src_proj,
+        "&& world.adt(world.lookup(name)).mode == TyMode::Linear",
+        "&& world.adt(world.lookup(name)).mode != TyMode::Copy",
+        "StreamWitnessExtract", True, _MUTANT_WITNESS_PRELUDE, "checkWitnessCatalog", _WITNESS_HARNESS, 5,
+    )
+    _run_mutant(
+        ctx, lean, vesper, "witness_field_bypass", witness_src_proj,
+        "world.find_field(world.variant(w(adt.va)), field) != NONE32",
+        "world.find_field(world.variant(w(adt.va)), field) == NONE32",
+        "StreamWitnessExtract", True, _MUTANT_WITNESS_PRELUDE, "checkWitnessCatalog", _WITNESS_HARNESS, 3,
+    )
+    _run_mutant(
+        ctx, lean, vesper, "owned_break_bypass", witness_src_proj,
+        "if to_exit && frame.must_exhaust {",
+        "if false && frame.must_exhaust {",
+        "StreamWitnessExtract", True, _MUTANT_WITNESS_PRELUDE, "ownedBreakCheck", _WITNESS_HARNESS, 7,
+    )
+
+    # 6. Positive multi-backend controls + unmodified repository test.
+    test_out = capture(ctx, vesper, ["test", _RESUMPTION_FIXTURE], root)
+    _require("1 passed, 0 failed" in test_out, "Unmodified fixture test failed:\n" + test_out)
+    for name, src in [
+        ("delegated_resumption", resumption_pub),
+        ("equal_valued_tickets", _EQUAL_VALUED_TICKETS),
+        ("witnessless_borrowed_stream", _WITNESSLESS_BORROWED_STREAM),
+        ("chained_delegation_resumption", _CHAINED_DELEGATION),
+        ("resumptive_effect_linear_generator", _RESUMPTIVE_EFFECT_GENERATOR),
+    ]:
+        _check_positive_fixture(ctx, vesper, wasmtime, name, src, _SUCCESS)
+
+    # 7. Tool-facts Chrono controls and single-file generator decline guard.
+    _check_tool_facts_chrono(ctx, vesper, "witnessless_borrowed_stream", _WITNESSLESS_BORROWED_STREAM)
+    _check_tool_facts_chrono(ctx, vesper, "direct_equal_tickets", _DIRECT_EQUAL_TICKETS)
+    gen_facts = command(
+        ctx, vesper,
+        ["tool-facts", "top", "--source", "resumption.ves", "--out", "resumption-facts.json", "--entry", "main", "--fuel", _TOOL_FACTS_FUEL, "--chrono"],
+        work,
+    ).stdout("piped").stderr("piped").spawn().wait_with_output()
+    _require(not gen_facts.status.success and "not yet supported" in gen_facts.stderr, "Expected single-file generator tool-facts decline")
+
+    # 8. Negative controls across check, run, native build, and Wasm build.
+    for name, src, codes in _NEGATIVE_CONTROLS:
+        _check_negative_control(ctx, vesper, name, src, codes)
+
+    ctx.std.io.stdout.write("linear-exhaustion-replay: passed all Lean proofs, ModelAudit replays, backend controls, negative controls, and mutations\n")
+    return 0
+
+linear_exhaustion_replay = task(
+    kind = "linear-exhaustion-replay",
+    group = ["manuscript"],
+    summary = "Kernel-check compiled PlaceIR, emitted Lean, observer, and witness exhaustion proofs; replay backend and mutation controls",
+    implementation = _run,
+    args = {"tool_args": args.trailing_var_args(description = _USAGE)},
+)
