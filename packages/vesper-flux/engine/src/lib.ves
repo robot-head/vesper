@@ -12,6 +12,7 @@
 
 use @vesper-std/hash-sys::hash;
 use @vesper-std/hash::blake3::Digest;
+use @vesper-std/sugar::ensure;
 use @vesper/flux::{
     CdcErr,
     CircErr,
@@ -489,8 +490,21 @@ fn larger(a: u64, b: u64) -> u64 {
 }
 
 // Record a node's header; its arguments follow.
-fn open_node(inout b: CircuitBuilder, tag: u64, width: u64, depth: u64) -> CircuitNode
-    eff [Fail[FluxError]] {
+fn open_node(
+    inout b.{
+        depths,
+        limits.max_columns,
+        limits.max_depth,
+        limits.max_nodes,
+        origin,
+        starts,
+        widths,
+        words
+    }: CircuitBuilder,
+    tag: u64,
+    width: u64,
+    depth: u64,
+) -> CircuitNode eff [Fail[FluxError]] {
     if b.widths.len() >= b.limits.max_nodes {
         Fail::raise(FluxError::NodeLimit);
     }
@@ -979,7 +993,11 @@ fn advance(inout e: Executor, in deltas: ZSets) -> ZSet eff [Fail[FluxError]] {
 
 // Add a tick's values to the integrals and return the change of the output.
 // On an error nothing changes.
-fn commit(inout e: Executor, in values: ZSets, inout budget: u64) -> ZSet eff [Fail[FluxError]] {
+fn commit(
+    inout e.{circuit, prior, ticks, versions}: Executor,
+    in values: ZSets,
+    inout budget: u64,
+) -> ZSet eff [Fail[FluxError]] {
     let limits = e.circuit.limits;
     let plan = e.circuit.plan.as_slice();
     let mut next = zsets_new();
@@ -1048,7 +1066,7 @@ pub fn cdc_policy(max_batch_bytes: u64, max_records: u64) -> CdcPolicy {
     CdcPolicy { max_batch_bytes, max_records, bindings: ChunkSeq::new[u64]() }
 }
 
-pub fn cdc_bind(inout p: CdcPolicy, binding: SourceBinding) {
+pub fn cdc_bind(inout p.{bindings}: CdcPolicy, binding: SourceBinding) {
     p.bindings.push(widen_u64(binding.partition_id));
     p.bindings.push(widen_u64(binding.schema_id));
     p.bindings.push(binding.input);
@@ -1182,7 +1200,8 @@ pub fn cdc_route(in policy: CdcPolicy, header: CdcHeader) -> u64 eff [Fail[FluxE
 }
 
 // Bind the sources, once, before the first tick.
-pub fn bind_sources(inout e: Executor, in policy: CdcPolicy) eff [Fail[FluxError]] {
+pub fn bind_sources(inout e.{circuit, source, ticks}: Executor, in policy: CdcPolicy)
+    eff [Fail[FluxError]] {
     if e.ticks != 0 || e.source.len() > 0 {
         Fail::raise(FluxError::SourceMode);
     }
@@ -1245,7 +1264,7 @@ pub fn next_source_lsn(in e: Executor, partition_id: u32) -> Option[u64] {
 )
 pub fn encode_cdc_record(in e: Executor, header: CdcHeader, in row: Slice[i64]) -> ChunkSeq[u8]
     eff [Fail[FluxError]] {
-    if e.source.len() == 0 {
+    if e.source.is_empty() {
         Fail::raise(FluxError::SourceMode);
     }
     let source = e.source.as_slice();
@@ -1300,10 +1319,10 @@ pub fn encode_cdc_record(in e: Executor, header: CdcHeader, in row: Slice[i64]) 
 // offset and unknown flags are errors.
 pub fn ingest_cdc(inout e: Executor, in bytes: Slice[u8]) -> Ingested
     eff [Ffi[Blake3], Fail[FluxError]] {
-    if e.source.len() == 0 {
+    if e.source.is_empty() {
         Fail::raise(FluxError::SourceMode);
     }
-    if bytes.len() == 0 {
+    if bytes.is_empty() {
         Fail::raise(FluxError::CdcEmptyBatch);
     }
     if bytes.len() > item(in e.source.as_slice(), SOURCE_MAX_BYTES) {
@@ -1517,7 +1536,7 @@ fn identity_words(in c: Circuit, in source: Slice[u64]) -> ChunkSeq[u64] {
     }
     words.push(nodes);
     words.extend(in plan[0..nodes]);
-    if source.len() == 0 {
+    if source.is_empty() {
         words.push(SOURCE_UNBOUND);
     } else {
         words.push(SOURCE_BOUND);
@@ -1545,7 +1564,7 @@ fn identity(
             wide = true;
         }
     }
-    let sources = if source.len() == 0 {
+    let sources = if source.is_empty() {
         0
     } else {
         item(in source, SOURCE_COUNT)
@@ -1779,7 +1798,7 @@ fn same_policy(in a: Slice[u64], in b: Slice[u64]) -> bool {
     if a.len() != b.len() {
         return false;
     }
-    if a.len() == 0 {
+    if a.is_empty() {
         return true;
     }
     for i in 0..SOURCE_BINDINGS {
@@ -1831,9 +1850,10 @@ pub fn restore_checkpoint(inout e: Executor, in image: Slice[u8], limits: Checkp
             BINDING_WORDS,
         );
     }
-    if !same_policy(in source.as_slice(), in e.source.as_slice()) {
-        Fail::raise(FluxError::ImageSourcePolicy);
-    }
+    ensure same_policy(
+        in source.as_slice(),
+        in e.source.as_slice(),
+    ) else FluxError::ImageSourcePolicy;
     let cursor = item(in head.as_slice(), HEAD_CURSOR);
     let prior = read_sets(in body, cursor, in e.circuit, limits, inout budget);
     validate_state(in e.circuit, in prior, ticks, in source.as_slice(), limits, inout budget);
@@ -1909,7 +1929,7 @@ pub fn state_stamp(in e: Executor) -> ChunkSeq[u8] {
     stamp
 }
 
-pub fn set_state_stamp(inout e: Executor, in stamp: Slice[u8]) {
+pub fn set_state_stamp(inout e.{stamp}: Executor, in stamp: Slice[u8]) {
     e.stamp = ChunkSeq::new[u8]();
     e.stamp.extend(in stamp);
 }
@@ -1944,7 +1964,7 @@ pub fn require_policy(in e: Executor, in source: Slice[u64]) eff [Fail[FluxError
 // every derived integral follows from its operands. On an error nothing
 // changes.
 pub fn install_state(
-    inout e: Executor,
+    inout e.{circuit, prior, source, stamp, ticks}: Executor,
     in prior: ZSets,
     ticks: u64,
     in source: Slice[u64],
@@ -2257,7 +2277,8 @@ pub fn stage_value(in st: Staged, index: u64) -> ZSet {
 }
 
 // Supply the awaited exchange with the rows gathered from every worker.
-pub fn provide(in e: Executor, inout st: Staged, in gathered: ZSet) eff [Fail[FluxError]] {
+pub fn provide(in e: Executor, inout st.{at, budget, values}: Staged, in gathered: ZSet)
+    eff [Fail[FluxError]] {
     let plan = e.circuit.plan.as_slice();
     if st.at >= plan.len() || item(in plan, st.at +% 1) != D_EXCHANGE {
         Fail::raise(FluxError::UnknownNode);
