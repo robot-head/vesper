@@ -22,10 +22,6 @@ _RECEIPT_CHECKER_SOURCE = "tools/receipt-component/" + _RECEIPT_CHECKER
 _RECEIPT_RUNTIME = "vesper-receipt-runtime"
 _WASMTIME = "@wasmtime//:wasmtime"
 
-# The tools whose packages do not build for Windows (`_NO_WINDOWS_TOOLS` in
-# BUILD.bazel).
-WINDOWS_EXCLUDED_TOOLS = ["anvil", "fetch", "registry"]
-
 # The tools whose package is not `packages/vesper-tool-<name>`.
 _TOOL_PACKAGES = {"anvil": "packages/vesper-anvil/runner"}
 
@@ -47,6 +43,9 @@ _ARCHIVE_PREFIX = "vesper-"
 _ARCHIVE_SUFFIX = ".tar.xz"
 _MISSING_SUFFIX = ".missing"
 _CHECKSUMS = "SHA256SUMS"
+# The line of the release text that names the tools an archive lacks.
+_LACKS = " lacks "
+_FAILED_TO_BUILD = ", which failed to build."
 _ASSETS = "target/release"
 _EXAMPLE = "examples/fibonacci.ves"
 _EXAMPLE_EXIT = 55
@@ -92,8 +91,6 @@ def tool_specs(host: str) -> list:
     """The tools that ship for `host`, each with its package and native libraries."""
     specs = []
     for name in VESPER_TOOL_NAMES:
-        if host == HOST_WINDOWS and name in WINDOWS_EXCLUDED_TOOLS:
-            continue
         libraries = []
         if name in ["attest", "publish"]:
             libraries = [_CRYPTO]
@@ -125,17 +122,28 @@ def release_notes(repo: str, sha: str, wave: int, missing: dict) -> str:
         "- `vesper build` needs the host C toolchain: GCC or Clang on Linux and macOS, the MSVC build tools on Windows.",
         "- Linux x86-64 needs glibc 2.38 or later.",
         "- macOS needs Apple silicon and macOS 26 or later.",
-        "- The Windows archive has no `%s`, which do not build there." % "`, `".join([_TOOL_PREFIX + name for name in WINDOWS_EXCLUDED_TOOLS]),
         "- `%s` lists the SHA-256 of each archive." % _CHECKSUMS,
     ]
     for archive, tools in sorted(missing.items()):
-        lines += ["", "`%s` lacks %s, which failed to build." % (archive, ", ".join(["`%s`" % tool for tool in tools]))]
+        lines += ["", "`%s`%s%s%s" % (archive, _LACKS, ", ".join(["`%s`" % tool for tool in tools]), _FAILED_TO_BUILD)]
     return "\n".join(lines) + "\n"
 
-def checksum_lines(published: str, digests: dict) -> str:
-    """SHA256SUMS of a release: its `published` text and the archives added to it."""
-    lines = [line for line in published.splitlines() if line]
-    return "".join([line + "\n" for line in lines] + ["%s  %s\n" % (digests[file], file) for file in sorted(digests)])
+def published_missing(notes: str) -> dict:
+    """The `missing` map that the release text `notes` was written from."""
+    missing = {}
+    for line in notes.splitlines():
+        if line.startswith("`") and _LACKS in line and line.endswith(_FAILED_TO_BUILD):
+            quoted = line.split("`")[1::2]
+            missing[quoted[0]] = quoted[1:]
+    return missing
+
+def checksums_of(text: str) -> dict:
+    """The digest of each file that `text`, a SHA256SUMS, lists."""
+    rows = [line.split() for line in text.splitlines()]
+    return {row[1]: row[0] for row in rows if len(row) == 2}
+
+def checksum_lines(digests: dict) -> str:
+    return "".join(["%s  %s\n" % (digests[file], file) for file in sorted(digests)])
 
 def _env(ctx, name: str) -> str:
     value = ctx.std.env.var(name)
@@ -157,21 +165,40 @@ def _tag_commit(ctx, root: str, repo: str, tag: str) -> str | None:
     return commits[0] if commits else None
 
 # A run that is re-run after a host failed publishes only what the release lacks,
-# so that no published archive is ever replaced.
-def _add_archives(ctx, root: str, repo: str, tag: str, assets: str, archives: list, notes: str):
+# so that no published archive is ever replaced. A publication that stopped part
+# way leaves an archive without its checksum, which this restores from the
+# published file.
+def _complete_release(ctx, root: str, repo: str, tag: str, assets: str, archives: list, sha: str, wave: int, missing: dict):
     release = json.decode(_gh(ctx, root, ["repos/%s/releases/tags/%s" % (repo, tag)]))
-    published = [asset["name"] for asset in release["assets"]]
+    names = [asset["name"] for asset in release["assets"]]
+    published = [name for name in names if name.startswith(_ARCHIVE_PREFIX)]
     added = [file for file in sorted(archives) if file not in published]
-    if not added:
+    work = scratch_dir(ctx, "vesper-release-completion-")
+    listed = {}
+    if _CHECKSUMS in names:
+        _download(ctx, root, repo, tag, _CHECKSUMS, work)
+        listed = checksums_of(ctx.std.fs.read_to_string(work + "/" + _CHECKSUMS))
+    unlisted = [name for name in published if name not in listed]
+    if not added and not unlisted:
         ctx.std.io.stdout.write("publish-release: %s exists already\n" % tag)
         return
-    work = scratch_dir(ctx, "vesper-release-checksums-")
-    check(ctx, "gh", ["release", "download", tag, "--repo", repo, "--pattern", _CHECKSUMS, "--dir", work], root)
-    digests = {file: _file_sha256(ctx, assets + "/" + file) for file in added}
+    digests = {name: listed[name] for name in published if name in listed}
+    for name in unlisted:
+        _download(ctx, root, repo, tag, name, work)
+        digests[name] = _file_sha256(ctx, work + "/" + name)
+    for file in added:
+        digests[file] = _file_sha256(ctx, assets + "/" + file)
     checksums = assets + "/" + _CHECKSUMS
-    ctx.std.fs.write(checksums, checksum_lines(ctx.std.fs.read_to_string(work + "/" + _CHECKSUMS), digests))
+    ctx.std.fs.write(checksums, checksum_lines(digests))
     check(ctx, "gh", ["release", "upload", tag] + [assets + "/" + file for file in added] + [checksums, "--clobber", "--repo", repo], root)
-    check(ctx, "gh", ["release", "edit", tag, "--repo", repo, "--notes-file", notes], root)
+    # The text keeps what it said of the archives that stay.
+    lacking = {name: tools for name, tools in published_missing(release["body"]).items() if name in published}
+    lacking.update({name: tools for name, tools in missing.items() if name in added})
+    ctx.std.fs.write(work + "/notes.md", release_notes(repo, sha, wave, lacking))
+    check(ctx, "gh", ["release", "edit", tag, "--repo", repo, "--notes-file", work + "/notes.md"], root)
+
+def _download(ctx, root: str, repo: str, tag: str, name: str, directory: str):
+    check(ctx, "gh", ["release", "download", tag, "--repo", repo, "--pattern", name, "--dir", directory], root)
 
 def _history(ctx, root: str, repo: str, sha: str) -> list:
     rows = _gh(ctx, root, ["repos/%s/commits?sha=%s&per_page=%d" % (repo, sha, _HISTORY_PAGE), "--jq", ".[] | {sha, message: .commit.message} | @json"])
@@ -330,14 +357,13 @@ def _publish(ctx: TaskContext) -> int:
             archives.append(file)
     if _ARCHIVE_PREFIX + tag + "-" + HOST_LINUX + _ARCHIVE_SUFFIX not in archives:
         ctx.std.process.exit(1, "The Linux archive of %s is missing from %s" % (tag, assets))
-    work = scratch_dir(ctx, "vesper-release-notes-")
-    ctx.std.fs.write(work + "/notes.md", release_notes(repo, sha, wave, missing))
     if tagged:
-        _add_archives(ctx, root, repo, tag, assets, archives, work + "/notes.md")
+        _complete_release(ctx, root, repo, tag, assets, archives, sha, wave, missing)
         return 0
     checksums = assets + "/" + _CHECKSUMS
-    digests = {file: _file_sha256(ctx, assets + "/" + file) for file in archives}
-    ctx.std.fs.write(checksums, checksum_lines("", digests))
+    ctx.std.fs.write(checksums, checksum_lines({file: _file_sha256(ctx, assets + "/" + file) for file in archives}))
+    work = scratch_dir(ctx, "vesper-release-notes-")
+    ctx.std.fs.write(work + "/notes.md", release_notes(repo, sha, wave, missing))
     latest = command(ctx, "gh", ["api", "repos/%s/releases/latest" % repo, "--jq", ".tag_name"], root).stdout("piped").stderr("null").spawn().wait_with_output()
     latest_tag = latest.stdout.strip() if latest.status.success else None
     check(ctx, "gh", ["release", "create", tag] + [assets + "/" + file for file in sorted(archives)] + [

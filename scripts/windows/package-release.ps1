@@ -6,7 +6,8 @@ param(
 # (.github/workflows/release.yml): vesper.exe, the tools it builds from their
 # packages and the receipt checker, as one zip under target/release. The tool
 # list is `windows_tools` of `aspect ci release-plan`, in RELEASE_TOOLS. The
-# archive is kept only if the compiler in it builds and runs a program. A tool
+# archive is kept only if the compiler in it builds and runs a program, and runs
+# a script that imports a standard package. A tool
 # that does not build is listed beside the archive and fails the script.
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,8 @@ $receiptRuntime = 'vesper-receipt-runtime.exe'
 $wasmtime = '@wasmtime//:wasmtime'
 $example = 'examples/fibonacci.ves'
 $exampleExit = 55
+# A script that imports a standard package. It exits as the example does.
+$stdScript = 'tests/fixtures/release/std_script.ves.in'
 # The sources a program's standard imports resolve to, as release-archive
 # lays them out (.aspect/release.axl).
 $sources = @{
@@ -88,6 +91,7 @@ try {
         $smoke = Join-Path $work.FullName 'smoke'
         Expand-Archive -LiteralPath $packed -DestinationPath $smoke
         Copy-Item -LiteralPath $example -Destination (Join-Path $smoke 'example.ves')
+        Copy-Item -LiteralPath $stdScript -Destination (Join-Path $smoke 'std_script.ves')
         $unpacked = Join-Path $smoke "$name/vesper.exe"
         Push-Location $smoke
         try {
@@ -96,6 +100,10 @@ try {
             & ./example.exe
             if ($LASTEXITCODE -ne $exampleExit) {
                 throw "$example built from $name.zip exited $LASTEXITCODE, not $exampleExit"
+            }
+            & $unpacked run std_script.ves
+            if ($LASTEXITCODE -ne $exampleExit) {
+                throw "$stdScript run from $name.zip exited $LASTEXITCODE, not $exampleExit"
             }
         } finally {
             Pop-Location
