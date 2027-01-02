@@ -740,32 +740,38 @@ pub fn is_replace(in p: Program, in names: Names, i: InstRow) -> bool {
 
 // A pattern search stops at a binding or a corrupt nesting depth.
 // A name is a u32, so this sentinel also asks for the whole pattern.
-const NO_PATTERN_END: u64 = 18446744073709551615;
 const CONSTRUCTOR_COUNT_OFFSET: u64 = 2;
 
-// The operand word just past the pattern at `at`.
+// The operand word just past the pattern at `at`. A pattern nested deeper
+// than `MAX_DEPTH` ends past the operands.
 pub fn pattern_end(in p: Program, at: u64) -> u64 {
-    pattern_end_until(in p, at, NO_PATTERN_END, 0)
+    pattern_end_until(in p, at, Option::None, 0).unwrap_or(p.ops.len())
 }
 
-// Like pattern_end, stopping with NO_PATTERN_END if the pattern binds
-// `name`. Constructor fields each have a name word before the pattern.
-pub fn pattern_end_until(in p: Program, at: u64, name: u64, depth: u64) -> u64 {
+// Like pattern_end, answering nothing if the pattern binds `name` or nests
+// deeper than `MAX_DEPTH`. Constructor fields each have a name word before
+// the pattern.
+pub fn pattern_end_until(in p: Program, at: u64, name: Option[u64], depth: u64) -> Option[u64] {
     if depth > MAX_DEPTH {
-        return NO_PATTERN_END;
+        return Option::None;
     }
     let kind = p.op(at);
     let body = add(at, PATTERN_HEAD_WORDS);
     if kind == Pat::Bind {
-        if p.op(body) == name {
-            NO_PATTERN_END
+        let word = p.op(body);
+        let binds = match name {
+            Option::Some(sought) => word == sought,
+            Option::None => false,
+        };
+        if binds {
+            Option::None
         } else {
-            inc(body)
+            Option::Some(inc(body))
         }
     } else if kind == Pat::Literal {
-        add(body, LITERAL_BODY_WORDS)
+        Option::Some(add(body, LITERAL_BODY_WORDS))
     } else if kind == Pat::Range {
-        add(body, RANGE_BODY_WORDS)
+        Option::Some(add(body, RANGE_BODY_WORDS))
     } else if kind == Pat::Tuple || kind == Pat::Constructor {
         // A tuple starts with n, a constructor with name, named, n.
         let fields = kind == Pat::Constructor;
@@ -777,14 +783,14 @@ pub fn pattern_end_until(in p: Program, at: u64, name: u64, depth: u64) -> u64 {
         let mut end = inc(count);
         for _ in 0..p.op(count) {
             let start = if fields { inc(end) } else { end };
-            end = pattern_end_until(in p, start, name, inc(depth));
-            if end == NO_PATTERN_END {
-                break;
-            }
+            let Option::Some(next) = pattern_end_until(in p, start, name, inc(depth)) else {
+                return Option::None;
+            };
+            end = next;
         }
-        end
+        Option::Some(end)
     } else {
-        body
+        Option::Some(body)
     }
 }
 
@@ -798,7 +804,7 @@ pub fn field_binding(in p: Program, f: FnRow, name: u64) -> bool {
             let x = p.inst(ii);
             if x.op == Op::Bind
                 && p.op(inc(x.a)) == Pat::Constructor
-                && pattern_end_until(in p, inc(x.a), name, 0) == NO_PATTERN_END
+                && pattern_end_until(in p, inc(x.a), Option::Some(name), 0).is_none()
             {
                 return true;
             }
@@ -1750,23 +1756,22 @@ const NESTED_NAME_SEPARATOR: u8 = 95;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
 const MODULE_OFFSET_MASK: u64 = 4294967295;
-const NO_SEPARATOR: u64 = 18446744073709551615;
 
-// The span a decimal word of the name spells, from `from` to `to`, or
-// `NO_SEPARATOR` when there is no digit or a byte is not one.
-fn decimal_word(in names: Names, sym: u32, from: u64, to: u64) -> u64 {
+// The span a decimal word of the name spells, from `from` to `to`. There is
+// none when there is no digit or a byte is not one.
+fn decimal_word(in names: Names, sym: u32, from: u64, to: u64) -> Option[u64] {
     if from >= to {
-        return NO_SEPARATOR;
+        return Option::None;
     }
     let mut value: u64 = 0;
     for i in from..to {
         let c = names.byte(sym, i);
         if c < DIGIT_ZERO || c > DIGIT_NINE {
-            return NO_SEPARATOR;
+            return Option::None;
         }
         value = add(value *% 10, widen_u64(c -% DIGIT_ZERO));
     }
-    value
+    Option::Some(value)
 }
 
 // A checked span `module << 32 | offset` as the source-map offset Rust
@@ -1779,8 +1784,8 @@ fn source_map_offset(span: u64) -> u64 {
 // with its two spans as source-map offsets.
 fn put_sort_key(in names: Names, sym: u32, inout o: ChunkSeq[u8]) {
     let size = names.size(sym);
-    let mut last: u64 = NO_SEPARATOR;
-    let mut before: u64 = NO_SEPARATOR;
+    let mut last: Option[u64] = Option::None;
+    let mut before: Option[u64] = Option::None;
     if size > 0 && names.byte(sym, 0) == NESTED_NAME_MARK {
         let mut i = size;
         loop {
@@ -1789,37 +1794,43 @@ fn put_sort_key(in names: Names, sym: u32, inout o: ChunkSeq[u8]) {
             }
             i = i -% 1;
             if names.byte(sym, i) == NESTED_NAME_SEPARATOR {
-                if last == NO_SEPARATOR {
-                    last = i;
+                if last.is_none() {
+                    last = Option::Some(i);
                 } else {
-                    before = i;
+                    before = Option::Some(i);
                     break;
                 }
             }
         }
     }
-    let start = if before == NO_SEPARATOR {
-        NO_SEPARATOR
-    } else {
-        decimal_word(in names, sym, inc(before), last)
-    };
-    let end = if before == NO_SEPARATOR {
-        NO_SEPARATOR
-    } else {
-        decimal_word(in names, sym, inc(last), size)
-    };
-    if start == NO_SEPARATOR || end == NO_SEPARATOR {
-        for i in 0..size {
-            o.push(names.byte(sym, i));
-        }
+    let Option::Some(first) = before else {
+        put_name(in names, sym, inout o);
         return;
-    }
-    for i in 0..inc(before) {
+    };
+    let Option::Some(second) = last else {
+        put_name(in names, sym, inout o);
+        return;
+    };
+    let Option::Some(start) = decimal_word(in names, sym, inc(first), second) else {
+        put_name(in names, sym, inout o);
+        return;
+    };
+    let Option::Some(end) = decimal_word(in names, sym, inc(second), size) else {
+        put_name(in names, sym, inout o);
+        return;
+    };
+    for i in 0..inc(first) {
         o.push(names.byte(sym, i));
     }
     push_decimal(inout o, source_map_offset(start));
     o.push(NESTED_NAME_SEPARATOR);
     push_decimal(inout o, source_map_offset(end));
+}
+
+fn put_name(in names: Names, sym: u32, inout o: ChunkSeq[u8]) {
+    for i in 0..names.size(sym) {
+        o.push(names.byte(sym, i));
+    }
 }
 
 // Whether sort key `x` sorts before key `y` by bytes.
@@ -1853,7 +1864,6 @@ const BUILTIN_KEYS: Str = "u8 u32 u64 i64 bool Unit";
 const NAME_LIST_SEPARATOR: u8 = 32;
 const TRAIT_KEY_SEPARATOR: u8 = 46;
 const KEY_METHOD_SEPARATOR: u8 = 36;
-const NOT_A_CANDIDATE: u64 = 18446744073709551615;
 
 // The end of the next word of a space-separated list starting at `from`.
 fn list_word_end(in list: Slice[u8], from: u64) -> u64 {
@@ -1902,8 +1912,8 @@ fn word_spelled_at(
 }
 
 // The end in the name of the word of the space-separated `list` spelled at
-// `at` and followed by `then`, or `NOT_A_CANDIDATE`.
-fn list_word_at(in names: Names, sym: u32, at: u64, in list: Slice[u8], then: u8) -> u64 {
+// `at` and followed by `then`.
+fn list_word_at(in names: Names, sym: u32, at: u64, in list: Slice[u8], then: u8) -> Option[u64] {
     let mut from: u64 = 0;
     loop {
         if from >= list.len() {
@@ -1911,11 +1921,11 @@ fn list_word_at(in names: Names, sym: u32, at: u64, in list: Slice[u8], then: u8
         }
         let end = list_word_end(in list, from);
         if word_spelled_at(in names, sym, at, in list, from, end, then) {
-            return add(at, end -% from);
+            return Option::Some(add(at, end -% from));
         }
         from = inc(end);
     }
-    NOT_A_CANDIDATE
+    Option::None
 }
 
 fn slice_len(in bytes: Slice[u8]) -> u64 {
@@ -1931,18 +1941,17 @@ fn builtin_prunable(in names: Names, sym: u32) -> bool {
     if !names.has_prefix(sym, in BUILTIN_IMPL_PREFIX.as_bytes()) {
         return false;
     }
-    let trait_end = list_word_at(
+    let Option::Some(trait_end) = list_word_at(
         in names,
         sym,
         slice_len(in BUILTIN_IMPL_PREFIX.as_bytes()),
         in BUILTIN_TRAITS.as_bytes(),
         TRAIT_KEY_SEPARATOR,
-    );
-    if trait_end == NOT_A_CANDIDATE {
+    ) else {
         return false;
-    }
+    };
     list_word_at(in names, sym, inc(trait_end), in BUILTIN_KEYS.as_bytes(), KEY_METHOD_SEPARATOR)
-        != NOT_A_CANDIDATE
+        .is_some()
 }
 
 // Marks the prunable functions function `fi` calls, queueing the new ones.
