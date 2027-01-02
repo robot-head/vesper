@@ -8,8 +8,10 @@ use @vesper/clif::codes::{
     F_BRANCH,
     F_STACK_SLOT,
     M_ALIGNED,
+    M_ENDIAN,
     M_NOTRAP,
     NONE,
+    OP_BITCAST,
     OP_IADD_IMM,
     OP_ISTORE16,
     OP_ISTORE32,
@@ -64,6 +66,11 @@ const TRUSTED: u64 = M_NOTRAP | M_ALIGNED;
 // The bytes of a 128-bit vector.
 const VECTOR_BYTES: u64 = 16;
 const BITS_PER_BYTE: u64 = 8;
+// Stack cells accessed through both a floating-point and an integer view.
+const CELL_MIXED: u8 = 1;
+const CELL_EXPLICIT_ENDIAN: u8 = 2;
+// The scalar bitcast has no byte-order conversion.
+const NATIVE_BITCAST_MEM: u64 = 0;
 // A store's stored value and address arguments.
 const STORE_VALUE_ARG: u64 = 0;
 const STORE_ADDR_ARG: u64 = 1;
@@ -167,6 +174,39 @@ fn promotable_type(ty: u64) -> bool {
         || is_vector_type(ty)
 }
 
+// Preserve exact scalar bits for a mixed integer / float view of the same
+// native-endian cell. Prefer the floating-point SSA type so an integer
+// storage representation of an Option payload need not force a register
+// round trip back to the integer register class.
+fn mixed_float_cell(a: u64, b: u64) -> Option[u64] {
+    if (a == TY_I32 && b == TY_F32) || (a == TY_F32 && b == TY_I32) {
+        Option::Some(TY_F32)
+    } else if (a == TY_I64 && b == TY_F64) || (a == TY_F64 && b == TY_I64) {
+        Option::Some(TY_F64)
+    } else {
+        Option::None
+    }
+}
+
+// A cast back to the exact source type of a native bitcast is its source.
+// Do not cancel conversions with an explicit byte order or a different type.
+fn inverse_cell_bitcast(in f: Func, value: u32, ty: u64) -> Option[u32] {
+    let def = f.def_inst(value);
+    if def == NONE {
+        return Option::None;
+    }
+    let row = f.inst(w(def));
+    if row.op != OP_BITCAST || row.mem != NATIVE_BITCAST_MEM || row.an != 1 || row.block == NONE {
+        return Option::None;
+    }
+    let a = f.arg(def, 0);
+    if f.value_type(a) == ty {
+        Option::Some(a)
+    } else {
+        Option::None
+    }
+}
+
 fn is_store_format(op: u64) -> bool {
     op == OP_STORE || op == OP_ISTORE8 || op == OP_ISTORE16 || op == OP_ISTORE32
 }
@@ -237,6 +277,8 @@ pub struct SlotWork {
     escaped: ChunkSeq[u8],
     iadd_insts: ChunkSeq[u32],
     cells: Cells,
+    // Mixed and explicit-endian accesses are tracked for the whole slot.
+    cell_flags: ChunkSeq[u8],
     acc_list: ChunkSeq[u32],
     acc_kind_c: ChunkSeq[CellAccess],
     acc_slot_c: ChunkSeq[u32],
@@ -311,6 +353,7 @@ pub fn slot_work_new() -> SlotWork {
             ty: ChunkSeq::new[u64](),
             id: ChunkSeq::new[u32](),
         },
+        cell_flags: ChunkSeq::new[u8](),
         acc_list: ChunkSeq::new[u32](),
         acc_kind_c: ChunkSeq::new[CellAccess](),
         acc_slot_c: ChunkSeq::new[u32](),
@@ -1266,7 +1309,8 @@ fn use_slot(inout first: ChunkSeq[u32], inout many: ChunkSeq[u8], slot: u32, blo
 // ----- promote_slots ---------------------------------------------------------
 
 // The cells of the accessed slots: per slot a list (`first`, `next`) of
-// (offset, type) cells, the first type an offset was accessed with.
+// (offset, type) cells. A mixed native-endian integer / float cell has
+// the corresponding floating-point type.
 struct Cells {
     first: ChunkSeq[u32],
     next: ChunkSeq[u32],
@@ -1803,6 +1847,7 @@ fn promote_slots_with(
         body,
         cell_types,
         cells,
+        cell_flags,
         ch,
         current,
         def_blocks,
@@ -1849,8 +1894,10 @@ fn promote_slots_with(
     if !scan_promote_cells(in f, inout sw, ns) {
         return;
     }
-    // Cells: one type per offset, no overlap, inside the slot.
+    // Cells: one SSA type per offset, no overlap, inside the slot.
     sw.acc_cell_c.resize(sw.acc_list.len(), NONE);
+    sw.cell_flags.clear();
+    sw.cell_flags.resize(ns, 0);
     for k in 0..sw.acc_list.len() {
         let slot = (
             match sw.acc_slot_c.as_slice().try_get(k) {
@@ -1860,6 +1907,13 @@ fn promote_slots_with(
         );
         let off = g64(in sw.acc_off_c.as_slice(), k);
         let ty = g64(in sw.acc_ty_c.as_slice(), k);
+        let inst = u32_at(in sw.acc_list, k);
+        let endian_flag = if (f.inst(w(inst)).mem & M_ENDIAN) != 0 {
+            CELL_EXPLICIT_ENDIAN
+        } else {
+            0
+        };
+        let mut flags = g8(in sw.cell_flags.as_slice(), w(slot)) | endian_flag;
         let e = cell_find(in sw.cells, slot, off);
         if e == NONE {
             let cell_idx = wrapping_u32(sw.cells.off.len());
@@ -1874,17 +1928,24 @@ fn promote_slots_with(
             let _ = sw.cells.first.try_set(widen_u64(slot), cell_idx);
             let _ = sw.acc_cell_c.try_set(k, cell_idx);
         } else {
-            if (
-                match sw.cells.ty.try_get(widen_u64(e)) {
-                    Option::Some(val) => val,
-                    Option::None => 0
+            let old_ty = g64(in sw.cells.ty.as_slice(), w(e));
+            if old_ty != ty {
+                match mixed_float_cell(old_ty, ty) {
+                    Option::Some(mixed_ty) => {
+                        s64(inout sw.cells.ty, w(e), mixed_ty);
+                        flags = flags | CELL_MIXED;
+                    },
+                    Option::None => s8(inout sw.escaped, w(slot), 1),
                 }
-            )
-                != ty
-            {
-                s8(inout sw.escaped, widen_u64(slot), 1);
             }
             let _ = sw.acc_cell_c.try_set(k, e);
+        }
+        s8(inout sw.cell_flags, w(slot), flags);
+        // A slot with a mixed cell and any explicitly byte-ordered
+        // access must keep its memory representation, even if that
+        // access is to a separate, otherwise homogeneous cell.
+        if flags == (CELL_MIXED | CELL_EXPLICIT_ENDIAN) {
+            s8(inout sw.escaped, w(slot), 1);
         }
         if !promotable_type(ty) {
             s8(inout sw.escaped, widen_u64(slot), 1);
@@ -1937,6 +1998,8 @@ fn promote_slots_with(
             if ((off ^ SIGN_BIT) < (end ^ SIGN_BIT))
                 || ((off ^ SIGN_BIT) < SIGN_BIT)
                 || ((data.size ^ SIGN_BIT) < (stop ^ SIGN_BIT))
+                || ((g8(in sw.cell_flags.as_slice(), s) & CELL_MIXED) != 0
+                    && (stop < off || stop > data.size))
             {
                 s8(inout sw.escaped, s, 1);
                 break;
@@ -2307,6 +2370,8 @@ fn promote_slots_with(
     sw.undo_v.clear();
     sw.rename_stack.clear();
     sw.rename_stack.reserve(nbl);
+    let mut cast_args = ChunkSeq::new[u32]();
+    let cast_dests = ChunkSeq::new[u32]();
 
     sw.rename_stack.push(Step { enter: true, bi: 0, mark: 0 });
     loop {
@@ -2379,17 +2444,25 @@ fn promote_slots_with(
                 let c = widen_u64(cell);
                 if access_at(in sw.acc_kind, inst) == CellAccess::CellLoad {
                     let r = f.result(inst, 0);
-                    f.detach_results(inst);
-                    f.remove_inst(inst);
-                    f.alias(
-                        r,
-                        (
-                            match sw.current.try_get(c) {
-                                Option::Some(val) => val,
-                                Option::None => 0
-                            }
-                        ),
-                    );
+                    let load_ty = f.value_type(r);
+                    let current = sw.current.try_get(c).unwrap_or(0);
+                    if f.value_type(current) == load_ty {
+                        f.detach_results(inst);
+                        f.remove_inst(inst);
+                        f.alias(r, current);
+                    } else if let Option::Some(value) = inverse_cell_bitcast(
+                        in f,
+                        current,
+                        load_ty,
+                    ) {
+                        f.detach_results(inst);
+                        f.remove_inst(inst);
+                        f.alias(r, value);
+                    } else {
+                        // The surviving load result keeps its declared type
+                        // and SSA identity, but no longer reads memory.
+                        f.replace_bitcast(inst, load_ty, NATIVE_BITCAST_MEM, current);
+                    }
                 } else {
                     sw.placement_touched.push(c);
                     let prev_cur = match sw.current.try_get(c) {
@@ -2401,7 +2474,32 @@ fn promote_slots_with(
                         Option::Some(val) => val,
                         Option::None => NONE,
                     };
-                    let _ = sw.current.try_set(c, next_cur);
+                    let cell_ty = sw.cell_types.try_get(c).unwrap_or(0);
+                    let value = if f.value_type(next_cur) == cell_ty {
+                        next_cur
+                    } else if let Option::Some(value) = inverse_cell_bitcast(
+                        in f,
+                        next_cur,
+                        cell_ty,
+                    ) {
+                        value
+                    } else {
+                        cast_args.clear();
+                        cast_args.push(next_cur);
+                        let cast = f.ins_before(
+                            inst,
+                            OP_BITCAST,
+                            cell_ty,
+                            0,
+                            0,
+                            0,
+                            NATIVE_BITCAST_MEM,
+                            in cast_args,
+                            in cast_dests,
+                        );
+                        f.result(cast, 0)
+                    };
+                    let _ = sw.current.try_set(c, value);
                     f.remove_inst(inst);
                 }
                 continue;
