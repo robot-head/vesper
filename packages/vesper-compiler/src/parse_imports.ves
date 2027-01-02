@@ -1,9 +1,15 @@
 // Item-level imports follow the manuscript's `UseDecl` grammar (ch 2.2).
-// `pub? use (@scope/name | self | super (:: super)*) (:: segment)* ::
-// (item (as alias)? | { list });`. The seed keeps an import's tokens flat
+// `pub? use sugar? (@scope/name | self | super (:: super)* | sys) (:: segment)* ::
+// (item (as alias)? | { list });`. The explicit syntax domain accepts sys
+// as surface syntax; its semantic resolver decides whether that target is
+// allowed. The seed keeps an import's tokens flat
 // in its ITEM node, so these only consume tokens.
 
 fn super_word() -> i64 { 0x7375706572 }
+
+fn syntax_import_word() -> i64 { 0x7375676172 }
+
+fn syntax_sys_word() -> i64 { 0x737973 }
 
 // An import path's root: `@scope/name`, `self` or `super`.
 fn parse_at_import_root(p: ParseCursor, n: i64) -> bool
@@ -12,12 +18,28 @@ fn parse_at_import_root(p: ParseCursor, n: i64) -> bool
     k == at_kind() || k == self_kind() || parse_at_word(p, n, super_word())
 }
 
-// `use <root>` or `pub use <root>` at the cursor.
+// Syntax-domain roots share the ordinary root grammar, plus the sys
+// spelling that the front parser admits before semantic E0114 validation.
+// Do not widen the seed's legacy ordinary import entry points here.
+fn parse_at_syntax_import_root(p: ParseCursor, n: i64) -> bool
+    eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at_import_root(p, n)
+        || (parse_at_word(p, n, syntax_sys_word())
+            && parse_nth(p, n + 1).kind == colon_colon_kind())
+}
+
+fn parse_at_import_head(p: ParseCursor, n: i64) -> bool
+    eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
+    parse_at_import_root(p, n) || parse_at_word(p, n, syntax_import_word())
+}
+
+// `use sugar? <root>` or `pub use sugar? <root>` at the cursor. Only
+// the token immediately following use marks the syntax domain.
 fn parse_at_import(p: ParseCursor) -> bool eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
-    (parse_at_word(p, 0, use_word()) && parse_at_import_root(p, 1))
+    (parse_at_word(p, 0, use_word()) && parse_at_import_head(p, 1))
         || (parse_at_word(p, 0, pub_word())
             && parse_at_word(p, 1, use_word())
-            && parse_at_import_root(p, 2))
+            && parse_at_import_head(p, 2))
 }
 
 // `use name::...`, an import whose path has no root.
@@ -35,6 +57,17 @@ fn parse_import(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fa
         p
     };
     let q = parse_bump(q);
+    let syntax_import = parse_at_word(q, 0, syntax_import_word());
+    let q = if syntax_import {
+        let root = parse_bump(q);
+        if parse_at_syntax_import_root(root, 0) {
+            root
+        } else {
+            syntax_issue(root, import_root_message())
+        }
+    } else {
+        q
+    };
     let q = if parse_at(q, at_kind()) {
         parse_package_name(parse_bump(q), false, false)
     } else if parse_at_word(q, 0, super_word()) {
@@ -42,7 +75,7 @@ fn parse_import(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fa
     } else {
         parse_bump(q)
     };
-    parse_expect(parse_import_path(q), semi_kind())
+    parse_expect(parse_import_path(q, syntax_import), semi_kind())
 }
 
 // The adjacent tokens of `@scope/name` or `@scope::name` after the `@`
@@ -75,7 +108,7 @@ fn parse_supers(p: ParseCursor) -> ParseCursor eff [SyntaxMemory, Fail[Diag], Fa
 }
 
 // `(:: segment)* :: (item (as alias)? | { list })` after the root.
-fn parse_import_path(p: ParseCursor) -> ParseCursor
+fn parse_import_path(p: ParseCursor, syntax_import: bool) -> ParseCursor
     eff [SyntaxMemory, Fail[Diag], Fail[ArithOverflow]] {
     let q = parse_eat(p, colon_colon_kind());
     if !parse_ate(p, q) {
@@ -88,12 +121,15 @@ fn parse_import_path(p: ParseCursor) -> ParseCursor
         } else {
             r
         }
-    } else if parse_at(q, upper_kind()) && parse_nth(q, 1).kind == colon_colon_kind() {
+    } else if !syntax_import
+        && parse_at(q, upper_kind())
+        && parse_nth(q, 1).kind == colon_colon_kind()
+    {
         parse_member_target(parse_bump(parse_bump(q)))
     } else if (parse_at(q, lower_kind()) || parse_at_contextual_name(q))
         && parse_nth(q, 1).kind == colon_colon_kind()
     {
-        parse_import_path(parse_bump(q))
+        parse_import_path(parse_bump(q), syntax_import)
     } else if parse_at(q, dot_dot_kind()) {
         parse_bump(q)
     } else {
