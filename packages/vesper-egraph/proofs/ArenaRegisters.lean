@@ -9,28 +9,28 @@ abbrev spareReserve : Nat := 4
 
 structure Reserved (s : Ssa) (n : Nat) : Prop where
   table : ReadyTable s
-  bounded : ∃ bits, bits ≤ safeBits ∧ s.keys.size = 2^bits
-  enough : 2 * spareReserve ≤ s.keys.size
+  bounded : ∃ bits, bits ≤ safeBits ∧ s.keys.«packed_rows».size = 2^bits
+  enough : 2 * spareReserve ≤ s.keys.«packed_rows».size
   arithmetic : s.used.toNat + n < safeUsed
-  vacantSlots : spareReserve ≤ s.keys.count vacant
-  balance : s.keys.size + 2 * spareReserve ≤ 2 * (s.used.toNat + s.keys.count vacant)
+  vacantSlots : spareReserve ≤ s.keys.«packed_rows».count none
+  balance : s.keys.«packed_rows».size + 2 * spareReserve ≤ 2 * (s.used.toNat + s.keys.«packed_rows».count none)
 
 theorem growth_iff (s : Ssa) (n : Nat) (r : Reserved s (n+1)) :
-    needsGrowth s ↔ s.keys.size < 2 * (s.used.toNat + 1) := by
+    needsGrowth s ↔ s.keys.«packed_rows».size < 2 * (s.used.toNat + 1) := by
   obtain ⟨bits,bound,size⟩ := r.bounded
-  have keys : s.keys.size ≤ 2^52 := by rw [size]; exact Nat.pow_le_pow_right (by decide) bound
+  have keys : s.keys.«packed_rows».size ≤ 2^52 := by rw [size]; exact Nat.pow_le_pow_right (by decide) bound
   have count : s.used.toNat + n + 1 < 2^51 := by rw [Nat.add_assoc]; exact r.arithmetic
   have one : (s.used+1).toNat = s.used.toNat + 1 := by
     rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by omega)]
   have cap := (table_capacity r.table.shape).1
   unfold needsGrowth
   rw [gt_iff_lt,UInt64.lt_iff_toNat_lt,UInt64.toNat_mul,UInt64.toNat_mul,one,cap]
-  change s.keys.size * 50 % _ < (s.used.toNat + 1) * 100 % _ ↔ _
+  change s.keys.«packed_rows».size * 50 % _ < (s.used.toNat + 1) * 100 % _ ↔ _
   rw [Nat.mod_eq_of_lt (by omega),Nat.mod_eq_of_lt (by omega)]
   omega
 
 theorem reservation (s : Ssa) (n : Nat) (r : Reserved s n) :
-    TwoSlots s ∧ ∃ bits, bits < 61 ∧ s.keys.size = 2^bits := by
+    TwoSlots s ∧ ∃ bits, bits < 61 ∧ s.keys.«packed_rows».size = 2^bits := by
   obtain ⟨bits,bound,size⟩ := r.bounded
   have spare := r.vacantSlots
   unfold safeBits at bound
@@ -48,9 +48,9 @@ theorem reserved_next {s out : Ssa} {x y v : UInt32} {n : Nat} (r : Reserved s (
   unfold safeBits at bound
   unfold safeUsed at arithmetic
   unfold spareReserve at enough balance
-  have used : t.used = s.used ∧ 8 ≤ t.keys.size ∧ 5 ≤ t.keys.count vacant ∧
-      t.keys.size + 8 ≤ 2 * (t.used.toNat + t.keys.count vacant) ∧
-      ∃ m, m ≤ safeBits ∧ t.keys.size = 2^m := by
+  have used : t.used = s.used ∧ 8 ≤ t.keys.«packed_rows».size ∧ 5 ≤ t.keys.«packed_rows».count none ∧
+      t.keys.«packed_rows».size + 8 ≤ 2 * (t.used.toNat + t.keys.«packed_rows».count none) ∧
+      ∃ m, m ≤ safeBits ∧ t.keys.«packed_rows».size = 2^m := by
     rcases stage.route with ⟨keep,rfl⟩ | ⟨expand,grown⟩
     · rw [growth_iff _ n r] at keep
       exact ⟨rfl,enough,by omega,balance,bits,bound,size⟩
@@ -58,7 +58,7 @@ theorem reserved_next {s out : Ssa} {x y v : UInt32} {n : Nat} (r : Reserved s (
       have less : bits < 52 := by
         apply Nat.lt_of_not_ge
         intro h
-        have high : 2^52 ≤ s.keys.size := by rw [size]; exact Nat.pow_le_pow_right (by decide) (by omega)
+        have high : 2^52 ≤ s.keys.«packed_rows».size := by rw [size]; exact Nat.pow_le_pow_right (by decide) (by omega)
         omega
       have same : t.used = s.used := by rw [grown.kept]
       have fresh := grown.full.vacancies
@@ -69,17 +69,17 @@ theorem reserved_next {s out : Ssa} {x y v : UInt32} {n : Nat} (r : Reserved s (
   let k := key x y
   obtain ⟨len,_⟩ := set_lengths t k p v
   have post : (install t k p v).used.toNat + n < safeUsed ∧
-      spareReserve ≤ (install t k p v).keys.count vacant ∧
-      t.keys.size + 2 * spareReserve ≤ 2 * ((install t k p v).used.toNat + (install t k p v).keys.count vacant) := by
+      spareReserve ≤ (install t k p v).keys.«packed_rows».count none ∧
+      t.keys.«packed_rows».size + 2 * spareReserve ≤ 2 * ((install t k p v).used.toNat + (install t k p v).keys.«packed_rows».count none) := by
     have inc : (t.used + 1).toNat = t.used.toNat + 1 := by
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by rw [same]; omega)]
     rw [← same] at arithmetic
-    unfold install safeUsed spareReserve
-    split
-    · dsimp only
-      exact ⟨by omega,by omega,held⟩
-    · simp only [Array.setIfInBounds,valid,dite_true,Array.count_set,inc]
-      split <;> split <;> omega
+    unfold safeUsed spareReserve
+    rcases install_counts t k p v valid with ⟨used,same⟩ | ⟨used,less⟩
+    · rw [used]
+      exact ⟨by omega,by omega,by omega⟩
+    · rw [used,inc]
+      exact ⟨by omega,by omega,by omega⟩
   exact ⟨ready,by rw [len]; exact power,by rw [len]; exact minSize,post.1,post.2.1,
     by rw [len]; exact post.2.2⟩
 
@@ -874,8 +874,8 @@ def currentValue (body : Body) (b : SessionBuilder) (i : UInt64) : Value :=
 structure RegisterLayout (body : Body) (b : SessionBuilder) (lanes : U) : Prop where
   space : Space b
   available : RoomFor b followingRows
-  range : ∃ bits, bits < 61 ∧ b.raw.ssa.keys.size = 2^bits
-  spare : 3 ≤ b.raw.ssa.keys.count vacant
+  range : ∃ bits, bits < 61 ∧ b.raw.ssa.keys.«packed_rows».size = 2^bits
+  spare : 3 ≤ b.raw.ssa.keys.«packed_rows».count none
   count : body.registers.size = lanes.size
   cache : body.values.size = lanes.size
   width : lanes.size < 2^64
