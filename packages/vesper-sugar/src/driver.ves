@@ -880,6 +880,8 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
     // The `use` being read and the start of its target.
     let mut first: Option[u64] = Option::None;
     let mut target: Option[u64] = Option::None;
+    let mut syntax_head = false;
+    let mut has_syntax_import = false;
     for i in 0..tokens.kind.len() {
         let kind = b8(in tokens.kind, i);
         if trivia_kind(kind) {
@@ -916,10 +918,21 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
                     return Option::None;
                 }
                 first = Option::Some(start);
+                syntax_head = false;
                 continue;
             }
             if first.is_some()
                 && target.is_none()
+                && !syntax_head
+                && range_is(in source, start, end, in "sugar".as_bytes())
+            {
+                syntax_head = true;
+                has_syntax_import = true;
+                continue;
+            }
+            if first.is_some()
+                && target.is_none()
+                && !syntax_head
                 && range_is(in source, start, end, in "model".as_bytes())
             {
                 return Option::None;
@@ -938,6 +951,7 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
                 });
                 first = Option::None;
                 target = Option::None;
+                syntax_head = false;
             } else if target.is_none() {
                 target = Option::Some(w32(in tokens.start, i));
             }
@@ -949,7 +963,7 @@ pub fn private_sugar_imports(in source: ChunkSeq[u8]) -> Option[SugarModuleSurfa
         return Option::None;
     }
     Option::Some(SugarModuleSurface {
-        has_sugar: false,
+        has_sugar: has_syntax_import,
         has_calls: false,
         shadows_bootstrap_prelude: false,
         declarations: ChunkSeq::new[SugarDeclarationSpan](),
@@ -1045,8 +1059,18 @@ pub fn inspect_module_sugars(
             continue;
         }
         if leaf_is(in cst, in source, head, in "use") {
-            let target = next_surface_leaf(in cst, inc(head), end_leaf);
-            if target < end_leaf && !leaf_is(in cst, in source, target, in "model") {
+            let first_target = next_surface_leaf(in cst, inc(head), end_leaf);
+            let syntax_import = first_target < end_leaf
+                && leaf_is(in cst, in source, first_target, in "sugar");
+            let target = if syntax_import {
+                surface.has_sugar = true;
+                next_surface_leaf(in cst, inc(first_target), end_leaf)
+            } else {
+                first_target
+            };
+            if target < end_leaf
+                && (syntax_import || !leaf_is(in cst, in source, target, in "model"))
+            {
                 surface.imports.push(SugarImportSpan {
                     start: leaf_s(in cst, first),
                     end: n_end(in cst, node_index),
@@ -1054,7 +1078,7 @@ pub fn inspect_module_sugars(
                 });
                 // The bootstrap subset has no def-site path sidecar. A
                 // protected name in any import might be a local alias.
-                let mut leaf = target;
+                let mut leaf = if syntax_import { end_leaf } else { target };
                 loop {
                     if leaf >= end_leaf {
                         break;
@@ -2806,6 +2830,8 @@ pub struct Imports {
     scope_of: ChunkSeq[u64],
     scopes: ChunkSeq[u64],
     names: ChunkSeq[u64],
+    // One tier per scope name row; empty in the legacy all-explicit plan.
+    scope_tiers: ChunkSeq[u64],
     visible: ChunkSeq[u64],
     // Rest candidates are kept separately; no eager choice by alias.
     rest_visible: ChunkSeq[u64],
@@ -2830,6 +2856,7 @@ pub fn imports_none() -> Imports {
         scope_of: ChunkSeq::new[u64](),
         scopes: ChunkSeq::new[u64](),
         names: ChunkSeq::new[u64](),
+        scope_tiers: ChunkSeq::new[u64](),
         visible: ChunkSeq::new[u64](),
         rest_visible: ChunkSeq::new[u64](),
         canonical: ChunkSeq::new[u64](),
@@ -2857,6 +2884,7 @@ pub fn copy_imports(in imports: Imports) -> Imports {
         scope_of: copied_words(in imports.scope_of),
         scopes: copied_words(in imports.scopes),
         names: copied_words(in imports.names),
+        scope_tiers: copied_words(in imports.scope_tiers),
         visible: copied_words(in imports.visible),
         rest_visible: copied_words(in imports.rest_visible),
         canonical: copied_words(in imports.canonical),
@@ -2948,7 +2976,11 @@ fn import_plan_add(
             imports.rows.push(declaration_start);
             imports.rows.push(definition.declaration.len());
 
-            let _ = definitions_used.try_set(row, definition_index);
+            if definitions_used.len() == row {
+                definitions_used.push(definition_index);
+            } else {
+                let _ = definitions_used.try_set(row, definition_index);
+            }
             Option::Some(row)
         },
         Option::None => Option::None,
@@ -3133,6 +3165,315 @@ pub fn tiered_import_definitions(in imports: Imports) -> ChunkSeq[u64] {
     copied_words(in imports.canonical)
 }
 
+// The scoped planner follows the real loader's author closure. Global
+// explicit/rest rows belong to the module using a binding; definitions
+// record the authored module and canonical ID. Caller locals are still
+// read from caller source by expand_metered, not pre-bound as imports.
+pub fn plan_tiered_scoped_sugars(
+    caller: u64,
+    module_count: u64,
+    in definitions: ChunkSeq[PackageSugarDefinition],
+    in explicit: ChunkSeq[PackageSugarBinding],
+    in rest: ChunkSeq[PackageSugarBinding],
+) -> Option[Imports] {
+    if caller >= module_count {
+        return Option::None;
+    }
+    let mut imports = imports_none();
+    imports.tiered = true;
+    let mut used = ChunkSeq::new[u64]();
+    let mut work = WORK;
+    if !plan_scoped_root(
+        inout imports,
+        inout used,
+        caller,
+        in definitions.as_slice(),
+        in explicit.as_slice(),
+        EXPLICIT_HEAD,
+        inout work,
+    )
+        || !plan_scoped_root(
+            inout imports,
+            inout used,
+            caller,
+            in definitions.as_slice(),
+            in rest.as_slice(),
+            REST_HEAD,
+            inout work,
+        )
+    {
+        return Option::None;
+    }
+    // A queue over canonical import rows discovers each author at most
+    // once, including cycles through public facades. No recursion or
+    // preallocated module_count table is required.
+    let mut authors = ChunkSeq::new[u64]();
+    let mut next: u64 = 0;
+    while next < n_imports(in imports) {
+        let key = w64(in used, next);
+        let author = match definitions.try_get(key) {
+            Option::Some(definition) => definition.module_index,
+            Option::None => return Option::None,
+        };
+        if author >= module_count || !plan_spend(inout work, inc(authors.len())) {
+            return Option::None;
+        }
+        let mut group = authors.len();
+        for i in 0..authors.len() {
+            if w64(in authors, i) == author {
+                group = i;
+                break;
+            }
+        }
+        if group == authors.len() {
+            authors.push(author);
+            if !plan_author_scope(
+                inout imports,
+                inout used,
+                author,
+                in definitions.as_slice(),
+                in explicit.as_slice(),
+                in rest.as_slice(),
+                inout work,
+            ) {
+                return Option::None;
+            }
+        }
+        imports.scope_of.push(group);
+        next = inc(next);
+    }
+    imports.canonical = used;
+    Option::Some(imports)
+}
+
+// Charge newly introduced global scans and repeated import-row searches.
+// This retains bounded expansion planning even for a dense author graph.
+fn plan_spend(inout work: u64, units: u64) -> bool {
+    if units > work {
+        return false;
+    }
+    work = sub(work, units);
+    true
+}
+
+fn plan_add_scoped(
+    inout imports.{rows, text}: Imports,
+    inout used: ChunkSeq[u64],
+    in definitions: Slice[PackageSugarDefinition],
+    definition: u64,
+    in alias: ChunkSeq[u8],
+    inout work: u64,
+) -> Option[u64] {
+    let scans = inc(imports.rows.len() >> 2);
+    if !plan_spend(inout work, scans *| inc(alias.len())) {
+        return Option::None;
+    }
+    import_plan_add(inout imports, inout used, in definitions, definition, in alias)
+}
+
+fn plan_scoped_root(
+    inout imports.{rows, text, visible, rest_visible}: Imports,
+    inout used: ChunkSeq[u64],
+    caller: u64,
+    in definitions: Slice[PackageSugarDefinition],
+    in bindings: Slice[PackageSugarBinding],
+    tier: u64,
+    inout work: u64,
+) -> bool {
+    if !plan_spend(inout work, bindings.len()) {
+        return false;
+    }
+    for i in 0..bindings.len() {
+        match bindings.try_get(i) {
+            Option::Some(binding) => {
+                if binding.module_index == caller {
+                    let Option::Some(row) = plan_add_scoped(
+                        inout imports,
+                        inout used,
+                        in definitions,
+                        binding.definition,
+                        in binding.alias,
+                        inout work,
+                    ) else {
+                        return false;
+                    };
+                    if tier == EXPLICIT_HEAD {
+                        add_visible_row(inout imports.visible, row);
+                    } else {
+                        add_visible_row(inout imports.rest_visible, row);
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+fn plan_scope_name(
+    inout imports.{rows, names, scope_tiers}: Imports,
+    first: u64,
+    target: u64,
+    tier: u64,
+    inout work: u64,
+) -> bool {
+    let end = imports.names.len() / 3;
+    if !plan_spend(inout work, inc(sub(end, first))) {
+        return false;
+    }
+    for i in first..end {
+        if w64(in imports.names, add(i *% 3, 2)) == target
+            && w64(in imports.scope_tiers, i) == tier
+        {
+            return true;
+        }
+    }
+    imports.names.push(w64(in imports.rows, target << 2));
+    imports.names.push(w64(in imports.rows, inc(target << 2)));
+    imports.names.push(target);
+    imports.scope_tiers.push(tier);
+    true
+}
+
+// Legacy module_names puts the author's declarations over imports with the
+// same written alias. Keep this within author scopes. Rest rows are instead
+// retained for actual trigger-level tier choice (a different infix glyph
+// need not have the same written export name).
+fn scope_has_local_alias(
+    in imports: Imports,
+    first: u64,
+    end: u64,
+    in alias: ChunkSeq[u8],
+) -> bool {
+    for i in first..end {
+        let name_start = w64(in imports.names, i *% 3);
+        let name_len = w64(in imports.names, inc(i *% 3));
+        if range_is(in imports.text, name_start, add(name_start, name_len), in alias.as_slice()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn plan_author_rows(
+    inout imports: Imports,
+    inout used: ChunkSeq[u64],
+    author: u64,
+    first: u64,
+    local_end: u64,
+    in definitions: Slice[PackageSugarDefinition],
+    in bindings: Slice[PackageSugarBinding],
+    tier: u64,
+    inout work: u64,
+) -> bool {
+    if !plan_spend(inout work, bindings.len()) {
+        return false;
+    }
+    for i in 0..bindings.len() {
+        match bindings.try_get(i) {
+            Option::Some(binding) => {
+                if binding.module_index != author {
+                    continue;
+                }
+                if tier == EXPLICIT_HEAD {
+                    if !plan_spend(
+                        inout work,
+                        inc(sub(local_end, first)) *| inc(binding.alias.len()),
+                    ) {
+                        return false;
+                    }
+                    if scope_has_local_alias(in imports, first, local_end, in binding.alias) {
+                        continue;
+                    }
+                }
+                let Option::Some(row) = plan_add_scoped(
+                    inout imports,
+                    inout used,
+                    in definitions,
+                    binding.definition,
+                    in binding.alias,
+                    inout work,
+                ) else {
+                    return false;
+                };
+                if !plan_scope_name(inout imports, first, row, tier, inout work) {
+                    return false;
+                }
+            },
+            Option::None => {},
+        }
+    }
+    true
+}
+
+fn plan_author_scope(
+    inout imports: Imports,
+    inout used: ChunkSeq[u64],
+    author: u64,
+    in definitions: Slice[PackageSugarDefinition],
+    in explicit: Slice[PackageSugarBinding],
+    in rest: Slice[PackageSugarBinding],
+    inout work: u64,
+) -> bool {
+    let first = imports.names.len() / 3;
+    if !plan_spend(inout work, definitions.len()) {
+        return false;
+    }
+    // Each authored local is an ordinary explicit binding in its own
+    // environment, regardless of whether it was exported to another module.
+    for d in 0..definitions.len() {
+        match definitions.try_get(d) {
+            Option::Some(definition) => {
+                if definition.module_index == author {
+                    let Option::Some(row) = plan_add_scoped(
+                        inout imports,
+                        inout used,
+                        in definitions,
+                        d,
+                        in definition.name,
+                        inout work,
+                    ) else {
+                        return false;
+                    };
+                    if !plan_scope_name(inout imports, first, row, EXPLICIT_HEAD, inout work) {
+                        return false;
+                    }
+                }
+            },
+            Option::None => {},
+        }
+    }
+    let local_end = imports.names.len() / 3;
+    if !plan_author_rows(
+        inout imports,
+        inout used,
+        author,
+        first,
+        local_end,
+        in definitions,
+        in explicit,
+        EXPLICIT_HEAD,
+        inout work,
+    )
+        || !plan_author_rows(
+            inout imports,
+            inout used,
+            author,
+            first,
+            local_end,
+            in definitions,
+            in rest,
+            REST_HEAD,
+            inout work,
+        )
+    {
+        return false;
+    }
+    imports.scopes.push(first);
+    imports.scopes.push(sub(imports.names.len() / 3, first));
+    true
+}
+
 pub fn visible_import_count(in imports: Imports) -> u64 {
     imports.visible.len()
 }
@@ -3168,6 +3509,16 @@ fn read_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
     let n = n_imports(in imports);
     if !imports.scope_of.is_empty() && imports.scope_of.len() != n {
         return diag(in "incomplete sugar definition scopes", 0, 0);
+    }
+    if !imports.scope_tiers.is_empty()
+        && (imports.names.len() % 3 != 0 || imports.scope_tiers.len() != imports.names.len() / 3)
+    {
+        return diag(in "incomplete sugar definition scope tiers", 0, 0);
+    }
+    for i in 0..imports.scope_tiers.len() {
+        if w64(in imports.scope_tiers, i) > REST_HEAD {
+            return diag(in "invalid sugar definition scope tier", 0, 0);
+        }
     }
     for i in 0..n {
         let decl = import_decl(in imports, i);
@@ -3346,12 +3697,14 @@ fn bind_imports(inout registry: Reg, in imports: Imports, inout work: u64) -> Dg
                     name_first,
                     add(name_first, name_len),
                 );
-                let bound = bind(
+                let tier = imports.scope_tiers.try_get(name_row).unwrap_or(EXPLICIT_HEAD);
+                let bound = bind_tier(
                     inout registry,
                     w64(in imports.names, add(row, 2)),
                     visible_first,
                     name_len,
                     inc(index),
+                    tier,
                 );
                 if bound.failed {
                     return bound;
@@ -6769,6 +7122,479 @@ test {
                 in "sugar pick: tag { rule (pick{}) => {42} } pub fn sample() -> u64 { pick{} }",
                 in "(42) }",
             )
+    }
+
+    fn scoped_binding(
+        inout bindings: ChunkSeq[PackageSugarBinding],
+        module: u64,
+        definition: u64,
+        in alias: Str,
+    ) {
+        bindings.push(sink PackageSugarBinding {
+            module_index: module,
+            alias: tier_bytes(in alias),
+            definition,
+        });
+    }
+
+    fn scoped_registry(in plan: Imports) -> Result[Reg, Dg] {
+        let mut registry = Reg {
+            scratch: work_vectors(),
+            pool: ChunkSeq::new[u8](),
+            defs: ChunkSeq::new[Def](),
+            rules: ChunkSeq::new[u64](),
+            keys: ChunkSeq::new[u64](),
+            heads: ChunkSeq::new[u64](),
+            imported_scope: ChunkSeq::new[u64](),
+            canonical: copied_words(in plan.canonical),
+            tiered: plan.tiered,
+        };
+        let mut work = WORK;
+        let issue = read_imports(inout registry, in plan, inout work);
+        if issue.failed {
+            return Result::Err(issue);
+        }
+        Result::Ok(registry)
+    }
+
+    fn scoped_lookup(in registry: Reg, in source: Str, owner: Option[u64]) -> u64 {
+        let bytes = tier_bytes(in source);
+        let parsed = parse_checks(in bytes, false, false);
+        if parsed.refused.failed || !parsed.diags.is_empty() {
+            return REPLAY_BAD;
+        }
+        let cst = parsed.cst;
+        for node in 0..cst.nodes.len() {
+            if !call_node(node_at(in cst, node).kind) {
+                continue;
+            }
+            let (ks, ke) = call_key(in cst, in bytes, node);
+            let mut alias = false;
+            let mut issue = dg_ok();
+            let found = lookup(
+                in registry,
+                in bytes,
+                ks,
+                ke,
+                sig_start(in cst, node),
+                n_end(in cst, node),
+                owner,
+                inout alias,
+                inout issue,
+            );
+            match found {
+                Option::None => return if replay_code(in issue, in "E0113") {
+                    113
+                } else if replay_code(in issue, in "E0142") {
+                    142
+                } else {
+                    REPLAY_BAD
+                },
+                Option::Some(def) => {
+                    let Option::Some(import) = def_at(in registry, def).import else {
+                        return REPLAY_BAD;
+                    };
+                    return add(1, w64(in registry.canonical, import));
+                },
+            }
+        }
+        REPLAY_DORMANT
+    }
+
+    fn scoped_defs(local: bool) -> ChunkSeq[PackageSugarDefinition] {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "outer",
+            in "pub sugar outer: tag { rule (outer{ $x:expr }) => { helper{ $x } } }",
+        );
+        tier_definition(
+            inout defs,
+            if local { 1 } else { 2 },
+            in "helper",
+            in "sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 2u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "helper",
+            in "pub sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 100u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            4,
+            in "helper",
+            in "pub sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 200u64 } }",
+        );
+        defs
+    }
+
+    fn test_scoped_author_local_written_name_beats_import_and_caller() -> bool {
+        let defs = scoped_defs(true);
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "entry");
+        scoped_binding(inout explicit, 0, 2, in "helper");
+        scoped_binding(inout explicit, 1, 2, in "helper");
+        let rest = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(plan) = plan_tiered_scoped_sugars(
+            0,
+            5,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        let copied = copy_imports(in plan);
+        let registry = match scoped_registry(in copied) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false
+        };
+        let source = "fn run() -> u64 { helper{40u64} }";
+        // Row 0 is outer imported under entry, row1 caller helper.
+        // The author's local helper wins within its own env only.
+        scoped_lookup(in registry, in source, Option::None) == 3
+            && scoped_lookup(in registry, in source, Option::Some(0)) == 2
+            && visible_import_count(in plan) == 2
+            && plan.scope_of.len() == tiered_import_definitions(in plan).len()
+    }
+
+    fn test_scoped_author_rest_demand_is_independent_of_caller() -> bool {
+        let defs = scoped_defs(false);
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "entry");
+        scoped_binding(inout explicit, 0, 2, in "helper");
+        let mut rest = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout rest, 1, 1, in "helper");
+        scoped_binding(inout rest, 1, 3, in "helper");
+        let Option::Some(plan) = plan_tiered_scoped_sugars(
+            0,
+            5,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        let registry = match scoped_registry(in plan) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false
+        };
+        let source = "fn run() -> u64 { helper{40u64} }";
+        if scoped_lookup(in registry, in source, Option::None) != 3
+            || scoped_lookup(in registry, in source, Option::Some(0)) != 113
+        {
+            return false;
+        }
+        scoped_binding(inout explicit, 1, 1, in "helper");
+        let Option::Some(chosen) = plan_tiered_scoped_sugars(
+            0,
+            5,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        let registry = match scoped_registry(in chosen) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false
+        };
+        scoped_lookup(in registry, in source, Option::Some(0)) == 2
+    }
+
+    fn test_scoped_author_cycle_is_bounded_and_canonical() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "outer",
+            in "pub sugar outer: tag { rule (outer{}) => {42} }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "sibling",
+            in "pub sugar sibling: tag { rule (sibling{}) => {28} }",
+        );
+        tier_definition(
+            inout defs,
+            3,
+            in "unrelated",
+            in "pub sugar unrelated: tag { rule (unrelated{}) => {11} }",
+        );
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "entry");
+        scoped_binding(inout explicit, 1, 1, in "sibling");
+        scoped_binding(inout explicit, 2, 0, in "outer");
+        scoped_binding(inout explicit, 3, 3, in "unrelated");
+        let rest = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(plan) = plan_tiered_scoped_sugars(
+            0,
+            4,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        let ids = tiered_import_definitions(in plan);
+        if ids.len() != 3
+            || w64(in ids, 0) != 0
+            || w64(in ids, 1) != 0
+            || w64(in ids, 2) != 1
+            || plan.scope_of.len() != 3
+            || plan.scopes.len() != 4
+            || w64(in plan.scope_of, 0) != 0
+            || w64(in plan.scope_of, 1) != 0
+            || w64(in plan.scope_of, 2) != 1
+            || visible_import_count(in plan) != 1
+        {
+            return false;
+        }
+        let registry = match scoped_registry(in plan) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false
+        };
+        scoped_lookup(in registry, in "fn run() -> u64 { sibling{} }", Option::Some(0)) == 2
+            && scoped_lookup(in registry, in "fn run() -> u64 { outer{} }", Option::Some(2)) == 1
+            && scoped_lookup(in registry, in "fn run() -> u64 { unrelated{} }", Option::None) == 142
+    }
+
+    fn test_scoped_author_explicit_glyph_collision_stays_eager() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "outer",
+            in "pub sugar outer: tag { rule (outer{}) => {42} }",
+        );
+        tier_definition(
+            inout defs,
+            1,
+            in "add_one",
+            in "sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "add_two",
+            in "pub sugar add_two: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l -% $r } }",
+        );
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "outer");
+        scoped_binding(inout explicit, 1, 2, in "add_two");
+        let rest = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(plan) = plan_tiered_scoped_sugars(
+            0,
+            3,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        match scoped_registry(in plan) {
+            Result::Ok(_) => false,
+            Result::Err(issue) => replay_code(in issue, in "E0113")
+        }
+    }
+
+    fn test_scoped_real_nested_template_uses_author_not_caller() -> bool {
+        let defs = scoped_defs(true);
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "entry");
+        scoped_binding(inout explicit, 0, 2, in "helper");
+        scoped_binding(inout explicit, 1, 2, in "helper");
+        let rest = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(plan) = plan_tiered_scoped_sugars(
+            0,
+            5,
+            in defs,
+            in explicit,
+            in rest,
+        ) else {
+            return false;
+        };
+        let source = tier_bytes(in "fn run() -> u64 { entry{40u64} }");
+        let result = expand(in source, in plan, false);
+        if result.diag.failed || !result.changed || nregs(in result.state) != 2 {
+            return false;
+        }
+        let mut saw_outer = false;
+        let mut saw_author_helper = false;
+        for region in 0..nregs(in result.state) {
+            let def = def_at(in result.registry, rg(in result.state, region, REGION_DEFINITION));
+            let Option::Some(import) = def.import else {
+                return false;
+            };
+            let canonical = w64(in result.registry.canonical, import);
+            if canonical == 0 {
+                saw_outer = true;
+            } else if canonical == 1 {
+                saw_author_helper = true;
+            } else {
+                return false;
+            }
+        }
+        if !saw_outer || !saw_author_helper {
+            return false;
+        }
+        // The once cache contains two syntactic copies of the caller's hole:
+        // one in the inactive type-witness branch and one in the lazy match.
+        // Both copies must retain the caller's canonical definition and the
+        // very same source call and rule provenance, not the author's scope.
+        let hole = tier_bytes(in "fn run() -> u64 { entry{helper{40u64}} }");
+        let nested = expand(in hole, in plan, false);
+        if nested.diag.failed || !nested.changed || nregs(in nested.state) != 4 {
+            return false;
+        }
+        let mut outer_count: u64 = 0;
+        let mut author_count: u64 = 0;
+        let mut caller_count: u64 = 0;
+        let mut outer_region: u64 = 0;
+        let mut first_region: u64 = 0;
+        let mut second_region: u64 = 0;
+        for region in 0..nregs(in nested.state) {
+            let def = def_at(in nested.registry, rg(in nested.state, region, REGION_DEFINITION));
+            let Option::Some(import) = def.import else {
+                return false;
+            };
+            let canonical = w64(in nested.registry.canonical, import);
+            if canonical == 0 {
+                outer_count = inc(outer_count);
+                outer_region = region;
+            } else if canonical == 1 {
+                author_count = inc(author_count);
+                let (start, end, _, _) = reverse_region_bounds(in nested.state, region);
+                let suffix = " +% 2u64 \n)";
+                if end < add(start, suffix.len())
+                    || !range_is(
+                        in nested.state.src,
+                        sub(end, suffix.len()),
+                        end,
+                        in suffix.as_bytes(),
+                    )
+                {
+                    return false;
+                }
+            } else if canonical == 2 {
+                if caller_count == 0 {
+                    first_region = region;
+                } else {
+                    second_region = region;
+                }
+                caller_count = inc(caller_count);
+                let (start, end, _, _) = reverse_region_bounds(in nested.state, region);
+                let (cs, ce, _, _, _) = reverse_region(in nested.state, region);
+                let (ms, me) = original_span(in nested.state, start, end);
+                if !range_is(in hole, cs, ce, in "helper{40u64}".as_bytes())
+                    || ms != cs
+                    || me != ce
+                    || !range_is(
+                        in nested.state.src,
+                        start,
+                        end,
+                        in "( (40u64) +% 100u64 \n)".as_bytes(),
+                    )
+                {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if outer_count != 1 || author_count != 1 || caller_count != 2 {
+            return false;
+        }
+        let (fs, fe, _, _) = reverse_region_bounds(in nested.state, first_region);
+        let (ss, se, _, _) = reverse_region_bounds(in nested.state, second_region);
+        if !(fe <= ss || se <= fs) {
+            return false;
+        }
+        let (fc, fce, fr, fre, fi) = reverse_region(in nested.state, first_region);
+        let (sc, sce, sr, sre, si) = reverse_region(in nested.state, second_region);
+        if fc != sc || fce != sce || fr != sr || fre != sre || fi != si {
+            return false;
+        }
+        let (_, _, hf, hc) = reverse_region_bounds(in nested.state, outer_region);
+        if hc != 2 {
+            return false;
+        }
+        let mut occupied: u64 = 0;
+        for at in hf..add(hf, hc) {
+            let lo = w64(in nested.state.holes, at << 1);
+            let hi = w64(in nested.state.holes, inc(at << 1));
+            if (lo <= fs && fe <= hi) || (lo <= ss && se <= hi) {
+                occupied = inc(occupied);
+            }
+        }
+        occupied == 2
+    }
+
+    fn scan_target(in source: ChunkSeq[u8], in span: SugarImportSpan, in expected: Str) -> bool {
+        span.target_start >= span.start
+            && span.target_start < span.end
+            && range_is(
+                in source,
+                span.target_start,
+                add(span.target_start, expected.len()),
+                in expected.as_bytes(),
+            )
+    }
+
+    fn test_syntax_import_surfaces_preserve_root_and_full_span() -> bool {
+        let source = tier_bytes(
+            in "use sugar @vesper-std/sugar::..; use @demo/lib::kw; fn run() -> u64 {42}"
+        );
+        let Option::Some(fast) = private_sugar_imports(in source) else {
+            return false;
+        };
+        let Option::Some(full) = inspect_module_sugars(in source, false) else {
+            return false;
+        };
+        if !fast.has_sugar
+            || fast.has_calls
+            || !full.has_sugar
+            || full.has_calls
+            || fast.imports.len() != 2
+            || full.imports.len() != 2
+        {
+            return false;
+        }
+        for i in 0..2 {
+            let expected = if i == 0 {
+                "@vesper-std/sugar"
+            } else {
+                "@demo/lib"
+            };
+            let Option::Some(a) = fast.imports.try_get(i) else {
+                return false;
+            };
+            let Option::Some(b) = full.imports.try_get(i) else {
+                return false;
+            };
+            if a.start != b.start
+                || a.end != b.end
+                || a.target_start != b.target_start
+                || !scan_target(in source, in a, in expected)
+                || !scan_target(in source, in b, in expected)
+            {
+                return false;
+            }
+        }
+        let public = tier_bytes(in "pub use sugar self::control::..; use model self::Order;");
+        let Option::Some(public_scan) = inspect_module_sugars(in public, false) else {
+            return false;
+        };
+        if !public_scan.has_sugar || public_scan.imports.len() != 1 {
+            return false;
+        }
+        let Option::Some(span) = public_scan.imports.try_get(0) else {
+            return false;
+        };
+        span.start == 0 && scan_target(in public, in span, in "self::control")
     }
 
     fn imported_scale(in text: Str) -> Option[Imports] {
