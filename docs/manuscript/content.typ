@@ -14165,6 +14165,22 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [The same conditions preserve a single infinite sequence of runtime states and actions in either direction. Each call may do a different amount of proof work. This is a result for the call model.],
   [#_evidence("OperationalGhostBridge", "erasure_trace_equivalence")],
   [Checked ghost annotations preserve the traces of the polymorphic machine.],
+  [#_evidence("GhostCorrespondence", "pure_signature_exact", "receiver_root_exact", "local_receiver_exact", "emitted_record_call", "ghost_result_runtime_exact")],
+  [The extracted signature, receiver-root, local-receiver, call-recording and runtime-result predicates match their specifications against the AST arena.],
+  [#_evidence("GhostCorrespondence", "reach_step_exact", "proof_reach_sound", "bounded_for_exact", "local_write_exact", "proof_bodies_screens", "total_sound", "no_root_gate", "check_proof_calls_sound")],
+  [The extracted reachability step, BFS closure, bounded-loop check, local-write scan, body screener and arbitrary-depth totality walk establish soundness of `check_proof_calls`. Unmarked roots skip the proof-body gate.],
+  [#_evidence("GhostCorrespondence", "stripped_exact", "call_slot_checked", "project_call_exact", "project_params_exact", "project_closure_exact", "project_fn_type_exact", "kept_fields_exact", "project_block_exact")],
+  [The extracted wrapper stripper, call-slot gate and AST runtime projections match their relational specifications across calls, function and closure parameters, function-type slots, struct-field pairs and block statements.],
+  [#_evidence("GhostCorrespondence", "source_call_aligned", "source_call_relevance", "source_checked_traces", "source_checked_streams")],
+  [Source-extracted call projections preserve formal/actual slot alignment and retained runtime arguments. Programs accepted by `check_proof_calls` inherit finite trace and infinite stream preservation.],
+  [#_evidence("CodegenComposition", "admissible_erase_iff", "execute_annotated_erases", "annotated_lir_machine_simulates", "annotated_lir_has_no_fault")],
+  [Erasing ghost rows from annotated slot IR preserves admissibility, execution results, fault freedom and machine simulation.],
+  [#_evidence("OperationalGhostBridge", "empty_table_matches", "table_push_matches", "table_lookup_iff", "table_clear_matches", "wordArith64_exact", "checkedArithWord_exact")],
+  [Finite descriptor tables model linear contexts exactly across push, lookup and clear, and 64-bit word arithmetic matches checked machine operations.],
+  [#_matrix-citations("", "OperationalGhostBridge", "Vesper.OperationalGhostBridge.WasmBackend", "wasm_steps_forward", "wasm_steps_backward", "wasm_terminal_reflects", "wasmCompile_rel", "wasm_erasure_trace_equivalence", "wasm_annotated_linear_exhaustion", "wasm_recursive_count_with_ghosts", "wasm_stateful_handler_with_ghosts", chapter: 1)],
+  [The Wasm stack-and-table target instantiates `BackendSimulation` over finite descriptor tables and checked arithmetic, preserving observable traces, exact-once linear exhaustion, recursive counts and stateful handler runs.],
+  [#_matrix-citations("", "OperationalGhostBridge", "Vesper.OperationalGhostBridge.NativeBackend", "native_steps_forward", "native_steps_backward", "native_terminal_reflects", "nativeCompile_rel", "native_erasure_trace_equivalence", "native_annotated_linear_exhaustion", "native_recursive_count_with_ghosts", "native_stateful_handler_with_ghosts", "cross_backend_ghost_equivalence", chapter: 1)],
+  [The register-and-frame native target instantiates `BackendSimulation` with the same observable trace, linear exhaustion, recursive-count and handler guarantees. Erasing checked ghost annotations yields equivalent traces across both backends.],
   [#_evidence("ArenaCorrespondence", "emitted_instance", "emitted_lift", "emitted_cps", "emitted_evaluator", "prelude_fusion")],
   [The extracted continuation monad agrees with the model. Lifting respects sequencing in a lawful base monad. The graded evaluator and arena rewrite agree with the generated prelude on the stated program language.],
   [#_evidence("ArenaCorrespondence", "check_exact", "candidate_exact", "aligned", "emitted_fusion", "selected_clause", "rejected_exhaustion")],
@@ -15956,7 +15972,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_evidence("TypedPlaceRefinements", "dependent_exchange_accurate_and_represented")],
   [For valid non-overlapping typed paths, heap representation walks exist at both endpoints and exchanging their values updates both heap cells accurately while preserving all other cells.],
   [#_evidence("OperationalGhostBridge", "backend_erasure_trace_equivalence", "backend_annotated_linear_exhaustion")],
-  [Under an assumed backend simulation, erasing checked ghost annotations preserves observable traces and exact-once linear exhaustion.],
+  [Under a backend simulation, erasing checked ghost annotations preserves observable traces and exact-once linear exhaustion. `OperationalGhostBridge` instantiates that simulation for the Wasm stack-and-table target and the register-and-frame native target over finite descriptor tables and 64-bit checked arithmetic.],
   [#_evidence("ExtractorSoundness", "instruction_correspondence", "block_correspondence", "cfg_correspondence", "invocation_correspondence", "MeasuredCalls.runFuel_agrees", "MeasuredTail.runFuel_agrees")],
   [For the modeled OwnedPlaceIR fragment, instruction, basic-block, CFG, whole-invocation and measured fuel-companion semantics agree between the reference interpreter and the monadic extraction.],
   [#_matrix-citations("", "FuelWrapperEquiv", "Vesper.ExtractorSoundness.FuelWrapper", "runFuel_agrees_with_fixpoint", "runFuel_deterministic", "runFuel_seq_comp", chapter: 1)],
@@ -17045,6 +17061,6 @@ That first extension is a big-step equivalence for a terminating fragment. `lean
 - `annotated_exhaustion_per_kind` preserves exactly-once handle consumption and continuation resumption independently of ghost allocations.
 - `recursive_count_with_ghosts`, `stateful_handler_with_ghosts`, and `annotations_cannot_terminate_loop` exercise terminating recursion, linear handler state, and runtime divergence with annotations.
 
-This bridge is a checked operational instrumentation model, not a surface-language elaboration. Captured ghost tokens, dependent heap predicates, clocked ghost recursion, and the production compiler translation remain outside its scope. The earlier `eraseGhostBindings` lemma is only a list-level fact and is not evidence for these operational claims.
+Within this model, `WasmBackend` and `NativeBackend` instantiate `BackendSimulation` (`wasm_erasure_trace_equivalence`, `native_erasure_trace_equivalence`, `cross_backend_ghost_equivalence`), and `lean/CodegenComposition.lean` erases ghost rows from slot IR (`execute_annotated_erases`, `annotated_lir_machine_simulates`). Captured ghost tokens, dependent heap predicates, clocked ghost recursion, and surface parsing remain outside its scope. The earlier `eraseGhostBindings` lemma is only a list-level fact and is not evidence for these operational claims.
 ]
 ]

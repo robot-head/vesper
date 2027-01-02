@@ -287,13 +287,16 @@ checker, covering reborrows and mixed calls with moves, and proving a
 callee satisfies its dependent obligations remain open.
 
 **Ghost code.** Erasure is proved for checked annotations and closed,
-terminating ghost computations. In the call model, `GhostCorrespondence`
-preserves finite traces and infinite streams across changes to the erased
-inputs and proof schedules. It assumes the same ordered runtime keys,
-values and step relation. Derive the resolved call graph and the argument
-checks from source traversal, and prove trace preservation through each
-backend. Captured ghost tokens, dependent heap typing and source
-elaboration remain outside the instrumentation model.
+terminating ghost computations. `GhostCorrespondence` derives call recording,
+reachability, body screening, arbitrary-depth totality, wrapper stripping and
+AST runtime projections from `GhostExtracted`, preserving finite traces and
+infinite streams across changes to erased inputs and proof schedules when
+retained runtime keys, values and step relations agree. `CodegenComposition`
+erases ghost rows in slot IR, and `OperationalGhostBridge` instantiates Wasm
+and native `BackendSimulation` targets preserving observable traces and
+exact-once linear exhaustion. Captured ghost tokens, dependent heap typing,
+clocked ghost recursion, surface parsing and binary emission provenance remain
+outside this scope.
 
 **Ordered contexts and capsules.** Source event emission, solver integration
 and combined operational soundness for ordered (LIFO) contexts are open.
