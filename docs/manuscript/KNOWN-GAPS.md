@@ -223,12 +223,18 @@ For supplied DWARF rows based on the stack pointer, the [row
 proofs](../../packages/vesper-fiber-unwind/CfiRows.lean) derive the
 general-register and spill lookup from the packed rules. An expression
 or a computed value supplies no physical location for this check.
-The Win64 result uses the switch layout and leaves floating-point, vector
-and thread state abstract. Deriving the table at every generated call,
-selecting and executing the unwind program for each return address,
-decoding PE and compact unwind data, and verifying the foreign copies
-and handle lifetime on both stacks remain open. The native prototype
-needs a parking clock at each required depth.
+[`DwarfCorrespondence`](../../packages/vesper-fiber-unwind/DwarfCorrespondence.lean)
+checks bounded byte and LEB128 decoding, backend call-frame emission,
+function-table validation, `.eh_frame` indexing and CFA row execution on
+the canonical System V and AArch64 call frames.
+[`PlatformUnwindCorrespondence`](../../packages/vesper-fiber-unwind/PlatformUnwindCorrespondence.lean)
+checks Win64 PE `UNWIND_INFO` encoding and stepping, Darwin arm64
+compact unwind decoding, generated-before-host format routing, and
+parked-handle and continuation generation lifetime. Deriving
+`cfi_event` sequences from arbitrary lowered source calls, evaluating
+DWARF expression-valued locations, and verifying foreign `.vsys` image
+discovery and memory-copy calls remain open. The native prototype needs
+a parking clock at each required depth.
 
 **Refinements.** The Sundance checker handles direct, deterministic scalar
 expressions and scalar loop invariants. The proof uses its extracted
