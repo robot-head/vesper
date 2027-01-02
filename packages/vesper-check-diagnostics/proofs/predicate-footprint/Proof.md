@@ -26,9 +26,8 @@ bounded solver calls retain their Context state and actual branching on verdict.
 `ScalarCommon` establishes the same nonliteral scalar shape fit/settle
 identity and term read congruence. `FreshPublish` establishes exact successful
 finite product publication, append-only arena prefix and ordinal read,
-and pending prefix rollback by the actual product routines. The fresh
-producer's recursive full-state theorem and arbitrary field summary
-correctness are not established.
+and pending prefix rollback by the actual product routines. The finite recursive fresh producer's separate custody projection
+is described below. Arbitrary field summary correctness is not established.
 
 The finite field-name scan follows the actual field_decl generated loop
 and its selected read-only row and refinement-query results at precise
@@ -43,15 +42,39 @@ the same protected projection, including its full recursive check callback.
 restricted ctx/wires tag response. `FreshMulti` gives the actual
 predecessor-fuel Option, Result (both recursive child states), and ordinary
 child successor obligations. These individual obligations use their
-predecessor family theorems as explicit premises, not a completed proof of
-arbitrary recursive fresh_typed. For admitted ordinary row traces with
+predecessor family theorems, which the finite-fuel fresh-family induction
+below discharges for the protected custody projection. For admitted ordinary row traces with
 actual child responses, append-only arena prefix, pending prefix and custody
 premises, `FreshOrdinaryLoop` derives the actual next source state and
 ordered pending rows. `FreshOrdinaryTerminal` replays the actual projected
 make_product publication and failed-child pending rollback, preserving
-original pending rows and retaining earlier child allocations. The
-complete arbitrary field-assumption and special fresh producer families
-remain separate obligations.
+original pending rows and retaining earlier child allocations. The actual finite-fuel field checking and assumption families extend the
+predicate protected-state theorem. `ResultCheckPartJoin`,
+`OptionCheckPartJoin`, `FieldKeepPartJoin`, `EnumIsPartJoin`,
+`ResultAssumePartJoin`, and `FieldAssumePartJoin` cover the separately
+emitted successor blocks for `check_result`, `check_option`,
+`keeps_field_invariant`, `enum_is`, `assume_result`, and the mutually
+recursive `assume_box`, `assume_fields`, `assume_option`, and
+`assume_enum`. Their entry theorems derive preservation of the protected
+product/pending pools, loan paths, owned locals, unpacking, and marker in
+returned states. Context, wire and status evolution is not equated to the
+input. All finite AST queries and metadata adapters, and the Context-only
+solver responses, remain explicit. This is a state-footprint theorem, not
+a field invariant truth or solver soundness theorem.
+
+`FreshFamilyPartJoin` proves the returned-state custody projection
+`FreshPreservesState` by finite-fuel mutual induction over the emitted
+`fresh_typed`, `enum_fresh`, `fresh_val`, and `sequence_value` routines.
+It uses each actual successor block and the original predecessor-fuel
+recursive callbacks, including both full-state Result child calls.
+The returned state preserves loan path, owned locals, unpacking, marker,
+wide literals, proofs, declined, quiet, approximate, while_proof, and
+failure. Context, wires, kids, labels, and pending rows may change.
+Arbitrary recursive arena-prefix and descriptor-shape guarantees are not
+implied by this narrower custody theorem; the admitted ordinary row trace
+and publication lemmas explicitly require child shape and prefix evidence.
+A fuel exhaustion has no returned state. This is a proof of the selected
+source projection, not arbitrary source typing or runtime execution.
 
 ## Source locks
 
@@ -163,6 +186,90 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `BoxCheckPartSteps1.lean`
 - `BoxCheckPartSteps2.lean`
 - `BoxCheckPartJoin.lean`
+- `ResultCheckPartSpec.lean`
+- `ResultCheckPartSteps0.lean`
+- `ResultCheckPartSteps1.lean`
+- `ResultCheckPartSteps2.lean`
+- `ResultCheckPartSteps3.lean`
+- `ResultCheckPartSteps4.lean`
+- `ResultCheckPartSteps5.lean`
+- `ResultCheckPartJoin.lean`
+- `OptionCheckPartSpec.lean`
+- `OptionCheckPartSteps0.lean`
+- `OptionCheckPartSteps1.lean`
+- `OptionCheckPartSteps2.lean`
+- `OptionCheckPartSteps3.lean`
+- `OptionCheckPartJoin.lean`
+- `FieldKeepPartSpec.lean`
+- `FieldKeepPartSteps0.lean`
+- `FieldKeepPartSteps1.lean`
+- `FieldKeepPartSteps2.lean`
+- `FieldKeepPartSteps3.lean`
+- `FieldKeepPartSteps4.lean`
+- `FieldKeepPartSteps5.lean`
+- `FieldKeepPartJoin.lean`
+- `EnumIsPartSpec.lean`
+- `EnumIsPartSteps0.lean`
+- `EnumIsPartSteps1.lean`
+- `EnumIsPartSteps2.lean`
+- `EnumIsPartSteps3.lean`
+- `EnumIsPartSteps4.lean`
+- `EnumIsPartJoin.lean`
+- `ResultAssumePartSpec.lean`
+- `ResultAssumePartSteps0.lean`
+- `ResultAssumePartSteps1.lean`
+- `ResultAssumePartSteps2.lean`
+- `ResultAssumePartSteps3.lean`
+- `ResultAssumePartSteps4.lean`
+- `ResultAssumePartSteps5.lean`
+- `ResultAssumePartJoin.lean`
+- `FieldAssumePartSpec.lean`
+- `FieldAssumePartSteps0.lean`
+- `FieldAssumePartSteps1.lean`
+- `FieldAssumePartSteps2.lean`
+- `FieldAssumePartSteps3.lean`
+- `FieldAssumePartSteps4.lean`
+- `FieldAssumePartSteps5.lean`
+- `FieldAssumePartSteps6.lean`
+- `FieldAssumePartSteps7.lean`
+- `FieldAssumePartSteps8.lean`
+- `FieldAssumePartSteps9.lean`
+- `FieldAssumePartSteps10.lean`
+- `FieldAssumePartSteps11.lean`
+- `FieldAssumePartSteps12.lean`
+- `FieldAssumePartSteps13.lean`
+- `FieldAssumePartSteps14.lean`
+- `FieldAssumePartSteps15.lean`
+- `FieldAssumePartSteps16.lean`
+- `FieldAssumePartSteps17.lean`
+- `FieldAssumePartSteps18.lean`
+- `FieldAssumePartSteps19.lean`
+- `FieldAssumePartSteps20.lean`
+- `FieldAssumePartSteps21.lean`
+- `FieldAssumePartSteps22.lean`
+- `FieldAssumePartSteps23.lean`
+- `FieldAssumePartSteps24.lean`
+- `FieldAssumePartJoin.lean`
+- `FreshFamilyPartSpec.lean`
+- `FreshFamilyPartSteps0.lean`
+- `FreshFamilyPartSteps1.lean`
+- `FreshFamilyPartSteps2.lean`
+- `FreshFamilyPartSteps3.lean`
+- `FreshFamilyPartSteps4.lean`
+- `FreshFamilyPartSteps5.lean`
+- `FreshFamilyPartSteps6.lean`
+- `FreshFamilyPartSteps7.lean`
+- `FreshFamilyPartSteps8.lean`
+- `FreshFamilyPartSteps9.lean`
+- `FreshFamilyPartSteps10.lean`
+- `FreshFamilyPartSteps11.lean`
+- `FreshFamilyPartSteps12.lean`
+- `FreshFamilyPartSteps13.lean`
+- `FreshFamilyPartSteps14.lean`
+- `FreshFamilyPartSteps15.lean`
+- `FreshFamilyPartSteps16.lean`
+- `FreshFamilyPartSteps17.lean`
+- `FreshFamilyPartJoin.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
