@@ -1573,6 +1573,35 @@ fn bind_tier(
     env: u64,
     tier: u64,
 ) -> Dg {
+    let mut previous: Option[u64] = Option::None;
+    let mut work = WORK;
+    bind_tier_report(
+        inout registry,
+        id,
+        visible_first,
+        visible_len,
+        env,
+        tier,
+        false,
+        inout previous,
+        inout work,
+    )
+}
+
+// Public export validation uses precisely the runtime dispatch keys, but
+// canonical duplicate claims are one exported sugar, even through aliases
+// of an operator. The normal import binder keeps its existing behavior.
+fn bind_tier_report(
+    inout registry: Reg,
+    id: u64,
+    visible_first: u64,
+    visible_len: u64,
+    env: u64,
+    tier: u64,
+    public_claim: bool,
+    inout previous: Option[u64],
+    inout work: u64,
+) -> Dg {
     if id >= ndefs(in registry) {
         return diag(in "unknown imported sugar declaration", 0, 0);
     }
@@ -1599,12 +1628,19 @@ fn bind_tier(
     for key in 0..(keys.len() >> 1) {
         let key_first = w64(in keys, key << 1);
         let key_len = w64(in keys, inc(key << 1));
+        if public_claim && !plan_spend(inout work, inc(key_len)) {
+            return limit(0, 0);
+        }
+        let mut same_claim = false;
         let explicit_heads = if tier == EXPLICIT_HEAD {
             registry.heads.len() / HW
         } else {
             0
         };
         for head in 0..explicit_heads {
+            if public_claim && !plan_spend(inout work, inc(key_len)) {
+                return limit(0, 0);
+            }
             let row = head *% HW;
             let head_first = w64(in registry.heads, row);
             let head_len = w64(in registry.heads, inc(row));
@@ -1619,6 +1655,14 @@ fn bind_tier(
                     add(key_first, key_len),
                 )
             {
+                let prior = w64(in registry.heads, add(row, 2));
+                if public_claim && same_definition(in registry, prior, id) {
+                    same_claim = true;
+                    break;
+                }
+                if public_claim {
+                    previous = Option::Some(prior);
+                }
                 let mut message = take_vector[u8](inout registry.scratch.bytes);
                 cat(inout message, in "duplicate sugar binding for `");
                 cat_range(inout message, in registry.pool, key_first, add(key_first, key_len));
@@ -1638,6 +1682,9 @@ fn bind_tier(
                 return_vector[u8](inout registry.scratch.bytes, sink message);
                 return diagnostic;
             }
+        }
+        if same_claim {
+            continue;
         }
         registry.heads.push(key_first);
         registry.heads.push(key_len);
@@ -3114,6 +3161,143 @@ pub fn plan_tiered_sugars(
     used.resize(n_imports(in imports), 0);
     imports.canonical = used;
     Option::Some(imports)
+}
+
+// Export validation is independent of activation: an invalid public
+// syntax interface is rejected even if no client invokes a conflicting
+// head or glyph. The caller owns source/module provenance for these rows.
+pub struct PublicSugarFailure {
+    pub export: Option[u64],
+    pub previous: Option[u64],
+    pub diagnostic: Dg,
+}
+
+fn public_sugar_failure(
+    export: Option[u64],
+    previous: Option[u64],
+    sink diagnostic: Dg,
+) -> Option[PublicSugarFailure] {
+    Option::Some(PublicSugarFailure { export, previous, diagnostic })
+}
+
+pub fn validate_public_sugar_exports(
+    module: u64,
+    module_count: u64,
+    in definitions: ChunkSeq[PackageSugarDefinition],
+    in exports: ChunkSeq[PackageSugarBinding],
+) -> Option[PublicSugarFailure] {
+    if module >= module_count {
+        return public_sugar_failure(
+            Option::None,
+            Option::None,
+            sink diag(in "invalid sugar export module", 0, 0),
+        );
+    }
+    let mut work = WORK;
+    if !plan_spend(inout work, exports.len()) {
+        return public_sugar_failure(Option::None, Option::None, sink limit(0, 0));
+    }
+    let mut imports = imports_none();
+    imports.tiered = true;
+    let mut used = ChunkSeq::new[u64]();
+    // Each planned import row has the exact first corresponding input
+    // export row, not an offset into the defining module's source.
+    let mut origins = ChunkSeq::new[u64]();
+    for i in 0..exports.len() {
+        match exports.try_get(i) {
+            Option::Some(binding) => {
+                if binding.module_index != module {
+                    continue;
+                }
+                match definitions.try_get(binding.definition) {
+                    Option::Some(definition) => {
+                        if definition.module_index >= module_count {
+                            return public_sugar_failure(
+                                Option::Some(i),
+                                Option::None,
+                                sink diag(in "invalid exported sugar author", 0, 0),
+                            );
+                        }
+                    },
+                    Option::None =>
+                        return public_sugar_failure(
+                            Option::Some(i),
+                            Option::None,
+                            sink diag(in "unknown exported sugar declaration", 0, 0),
+                        ),
+                }
+                let Option::Some(row) = plan_add_scoped(
+                    inout imports,
+                    inout used,
+                    in definitions.as_slice(),
+                    binding.definition,
+                    in binding.alias,
+                    inout work,
+                ) else {
+                    return public_sugar_failure(Option::Some(i), Option::None, sink limit(0, 0));
+                };
+                if row == origins.len() {
+                    origins.push(i);
+                }
+            },
+            Option::None => {},
+        }
+    }
+    imports.canonical = used;
+    let mut registry = Reg {
+        scratch: work_vectors(),
+        pool: ChunkSeq::new[u8](),
+        defs: ChunkSeq::new[Def](),
+        rules: ChunkSeq::new[u64](),
+        keys: ChunkSeq::new[u64](),
+        heads: ChunkSeq::new[u64](),
+        imported_scope: ChunkSeq::new[u64](),
+        canonical: copied_words(in imports.canonical),
+        tiered: true,
+    };
+    for i in 0..n_imports(in imports) {
+        let origin = origins.try_get(i);
+        let decl = import_decl(in imports, i);
+        let spent = charge(inout work, decl.len(), 0, 0);
+        if spent.failed {
+            return public_sugar_failure(origin, Option::None, sink spent);
+        }
+        let parsed = parse(in decl, true);
+        let read = read_parsed_sugar(inout registry, in decl, sink parsed, i);
+        if read.failed {
+            return public_sugar_failure(origin, Option::None, sink read);
+        }
+        let alias_first = w64(in imports.rows, i << 2);
+        let alias_len = w64(in imports.rows, inc(i << 2));
+        let visible_first = pool_push(
+            inout registry,
+            in imports.text,
+            alias_first,
+            add(alias_first, alias_len),
+        );
+        let mut prior: Option[u64] = Option::None;
+        let bound = bind_tier_report(
+            inout registry,
+            i,
+            visible_first,
+            alias_len,
+            0,
+            EXPLICIT_HEAD,
+            true,
+            inout prior,
+            inout work,
+        );
+        if bound.failed {
+            // The definition IDs are import rows in this isolated
+            // registry. Return the caller's original export row numbers.
+            let previous = match prior {
+                Option::Some(row) => origins.try_get(row),
+                Option::None => Option::None,
+            };
+            return public_sugar_failure(origin, previous, sink bound);
+        }
+    }
+    Option::None
 }
 
 fn plan_tier(
@@ -7399,6 +7583,214 @@ test {
             Result::Ok(_) => false,
             Result::Err(issue) => replay_code(in issue, in "E0113")
         }
+    }
+
+    fn public_valid(
+        module: u64,
+        module_count: u64,
+        in defs: ChunkSeq[PackageSugarDefinition],
+        in exports: ChunkSeq[PackageSugarBinding],
+    ) -> bool {
+        match validate_public_sugar_exports(module, module_count, in defs, in exports) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn public_collision(
+        in issue: PublicSugarFailure,
+        current: u64,
+        previous: u64,
+        in key: Str,
+    ) -> bool {
+        if issue.export != Option::Some(current)
+            || issue.previous != Option::Some(previous)
+            || !replay_code(in issue.diagnostic, in "E0113")
+            || issue.diagnostic.span_start != 0
+            || issue.diagnostic.span_end != 0
+        {
+            return false;
+        }
+        let mut expected = ChunkSeq::new[u8]();
+        cat(inout expected, in "duplicate sugar binding for `");
+        cat(inout expected, in key);
+        expected.push(96);
+        ranges_eq(
+            in issue.diagnostic.msg,
+            0,
+            issue.diagnostic.msg.len(),
+            in expected,
+            0,
+            expected.len(),
+        )
+    }
+
+    fn test_public_export_glyph_canonical_diamond_and_collision() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "add_one",
+            in "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        // Identical bytes but different canonical author.
+        tier_definition(
+            inout defs,
+            2,
+            in "add_one",
+            in "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        let mut exports = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout exports, 3, 1, in "unrelated");
+        scoped_binding(inout exports, 0, 0, in "add_one");
+        scoped_binding(inout exports, 0, 0, in "add_one");
+        scoped_binding(inout exports, 0, 0, in "alias");
+        if !public_valid(0, 4, in defs, in exports) {
+            return false;
+        }
+        scoped_binding(inout exports, 0, 1, in "renamed");
+        let Option::Some(issue) = validate_public_sugar_exports(0, 4, in defs, in exports) else {
+            return false;
+        };
+        public_collision(in issue, 4, 1, in ".+") && public_valid(3, 4, in defs, in exports)
+    }
+
+    fn test_public_export_named_alias_dispatch() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x +% 1u64 } }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "pick",
+            in "pub sugar pick: tag { rule (pick{ $x:expr }) => { $x +% 1u64 } }",
+        );
+        let mut exports = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout exports, 0, 0, in "left");
+        scoped_binding(inout exports, 0, 0, in "right");
+        scoped_binding(inout exports, 0, 1, in "pick");
+        if !public_valid(0, 3, in defs, in exports) {
+            return false;
+        }
+        scoped_binding(inout exports, 0, 1, in "right");
+        let Option::Some(issue) = validate_public_sugar_exports(0, 3, in defs, in exports) else {
+            return false;
+        };
+        public_collision(in issue, 3, 1, in "right")
+    }
+
+    fn test_public_export_dispatch_across_distinct_sugar_sorts() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "first",
+            in "pub sugar first: call { rule (first!($x:expr_syntax)) => { $x } }",
+        );
+        tier_definition(
+            inout defs,
+            2,
+            in "second",
+            in "pub sugar second: tag { rule (second{ $x:expr }) => { $x } }",
+        );
+        let mut exports = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout exports, 0, 0, in "shared");
+        scoped_binding(inout exports, 0, 1, in "separate");
+        if !public_valid(0, 3, in defs, in exports) {
+            return false;
+        }
+        scoped_binding(inout exports, 0, 1, in "shared");
+        let Option::Some(issue) = validate_public_sugar_exports(0, 3, in defs, in exports) else {
+            return false;
+        };
+        public_collision(in issue, 2, 0, in "shared")
+    }
+
+    fn test_public_export_invalid_rows_fail_with_origin() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(inout defs, 1, in "broken", in "pub sugar broken:");
+        let mut exports = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout exports, 1, 99, in "not_selected");
+        if !public_valid(0, 2, in defs, in exports) {
+            return false;
+        }
+        scoped_binding(inout exports, 0, 0, in "broken");
+        let Option::Some(issue) = validate_public_sugar_exports(0, 2, in defs, in exports) else {
+            return false;
+        };
+        if issue.export != Option::Some(1)
+            || issue.previous.is_some()
+            || issue.diagnostic.code.is_empty()
+            || replay_code(in issue.diagnostic, in "E0113")
+        {
+            return false;
+        }
+        let Option::Some(unknown) = validate_public_sugar_exports(1, 2, in defs, in exports) else {
+            return false;
+        };
+        if unknown.export != Option::Some(0) || unknown.previous.is_some() {
+            return false;
+        }
+        let Option::Some(module) = validate_public_sugar_exports(2, 2, in defs, in exports) else {
+            return false;
+        };
+        module.export.is_none() && module.previous.is_none()
+    }
+
+    fn test_runtime_explicit_glyph_claims_keep_eager_collision() -> bool {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "add_one",
+            in "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }",
+        );
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "add_one");
+        scoped_binding(inout explicit, 0, 0, in "add_one");
+        let empty = ChunkSeq::new[PackageSugarBinding]();
+        let Option::Some(same) = plan_tiered_scoped_sugars(
+            0,
+            2,
+            in defs,
+            in explicit,
+            in empty,
+        ) else {
+            return false;
+        };
+        if replay_go(in same, in "fn run() -> u64 { 40u64 .+ 2u64 }") != 1 {
+            return false;
+        }
+        // Distinct written explicit aliases do not rename an infix glyph.
+        // The explicit registry remains eager even if no glyph is invoked.
+        scoped_binding(inout explicit, 0, 0, in "renamed");
+        let Option::Some(overlap) = plan_tiered_scoped_sugars(
+            0,
+            2,
+            in defs,
+            in explicit,
+            in empty,
+        ) else {
+            return false;
+        };
+        if replay_go(in overlap, in "fn run() -> u64 {42}") != 113 {
+            return false;
+        }
+        let Option::Some(rest) = plan_tiered_scoped_sugars(
+            0,
+            2,
+            in defs,
+            in empty,
+            in explicit,
+        ) else {
+            return false;
+        };
+        replay_go(in rest, in "fn run() -> u64 { 40u64 .+ 2u64 }") == 1
+            && public_valid(0, 2, in defs, in explicit)
     }
 
     fn test_scoped_real_nested_template_uses_author_not_caller() -> bool {
