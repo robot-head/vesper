@@ -7,7 +7,6 @@ proof.
 
 ## Actual source path
 
-Tested on main `15bbfbc004ab9d867bdd96fa0b03bf9687771f74`.
 `tools/ddc-path-b/core/src/ops.ves::compare` emits
 `(v_wcmp(left,right,sign) op 0)` for wide types, with sign computed
 from the actual type. `tools/ddc-path-b/core/src/abi.ves::integers`
@@ -93,17 +92,16 @@ LEAN_PATH=. lean -o CompareExtract.olean CompareExtract.lean
 LEAN_PATH=. lean DdcWideCompareProof.lean
 ```
 
-Check returned empty diagnostics. The emitted modules were identical
-(SHA-256 `430135f01eca6929407c5fddd63b32e04994a1b6c7e03bc71692158bb07f2c12`).
-Nine theorems and ten closed boundary controls passed. Every theorem
-reports only `propext`, `Classical.choice`, and `Quot.sound`.
-No native-decision axioms or admitted goals.
+The check prints empty diagnostics and the two emitted modules are
+identical. Lean accepts the nine theorems and ten closed boundary
+controls. Every theorem reports only `propext`, `Classical.choice`, and
+`Quot.sound`, with no native-decision axioms or admitted goals.
 
 For each independent source mutant, copy compare.ves and the original
 proof to a new scratch directory, then repeat the check, emission,
-generated module compilation, and unchanged proof. All four mutated
-source files checked, emitted, and kernel-compiled their generated
-module; each was rejected by the unchanged proof and concrete controls:
+generated module compilation, and unchanged proof. Each of these four
+mutants checks and emits, its generated module compiles, and the
+unchanged proof and concrete controls reject it:
 
 1. `if sign { SIGN_BIT } else { 0 }` to `if sign { 0 } else { 0 }`.
 2. `a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo)` to
@@ -186,10 +184,10 @@ vesper build consumer -o consumer_bin
 ./consumer_bin
 ```
 
-The actual full guest wide module passed empty diagnostics, evaluator
-output 42 and Linux x86_64 native exit 42 against the primary compiler's
-u128/i128 comparisons. All 4,096 ordered pairs of 128-bit values from
-the eight-element limb boundary set were tested in both modes (8,192
+The full guest wide module checks with empty diagnostics, and against the
+primary compiler's u128/i128 comparisons both the evaluator and the Linux
+x86_64 native binary give 42. All 4,096 ordered pairs of 128-bit values from
+the eight-element limb boundary set are tested in both modes (8,192
 trinary comparisons, with equality additionally checked). Both orders,
 equal operands, high/low disagreement, values around the 32-bit limb
 boundary and the sign threshold, signed minimum/maximum and all-ones
