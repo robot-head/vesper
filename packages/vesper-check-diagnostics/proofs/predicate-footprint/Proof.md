@@ -358,6 +358,47 @@ named audits cover these finite scalar and projected entry results;
 an entire nested observed parameter-return replay remains outside
 this proof. The existing native source evidence is unchanged.
 
+## Finite observed nested named and tuple parameter return
+
+`OrdinaryNestedForward` composes the original ordinary-product dispatch
+with both actual ordered five-fuel iteration cutpoints and the original
+terminal block65 publication. Its actual recursive child equations use
+the exact predecessor fuel. The original terminal `make_product` and
+selected returned-state copy determine the parent descriptor and pending
+restoration, rather than supplying the parent result as a premise.
+
+`ObservedNested20` and `ObservedNested21` use the existing observed
+Common type table and each actual source child type and label query.
+For each captured case, three scalar producer proofs establish the
+actual ordered 8-, 16- and 32-wire allocations; two product proofs
+compose those smaller-fuel results at the proper ordered source
+cutpoints. The internal intermediate states are constructed from the
+actual source recurrence and metadata, not independently observed
+native child states. The capture comparison is at the actual original
+parameter return boundary: both roots are kind7,width2,at2 with
+56 wires, cursor56, four child rows
+`[(1,8,0),(1,16,8),(7,2,0),(1,32,24)]` and empty pending arrays.
+The named outer root labels are `[22,24,27,28]`; the tuple outer root
+labels are `[22,24,4294967295,4294967295]`. The exact boundary includes
+the captured input count4096 and falsity8194, with unrelated adapter
+fields still explicit defaults. A separate pure terminal equality
+checks the recorded data; the whole recursive producer is not
+definally reduced in one step. Both actual recursive descriptor
+realizations and final stored alignment follow from the existing
+bounded ordinary completeness theorem.
+
+The 57 named audits check these finite cases and the general two-child
+cutpoint. The existing captured raw/decoded data in
+ProductionOrdinaryCapture.md identify the actual observed boundary.
+The two checked-in finite observed modules retain all selected data,
+actual query and producer equations and actual nested realization.
+Their proof fuel200 is Lean evaluator fuel, not observed checker work
+fuel. The corresponding root child calls have fuel182 and177;
+the inner product child calls have fuel164 and159. This does not
+establish arbitrary production nominal or special metadata, full
+verify_pass, AIG/solver truth, semantic runtime values or complete
+item 7. No new native run is required for this kernel replay.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -644,6 +685,10 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `EntryProjectionCuts.lean`
 - `EntryProjectionObserved.lean`
 - `EntryProjectionRefusal.lean`
+
+- `OrdinaryNestedForward.lean`
+- `ObservedNested20.lean`
+- `ObservedNested21.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
