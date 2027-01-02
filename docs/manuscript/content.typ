@@ -15794,7 +15794,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_evidence("ElementCorrespondence", "direct_dispatch", "optional_dispatch", "word_read", "view_dispatch", "pattern_decoded", "truncated_bind")],
   [Given a decoded operation, the extracted tests classify direct and optional reads. Only an optional sequence read with an inout receiver records a mutable view in the successful arm. A truncated binding row cannot select a name.],
   [#_evidence("ElementCorrespondence", "slot_step_fuel", "slot_run_iff", "slot_loop", "slot_executable", "slot_correct", "resolve_present")],
-  [The executable name scan returns the first matching slot or the missing sentinel. Its fuel cost follows the number of preceding rows.],
+  [The executable name scan returns the first matching slot, if there is one. Its fuel cost follows the number of preceding rows.],
   [#_evidence("ElementCorrespondence", "record_executable", "record_fuel", "bind_executable", "bind_fuel", "unary_recorded", "save_bind_access")],
   [For a complete unary binding of the recorded value with a matching name, the two extracted calls transfer the saved address to that slot. Every subsequent lane request through it uses the computed address given representable tables, sufficient fuel and unchanged locals and storage. The proof assumes the correct calls and operands.],
   [#_evidence("ElementCorrespondence", "stride_value", "request_exact", "request_covered", "Layout.fits", "issue_covered", "checked_run", "reschedule_emitted")],
