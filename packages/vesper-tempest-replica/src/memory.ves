@@ -7,6 +7,12 @@ use self::node::Node;
 use self::tables::Tables;
 use self::worker::step;
 
+// The request `serve_bytes` hands the node, and the reply it gathers.
+struct Wire {
+    request: ChunkSeq[u8],
+    reply: ChunkSeq[u8],
+}
+
 // Hands the node one request and returns its reply. The error is what would
 // end the replica process.
 pub fn serve_bytes(
@@ -14,21 +20,27 @@ pub fn serve_bytes(
     inout t: Tables,
     in request: Slice[u8],
 ) -> Result[ChunkSeq[u8], WorkerError] eff [Ffi[durable_os], Ffi[QuarryOs]] {
-    let (served, reply) = handle NodeLink state reply = ChunkSeq::new[u8]() in {
+    // The request is copied into the handler's state: a clause that reads the
+    // borrowed `request` is not checked for ownership, and the build refuses it.
+    let mut arrived = ChunkSeq::new[u8]();
+    arrived.extend(in request);
+    let start = Wire { request: arrived, reply: ChunkSeq::new[u8]() };
+    let (served, done) = handle NodeLink state wire = start in {
         step(inout n, inout t)
     } with {
-        return (served, reply) => (served, reply),
-        receive(reply, k) => {
+        return (served, wire) => (served, wire),
+        receive(wire, k) => {
             let mut bytes = ChunkSeq::new[u8]();
-            bytes.extend(in request);
-            k(parse_request(sink bytes), sink reply)
+            bytes.extend(in wire.request.as_slice());
+            k(parse_request(sink bytes), sink wire)
         },
-        answer(bytes, reply, k) => {
-            let mut next = reply;
-            next.extend(in bytes);
+        answer(bytes, wire, k) => {
+            let mut next = wire;
+            next.reply.extend(in bytes);
             k(Result::Ok(true), sink next)
         },
     };
+    let Wire { request: _, reply } = done;
     match served {
         Result::Ok(_) => Result::Ok(reply),
         Result::Err(e) => Result::Err(e),

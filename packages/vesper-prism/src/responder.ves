@@ -120,6 +120,17 @@ fn owned(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     copy
 }
 
+fn peer_gone(peer: Option[i32]) -> bool eff [Ffi[TcpNet]] {
+    match peer {
+        Option::Some(socket) => socket_peer_gone(socket),
+        Option::None => false,
+    }
+}
+
+fn past_deadline(expires_ms: u64) -> bool eff [Ffi[TcpNet]] {
+    expires_ms != 0 && socket_now_ms() >= expires_ms
+}
+
 impl Responder[HeadersPending] {
     // Add a field to the response. The server writes `Content-Length` and
     // `Connection` itself, and answers 500 for a field HTTP does not allow.
@@ -142,16 +153,13 @@ impl Responder[HeadersPending] {
     // bytes the client sent are unread, and for an HTTP/2 stream reset on a
     // connection that is still open.
     pub fn peer_stream_reset(in self) -> bool eff [Ffi[TcpNet]] {
-        match self.peer {
-            Option::Some(socket) => socket_peer_gone(socket),
-            Option::None => false,
-        }
+        peer_gone(self.peer)
     }
 
     // Whether the request has had longer than `ServerConfig::deadline_ms`,
     // counted from the start of the turn that called the handler.
     pub fn deadline_passed(in self) -> bool eff [Ffi[TcpNet]] {
-        self.expires_ms != 0 && socket_now_ms() >= self.expires_ms
+        past_deadline(self.expires_ms)
     }
 
     // Run `work` on `state`, giving it up at the first `Cancel::check()` it
@@ -165,11 +173,15 @@ impl Responder[HeadersPending] {
         inout state: W,
         in work: fn(inout W) -> T eff [Cancel],
     ) -> Option[T] eff [Ffi[TcpNet]] {
+        // The clause reads copies: one that reads `self` is not checked for
+        // ownership, and the build refuses it.
+        let peer = self.peer;
+        let expires_ms = self.expires_ms;
         handle Cancel in {
             Option::Some(work(inout state))
         } with {
             return value => value,
-            check(k) => if self.peer_stream_reset() || self.deadline_passed() {
+            check(k) => if peer_gone(peer) || past_deadline(expires_ms) {
                 Option::None
             } else {
                 k(())
