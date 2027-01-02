@@ -105,5 +105,8 @@ closures directly constrained by complete arrow annotations remain supported.
 This is an explicit unsupported-source boundary, not a change to the language.
 The modules of a package are checked by the compiler's checker, as `vesper check`
 checks them, without this profile.
+The pages cover the files in the package's source directory; other `.ves` files under the
+package, such as `examples/`, are not listed. A struct past a heatmap's size budget gets a note
+in place of its heatmap.
 Weighted delimiter frames preserve peak completed-statement cost as well as
 unfinished cost, so semicolons cannot hide deep child ASTs before parsing.

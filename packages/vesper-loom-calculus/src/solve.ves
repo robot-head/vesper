@@ -46,6 +46,7 @@ use self::util::{
     sbool,
     sedge,
     slen,
+    slot,
     soff,
     sort,
     ssel,
@@ -82,6 +83,19 @@ fn fill_word(inout s: ChunkSeq[u64], n: u64, v: u64) {
     s.clear();
     for i in 0..n {
         s.push(v);
+    }
+}
+
+// A table of ids by name or string id: a slot holds `Option::None` when it
+// has no id, and `slot` reads the same past the table's end.
+fn set_slot(inout s: ChunkSeq[Option[u64]], i: u64, v: Option[u64]) {
+    s.try_set(i, v);
+}
+
+fn fill_slots(inout s: ChunkSeq[Option[u64]], n: u64) {
+    s.clear();
+    for i in 0..n {
+        s.push(Option::None);
     }
 }
 
@@ -135,12 +149,14 @@ fn emit_excess(inout l: L, code: u64, pkg: u64, so: u64, sl: u64, in prefix: Str
     emit_at(inout l, code, pkg, so, sl, mo);
 }
 
+// The capability and feature columns of a string id. Every id looked up
+// is in its universe, so has a column.
 fn cx(in l: L, id: u64) -> u64 {
-    sw(in l.cmap, id)
+    slot(in l.cmap, id).unwrap_or(0)
 }
 
 fn fx(in l: L, id: u64) -> u64 {
-    sw(in l.fmap, id)
+    slot(in l.fmap, id).unwrap_or(0)
 }
 
 fn mark_range(inout l: L, at: u64, n: u64) {
@@ -194,10 +210,10 @@ fn dense(inout l.{clist, cmap, flist, fmap, mk, k}: L, caps: bool) -> u64 {
         if sbool(in l.mk, id) {
             setb(inout l.mk, id, false);
             if caps {
-                setw(inout l.cmap, id, n);
+                set_slot(inout l.cmap, id, Option::Some(n));
                 l.clist.push(id);
             } else {
-                setw(inout l.fmap, id, n);
+                set_slot(inout l.fmap, id, Option::Some(n));
                 l.flist.push(id);
             }
             n = inc(n);
@@ -252,7 +268,7 @@ fn select_winners(inout l: L) {
         let mi = sw(in l.work, j);
         check_manifest(inout l, mi);
         let name = man(in l, mi).name;
-        if sw(in l.pof, name) != none() {
+        if slot(in l.pof, name).is_some() {
             emit_id(
                 inout l,
                 Code::DuplicatePackage,
@@ -261,7 +277,7 @@ fn select_winners(inout l: L) {
                 "version uniqueness requires one selection per package name",
             );
         }
-        setw(inout l.pof, name, mi);
+        set_slot(inout l.pof, name, Option::Some(mi));
     }
 }
 
@@ -271,11 +287,10 @@ fn package_indices(inout l.{pname, pof, psel}: L, k: u64) -> u64 {
     l.psel.clear();
     let mut np: u64 = 0;
     for id in 0..k {
-        let mi = sw(in l.pof, id);
-        if mi != none() {
+        if let Option::Some(mi) = slot(in l.pof, id) {
             l.pname.push(id);
             l.psel.push(mi);
-            setw(inout l.pof, id, np);
+            set_slot(inout l.pof, id, Option::Some(np));
             np = inc(np);
         }
     }
@@ -294,8 +309,8 @@ pub fn solve(inout l: L) {
             "unsupported solution schema version",
         );
     }
-    fill_word(inout l.pof, k, none());
-    fill_word(inout l.sysof, k, none());
+    fill_slots(inout l.pof, k);
+    fill_slots(inout l.sysof, k);
     fill_bool(inout l.rootf, k);
     fill_bool(inout l.mk, k);
     fill_bool(inout l.usedsys, k);
@@ -331,7 +346,7 @@ pub fn solve(inout l: L) {
                 "invalid native package name",
             );
         }
-        if sw(in l.sysof, s.name) != none() {
+        if slot(in l.sysof, s.name).is_some() {
             emit_id(
                 inout l,
                 Code::DuplicateSystemPackage,
@@ -340,10 +355,10 @@ pub fn solve(inout l: L) {
                 "native version uniqueness requires one selection per name",
             );
         }
-        setw(inout l.sysof, s.name, s.ver);
+        set_slot(inout l.sysof, s.name, Option::Some(s.ver));
     }
-    fill_word(inout l.cmap, k, none());
-    fill_word(inout l.fmap, k, none());
+    fill_slots(inout l.cmap, k);
+    fill_slots(inout l.fmap, k);
     l.clist.clear();
     l.flist.clear();
     initialize_universes(inout l, np);
@@ -351,8 +366,7 @@ pub fn solve(inout l: L) {
     for i in 0..l.root_n {
         let r = root(in l, add(l.root_at, i));
         setb(inout l.rootf, r.name, true);
-        let p = sw(in l.pof, r.name);
-        if p != none() {
+        if let Option::Some(p) = slot(in l.pof, r.name) {
             let mv = man(in l, sw(in l.psel, p)).ver;
             if !matches(in l, r.req, mv) {
                 let so = mark(in l);
@@ -433,8 +447,8 @@ fn expand_features(inout l: L, base: u64, in m: Man) {
         let f = sw(in l.work, wi);
         wi = inc(wi);
         let fi = find_feat(in l, in m, f);
-        if fi != none() {
-            let ft = feat(in l, fi);
+        if let Option::Some(at) = fi {
+            let ft = feat(in l, at);
             enqueue_nested(inout l, base, ft.sub_at, ft.sub_n);
         } else {
             emit_id(inout l, Code::UnknownFeature, m.name, f, "requested feature is not declared");
@@ -532,8 +546,7 @@ fn select_dependencies(inout l: L, name: u64, in m: Man) {
         let d = dep(in l, di);
         if !d.opt || sbool(in l.mk, d.name) {
             l.ea.push(di);
-            let tp = sw(in l.pof, d.name);
-            if tp != none() {
+            if let Option::Some(tp) = slot(in l.pof, d.name) {
                 let tv = man(in l, sw(in l.psel, tp)).ver;
                 if !matches(in l, d.req, tv) {
                     let rt = req(in l, d.req).text;
@@ -584,18 +597,19 @@ fn visit(inout l: L, p: u64) {
     sort(inout l, SortKind::NativeEdges);
     let s_at = l.eb.len();
     let mut s_n: u64 = 0;
-    let mut last = none();
+    let mut last: Option[u64] = Option::None;
     for j in 0..l.idx.len() {
         let x = sw(in l.idx, j);
         let e = sedge(in l.se, x);
-        let dup = if last != none() {
-            let pe = sedge(in l.se, last);
-            pe.name == e.name && pe.text == e.text
-        } else {
-            false
+        let dup = match last {
+            Option::Some(before) => {
+                let pe = sedge(in l.se, before);
+                pe.name == e.name && pe.text == e.text
+            },
+            Option::None => false,
         };
         if !dup {
-            last = x;
+            last = Option::Some(x);
             l.eb.push(e.name);
             l.eb.push(e.text);
             l.eb.push(e.req);
@@ -607,8 +621,7 @@ fn visit(inout l: L, p: u64) {
         let sname = sw(in l.eb, at);
         let text = sw(in l.eb, inc(at));
         let r = sw(in l.eb, add(at, 2));
-        let sv = sw(in l.sysof, sname);
-        if sv != none() {
+        if let Option::Some(sv) = slot(in l.sysof, sname) {
             if !matches(in l, r, sv) {
                 emit_mismatch(inout l, name, sname, "native version ", sv, text);
             }
@@ -630,14 +643,16 @@ fn visit(inout l: L, p: u64) {
     setw(inout l.nfirst, add(nb, NODE_NATIVE_COUNT), s_n);
 }
 
-// The node of the active edge ea[e], or none().
-fn edge_target(in l: L, e: u64) -> u64 {
+// The node of the active edge ea[e], if its target has one.
+fn edge_target(in l: L, e: u64) -> Option[u64] {
     let d = dep(in l, sw(in l.ea, e));
-    let tp = sw(in l.pof, d.name);
-    if tp != none() && sbool(in l.hasn, tp) {
-        tp
-    } else {
-        none()
+    match slot(in l.pof, d.name) {
+        Option::Some(tp) => if sbool(in l.hasn, tp) {
+            Option::Some(tp)
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
     }
 }
 
@@ -651,8 +666,7 @@ fn index_edges(inout l: L, write: bool) {
             let at = sw(in l.nfirst, nb);
             let n = sw(in l.nfirst, inc(nb));
             for e in 0..n {
-                let tp = edge_target(in l, add(at, e));
-                if tp != none() {
+                if let Option::Some(tp) = edge_target(in l, add(at, e)) {
                     let c = sw(in l.pcount, tp);
                     if write {
                         setw(inout l.plist, c, p);
@@ -797,10 +811,9 @@ fn check_node(inout l: L, p: u64) {
 // The budget of the active edge ea[e] of package `name`.
 fn check_edge(inout l: L, name: u64, e: u64) {
     let nc = l.nc;
-    let tp = edge_target(in l, e);
-    if tp == none() {
+    let Option::Some(tp) = edge_target(in l, e) else {
         return;
-    }
+    };
     {
         {
             let d = dep(in l, sw(in l.ea, e));
@@ -834,12 +847,15 @@ pub fn sort_diags(inout l: L, diag_at: u64) -> u64 {
     }
     sort(inout l, SortKind::Diagnostics);
     l.dtmp.clear();
-    let mut last = none();
+    let mut last: Option[u64] = Option::None;
     for j in 0..l.idx.len() {
         let x = sw(in l.idx, j);
-        let dup = last != none() && diag_ord(in l, in l.diags, last, x) == Order::Equal;
+        let dup = match last {
+            Option::Some(before) => diag_ord(in l, in l.diags, before, x) == Order::Equal,
+            Option::None => false,
+        };
         if !dup {
-            last = x;
+            last = Option::Some(x);
             let d = diag(in l.diags, x);
             l.dtmp.push(d);
         }
@@ -994,11 +1010,12 @@ fn commit_rest(
     let sys_at = l.gl.len();
     let mut sys_n: u64 = 0;
     for id in 0..k {
-        let v = sw(in l.sysof, id);
-        if v != none() && sbool(in l.usedsys, id) {
-            l.gl.push(id);
-            l.gl.push(v);
-            sys_n = inc(sys_n);
+        if let Option::Some(v) = slot(in l.sysof, id) {
+            if sbool(in l.usedsys, id) {
+                l.gl.push(id);
+                l.gl.push(v);
+                sys_n = inc(sys_n);
+            }
         }
     }
     l.snaps.push(Snap {
@@ -1017,6 +1034,14 @@ fn commit_rest(
 }
 
 test {
+    // Whether table `s` holds `v` at `i`.
+    fn holds(in s: ChunkSeq[Option[u64]], i: u64, v: u64) -> bool {
+        match slot(in s, i) {
+            Option::Some(x) => x == v,
+            Option::None => false,
+        }
+    }
+
     // Two active packages depend on each other. Package 1 starts with
     // every capability. Keep a stale queue entry from feature solving.
     fn cycle(columns: u64) -> L {
@@ -1028,7 +1053,7 @@ test {
         for p in 0..l.np {
             l.hasn.push(true);
             l.queued.push(false);
-            l.pof.push(p);
+            l.pof.push(Option::Some(p));
             l.nfirst.push(p);
             l.nfirst.push(1);
             l.nfirst.push(0);
@@ -1116,7 +1141,7 @@ test {
         let mut l = cycle(1);
         // Package 0 references package 1 and itself. Package 1 references
         // package 0 twice and then an absent selection.
-        l.pof.push(none());
+        l.pof.push(Option::None);
         l.deps.push(Dep {
             name: 2,
             req: 0,
@@ -1496,8 +1521,8 @@ test {
         l.nf = 2;
         let count = l.np;
         initialize_rows(inout l, count);
-        l.fmap.push(1);
-        l.fmap.push(0);
+        l.fmap.push(Option::Some(1));
+        l.fmap.push(Option::Some(0));
         l.ids.push(0);
         l.ids.push(1);
         l.ids.push(1);
@@ -1533,8 +1558,8 @@ test {
         l.k = 6;
         let k = l.k;
         fill_bool(inout l.mk, k);
-        fill_word(inout l.cmap, k, none());
-        fill_word(inout l.fmap, k, none());
+        fill_slots(inout l.cmap, k);
+        fill_slots(inout l.fmap, k);
         setb(inout l.mk, 4, true);
         setb(inout l.mk, 1, true);
         setb(inout l.mk, 4, true);
@@ -1544,9 +1569,9 @@ test {
             || sw(in l.clist, 1) != 4
             || cx(in l, 1) != 0
             || cx(in l, 4) != 1
-            || cx(in l, 5) != none()
+            || slot(in l.cmap, 5).is_some()
             || !l.flist.is_empty()
-            || fx(in l, 4) != none()
+            || slot(in l.fmap, 4).is_some()
         {
             return false;
         }
@@ -1561,7 +1586,7 @@ test {
             || sw(in l.flist, 0) != 0
             || sw(in l.flist, 1) != 4
             || sw(in l.flist, 2) != 5
-            || fx(in l, 1) != none()
+            || slot(in l.fmap, 1).is_some()
             || cx(in l, 4) != 1
         {
             return false;
@@ -1587,8 +1612,8 @@ test {
         let k = l.k;
         let np = l.np;
         fill_bool(inout l.mk, k);
-        fill_word(inout l.cmap, k, none());
-        fill_word(inout l.fmap, k, none());
+        fill_slots(inout l.cmap, k);
+        fill_slots(inout l.fmap, k);
         l.ids.push(1);
         l.ids.push(3);
         l.ids.push(4);
@@ -1629,13 +1654,13 @@ test {
             || cx(in l, 1) != 0
             || cx(in l, 4) != 1
             || cx(in l, 6) != 2
-            || cx(in l, 9) != none()
+            || slot(in l.cmap, 9).is_some()
             || fx(in l, 2) != 0
             || fx(in l, 3) != 1
             || fx(in l, 5) != 2
             || fx(in l, 7) != 3
             || fx(in l, 8) != 4
-            || fx(in l, 9) != none()
+            || slot(in l.fmap, 9).is_some()
             || l.frow.len() != 10
             || l.rrow.len() != 6
             || !l.queue.is_empty()
@@ -1660,16 +1685,16 @@ test {
         let mut l = new_l(in words.as_slice(), in "".as_bytes());
         l.k = 6;
         let k = l.k;
-        fill_word(inout l.pof, k, none());
+        fill_slots(inout l.pof, k);
         l.psel.push(0);
         l.pname.push(0);
         if package_indices(inout l, k) != 0 || !l.psel.is_empty() || !l.pname.is_empty() {
             return false;
         }
-        setw(inout l.pof, 5, 8);
-        setw(inout l.pof, 0, 7);
-        setw(inout l.pof, 2, 9);
-        setw(inout l.pof, 2, 3);
+        set_slot(inout l.pof, 5, Option::Some(8));
+        set_slot(inout l.pof, 0, Option::Some(7));
+        set_slot(inout l.pof, 2, Option::Some(9));
+        set_slot(inout l.pof, 2, Option::Some(3));
         package_indices(inout l, k) == 3
             && l.psel.len() == 3
             && l.pname.len() == 3
@@ -1679,11 +1704,11 @@ test {
             && sw(in l.psel, 0) == 7
             && sw(in l.psel, 1) == 3
             && sw(in l.psel, 2) == 8
-            && sw(in l.pof, 0) == 0
-            && sw(in l.pof, 1) == none()
-            && sw(in l.pof, 2) == 1
-            && sw(in l.pof, 4) == none()
-            && sw(in l.pof, 5) == 2
+            && holds(in l.pof, 0, 0)
+            && slot(in l.pof, 1).is_none()
+            && holds(in l.pof, 2, 1)
+            && slot(in l.pof, 4).is_none()
+            && holds(in l.pof, 5, 2)
     }
 
     fn test_select_winners() -> bool {
@@ -1694,9 +1719,9 @@ test {
         add_spelling(inout l, "std/gamma");
         l.k = l.roff.len();
         let k = l.k;
-        fill_word(inout l.pof, k, none());
+        fill_slots(inout l.pof, k);
         select_winners(inout l);
-        if !l.diags.is_empty() || sw(in l.pof, 0) != none() {
+        if !l.diags.is_empty() || slot(in l.pof, 0).is_some() {
             return false;
         }
         let mut m = man(in l, none());
@@ -1715,9 +1740,9 @@ test {
         l.work.push(2);
         l.work.push(1);
         select_winners(inout l);
-        if sw(in l.pof, 0) != 0
-            || sw(in l.pof, 1) != none()
-            || sw(in l.pof, 2) != 1
+        if !holds(in l.pof, 0, 0)
+            || slot(in l.pof, 1).is_some()
+            || !holds(in l.pof, 2, 1)
             || l.diags.len() != 3
             || diag(in l.diags, 0).code != Code::UnsupportedBuildPolicy
             || diag(in l.diags, 1).code != Code::DuplicatePackage
@@ -1728,9 +1753,9 @@ test {
         }
         let np = package_indices(inout l, k);
         np == 2
-            && sw(in l.pof, 0) == 0
-            && sw(in l.pof, 1) == none()
-            && sw(in l.pof, 2) == 1
+            && holds(in l.pof, 0, 0)
+            && slot(in l.pof, 1).is_none()
+            && holds(in l.pof, 2, 1)
             && sw(in l.psel, 0) == 0
             && sw(in l.psel, 1) == 1
     }
@@ -1877,7 +1902,7 @@ test {
         initialize_rows(inout l, 2);
         for i in 0..l.nf {
             l.flist.push(i);
-            l.fmap.push(i);
+            l.fmap.push(Option::Some(i));
         }
         // Package zero keeps its own request. Package one starts at alpha
         // and also receives beta from the manifest defaults.
@@ -1938,14 +1963,14 @@ test {
         let mut f = feat(in l, none());
         for i in 0..2 {
             l.flist.push(i);
-            l.fmap.push(i);
-            l.cmap.push(none());
+            l.fmap.push(Option::Some(i));
+            l.cmap.push(Option::None);
             f.name = i;
             l.feats.push(f);
         }
         for i in 0..3 {
             l.clist.push(add(2, i));
-            l.cmap.push(i);
+            l.cmap.push(Option::Some(i));
         }
         l.ids.push(3);
         l.ids.push(4);
@@ -1996,10 +2021,10 @@ test {
         l.nc = 2;
         initialize_rows(inout l, 2);
         fill_bool(inout l.mk, 6);
-        l.fmap.push(0);
-        l.fmap.push(1);
-        l.cmap.push(1);
-        l.cmap.push(0);
+        l.fmap.push(Option::Some(0));
+        l.fmap.push(Option::Some(1));
+        l.cmap.push(Option::Some(1));
+        l.cmap.push(Option::Some(0));
         l.ids.push(0);
         l.ids.push(1);
         l.ids.push(2);
@@ -2058,8 +2083,8 @@ test {
         l.np = 2;
         l.nf = 2;
         initialize_rows(inout l, 2);
-        l.fmap.push(1);
-        l.fmap.push(0);
+        l.fmap.push(Option::Some(1));
+        l.fmap.push(Option::Some(0));
         l.ids.push(0);
         l.ids.push(0);
         l.ids.push(1);
@@ -2273,11 +2298,11 @@ test {
         l.nf = 1;
         initialize_rows(inout l, 2);
         fill_bool(inout l.mk, 5);
-        l.pof.push(0);
-        l.pof.push(1);
-        l.pof.push(none());
-        l.pof.push(none());
-        l.fmap.push(0);
+        l.pof.push(Option::Some(0));
+        l.pof.push(Option::Some(1));
+        l.pof.push(Option::None);
+        l.pof.push(Option::None);
+        l.fmap.push(Option::Some(0));
         l.ids.push(0);
         setb(inout l.reach, 1, true);
         setb(inout l.mk, 1, true);
@@ -2348,8 +2373,8 @@ test {
         initialize_rows(inout l, 2);
         fill_bool(inout l.mk, l.k);
         l.flist.push(1);
-        l.fmap.push(none());
-        l.fmap.push(0);
+        l.fmap.push(Option::None);
+        l.fmap.push(Option::Some(0));
         l.ids.push(2);
         l.ids.push(2);
         let mut f = feat(in l, none());
@@ -2369,10 +2394,10 @@ test {
         l.mans.push(m);
         l.psel.push(0);
         l.psel.push(1);
-        l.pof.push(none());
-        l.pof.push(none());
-        l.pof.push(0);
-        l.pof.push(1);
+        l.pof.push(Option::None);
+        l.pof.push(Option::None);
+        l.pof.push(Option::Some(0));
+        l.pof.push(Option::Some(1));
         let version = ver(in l, none());
         l.vers.push(version);
         let requirement = req(in l, none());
@@ -2448,8 +2473,8 @@ test {
         l.nf = 1;
         initialize_rows(inout l, 1);
         l.flist.push(3);
-        fill_word(inout l.fmap, l.k, none());
-        setw(inout l.fmap, 3, 0);
+        fill_slots(inout l.fmap, l.k);
+        set_slot(inout l.fmap, 3, Option::Some(0));
         setb(inout l.frow, 0, true);
         let mut f = feat(in l, none());
         f.name = 3;
@@ -2463,8 +2488,8 @@ test {
         let mut v = ver(in l, none());
         v.major = 1;
         l.vers.push(v);
-        fill_word(inout l.sysof, l.k, none());
-        setw(inout l.sysof, 5, 0);
+        fill_slots(inout l.sysof, l.k);
+        set_slot(inout l.sysof, 5, Option::Some(0));
         let mut c = cmp(in l, none());
         c.op = CmpOp::GreaterEq;
         c.major = 1;
@@ -2530,12 +2555,12 @@ test {
         initialize_rows(inout l, 2);
         l.flist.push(1);
         l.flist.push(2);
-        fill_word(inout l.fmap, l.k, none());
-        setw(inout l.fmap, 1, 0);
-        setw(inout l.fmap, 2, 1);
-        fill_word(inout l.pof, l.k, none());
-        setw(inout l.pof, 3, 0);
-        setw(inout l.pof, 4, 1);
+        fill_slots(inout l.fmap, l.k);
+        set_slot(inout l.fmap, 1, Option::Some(0));
+        set_slot(inout l.fmap, 2, Option::Some(1));
+        fill_slots(inout l.pof, l.k);
+        set_slot(inout l.pof, 3, Option::Some(0));
+        set_slot(inout l.pof, 4, Option::Some(1));
         l.psel.push(0);
         l.psel.push(1);
         l.pname.push(3);

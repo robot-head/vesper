@@ -1,0 +1,845 @@
+// `@view`: a function whose body is a tree of elements. It expands to the
+// function that builds the tree with `@vesper/aura::builder`, and to a second
+// function, named with the suffix `_msg`, that turns the handler of an event
+// back into the message the element names.
+use @vesper-std/sugar::guard;
+use @vesper/front::kinds::{
+    k_colon,
+    k_comma,
+    k_in,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+};
+use self::driver::{
+    Cst,
+    Dg,
+    dg_ok,
+    diag,
+    diag_seq,
+    leaf_e,
+    leaf_is,
+    leaf_k,
+    leaf_s,
+    node_at,
+    trivia,
+};
+use self::template::push_decimal;
+
+// The message function of `@view fn page` is `page_msg`.
+const MESSAGE_SUFFIX: Str = "_msg";
+
+// The builder names the expansion imports, each under the fresh prefix.
+const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label row text_input view";
+const SPACE: u8 = 32;
+// In a piece of generated text, the place of the fresh prefix.
+const MARK: u8 = 126;
+// The surface CST's kinds for an element (`NodeKind::ViewElement`) and for
+// an element's argument or an `if` condition (`NodeKind::Expr`).
+const N_VIEW_ELEMENT: u8 = 219;
+const N_ARGUMENT: u8 = 202;
+
+// What one `@view` function expands to: the replaced span of the source, the
+// new text, and the spans of the source that the text copies, as rows of
+// (start in the text, end, start in the source, end).
+pub struct ViewExpansion {
+    pub failure: Dg,
+    pub start: u64,
+    pub end: u64,
+    pub text: ChunkSeq[u8],
+    pub copies: ChunkSeq[u64],
+}
+
+copy struct Span {
+    start: u64,
+    end: u64,
+}
+
+// The words of one row of `Out.copies`.
+const COPY_ROW: u64 = 4;
+
+struct Out {
+    text: ChunkSeq[u8],
+    copies: ChunkSeq[u64],
+}
+
+fn new_out() -> Out {
+    Out { text: ChunkSeq::new[u8](), copies: ChunkSeq::new[u64]() }
+}
+
+fn put(inout o.{text}: Out, in piece: Str) {
+    o.text.extend(in piece.as_bytes());
+}
+
+fn put_bytes(inout o.{text}: Out, in piece: ChunkSeq[u8]) {
+    o.text.extend(in piece.as_slice());
+}
+
+fn put_number(inout o.{text}: Out, value: u64) {
+    push_decimal(inout o.text, value);
+}
+
+// `piece`, with the fresh prefix `mark` in the place of each `~`.
+fn put_marked(inout o.{text}: Out, in mark: ChunkSeq[u8], in piece: Str) {
+    for byte in piece.as_bytes() {
+        if byte == MARK {
+            o.text.extend(in mark.as_slice());
+        } else {
+            o.text.push(byte);
+        }
+    }
+}
+
+// Copy `span` of the source, so that a diagnostic in the copy points at it.
+fn put_copy(inout o: Out, in src: Slice[u8], span: Span) {
+    let first = o.text.len();
+    o.text.extend(in src[span.start..span.end]);
+    o.copies.push(first);
+    o.copies.push(o.text.len());
+    o.copies.push(span.start);
+    o.copies.push(span.end);
+}
+
+fn append(inout o: Out, in other: Out) {
+    let base = o.text.len();
+    o.text.extend(in other.text.as_slice());
+    for at in 0..other.copies.len() {
+        let value = other.copies.try_get(at).unwrap_or(0);
+        o.copies.push(
+            if at % COPY_ROW < 2 {
+                base +% value
+            } else {
+                value
+            }
+        );
+    }
+}
+
+// The non-trivia leaves under node `n`.
+fn leaves_of(in cst: Cst, n: u64) -> ChunkSeq[u64] {
+    let node = node_at(in cst, n);
+    let mut r#out = ChunkSeq::new[u64]();
+    for leaf in widen_u64(node.lo)..widen_u64(node.hi) {
+        if !trivia(in cst, leaf) {
+            r#out.push(leaf);
+        }
+    }
+    r#out
+}
+
+// The direct children of node `n` whose kind is `kind`, in source order.
+fn children(in cst: Cst, n: u64, kind: u8) -> ChunkSeq[u64] {
+    let node = node_at(in cst, n);
+    let mut r#out = ChunkSeq::new[u64]();
+    for child in (n +% 1)..widen_u64(node.after) {
+        let inner = node_at(in cst, child);
+        let parent = match inner.parent {
+            Option::Some(p) => widen_u64(p),
+            Option::None => continue,
+        };
+        if parent == n && inner.kind == kind {
+            r#out.push(child);
+        }
+    }
+    r#out
+}
+
+fn at_leaf(in leaves: Slice[u64], at: u64) -> u64 {
+    leaves.try_get(at).unwrap_or(0)
+}
+
+// The source span of node `n`, from its first token to its last.
+fn node_span(in cst: Cst, n: u64) -> Span {
+    let leaves = leaves_of(in cst, n);
+    if leaves.is_empty() {
+        return Span { start: 0, end: 0 };
+    }
+    Span {
+        start: leaf_s(in cst, at_leaf(in leaves.as_slice(), 0)),
+        end: leaf_e(in cst, at_leaf(in leaves.as_slice(), leaves.len() -% 1)),
+    }
+}
+
+// Whether node `n` is the body of a `@view` function.
+pub fn is_view_body(in cst: Cst, n: u64) -> bool {
+    if node_at(in cst, n).kind != N_VIEW_ELEMENT {
+        return false;
+    }
+    let leaves = leaves_of(in cst, n);
+    !leaves.is_empty() && leaf_k(in cst, at_leaf(in leaves.as_slice(), 0)) == k_l_brace()
+}
+
+// The leaf of `leaves`, from `from`, whose text is `word`, or its length.
+fn find_word(
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    in leaves: ChunkSeq[u64],
+    from: u64,
+    in word: Str,
+) -> u64 {
+    for at in from..leaves.len() {
+        if leaf_is(in cst, in src, at_leaf(in leaves.as_slice(), at), in word) {
+            return at;
+        }
+    }
+    leaves.len()
+}
+
+// The leaf that closes the bracket opened at `open`, or the length.
+fn closing_leaf(in cst: Cst, in leaves: ChunkSeq[u64], open: u64) -> u64 {
+    let mut depth: u64 = 0;
+    for at in open..leaves.len() {
+        let kind = leaf_k(in cst, at_leaf(in leaves.as_slice(), at));
+        if kind == k_l_paren() || kind == k_l_bracket() || kind == k_l_brace() {
+            depth = depth +% 1;
+        } else if kind == k_r_paren() || kind == k_r_bracket() || kind == k_r_brace() {
+            depth = depth -% 1;
+            if depth == 0 {
+                return at;
+            }
+        }
+    }
+    leaves.len()
+}
+
+// The parts of a `@view` function's header the expansion reuses.
+copy struct Header {
+    // `@view`'s `@`, and what stands between `@view` and `fn`.
+    at: u64,
+    prefix: Span,
+    name: Span,
+    // From `fn` to the parameters' `)`.
+    signature: Span,
+    // The generics and the `(`, then what is between the parentheses.
+    open: Span,
+    params: Span,
+    // Whether a comma belongs after the parameters.
+    comma: bool,
+    message: Span,
+    // Between the return type and the body.
+    tail: Span,
+}
+
+fn no_span() -> Span {
+    Span { start: 0, end: 0 }
+}
+
+fn no_header() -> Header {
+    Header {
+        at: 0,
+        prefix: no_span(),
+        name: no_span(),
+        signature: no_span(),
+        open: no_span(),
+        params: no_span(),
+        comma: false,
+        message: no_span(),
+        tail: no_span(),
+    }
+}
+
+// Read the header of the item `item`, whose body starts at `body_start`.
+// A return type that is not `View[Msg]` gives `None`.
+fn header(in cst: Cst, in src: ChunkSeq[u8], item: u64, body_start: u64) -> Option[Header] {
+    let leaves = leaves_of(in cst, item);
+    let attribute = find_word(in cst, in src, in leaves, 0, in "view");
+    let keyword = find_word(in cst, in src, in leaves, attribute, in "fn");
+    if attribute == 0 || keyword >= leaves.len() {
+        return Option::None;
+    }
+    let mut h = no_header();
+    h.at = leaf_s(in cst, at_leaf(in leaves.as_slice(), attribute -% 1));
+    h.prefix = Span {
+        start: leaf_e(in cst, at_leaf(in leaves.as_slice(), attribute)),
+        end: leaf_s(in cst, at_leaf(in leaves.as_slice(), keyword)),
+    };
+    let name = at_leaf(in leaves.as_slice(), keyword +% 1);
+    h.name = Span { start: leaf_s(in cst, name), end: leaf_e(in cst, name) };
+    let mut open = keyword +% 2;
+    if leaf_k(in cst, at_leaf(in leaves.as_slice(), open)) == k_l_bracket() {
+        open = closing_leaf(in cst, in leaves, open) +% 1;
+    }
+    let close = closing_leaf(in cst, in leaves, open);
+    if close >= leaves.len() {
+        return Option::None;
+    }
+    let close_leaf = at_leaf(in leaves.as_slice(), close);
+    h.signature = Span {
+        start: leaf_s(in cst, at_leaf(in leaves.as_slice(), keyword)),
+        end: leaf_e(in cst, close_leaf),
+    };
+    h.open = Span { start: h.name.end, end: leaf_e(in cst, at_leaf(in leaves.as_slice(), open)) };
+    h.params = Span { start: h.open.end, end: leaf_s(in cst, close_leaf) };
+    let before = leaf_k(in cst, at_leaf(in leaves.as_slice(), close -% 1));
+    h.comma = before != k_l_paren() && before != k_comma();
+    // `-> View[Msg]`.
+    let arrow = close +% 1;
+    let bracket = arrow +% 2;
+    if bracket >= leaves.len()
+        || !leaf_is(in cst, in src, at_leaf(in leaves.as_slice(), arrow), in "->")
+        || !leaf_is(in cst, in src, at_leaf(in leaves.as_slice(), arrow +% 1), in "View")
+        || leaf_k(in cst, at_leaf(in leaves.as_slice(), bracket)) != k_l_bracket()
+    {
+        return Option::None;
+    }
+    let end = closing_leaf(in cst, in leaves, bracket);
+    if end >= leaves.len() || end == bracket +% 1 {
+        return Option::None;
+    }
+    h.message = Span {
+        start: leaf_s(in cst, at_leaf(in leaves.as_slice(), bracket +% 1)),
+        end: leaf_e(in cst, at_leaf(in leaves.as_slice(), end -% 1)),
+    };
+    h.tail = Span { start: leaf_e(in cst, at_leaf(in leaves.as_slice(), end)), end: body_start };
+    Option::Some(h)
+}
+
+copy enum Widget {
+    VStack,
+    HStack,
+    Text,
+    Button,
+    TextField,
+}
+
+fn widget_of(in cst: Cst, in src: ChunkSeq[u8], leaf: u64) -> Option[Widget] {
+    if leaf_is(in cst, in src, leaf, in "VStack") {
+        Option::Some(Widget::VStack)
+    } else if leaf_is(in cst, in src, leaf, in "HStack") {
+        Option::Some(Widget::HStack)
+    } else if leaf_is(in cst, in src, leaf, in "Text") {
+        Option::Some(Widget::Text)
+    } else if leaf_is(in cst, in src, leaf, in "Button") {
+        Option::Some(Widget::Button)
+    } else if leaf_is(in cst, in src, leaf, in "TextField") {
+        Option::Some(Widget::TextField)
+    } else {
+        Option::None
+    }
+}
+
+fn is_stack(widget: Widget) -> bool {
+    match widget {
+        Widget::VStack | Widget::HStack => true,
+        Widget::Text | Widget::Button | Widget::TextField => false,
+    }
+}
+
+// An element's arguments: the source spans of their expressions.
+copy struct Arguments {
+    content: Option[Span],
+    value: Option[Span],
+    on_press: Option[Span],
+    on_change: Option[Span],
+    enabled: Option[Span],
+    hidden: Option[Span],
+}
+
+struct Emitter {
+    mark: ChunkSeq[u8],
+    body: Out,
+    messages: Out,
+    // The key of the last element; an element's handler is its key.
+    key: u64,
+    failure: Dg,
+}
+
+fn fail(inout failure: Dg, span: Span, in message: Str) {
+    if !failure.failed {
+        failure = diag(in message, span.start, span.end);
+    }
+}
+
+// Fail with `` `name` `` and `message`.
+fn fail_named(inout failure: Dg, in src: Slice[u8], span: Span, in message: Str) {
+    let mut text = ChunkSeq::new[u8]();
+    text.extend(in "`".as_bytes());
+    text.extend(in src[span.start..span.end]);
+    text.extend(in "` ".as_bytes());
+    text.extend(in message.as_bytes());
+    if !failure.failed {
+        failure = diag_seq(in text, span.start, span.end);
+    }
+}
+
+// The argument in node `n`, without the `in` it may be written with.
+fn argument_span(in cst: Cst, n: u64) -> Span {
+    let leaves = leaves_of(in cst, n);
+    let span = node_span(in cst, n);
+    if leaves.len() > 1 && leaf_k(in cst, at_leaf(in leaves.as_slice(), 0)) == k_in() {
+        return Span { start: leaf_s(in cst, at_leaf(in leaves.as_slice(), 1)), end: span.end };
+    }
+    span
+}
+
+fn slot_free(inout failure: Dg, in src: Slice[u8], slot: Option[Span], label: Span) -> bool {
+    if slot.is_some() {
+        fail_named(inout failure, in src, label, in "is given twice");
+        return false;
+    }
+    true
+}
+
+fn read_arguments(
+    inout failure: Dg,
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    n: u64,
+    widget: Widget,
+    name: Span,
+) -> Arguments {
+    let mut r#out = Arguments {
+        content: Option::None,
+        value: Option::None,
+        on_press: Option::None,
+        on_change: Option::None,
+        enabled: Option::None,
+        hidden: Option::None,
+    };
+    let leaves = leaves_of(in cst, n);
+    let given = children(in cst, n, N_ARGUMENT);
+    let mut at: u64 = 0;
+    for i in 0..given.len() {
+        let argument = given.try_get(i).unwrap_or(0);
+        let whole = node_span(in cst, argument);
+        let span = argument_span(in cst, argument);
+        while at < leaves.len() && leaf_s(in cst, at_leaf(in leaves.as_slice(), at)) < whole.start {
+            at = at +% 1;
+        }
+        // `label: expr`.
+        let labelled = at >= 2
+            && leaf_k(in cst, at_leaf(in leaves.as_slice(), at -% 1)) == k_colon();
+        if !labelled {
+            if r#out.content.is_some() {
+                fail_named(
+                    inout failure,
+                    in src.as_slice(),
+                    name,
+                    in "takes one unnamed argument",
+                );
+            }
+            r#out.content = Option::Some(span);
+            continue;
+        }
+        let word = at_leaf(in leaves.as_slice(), at -% 2);
+        let label = Span { start: leaf_s(in cst, word), end: leaf_e(in cst, word) };
+        let pressed = leaf_is(in cst, in src, word, in "on_press");
+        let typed = leaf_is(in cst, in src, word, in "on_change")
+            || leaf_is(in cst, in src, word, in "value");
+        let is_button = match widget {
+            Widget::Button => true,
+            _ => false,
+        };
+        let is_field = match widget {
+            Widget::TextField => true,
+            _ => false,
+        };
+        if leaf_is(in cst, in src, word, in "enabled") {
+            if slot_free(inout failure, in src.as_slice(), r#out.enabled, label) {
+                r#out.enabled = Option::Some(span);
+            }
+        } else if leaf_is(in cst, in src, word, in "hidden") {
+            if slot_free(inout failure, in src.as_slice(), r#out.hidden, label) {
+                r#out.hidden = Option::Some(span);
+            }
+        } else if pressed && is_button {
+            if slot_free(inout failure, in src.as_slice(), r#out.on_press, label) {
+                r#out.on_press = Option::Some(span);
+            }
+        } else if typed && is_field && leaf_is(in cst, in src, word, in "value") {
+            if slot_free(inout failure, in src.as_slice(), r#out.value, label) {
+                r#out.value = Option::Some(span);
+            }
+        } else if typed && is_field {
+            if slot_free(inout failure, in src.as_slice(), r#out.on_change, label) {
+                r#out.on_change = Option::Some(span);
+            }
+        } else {
+            fail_named(
+                inout failure,
+                in src.as_slice(),
+                label,
+                in "is not an argument of this element",
+            );
+        }
+    }
+    let is_text = match widget {
+        Widget::Text => true,
+        _ => false,
+    };
+    if r#out.content.is_none() && !is_stack(widget) {
+        fail_named(
+            inout failure,
+            in src.as_slice(),
+            name,
+            in (
+                if is_text {
+                    "needs the text to show"
+                } else {
+                    "needs a label"
+                }
+            ),
+        );
+    }
+    match widget {
+        Widget::Button => {
+            if r#out.on_press.is_none() {
+                fail_named(inout failure, in src.as_slice(), name, in "needs `on_press:`");
+            }
+        },
+        Widget::TextField => {
+            if r#out.value.is_none() {
+                fail_named(inout failure, in src.as_slice(), name, in "needs `value:`");
+            }
+            if r#out.on_change.is_none() {
+                fail_named(inout failure, in src.as_slice(), name, in "needs `on_change:`");
+            }
+        },
+        _ => {},
+    }
+    r#out
+}
+
+// Start a builder call, as `    ~label(inout ~tree, parent, key`.
+fn put_call(inout o.{text}: Out, in mark: ChunkSeq[u8], in function: Str, parent: u64, key: u64) {
+    put_marked(inout o, in mark, in "    ~");
+    put(inout o, in function);
+    put_marked(inout o, in mark, in "(inout ~tree, ");
+    if parent == 0 {
+        put_marked(inout o, in mark, in "~VIEW_ROOT");
+    } else {
+        put_number(inout o, parent);
+    }
+    put(inout o, in ", ");
+    put_number(inout o, key);
+}
+
+// `in (<span>)`, or `in ""` for an absent name.
+fn put_borrowed(inout o: Out, in src: Slice[u8], span: Option[Span]) {
+    put(inout o, in ", in ");
+    match span {
+        Option::Some(found) => put_copy(inout o, in src, found),
+        Option::None => put(inout o, in "\"\""),
+    }
+}
+
+// `if [!](<condition>) { ~disable(inout ~tree, <key>); }`.
+fn put_flag(
+    inout o: Out,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    condition: Span,
+    negate: bool,
+    in function: Str,
+    key: u64,
+) {
+    put(inout o, in if negate { "    if !(" } else { "    if (" });
+    put_copy(inout o, in src, condition);
+    put_marked(inout o, in mark, in ") {\n        ~");
+    put(inout o, in function);
+    put_marked(inout o, in mark, in "(inout ~tree, ");
+    put_number(inout o, key);
+    put(inout o, in ");\n    }\n");
+}
+
+// The clause of the message function that answers the handler `key`.
+fn put_message(
+    inout o: Out,
+    in mark: ChunkSeq[u8],
+    in src: Slice[u8],
+    key: u64,
+    message: Span,
+    typed: bool,
+) {
+    put_marked(inout o, in mark, in "    if ~handler == ");
+    put_number(inout o, key);
+    if typed {
+        put_marked(
+            inout o,
+            in mark,
+            in " {\n        if let Option::Some(~typed) = String::from_utf8(in ~text) {\n            return Option::Some(",
+        );
+        put_copy(inout o, in src, message);
+        put_marked(inout o, in mark, in "(~typed));\n        }\n    }\n");
+    } else {
+        put(inout o, in " {\n        return Option::Some(");
+        put_copy(inout o, in src, message);
+        put(inout o, in ");\n    }\n");
+    }
+}
+
+// The builder function that adds `widget`.
+fn builder_of(widget: Widget) -> Str {
+    match widget {
+        Widget::VStack => "group",
+        Widget::HStack => "row",
+        Widget::Text => "label",
+        Widget::Button => "button",
+        Widget::TextField => "text_input",
+    }
+}
+
+fn emit_element(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+    let leaves = leaves_of(in cst, n);
+    let first = at_leaf(in leaves.as_slice(), 0);
+    let name = Span { start: leaf_s(in cst, first), end: leaf_e(in cst, first) };
+    let widget = match widget_of(in cst, in src, first) {
+        Option::Some(found) => found,
+        Option::None => {
+            fail_named(
+                inout e.failure,
+                in src.as_slice(),
+                name,
+                in "is not an element of `@view`; the elements are VStack, HStack, Text, Button and TextField",
+            );
+            return;
+        },
+    };
+    let given = read_arguments(inout e.failure, in cst, in src, n, widget, name);
+    if e.failure.failed {
+        return;
+    }
+    e.key = e.key +% 1;
+    let key = e.key;
+    put_call(inout e.body, in e.mark, in builder_of(widget), parent, key);
+    put_borrowed(inout e.body, in src.as_slice(), given.content);
+    match widget {
+        Widget::VStack | Widget::HStack | Widget::Text => {},
+        Widget::Button => {
+            put(inout e.body, in ", ");
+            put_number(inout e.body, key);
+            if let Option::Some(message) = given.on_press {
+                put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, false);
+            }
+        },
+        Widget::TextField => {
+            put_borrowed(inout e.body, in src.as_slice(), given.value);
+            put(inout e.body, in ", ");
+            put_number(inout e.body, key);
+            if let Option::Some(message) = given.on_change {
+                put_message(inout e.messages, in e.mark, in src.as_slice(), key, message, true);
+            }
+        },
+    }
+    put(inout e.body, in ");\n");
+    if let Option::Some(condition) = given.enabled {
+        put_flag(inout e.body, in e.mark, in src.as_slice(), condition, true, in "disable", key);
+    }
+    if let Option::Some(condition) = given.hidden {
+        put_flag(inout e.body, in e.mark, in src.as_slice(), condition, false, in "hide", key);
+    }
+    let open = find_word(in cst, in src, in leaves, 1, in "{");
+    let inner = children(in cst, n, N_VIEW_ELEMENT);
+    if !is_stack(widget) && !inner.is_empty() {
+        fail_named(inout e.failure, in src.as_slice(), name, in "holds no elements");
+        return;
+    }
+    if is_stack(widget) && open >= leaves.len() {
+        fail_named(inout e.failure, in src.as_slice(), name, in "needs its elements in braces");
+        return;
+    }
+    for i in 0..inner.len() {
+        emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), key);
+    }
+}
+
+// An `if` over elements: the source's own words around the elements' calls.
+fn emit_branch(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+    let leaves = leaves_of(in cst, n);
+    let conditions = children(in cst, n, N_ARGUMENT);
+    let condition = node_span(in cst, conditions.try_get(0).unwrap_or(0));
+    put(inout e.body, in "    if ");
+    put_copy(inout e.body, in src.as_slice(), condition);
+    let inner = children(in cst, n, N_VIEW_ELEMENT);
+    let mut next: u64 = 0;
+    let mut at: u64 = 1;
+    while at < leaves.len() {
+        let leaf = at_leaf(in leaves.as_slice(), at);
+        let start = leaf_s(in cst, leaf);
+        if next < inner.len() {
+            let child = inner.try_get(next).unwrap_or(0);
+            let span = node_span(in cst, child);
+            if start == span.start {
+                emit_node(inout e, in cst, in src, child, parent);
+                next = next +% 1;
+                while at < leaves.len()
+                    && leaf_s(in cst, at_leaf(in leaves.as_slice(), at)) < span.end
+                {
+                    at = at +% 1;
+                }
+                continue;
+            }
+        }
+        if start >= condition.end {
+            if leaf_is(in cst, in src, leaf, in "{") {
+                put(inout e.body, in " {\n");
+            } else if leaf_is(in cst, in src, leaf, in "}") {
+                put(inout e.body, in "    }");
+            } else if leaf_is(in cst, in src, leaf, in "else") {
+                put(inout e.body, in " else ");
+            }
+        }
+        at = at +% 1;
+    }
+    put(inout e.body, in "\n");
+}
+
+fn emit_node(inout e: Emitter, in cst: Cst, in src: ChunkSeq[u8], n: u64, parent: u64) {
+    let leaves = leaves_of(in cst, n);
+    if leaves.is_empty() || e.failure.failed {
+        return;
+    }
+    if leaf_is(in cst, in src, at_leaf(in leaves.as_slice(), 0), in "if") {
+        emit_branch(inout e, in cst, in src, n, parent);
+    } else {
+        emit_element(inout e, in cst, in src, n, parent);
+    }
+}
+
+// `use @vesper/aura::builder::{Name as <mark>Name, ..};`.
+fn put_import(inout o.{text}: Out, in mark: ChunkSeq[u8]) {
+    o.text.extend(in "use @vesper/aura::builder::{".as_bytes());
+    let names = BUILDER_NAMES.as_bytes();
+    let mut first: u64 = 0;
+    for at in 0..(names.len() +% 1) {
+        if at < names.len() && names.try_get(at).unwrap_or(0) != SPACE {
+            continue;
+        }
+        let name = names[first..at];
+        o.text.extend(in name);
+        o.text.extend(in " as ".as_bytes());
+        o.text.extend(in mark.as_slice());
+        o.text.extend(in name);
+        o.text.extend(in ", ".as_bytes());
+        first = at +% 1;
+    }
+    o.text.extend(in "};\n".as_bytes());
+}
+
+fn refused(sink failure: Dg) -> ViewExpansion {
+    ViewExpansion {
+        failure,
+        start: 0,
+        end: 0,
+        text: ChunkSeq::new[u8](),
+        copies: ChunkSeq::new[u64](),
+    }
+}
+
+// Expand the `@view` function whose body is node `body`. `mark` begins every
+// name the expansion adds; `import` asks for the builder's names, which one
+// function of a module brings in.
+pub fn expand_view(
+    in cst: Cst,
+    in src: ChunkSeq[u8],
+    body: u64,
+    in mark: ChunkSeq[u8],
+    import: bool,
+) -> ViewExpansion {
+    let span = node_span(in cst, body);
+    let item = match node_at(in cst, body).parent {
+        Option::Some(parent) => widen_u64(parent),
+        Option::None => return refused(diag(in "@view needs a function", span.start, span.end)),
+    };
+    guard let Option::Some(h) = header(in cst, in src, item, span.start) else {
+        return refused(diag(in "a @view function returns `View[Msg]`", span.start, span.end));
+    };
+    let mut e = Emitter {
+        mark: ChunkSeq::new[u8](),
+        body: new_out(),
+        messages: new_out(),
+        key: 0,
+        failure: dg_ok(),
+    };
+    e.mark.extend(in mark.as_slice());
+    let inner = children(in cst, body, N_VIEW_ELEMENT);
+    for i in 0..inner.len() {
+        emit_node(inout e, in cst, in src, inner.try_get(i).unwrap_or(0), 0);
+    }
+    let Emitter { mark: _, body: calls, messages, key: _, failure } = e;
+    if failure.failed {
+        return refused(sink failure);
+    }
+    let mut r#out = new_out();
+    if import {
+        put_import(inout r#out, in mark);
+    }
+    put_copy(inout r#out, in src.as_slice(), h.prefix);
+    put_copy(inout r#out, in src.as_slice(), h.signature);
+    put_marked(inout r#out, in mark, in " -> ~View");
+    put_copy(inout r#out, in src.as_slice(), h.tail);
+    put_marked(inout r#out, in mark, in "{\n    let mut ~tree = ~view();\n");
+    append(inout r#out, in calls);
+    put_marked(inout r#out, in mark, in "    ~tree\n}\n\n");
+    put_copy(inout r#out, in src.as_slice(), h.prefix);
+    put(inout r#out, in "fn ");
+    put_copy(inout r#out, in src.as_slice(), h.name);
+    put(inout r#out, in MESSAGE_SUFFIX);
+    put_copy(inout r#out, in src.as_slice(), h.open);
+    put_copy(inout r#out, in src.as_slice(), h.params);
+    put(inout r#out, in if h.comma { ", " } else { "" });
+    put_marked(inout r#out, in mark, in "~handler: u64, in ~text: Slice[u8]) -> Option[");
+    put_copy(inout r#out, in src.as_slice(), h.message);
+    put(inout r#out, in "]");
+    put_copy(inout r#out, in src.as_slice(), h.tail);
+    put(inout r#out, in "{\n");
+    append(inout r#out, in messages);
+    put(inout r#out, in "    Option::None\n}");
+    let Out { text, copies } = r#out;
+    ViewExpansion { failure: dg_ok(), start: h.at, end: span.end, text, copies }
+}
+
+test {
+    use self::driver::expand_for_forge;
+
+    fn expanded(in source: Str) -> Option[ChunkSeq[u8]] {
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in source.as_bytes());
+        match expand_for_forge(text) {
+            Result::Ok(Option::Some(parts)) => {
+                let (out_text, _, _) = parts;
+                Option::Some(out_text)
+            },
+            _ => Option::None,
+        }
+    }
+
+    fn holds(in text: ChunkSeq[u8], in part: Str) -> bool {
+        let want = part.as_bytes();
+        if want.len() > text.len() {
+            return false;
+        }
+        for start in 0..(text.len() -% want.len() +% 1) {
+            if text[start..(start +% want.len())].eq(in want) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // An element's key is its place in the source, and its handler the key.
+    fn test_a_view_builds_its_elements_and_names_their_messages() -> bool {
+        let source = "@view\nfn page(n: u64) -> View[Msg] {\n    HStack {\n        Button(label, on_press: Msg::Go, enabled: n > 0)\n    }\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "row(inout ")
+                    && holds(in text, in "VIEW_ROOT, 1, in \"\");")
+                    && holds(in text, in "1, 2, in label, 2);")
+                    && holds(in text, in "if !(n > 0) {")
+                    && holds(in text, in "fn page_msg(n: u64, ")
+                    && holds(in text, in "return Option::Some(Msg::Go);"),
+            Option::None => false,
+        }
+    }
+
+    fn test_an_unknown_element_is_refused() -> bool {
+        let source = "@view\nfn page() -> View[Msg] {\n    Slider\n}\n";
+        match expanded(in source) {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+}

@@ -142,19 +142,13 @@ pub fn delta_decode(
         return ID_BAD_LEN;
     }
     let mut acc: u64 = 0;
-    let mut first: bool = true;
     for i in 0..n {
         if byte_at(in valid, i) != 0 {
             let d: u64 = u32_at(in values, i);
-            if first {
-                acc = d;
-                first = false;
-            } else {
-                if d > max_id || acc > max_id -% d {
-                    return ID_OVERFLOW;
-                }
-                acc = acc +% d;
+            if d > max_id || acc > max_id -% d {
+                return ID_OVERFLOW;
             }
+            acc = acc +% d;
             write_u32(inout r#out, i, acc);
         }
     }
@@ -199,14 +193,15 @@ pub fn quasi_decode(
     let mut prev: u64 = 0;
     for i in 0..n {
         let v: u64 = u32_at(in values, i);
-        let id: u64 = if i > 0 && byte_at(in same, i) != 0 {
-            if v > max_id || prev > max_id -% v {
-                return ID_OVERFLOW;
-            }
-            prev +% v
+        let base: u64 = if i > 0 && byte_at(in same, i) != 0 {
+            prev
         } else {
-            v
+            0
         };
+        if v > max_id || base > max_id -% v {
+            return ID_OVERFLOW;
+        }
+        let id = base +% v;
         write_u32(inout r#out, i, id);
         prev = id;
     }
@@ -272,4 +267,200 @@ pub fn row_delta_encode(in values: Slice[u8], inout r#out: Slice[u8]) -> u64 {
         prev = cur;
     }
     ID_OK
+}
+
+test {
+    const ID16_MAX: u64 = 65535;
+    const ID32_MAX: u64 = 4294967295;
+
+    // The little-endian bytes of `ids`, as a wire column holds them.
+    fn packed(in ids: ChunkSeq[u32]) -> ChunkSeq[u8] {
+        let mut bytes = zeroed(ids.len());
+        for i in 0..ids.len() {
+            write_u32(inout bytes.as_slice_mut(), i, widen_u64(ids.try_get(i).unwrap_or(0)));
+        }
+        bytes
+    }
+
+    fn zeroed(count: u64) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(count *% STRIDE_U32, 0);
+        bytes
+    }
+
+    // One mask byte per row: set where the drawn bit is, and set past the draw.
+    fn mask(in bits: ChunkSeq[bool], count: u64) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..count {
+            bytes.push(
+                if bits.try_get(i).unwrap_or(true) {
+                    1
+                } else {
+                    0
+                }
+            );
+        }
+        bytes
+    }
+
+    // Identifiers that never fall, as rows sorted by identifier hold them.
+    fn rising(in steps: ChunkSeq[u16]) -> ChunkSeq[u32] {
+        let mut ids = ChunkSeq::new[u32]();
+        let mut id: u64 = 0;
+        for step in steps.as_slice() {
+            id = id +% widen_u64(step);
+            ids.push(wrapping_u32(id));
+        }
+        ids
+    }
+
+    // Whether the rows `valid` marks are the same in both columns.
+    fn agree(in left: ChunkSeq[u8], in right: ChunkSeq[u8], in valid: ChunkSeq[u8]) -> bool {
+        for i in 0..valid.len() {
+            if valid.try_get(i).unwrap_or(0) != 0
+                && u32_at(in left.as_slice(), i) != u32_at(in right.as_slice(), i)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    @fuzz_prop
+    fn prop_delta_restores_every_present_id(
+        in steps: ChunkSeq[u16],
+        in present: ChunkSeq[bool],
+    ) -> bool {
+        let ids = packed(in rising(in steps));
+        let valid = mask(in present, steps.len());
+        let mut wire = zeroed(steps.len());
+        let mut back = zeroed(steps.len());
+        delta_encode(in ids.as_slice(), in valid.as_slice(), inout wire.as_slice_mut()) == ID_OK
+            && delta_decode(
+                in wire.as_slice(),
+                in valid.as_slice(),
+                ID32_MAX,
+                inout back.as_slice_mut(),
+            )
+                == ID_OK
+            && agree(in ids, in back, in valid)
+    }
+
+    @fuzz_prop
+    fn prop_row_delta_restores_every_id(in steps: ChunkSeq[u16]) -> bool {
+        let ids = packed(in rising(in steps));
+        let mut wire = zeroed(steps.len());
+        let mut back = zeroed(steps.len());
+        row_delta_encode(in ids.as_slice(), inout wire.as_slice_mut()) == ID_OK
+            && row_delta_decode(in wire.as_slice(), ID32_MAX, inout back.as_slice_mut()) == ID_OK
+            && ids == back
+    }
+
+    // Any identifiers at all: a row joins the group before it only where its
+    // identifier does not fall.
+    @fuzz_prop
+    fn prop_quasi_delta_restores_every_id(
+        in ids: ChunkSeq[u32],
+        in joins: ChunkSeq[bool],
+    ) -> bool {
+        let mut same = mask(in joins, ids.len());
+        for i in 1..ids.len() {
+            if ids.try_get(i).unwrap_or(0) < ids.try_get(i -% 1).unwrap_or(0) {
+                let _ = same.try_set(i, 0);
+            }
+        }
+        let plain = packed(in ids);
+        let mut wire = zeroed(ids.len());
+        let mut back = zeroed(ids.len());
+        quasi_encode(in plain.as_slice(), in same.as_slice(), inout wire.as_slice_mut()) == ID_OK
+            && quasi_decode(
+                in wire.as_slice(),
+                in same.as_slice(),
+                ID32_MAX,
+                inout back.as_slice_mut(),
+            )
+                == ID_OK
+            && plain == back
+    }
+
+    @fuzz_prop
+    fn prop_typed_ids_match_the_packed_ones(
+        in values: ChunkSeq[u32],
+        in present: ChunkSeq[bool],
+        narrow: bool,
+    ) -> bool {
+        let max = if narrow { ID16_MAX } else { ID32_MAX };
+        let valid = mask(in present, values.len());
+        let mut typed = ChunkSeq::new[u32]();
+        typed.extend(in values.as_slice());
+        let none = ChunkSeq::new[u8]();
+        let status = decode_ids(
+            inout typed.as_slice_mut(),
+            in valid.as_slice(),
+            in none.as_slice(),
+            max,
+        );
+        let mut back = zeroed(values.len());
+        let other = delta_decode(
+            in packed(in values).as_slice(),
+            in valid.as_slice(),
+            max,
+            inout back.as_slice_mut(),
+        );
+        status == other && (status != ID_OK || agree(in packed(in typed), in back, in valid))
+    }
+
+    // No decoder returns an identifier past the limit, the first one included.
+    @fuzz_prop
+    fn prop_decoded_ids_stay_under_the_limit(
+        in values: ChunkSeq[u32],
+        in marks: ChunkSeq[bool],
+    ) -> bool {
+        let wire = packed(in values);
+        let mask = mask(in marks, values.len());
+        let mut delta = zeroed(values.len());
+        let mut quasi = zeroed(values.len());
+        let mut rows = zeroed(values.len());
+        let first = delta_decode(
+            in wire.as_slice(),
+            in mask.as_slice(),
+            ID16_MAX,
+            inout delta.as_slice_mut(),
+        );
+        let second = quasi_decode(
+            in wire.as_slice(),
+            in mask.as_slice(),
+            ID16_MAX,
+            inout quasi.as_slice_mut(),
+        );
+        let third = row_delta_decode(in wire.as_slice(), ID16_MAX, inout rows.as_slice_mut());
+        for i in 0..values.len() {
+            if (first == ID_OK && u32_at(in delta.as_slice(), i) > ID16_MAX)
+                || (second == ID_OK && u32_at(in quasi.as_slice(), i) > ID16_MAX)
+                || (third == ID_OK && u32_at(in rows.as_slice(), i) > ID16_MAX)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    // The encodings by hand: a null row neither shifts nor resets the base.
+    @test
+    fn known_columns() -> bool {
+        let mut ids = ChunkSeq::new[u8]();
+        for id in [5, 7, 7, 16] {
+            ids.push(id);
+            ids.resize(ids.len() +% (STRIDE_U32 -% 1), 0);
+        }
+        let mut valid = mask(in ChunkSeq::new[bool](), 4);
+        let _ = valid.try_set(1, 0);
+        let mut wire = zeroed(4);
+        delta_encode(in ids.as_slice(), in valid.as_slice(), inout wire.as_slice_mut()) == ID_OK
+            && u32_at(in wire.as_slice(), 0) == 5
+            && u32_at(in wire.as_slice(), 2) == 2
+            && u32_at(in wire.as_slice(), 3) == 9
+            && delta_decode(in ids.as_slice(), in valid.as_slice(), 4, inout wire.as_slice_mut())
+                == ID_OVERFLOW
+    }
 }

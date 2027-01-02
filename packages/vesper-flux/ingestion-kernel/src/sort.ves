@@ -6,8 +6,8 @@ use self::util::{cell, cmp_rows, word};
 // Merges the sorted runs src[lo..mid] and src[mid..hi] into dst, by row
 // (`key` < 0) or by the column `key` of each entry.
 fn merge(
-    in src: ChunkSeq[u64],
-    inout dst: ChunkSeq[u64],
+    in src: Slice[u64],
+    inout dst: Slice[u64],
     lo: u64,
     mid: u64,
     hi: u64,
@@ -19,32 +19,32 @@ fn merge(
     let mut i = lo;
     let mut j = mid;
     let mut at = lo;
-    loop {
-        if at >= hi {
-            break;
-        }
-        let take_left = if i >= mid {
-            false
-        } else if j >= hi {
-            true
+    while i < mid && j < hi {
+        let left = word(in src, i);
+        let right = word(in src, j);
+        let x = left *% stride;
+        let y = right *% stride;
+        // Equal keys keep the left run first.
+        let take_left = if by_row {
+            cmp_rows(in cells, y, in cells, x, width) >= 0
         } else {
-            let x = word(in src.as_slice(), i) *% stride;
-            let y = word(in src.as_slice(), j) *% stride;
-            // Equal keys keep the left run first.
-            if by_row {
-                cmp_rows(in cells, y, in cells, x, width) >= 0
-            } else {
-                cell(in cells, y +% width) >= cell(in cells, x +% width)
-            }
+            cell(in cells, y +% width) >= cell(in cells, x +% width)
         };
         if take_left {
-            dst.try_set(at, word(in src.as_slice(), i));
+            dst.try_set(at, left);
             i = i +% 1;
         } else {
-            dst.try_set(at, word(in src.as_slice(), j));
+            dst.try_set(at, right);
             j = j +% 1;
         }
         at = at +% 1;
+    }
+    // The remainder is already in order; the two buffers have disjoint
+    // storage and the destination range is bounded by hi.
+    if i < mid {
+        let _ = dst.try_copy_from(at, in src[i..mid]);
+    } else if j < hi {
+        let _ = dst.try_copy_from(at, in src[j..hi]);
     }
 }
 
@@ -61,11 +61,9 @@ fn sort_entries(
     width: u64,
     by_row: bool,
 ) -> ChunkSeq[u64] {
-    let mut a = ChunkSeq::new[u64]();
-    let mut b = ChunkSeq::new[u64]();
+    let mut a = ChunkSeq::with_capacity[u64](n);
     for i in 0..n {
         a.push(i);
-        b.push(i);
     }
     // Already in order (a common case): nothing to do.
     let mut sorted = true;
@@ -85,6 +83,10 @@ fn sort_entries(
     if sorted {
         return a;
     }
+    // Every merge pass writes its whole output, so only an unsorted input
+    // needs a scratch buffer, and it does not need an identity permutation.
+    let mut b = ChunkSeq::with_capacity[u64](n);
+    b.resize(n, 0);
     let mut run: u64 = 1;
     let mut in_a = true;
     loop {
@@ -100,9 +102,29 @@ fn sort_entries(
             let mid = min_u64(lo +% run, n);
             let hi = min_u64(lo +% step, n);
             if in_a {
-                merge(in a, inout b, lo, mid, hi, in cells, stride, width, by_row);
+                merge(
+                    in a.as_slice(),
+                    inout b.as_slice_mut(),
+                    lo,
+                    mid,
+                    hi,
+                    in cells,
+                    stride,
+                    width,
+                    by_row,
+                );
             } else {
-                merge(in b, inout a, lo, mid, hi, in cells, stride, width, by_row);
+                merge(
+                    in b.as_slice(),
+                    inout a.as_slice_mut(),
+                    lo,
+                    mid,
+                    hi,
+                    in cells,
+                    stride,
+                    width,
+                    by_row,
+                );
             }
             lo = hi;
         }
@@ -171,5 +193,150 @@ fn sift(inout s: ChunkSeq[u64], root: u64, n: u64) {
         s.try_set(r, cv);
         s.try_set(c, rv);
         r = c;
+    }
+}
+
+test {
+    // Independent stable insertion oracle. Missing cells intentionally
+    // compare as zero, including a wrapped raw offset.
+    fn model_cell(in cells: Slice[i64], at: u64) -> i64 {
+        match cells.try_get(at) {
+            Option::Some(v) => v,
+            Option::None => 0,
+        }
+    }
+
+    fn model_before(
+        in cells: Slice[i64],
+        a: u64,
+        b: u64,
+        stride: u64,
+        width: u64,
+        by_row: bool,
+    ) -> bool {
+        if !by_row {
+            return model_cell(in cells, a *% stride +% width)
+                < model_cell(in cells, b *% stride +% width);
+        }
+        for k in 0..width {
+            let x = model_cell(in cells, a *% stride +% k);
+            let y = model_cell(in cells, b *% stride +% k);
+            if x != y {
+                return x < y;
+            }
+        }
+        false
+    }
+
+    fn agrees_with_model(
+        in cells: Slice[i64],
+        n: u64,
+        stride: u64,
+        width: u64,
+        by_row: bool,
+    ) -> bool {
+        let actual = if by_row {
+            sort_rows(in cells, n, width)
+        } else {
+            sort_by_column(in cells, n, stride, width)
+        };
+        let mut expected = ChunkSeq::new[u64]();
+        for i in 0..n {
+            expected.push(i);
+            let mut at = i;
+            while at > 0 {
+                let previous = expected.try_get(at -% 1).unwrap_or(i);
+                if !model_before(in cells, i, previous, stride, width, by_row) {
+                    break;
+                }
+                let _ = expected.try_set(at, previous);
+                at = at -% 1;
+            }
+            let _ = expected.try_set(at, i);
+        }
+        if actual.len() != n {
+            return false;
+        }
+        for i in 0..n {
+            if actual.try_get(i) != expected.try_get(i) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_stable_entries_match_insertion_for_short_and_ragged_inputs() -> bool {
+        let mut cases: u64 = 1;
+        for n in 0..5 {
+            for spelling in 0..cases {
+                let mut cells = ChunkSeq::new[i64]();
+                let mut digits = spelling;
+                for i in 0..n {
+                    let d = digits % 3;
+                    digits = digits / 3;
+                    let x = wrapping_i64(d) -% 1;
+                    let y = wrapping_i64((i +% d) % 3) -% 1;
+                    cells.push(x);
+                    cells.push(y);
+                    cells.push(
+                        if (i & 1) == 0 {
+                            0x7fffffffffffffff
+                        } else {
+                            wrapping_i64(0x8000000000000000)
+                        }
+                    );
+                }
+                for trim in 0..3 {
+                    let end = if trim <= cells.len() {
+                        cells.len() -% trim
+                    } else {
+                        0
+                    };
+                    for width in 0..4 {
+                        if !agrees_with_model(in cells[0..end], n, width +% 1, width, true) {
+                            return false;
+                        }
+                    }
+                    for stride in [0u64, 1, 2, 3, 0xffffffffffffffff] {
+                        for key in [0u64, 1, 2, 0xffffffffffffffff] {
+                            if !agrees_with_model(in cells[0..end], n, stride, key, false) {
+                                return false;
+                            }
+                        }
+                    }
+                }
+            }
+            cases = cases *% 3;
+        }
+        true
+    }
+
+    fn test_stable_entries_keep_tail_and_equal_key_order() -> bool {
+        for n in [0u64, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129] {
+            for mode in 0..4 {
+                let mut cells = ChunkSeq::new[i64]();
+                for i in 0..n {
+                    let key = if mode == 0 {
+                        i
+                    } else if mode == 1 {
+                        n -% i
+                    } else if mode == 2 {
+                        (i *% 405 +% 5) & 31
+                    } else {
+                        1
+                    };
+                    cells.push(wrapping_i64(key));
+                    cells.push(wrapping_i64(i & 3));
+                    cells.push(1);
+                }
+                if !agrees_with_model(in cells.as_slice(), n, 3, 2, true)
+                    || !agrees_with_model(in cells.as_slice(), n, 3, 0, false)
+                    || !agrees_with_model(in cells.as_slice(), n, 3, 1, false)
+                {
+                    return false;
+                }
+            }
+        }
+        true
     }
 }

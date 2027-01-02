@@ -2,7 +2,7 @@
 // `audit` per reachable package, the outcome, and the result words in `out`
 // (documented in src/port.rs).
 use @vesper/loom-calculus::{L};
-use @vesper/loom-calculus::util::{Order, gnode, none, slen, sw, ver, ver_ord};
+use @vesper/loom-calculus::util::{Order, gnode, slen, sw, ver, ver_ord};
 use self::{A, Rng};
 use self::license::{LicenseFail, parse};
 use self::paths::{ref_name, ref_ver};
@@ -16,7 +16,9 @@ use self::util::{
     prec_ord,
     rng,
     sat_add,
+    set_slot,
     setw,
+    slot,
     spend,
     str_len,
     word,
@@ -50,48 +52,47 @@ pub fn out_error(inout s.{r#out, eml, emo, err}: A) {
 }
 
 fn push_list(
-    inout head: ChunkSeq[u64],
-    inout tail: ChunkSeq[u64],
-    inout next: ChunkSeq[u64],
+    inout head: ChunkSeq[Option[u64]],
+    inout tail: ChunkSeq[Option[u64]],
+    inout next: ChunkSeq[Option[u64]],
     key: u64,
     item: u64,
 ) {
-    let t = sw(in tail, key);
-    if t == none() {
-        head.try_set(key, item);
-    } else {
-        next.try_set(t, item);
+    match slot(in tail, key) {
+        Option::Some(last) => set_slot(inout next, last, Option::Some(item)),
+        Option::None => set_slot(inout head, key, Option::Some(item)),
     }
-    tail.try_set(key, item);
+    set_slot(inout tail, key, Option::Some(item));
 }
 
 // Advisories and native claims by package key (only keys in the graph).
 fn index_catalog(inout s: A) {
     let nk = s.nn +% s.ns;
     for i in 0..nk {
-        s.av_head.push(none());
-        s.av_tail.push(none());
-        s.nl_head.push(none());
-        s.nl_tail.push(none());
+        s.av_head.push(Option::None);
+        s.av_tail.push(Option::None);
+        s.nl_head.push(Option::None);
+        s.nl_tail.push(Option::None);
     }
     for a in 0..s.advs.len() {
-        s.a_next.push(none());
+        s.a_next.push(Option::None);
         let x = adv(in s, a);
         let key = if x.kind == Identity::Vesper {
-            word(in s.nodeof, x.name)
+            slot(in s.nodeof, x.name)
         } else {
-            let j = word(in s.natof, x.name);
-            if j == none() { none() } else { s.nn +% j }
+            match slot(in s.natof, x.name) {
+                Option::Some(j) => Option::Some(s.nn +% j),
+                Option::None => Option::None,
+            }
         };
-        if key != none() {
+        if let Option::Some(key) = key {
             push_list(inout s.av_head, inout s.av_tail, inout s.a_next, key, a);
         }
     }
     for i in 0..s.nats.len() {
-        s.n_next.push(none());
+        s.n_next.push(Option::None);
         let x = nat(in s, i);
-        let j = word(in s.natof, x.name);
-        if j != none() {
+        if let Option::Some(j) = slot(in s.natof, x.name) {
             push_list(inout s.nl_head, inout s.nl_tail, inout s.n_next, s.nn +% j, i);
         }
     }
@@ -100,13 +101,13 @@ fn index_catalog(inout s: A) {
 // Total path nodes of key.
 fn key_nodes(in s: A, key: u64) -> u64 {
     let mut n: u64 = 0;
-    let mut p = word(in s.k_head, key);
+    let mut record = slot(in s.k_head, key);
     loop {
-        if p == none() {
+        let Option::Some(p) = record else {
             break;
-        }
+        };
         n = sat_add(n, word(in s.p_n, p));
-        p = word(in s.p_next, p);
+        record = slot(in s.p_next, p);
     }
     n
 }
@@ -148,20 +149,20 @@ fn sort_hits(inout s: A) {
 fn emit_group(inout s: A, key: u64, nissues: u64) {
     elem(inout s, key);
     let mut np: u64 = 0;
-    let mut p = word(in s.k_head, key);
+    let mut record = slot(in s.k_head, key);
     loop {
-        if p == none() {
+        let Option::Some(p) = record else {
             break;
-        }
+        };
         np = np +% 1;
-        p = word(in s.p_next, p);
+        record = slot(in s.p_next, p);
     }
     s.fout.push(np);
-    p = word(in s.k_head, key);
+    record = slot(in s.k_head, key);
     loop {
-        if p == none() {
+        let Option::Some(p) = record else {
             break;
-        }
+        };
         let at = word(in s.p_at, p);
         let n = word(in s.p_n, p);
         s.fout.push(n);
@@ -169,7 +170,7 @@ fn emit_group(inout s: A, key: u64, nissues: u64) {
             let r = word(in s.pw, at +% i);
             elem(inout s, r);
         }
-        p = word(in s.p_next, p);
+        record = slot(in s.p_next, p);
     }
     s.fout.push(nissues);
     for i in 0..s.iw.len() {
@@ -194,23 +195,23 @@ pub fn findings(inout s: A) {
     let k = s.l.k;
     for pass in 0..2 {
         for id in 0..k {
-            let j = if pass == 0 {
-                word(in s.nodeof, id)
+            let found = if pass == 0 {
+                slot(in s.nodeof, id)
             } else {
-                word(in s.natof, id)
+                slot(in s.natof, id)
             };
-            if j != none() {
+            if let Option::Some(j) = found {
                 let key = if pass == 0 { j } else { s.nn +% j };
                 // Advisories: one unit per advisory, one per range of the
                 // advisories of this identity (as the Rust loop spends).
                 let mut cost = nadv;
                 s.hits.clear();
                 let v = ref_ver(in s, key);
-                let mut a = word(in s.av_head, key);
+                let mut advisory = slot(in s.av_head, key);
                 loop {
-                    if a == none() {
+                    let Option::Some(a) = advisory else {
                         break;
-                    }
+                    };
                     let x = adv(in s, a);
                     cost = sat_add(cost, x.r_n);
                     let mut affected = false;
@@ -223,7 +224,7 @@ pub fn findings(inout s: A) {
                     if affected && x.sev >= s.minsev {
                         s.hits.push(a);
                     }
-                    a = word(in s.a_next, a);
+                    advisory = slot(in s.a_next, a);
                 }
                 if !spend(inout s, cost) {
                     return;
@@ -239,47 +240,40 @@ pub fn findings(inout s: A) {
                 // The license expression.
                 let mut src: u64 = 0;
                 let mut si: u64 = 0;
-                let mut eid = none();
+                let mut eid: Option[u64] = Option::None;
                 if pass == 0 {
                     let g = gnode(in s.l, node_at +% j);
                     si = g.man -% s.l.sel_at;
-                    eid = word(in s.slic, si);
-                    if eid != none() {
+                    eid = slot(in s.slic, si);
+                    if eid.is_some() {
                         src = 1;
                     }
                 } else {
                     let name = ref_name(in s, key);
-                    let mut c = word(in s.nl_head, key);
+                    let mut claim = slot(in s.nl_head, key);
                     loop {
-                        if c == none() {
+                        let Option::Some(c) = claim else {
                             break;
-                        }
+                        };
                         let y = nat(in s, c);
                         if y.name == name && ver_ord(in s.l, y.ver, v) == Order::Equal {
                             src = 2;
                             si = c;
-                            eid = y.expr;
+                            eid = Option::Some(y.expr);
                             break;
                         }
-                        c = word(in s.n_next, c);
+                        claim = slot(in s.n_next, c);
                     }
                 }
-                let lc = if eid == none() { 1 } else { str_len(in s, eid) };
+                let lc = match eid {
+                    Option::Some(id) => str_len(in s, id),
+                    Option::None => 1,
+                };
                 if !spend(inout s, lc) {
                     return;
                 }
-                if eid == none() {
-                    unknown = true;
-                    nissues = nissues +% 1;
-                    let mo = s.dp.len();
-                    lit(inout s, "license declaration absent");
-                    s.iw.push(2);
-                    s.iw.push(0);
-                    s.iw.push(0);
-                    s.iw.push(mo);
-                    s.iw.push(s.dp.len() -% mo);
-                } else {
-                    let val = parse(inout s, eid);
+                if let Option::Some(id) = eid {
+                    let val = parse(inout s, id);
                     if s.lf == 2 {
                         s.err = ErrorKind::Limit +% 1;
                         s.emo = s.lmo;
@@ -301,6 +295,16 @@ pub fn findings(inout s: A) {
                         s.iw.push(src);
                         s.iw.push(si);
                     }
+                } else {
+                    unknown = true;
+                    nissues = nissues +% 1;
+                    let mo = s.dp.len();
+                    lit(inout s, "license declaration absent");
+                    s.iw.push(2);
+                    s.iw.push(0);
+                    s.iw.push(0);
+                    s.iw.push(mo);
+                    s.iw.push(s.dp.len() -% mo);
                 }
                 if nissues > 0 {
                     let nodes = key_nodes(in s, key);

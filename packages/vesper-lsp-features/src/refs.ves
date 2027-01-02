@@ -143,6 +143,8 @@ pub struct Scan {
     // the path leaves the package.
     use_name: ChunkSeq[u64],
     use_local: ChunkSeq[u64],
+    // `as _` retains the source import token, but contributes no local/exported name.
+    use_visible: ChunkSeq[bool],
     use_module: ChunkSeq[Option[u64]],
     use_external: ChunkSeq[bool],
     use_public: ChunkSeq[bool],
@@ -454,6 +456,17 @@ fn declares_item(in scan: Scan, in src: Slice[u8], i: u64) -> bool {
 
 // Reads the `use` declaration that starts at token `i`, records the names it
 // imports and returns the token after it.
+// Unlike spells(), import punctuation does not normalize raw identifiers. An escaped identifier is not the discard token.
+fn raw_use_token(in scan: Scan, in src: Slice[u8], i: u64, in word: Slice[u8]) -> bool {
+    let Option::Some(a) = scan.start.try_get(i) else {
+        return false;
+    };
+    let Option::Some(b) = scan.end.try_get(i) else {
+        return false;
+    };
+    a <= b && b <= src.len() && src[a..b].eq(in word)
+}
+
 fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
     let mut j = i +% 1;
     let root = j;
@@ -464,6 +477,8 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
     let mut name: Option[u64] = Option::None;
     let mut local: Option[u64] = Option::None;
     let mut aliased = false;
+    let mut excluded = false;
+    let mut rest_seen = false;
     loop {
         if j >= scan.kind.len() {
             break;
@@ -473,14 +488,28 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
         if kind == TK_SEMI {
             break;
         }
-        if kind == TK_L_BRACE {
+        if raw_use_token(in scan, in src, j, in "..".as_bytes()) {
+            // A rest target imports neither the prefix itself nor a literal
+            // named '..'. Explicit group names before it have already been
+            // recorded. Do not guess any further bindings, even on recovery.
+            name = Option::None;
+            local = Option::None;
+            rest_seen = true;
+        } else if rest_seen {
+            // Only trivia/closing punctuation can follow a valid rest.
+        } else if kind == TK_L_BRACE {
             braced = true;
             // The segment before `::{` names the module.
             module = last;
         } else if braced && (kind == TK_COMMA || kind == TK_R_BRACE) {
-            add_use(inout scan, name, local, module, aliased, external, public);
+            add_use(inout scan, name, local, module, aliased, excluded, external, public);
             name = Option::None;
+            local = Option::None;
             aliased = false;
+            excluded = false;
+        } else if aliased && raw_use_token(in scan, in src, j, in "_".as_bytes()) {
+            excluded = true;
+            local = Option::None;
         } else if identifier(in scan, j) || names_root(in scan, in src, j) {
             if spells(in scan, in src, j, in "as".as_bytes()) {
                 aliased = true;
@@ -498,22 +527,31 @@ fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
         }
         j = j +% 1;
     }
-    if !braced {
+    if !braced && !rest_seen {
         if aliased {
             name = last;
         }
-        add_use(inout scan, name, local, module, aliased, external, public);
+        add_use(inout scan, name, local, module, aliased, excluded, external, public);
     }
     if j > root { j +% 1 } else { root }
 }
 
 // `self` and `super` alone name the root, not a module.
 fn add_use(
-    inout scan.{use_name, use_local, use_module, use_aliased, use_external, use_public}: Scan,
+    inout scan.{
+        use_name,
+        use_local,
+        use_visible,
+        use_module,
+        use_aliased,
+        use_external,
+        use_public
+    }: Scan,
     name: Option[u64],
     local: Option[u64],
     module: Option[u64],
     aliased: bool,
+    excluded: bool,
     external: bool,
     public: bool,
 ) {
@@ -521,12 +559,14 @@ fn add_use(
         return;
     };
     scan.use_name.push(name);
-    // A name is read together with the token it is used as.
+    // Excluded source items still participate in source-reference navigation,
+    // but cannot bind a local token, alias, or re-export.
     scan.use_local.push(local.unwrap_or(name));
+    scan.use_visible.push(!excluded);
     scan.use_module.push(module);
     scan.use_aliased.push(aliased);
     scan.use_external.push(external);
-    scan.use_public.push(public);
+    scan.use_public.push(public && !excluded);
 }
 
 // Marks `use` declarations, `.{ }` projections, declared names and declared
@@ -948,6 +988,7 @@ pub fn refs_scan(in text: Str, in module: Slice[u8]) -> Scan {
         bound_to: ChunkSeq::new[u64](),
         use_name: ChunkSeq::new[u64](),
         use_local: ChunkSeq::new[u64](),
+        use_visible: ChunkSeq::new[bool](),
         use_module: ChunkSeq::new[Option[u64]](),
         use_external: ChunkSeq::new[bool](),
         use_public: ChunkSeq::new[bool](),
@@ -1265,6 +1306,9 @@ fn qualifier_of(in scan: Scan, in src: Slice[u8], i: u64) -> Option[ChunkSeq[u8]
     let head = path_head(in scan, in src, last);
     if package_sigil(in scan, in src, head).is_none() {
         for k in 0..scan.use_local.len() {
+            if !scan.use_visible.try_get(k).unwrap_or(false) {
+                continue;
+            }
             if !spelled_alike(in scan, in src, at_u64(in scan.use_local.as_slice(), k), head) {
                 continue;
             }
@@ -1315,7 +1359,8 @@ pub fn refs_symbol(
     if role == ROLE_USE {
         for k in 0..scan.use_name.len() {
             if at_u64(in scan.use_name.as_slice(), k) == i
-                || at_u64(in scan.use_local.as_slice(), k) == i
+                || (scan.use_visible.try_get(k).unwrap_or(false)
+                    && at_u64(in scan.use_local.as_slice(), k) == i)
             {
                 let mut original = ChunkSeq::new[u8]();
                 put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
@@ -1352,6 +1397,9 @@ pub fn refs_symbol(
         return Option::Some(item_symbol(sink name, sink own));
     }
     for k in 0..scan.use_local.len() {
+        if !scan.use_visible.try_get(k).unwrap_or(false) {
+            continue;
+        }
         if spelled_alike(in scan, in src, at_u64(in scan.use_local.as_slice(), k), i) {
             let mut original = ChunkSeq::new[u8]();
             put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
@@ -1498,6 +1546,9 @@ pub fn refs_imported_from(in scan: Scan, in src: Slice[u8], in name: Slice[u8]) 
         return Option::None;
     }
     for k in 0..scan.use_name.len() {
+        if !scan.use_visible.try_get(k).unwrap_or(false) {
+            continue;
+        }
         if spells(in scan, in src, at_u64(in scan.use_local.as_slice(), k), in name) {
             let mut original = ChunkSeq::new[u8]();
             put_token(inout original, in scan, in src, at_u64(in scan.use_name.as_slice(), k));
@@ -1576,7 +1627,7 @@ pub fn refs_item_uses(
     let mut renamed = ChunkSeq::new[bool]();
     for k in 0..scan.use_name.len() {
         let entry = imports(in scan, in src, k, in providers);
-        if entry != 0 {
+        if entry != 0 && scan.use_visible.try_get(k).unwrap_or(false) {
             called.push(at_u64(in scan.use_local.as_slice(), k));
             renamed.push(
                 !direct_entry(in providers, entry) || scan.use_aliased.try_get(k).unwrap_or(false),
@@ -1880,5 +1931,58 @@ test {
     fn test_raw_identifiers_are_the_same_name() -> bool {
         let text = "fn f(y: u64) -> u64 {\n    r#y +% y\n}\n";
         uses_at(in text, 5) == 3
+    }
+
+    fn imported_name(in scan: Scan, in bytes: Slice[u8], in name: Slice[u8]) -> bool {
+        match refs_imported_from(in scan, in bytes, in name) {
+            Option::Some(_) => true,
+            Option::None => false,
+        }
+    }
+
+    fn test_rest_imports_do_not_invent_ordinary_bindings() -> bool {
+        let text = "use self::ops::..;\nuse self::other::{..};\n";
+        let bytes = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        scan.use_name.is_empty()
+            && !imported_name(in scan, in bytes, in "ops".as_bytes())
+            && !imported_name(in scan, in bytes, in "other".as_bytes())
+    }
+
+    fn test_exclusion_keeps_source_reference_without_a_binding() -> bool {
+        let text = "use self::ops::{x as _, y, ..};\n";
+        let bytes = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        let source = match refs_symbol(in scan, in bytes, 16, in "".as_bytes()) {
+            Option::Some(_) => true,
+            Option::None => false
+        };
+        scan.use_name.len() == 2
+            && scan.use_visible.try_get(0) == Option::Some(false)
+            && scan.use_public.try_get(0) == Option::Some(false)
+            && !imported_name(in scan, in bytes, in "x".as_bytes())
+            && !imported_name(in scan, in bytes, in "_".as_bytes())
+            && imported_name(in scan, in bytes, in "y".as_bytes())
+            && source
+    }
+
+    fn test_direct_exclusion_does_not_bind_original_name() -> bool {
+        let text = "use self::ops::x as _;\n";
+        let bytes = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        scan.use_name.len() == 1
+            && scan.use_visible.try_get(0) == Option::Some(false)
+            && !imported_name(in scan, in bytes, in "x".as_bytes())
+            && !imported_name(in scan, in bytes, in "_".as_bytes())
+    }
+
+    fn test_public_exclusion_is_not_a_reexport() -> bool {
+        let text = "pub use self::ops::x as _;\n";
+        let bytes = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        let mut providers = providers_new(in "ops".as_bytes(), in "x".as_bytes());
+        scan.use_name.len() == 1
+            && scan.use_public.try_get(0) == Option::Some(false)
+            && !refs_reexports(in scan, in bytes, in "".as_bytes(), inout providers)
     }
 }

@@ -2,7 +2,7 @@
 
 `@vesper/chorus` implements [manuscript §37](../../docs/manuscript/README.md)
 (Vesper Chorus): choreographies, endpoint projection, linear session channels,
-a Raft-style replicated log and a software RDMA lease model.
+a Raft-style replicated log, Multi-Paxos and a software RDMA lease model.
 
 ## Choreography front end
 
@@ -52,6 +52,14 @@ grants that arrive after it has voted for another node or moved to a later term
 do not elect it. The modules `raft`, `wire` and `replog` hold the Raft state
 machine, wire codecs, quorum rules and invariant checker.
 
+## Multi-Paxos
+
+The module `paxos` is one server of a Multi-Paxos log. It turns messages and
+timeouts into messages and has no clock or network of its own. A new leader runs
+the first phase once for the slots it does not know to be chosen, takes in each
+the value accepted under the highest ballot and fills the gaps with no-ops. A
+server's promise and accepted values are what it has to keep across a crash.
+
 ## RDMA lease model
 
 The module `rdma` models memory region registration and write leases on a
@@ -64,7 +72,10 @@ takes an explicit call.
 - [`@vesper/chorus-sim`](../vesper-chorus-sim) (Linux only) runs a Raft
   cluster of simulated nodes under SimPulse, with seeded partitions, loss,
   reordering, duplication, clock skew, crash and restart, snapshots and
-  membership change. It also runs role programs over the simulated network.
+  membership change. It runs a Multi-Paxos cluster of 3 to 16 servers under
+  seeded loss, reordering, duplication, two-way and one-way partitions, clock
+  skew, crash and restart, and checks that no two servers learn different
+  values for a slot. It also runs role programs over the simulated network.
 - [`@vesper/chorus-durable`](../vesper-chorus-durable) keeps a Raft server's
   term, vote, snapshot and log in files, over a real directory or a simulated
   disk that loses unsynced data and tears writes.
@@ -82,6 +93,7 @@ takes an explicit call.
 | `tests/executable/chorus-quorum` | the quorum rule against the majority table of the Lean model |
 | `tests/executable/chorus-rdma` | the RDMA lease model |
 | `tests/executable/chorus-sim-1` to `chorus-sim-4` | the simulation drivers and the durable log |
+| `tests/executable/chorus-paxos` | Multi-Paxos by hand and in seeded clusters |
 | `tests/executable/chorus-warp` | the Warp transport |
 
 `aspect ci check-chorus-lean-models` checks the Lean models of quorums and
@@ -89,5 +101,7 @@ session duality. The proofs cover the models, not the Vesper packages.
 
 ## Limits
 
-There is no `@choreography` macro and no Paxos. Warp runs on its software NIC,
+The `@choreography` attribute is part of the compiler (manuscript §37.3) and
+does not use this package's session types. Multi-Paxos keeps its whole log, with no
+snapshots, membership change or durable storage. Warp runs on its software NIC,
 and the RDMA model has no hardware behind it.

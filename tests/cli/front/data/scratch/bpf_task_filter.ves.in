@@ -1,0 +1,59 @@
+// An XDP program that reads kernel structs through `@btf_core` views: it
+// drops a packet handled in the context of a task whose parent leads no
+// thread group, or of a thread that resets its scheduling policy on fork.
+// The loader gives each field the offset, size, signedness and bit position
+// the running kernel has.
+
+copy enum XdpAction {
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
+}
+
+effect Bpf {
+    fn get_current_task() -> u64;
+}
+
+@btf_core
+struct ThreadInfo {
+    flags: u64,
+}
+
+// A field the kernel declares as a pointer is a `u64` that `pointers` names,
+// whose address another view reads through.
+@btf_core(name = "task_struct", pointers = "real_parent")
+struct Task {
+    thread_info: ThreadInfo,
+    pid: u32,
+    tgid: u32,
+    real_parent: u64,
+    // The kernel's `int`, -1 in a thread.
+    exit_signal: i64,
+    // A one-bit field of the kernel's.
+    sched_reset_on_fork: u32,
+}
+
+fn leads_group(address: u64) -> bool {
+    match Task::view_kernel(address) {
+        Option::Some(task) => task.pid == task.tgid,
+        Option::None => true,
+    }
+}
+
+@xdp_prog(section = "xdp.frags", stack_budget_bytes = 256)
+fn pass_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => {
+            if task.exit_signal < 0 && task.sched_reset_on_fork == 1 {
+                XdpAction::Drop
+            } else if task.thread_info.flags == 0 || leads_group(task.real_parent) {
+                XdpAction::Pass
+            } else {
+                XdpAction::Drop
+            }
+        },
+        Option::None => XdpAction::Pass,
+    }
+}

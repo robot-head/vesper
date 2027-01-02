@@ -24,7 +24,6 @@ use @vesper/check-collect::{
     name_text,
     projected_exports,
     source_exports,
-    takes_type_parameter,
     typing_declined,
     typing_declined_with_lowered_generators,
 };
@@ -36,6 +35,7 @@ use @vesper/check-diagnostics::{
     DeferredFields,
     InjectedModule,
     REASON_FRONTEND,
+    REASON_NURSERY_LOANS,
     REASON_PUSH_GENERATOR,
     REASON_SKIPPED,
     REASON_UNSCOPED_GENERIC,
@@ -129,13 +129,14 @@ use @vesper/ffi-drops::generate::has_drop_functions;
 use @vesper/ffi-rewrite::{
     BridgeError,
     BridgeLowered,
+    DECLINE_BUFFER_TYPES,
     bridge_declined,
     bridge_lower,
     decline_name,
     error_code,
     error_kind_name,
 };
-use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion, original_span_words};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
@@ -196,6 +197,7 @@ use @vesper/run-input::{
     run_checked_chrono,
     run_checked_observed,
 };
+use self::assemble::FileMap;
 use self::check::{CH_LF, report_text};
 use self::front::{
     expanded_source,
@@ -337,15 +339,14 @@ pub struct HostSession {
     // The check of a source file or a package declined for the Stage 2 typer
     // to answer.
     typer_check: bool,
-    // The last check of a package with libraries gave up, which does not stop
-    // a build or run (issue 11892).
+    // The last check of a package with libraries gave up in a way the typer
+    // answers: a build or run goes on when it does not.
     gave_up: bool,
-    // The last check gave up, and the typer's acceptance passes it with a
-    // warning (issues 11892, 11904 and 11954).
-    unchecked: bool,
     // The package AST is kept in a single slot so the checker can borrow it.
     merged: ChunkSeq[Ast],
     pairs: ChunkSeq[u8],
+    // The source maps of the package's files whose sugar was expanded.
+    file_maps: ChunkSeq[FileMap],
     // The names of the root package's public items, each NUL-terminated:
     // the package's own interface.
     root_public: ChunkSeq[u8],
@@ -413,9 +414,9 @@ pub fn host_session_new() -> HostSession {
         refused: false,
         typer_check: false,
         gave_up: false,
-        unchecked: false,
         merged: ChunkSeq::new[Ast](),
         pairs: ChunkSeq::new[u8](),
+        file_maps: ChunkSeq::new[FileMap](),
         root_public: ChunkSeq::new[u8](),
         sugar: ChunkSeq::new[u8](),
         words: ChunkSeq::new[u64](),
@@ -696,7 +697,11 @@ pub fn dh_checked_fields(inout s: HostSession) -> Option[(u64, ChunkSeq[u8])] {
 // retains its original bytes for rendering mapped semantic diagnostics.
 fn check_frontend(inout s: HostSession) -> i64 {
     if s.packaged {
-        return check_package(inout s);
+        let found = check_package(inout s);
+        if found == PASS_DONE && s.count == 0 && nursery_typer_due(in s) {
+            return hand_to_typer(inout s);
+        }
+        return found;
     }
     if s.include_tests {
         return declined(inout s, WHY_CHECK_TESTS_INCLUDED);
@@ -732,10 +737,16 @@ fn check_frontend(inout s: HostSession) -> i64 {
             let objects = reason_is(in reason.as_slice(), in REASON_FRONTEND)
                 && session_has_generator(in s)
                 && dh_writes_objects(in s);
-            s.typer_check = objects || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.typer_check = objects || left_to_typer(in reason.as_slice());
             declined_with(inout s, WHY_CHECK_STANDALONE_DECLINED, in reason.as_slice())
         },
     }
+}
+
+// Whether the checker found nothing and the typer alone models what is left:
+// the borrow a push-style generator holds, or the loans of a Pulse child.
+fn left_to_typer(in reason: Slice[u8]) -> bool {
+    reason_is(in reason, in REASON_PUSH_GENERATOR) || reason_is(in reason, in REASON_NURSERY_LOANS)
 }
 
 fn reason_is(in reason: Slice[u8], in name: Str) -> bool {
@@ -758,43 +769,30 @@ fn typer_answers_instead(in a: Ast, in reason: Slice[u8]) -> bool {
         || (reason_is(in reason, in REASON_UNSCOPED_GENERIC) && has_row_generic_trait(in a))
 }
 
-// An ownership give-up in a function with a type parameter (issue 11904): the walk
-// takes the parameter's values as linear, so it cannot prove a function that
-// is only used with copy types. The typer's answer passes it with a warning.
-const OWNERSHIP_REASONS: Str = "ownership-";
-const REASON_IN: Str = " in ";
-const SPACE_BYTE: u8 = 32;
-
-fn generic_ownership_gap(in a: Ast, in reason: Slice[u8]) -> bool {
-    if !starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes()) {
-        return false;
-    }
-    // `<kind> in <function> at bytes ..`
-    let mut at: u64 = 0;
-    while at < reason.len() && reason.try_get(at) != Option::Some(SPACE_BYTE) {
-        at = at +% 1;
-    }
-    let word = REASON_IN.as_bytes();
-    if at +% word.len() > reason.len() || !same_bytes(in reason, at, in word) {
-        return false;
-    }
-    let from = at +% word.len();
-    let mut end = from;
-    while end < reason.len() && reason.try_get(end) != Option::Some(SPACE_BYTE) {
-        end = end +% 1;
-    }
-    takes_type_parameter(in a, in reason[from..end])
-}
-
-// The ownership walk has not learned the rules of Pulse's scoped children and
-// of linear values held across a suspension (issue 11954). In a package that
-// depends on Pulse, at any depth, the typer's answer passes any ownership give-up
-// with a warning.
+// Only a package that has Pulse, at any depth, can spawn its children.
 const PULSE_PACKAGE: Str = "@vesper-std/pulse";
 
-fn pulse_ownership_gap(in graph: Slice[u8], in reason: Slice[u8]) -> bool {
-    starts_with_prefix(in reason, in OWNERSHIP_REASONS.as_bytes())
-        && graph_has_package(in graph, PULSE_PACKAGE)
+// Whether `check` owes a package its checker found clean the typer's answer
+// too: only the typer follows the loans of a Pulse child (§15.4), and `build`
+// asks it anyway. The typer loads the package by its `path` dependencies.
+fn nursery_typer_due(
+    in s.{as_published, command, exclusive, graph, include_tests, packaged}: HostSession,
+) -> bool {
+    s.command == cmd_check()
+        && s.packaged
+        && !s.as_published
+        && !s.include_tests
+        && !s.exclusive
+        && graph_has_package(in s.graph.as_slice(), PULSE_PACKAGE)
+}
+
+// Declines a clean check so that the command asks the typer.
+fn hand_to_typer(
+    inout s.{explain, text, retry_package_check, typer_check}: HostSession,
+) -> i64 {
+    s.retry_package_check = true;
+    s.typer_check = true;
+    declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in REASON_NURSERY_LOANS.as_bytes())
 }
 
 fn graph_has_package(in graph: Slice[u8], name: Str) -> bool {
@@ -862,6 +860,7 @@ fn check_report(
         diagnostic_dawn,
         explain,
         fields,
+        file_maps,
         graph,
         json,
         pairs,
@@ -969,6 +968,7 @@ const STMT_LET: u8 = 1;
 const TYPE_INFER: u8 = 5;
 // The sugar origins that follow the `ast` section of `HirInput` when the
 // source expanded no sugar: their count, 0.
+@allow(adhoc_sentinel_protocol, reason = "a count of zero regions")
 const NO_SUGAR_ORIGINS: u64 = 0;
 // A sugar region's rows: a hole's and a place's spans, the `emits` flag of
 // a region without a row, and its call and rule spans.
@@ -1366,13 +1366,17 @@ fn separator_at(in text: Slice[u8], from: u64) -> u64 {
     at
 }
 
+// The internal name of a declaration in the interface may contain `$`
+// (for example, a domain-separated constant). Consume the whole name
+// before requiring an exact qualified-pair match; never map a prefix.
 fn name_byte(in text: Slice[u8], at: u64) -> bool {
     match text.try_get(at) {
         Option::Some(c) =>
             (c >= b'a' && c <= b'z')
                 || (c >= b'A' && c <= b'Z')
                 || (c >= b'0' && c <= b'9')
-                || c == b'_',
+                || c == b'_'
+                || c == b'$',
         Option::None => false,
     }
 }
@@ -2442,6 +2446,7 @@ copy enum ObservationMode {
 
 // Optimization never makes a program unsupported: a run which declines the
 // rewritten module before evaluating it is repeated with the module as written.
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let answer = run_program_once(inout s, print, pure, observe);
@@ -2461,6 +2466,7 @@ fn run_program_with(inout s: HostSession, print: bool, pure: bool, observe: Obse
     written
 }
 
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: ObservationMode) -> i64
     eff [Ffi[StdFs]] {
     let elaborated = if pure {
@@ -2596,6 +2602,7 @@ fn run_program_once(inout s: HostSession, print: bool, pure: bool, observe: Obse
 
 // The session's answer of a finished evaluation: its value's text (printed
 // when `print`), or its error or decline as the pass's failure.
+@allow(adhoc_sentinel_protocol, reason = "PASS_FAILED is a pass's status code")
 fn finish_run(inout s: HostSession, print: bool, status: u64, in message: Slice[u8]) -> i64
     eff [Ffi[StdFs]] {
     if status == RUN_OK {
@@ -2624,7 +2631,6 @@ impl HostSession {
         self.retry_package_check = false;
         self.typer_check = false;
         self.gave_up = false;
-        self.unchecked = false;
         if which == STEP_CHECK_UNTYPED
             || which == STEP_CHECK_TENSOR
             || which == STEP_CHECK_USES
@@ -2770,7 +2776,7 @@ impl HostSession {
 // The layout version of the assembled stream (`assembled_format` of
 // assemble.ves), and the tag of a stream that holds the assembly (a graph
 // handed back has the other).
-const ASSEMBLED_FORMAT: u64 = 3;
+const ASSEMBLED_FORMAT: u64 = 4;
 const ASSEMBLED_HERE: u64 = 0;
 // `dh_print`'s stream for stderr.
 const STREAM_STDERR: u32 = 2;
@@ -2787,7 +2793,9 @@ const DIGIT_ZERO: u64 = 48;
 const DECIMAL: u64 = 10;
 // The fields of one diagnostic in `push_diag_fields`' layout carry no
 // related labels and a help tag of 0 (absent) or 1.
+@allow(adhoc_sentinel_protocol, reason = "a count of zero related spans")
 const NO_RELATED: u64 = 0;
+@allow(adhoc_sentinel_protocol, reason = "the wire flag of a diagnostic without help")
 const HELP_ABSENT: u64 = 0;
 const ONE_DIAGNOSTIC: u64 = 1;
 // A row of `graph_text`'s file table: the display's start and end, the
@@ -2796,12 +2804,12 @@ const GRAPH_FILE_ROW: u64 = 5;
 // A `.vsys` library of the `Graph` argument: its package, display and text.
 const GRAPH_VSYS_TEXTS: u64 = 3;
 const GRAPH_NAME_RANGE: u64 = 2;
-// The words of one `GraphText::PackageRanges` file, and the package of a file
-// no module names.
+// The words of one `GraphText::PackageRanges` file.
 const PACKAGE_RANGE_WORDS: u64 = 3;
 const PACKAGE_RANGE_START_WORD: u64 = 1;
 const PACKAGE_RANGE_END_WORD: u64 = 2;
-const NO_PACKAGE: u64 = 18446744073709551615;
+// The package word `GraphText::PackageRanges` writes for a file no module names.
+const UNOWNED_FILE_WORD: u64 = 18446744073709551615;
 const GRAPH_PATH_SEPARATOR: u8 = 47;
 const GRAPH_BASE: u64 = 2;
 const GRAPH_TEXT_START: u64 = 3;
@@ -3068,11 +3076,70 @@ pub fn dh_check_fields(in s: HostSession) -> ChunkSeq[u8] {
     fields
 }
 
+// Why `check` does not accept a quietly loaded package: the source file of its
+// first diagnostic, empty when it names none, and what to report. `typer` says
+// that `check` goes on to ask the Stage 2 typer, which may accept the package.
+pub struct CheckRefusal {
+    pub file: ChunkSeq[u8],
+    pub message: ChunkSeq[u8],
+    pub typer: bool,
+}
+
+pub const CHECK_FAILED: Str = "source check failed: ";
+const CHECK_UNAVAILABLE: Str = "package check unavailable: ";
+
+// The next length-prefixed part of a localized diagnostic stream.
+fn diagnostic_part(in stream: Slice[u8], inout at: u64) -> ChunkSeq[u8] {
+    let len = read_word(in stream, inout at);
+    let mut part = ChunkSeq::new[u8]();
+    if at <= stream.len() && len <= stream.len() -% at {
+        part.extend(in stream[at..(at +% len)]);
+        at = at +% len;
+    }
+    part
+}
+
+// The refusal of `check`'s `answer` over `s`: nothing when it accepts the
+// package. A decline that `check` hands to the Stage 2 typer is accepted, as
+// only a command that runs the typer can ask it.
+pub fn dh_check_refusal(in s: HostSession, answer: i64) -> Option[CheckRefusal] {
+    let mut file = ChunkSeq::new[u8]();
+    let mut message = ChunkSeq::new[u8]();
+    let mut typer = false;
+    if answer > 0 {
+        let located = dh_localize_fields(in s, in s.fields.as_slice());
+        let stream = located.as_slice();
+        let mut at: u64 = 0;
+        // The count, then the first diagnostic's file, code and message.
+        let _ = read_word(in stream, inout at);
+        let display = diagnostic_part(in stream, inout at);
+        let code = diagnostic_part(in stream, inout at);
+        let found = diagnostic_part(in stream, inout at);
+        if !display.as_slice().eq(in UNLOCATED_FILE.as_bytes()) {
+            file = display;
+        }
+        message.extend(in CHECK_FAILED.as_bytes());
+        message.extend(in code.as_slice());
+        message.extend(in ": ".as_bytes());
+        message.extend(in found.as_slice());
+    } else if answer != PASS_DONE {
+        if !s.refused {
+            message.extend(in CHECK_UNAVAILABLE.as_bytes());
+        }
+        message.extend(in s.text.as_slice());
+        typer = !s.refused && dh_typer_accepts(in s) && can_retry_package(in s);
+    } else {
+        return Option::None;
+    }
+    Option::Some(CheckRefusal { file, message, typer })
+}
+
 // Localize the diagnostics of a check over the session's merged module.
 // The caller supplies the fields when it checked the Bridge-lowered AST.
 pub fn dh_localize_fields(in s: HostSession, in fields: Slice[u8]) -> ChunkSeq[u8] {
     let files = dh_graph_files(in s);
-    localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in fields)
+    let authored = authored_fields(in files.as_slice(), in s.file_maps.as_slice(), in fields);
+    localize_diagnostics_stream(in files.as_slice(), in s.pairs.as_slice(), in authored.as_slice())
 }
 
 // `text` with the names of the session's merged module spelled as their
@@ -3388,34 +3455,39 @@ fn seal_open_enums(inout open: ChunkSeq[u32], in adts: Arena[AdtNode], in graph:
         if let Option::Some(adt) = adts.at(widen_u64(id)) {
             start = widen_u64(adt.start);
         }
-        let mut home = NO_PACKAGE;
+        let mut home: Option[u64] = Option::None;
         let mut file: u64 = 0;
         while file +% PACKAGE_RANGE_WORDS <= words {
             if start >= word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)
                 && start < word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)
             {
-                home = word_at(in bytes.as_slice(), file);
+                home = file_owner(word_at(in bytes.as_slice(), file));
                 break;
             }
             file = file +% PACKAGE_RANGE_WORDS;
         }
-        if home == NO_PACKAGE {
+        if home.is_none() {
             for word in 0..OPEN_ENUM_WORDS {
                 sealed.push(open.try_get(k +% word).unwrap_or(0));
             }
         }
         file = 0;
-        while home != NO_PACKAGE && file +% PACKAGE_RANGE_WORDS <= words {
-            if word_at(in bytes.as_slice(), file) == home {
-                sealed.push(id);
-                sealed.push(
-                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD)),
-                );
-                sealed.push(
-                    wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)),
-                );
+        if let Option::Some(owner) = home {
+            while file +% PACKAGE_RANGE_WORDS <= words {
+                if word_at(in bytes.as_slice(), file) == owner {
+                    sealed.push(id);
+                    sealed.push(
+                        wrapping_u32(word_at(
+                            in bytes.as_slice(),
+                            file +% PACKAGE_RANGE_START_WORD,
+                        )),
+                    );
+                    sealed.push(
+                        wrapping_u32(word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_END_WORD)),
+                    );
+                }
+                file = file +% PACKAGE_RANGE_WORDS;
             }
-            file = file +% PACKAGE_RANGE_WORDS;
         }
         k = k +% OPEN_ENUM_WORDS;
     }
@@ -3522,9 +3594,9 @@ fn graph_text_for(
     let mut root_files = ChunkSeq::new[u64]();
     let mut roots: u64 = 0;
     let inspect_root = kind == GraphText::RootDeclarations || kind == GraphText::RootExpansion;
-    let mut file_package = ChunkSeq::new[u64]();
+    let mut file_package = ChunkSeq::new[Option[u64]]();
     if kind == GraphText::PackageRanges {
-        file_package.resize(files, NO_PACKAGE);
+        file_package.resize(files, Option::None);
     }
     let lists_roots = kind == GraphText::RootModules
         || kind == GraphText::RootCapped
@@ -3543,7 +3615,7 @@ fn graph_text_for(
         }
         let module_file = read_word(in input, inout at);
         if kind == GraphText::PackageRanges && module_file < files {
-            let _ = file_package.try_set(module_file, package);
+            let _ = file_package.try_set(module_file, Option::Some(package));
         }
         if lists_roots && package == 0 && module_file < files {
             let _ = root_files.try_set(roots, module_file);
@@ -3755,7 +3827,11 @@ fn graph_text_for(
             let start = table.try_get(row +% GRAPH_TEXT_START).unwrap_or(0);
             let end = table.try_get(row +% GRAPH_TEXT_END).unwrap_or(0);
             let next = offset +% (end -% start);
-            put_u64(inout result, file_package.try_get(f).unwrap_or(NO_PACKAGE));
+            let owner = match file_package.try_get(f) {
+                Option::Some(Option::Some(package)) => package,
+                _ => UNOWNED_FILE_WORD,
+            };
+            put_u64(inout result, owner);
             put_u64(inout result, offset);
             put_u64(inout result, next);
             offset = next +% 1;
@@ -3876,8 +3952,7 @@ fn check_package(
         include_tests,
         retry_package_check,
         sugar,
-        typer_check,
-        unchecked
+        typer_check
     }: HostSession
 ) -> i64 {
     if s.include_tests {
@@ -4042,14 +4117,23 @@ fn region_range(inout r: WordReader, in bytes: Slice[u8]) -> ForgeRange {
     ForgeRange { start, end, pass: 0 }
 }
 
+// The package of a file's word in `GraphText::PackageRanges` bytes.
+@allow(adhoc_sentinel_protocol, reason = "the word is part of the graph's bytes")
+fn file_owner(word: u64) -> Option[u64] {
+    if word == UNOWNED_FILE_WORD {
+        Option::None
+    } else {
+        Option::Some(word)
+    }
+}
+
 // The files the graph's modules name, with their packages.
 fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
     let bytes = graph_text(in graph, GraphText::PackageRanges);
     let mut files = package_files();
     let mut file: u64 = 0;
     while file +% PACKAGE_RANGE_WORDS <= bytes.len() / WORD_BYTES {
-        let package = word_at(in bytes.as_slice(), file);
-        if package != NO_PACKAGE {
+        if let Option::Some(package) = file_owner(word_at(in bytes.as_slice(), file)) {
             files.push(
                 package,
                 word_at(in bytes.as_slice(), file +% PACKAGE_RANGE_START_WORD),
@@ -4070,8 +4154,7 @@ fn check_joined_package(
         merged,
         graph,
         retry_package_check,
-        typer_check,
-        unchecked
+        typer_check
     }: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
@@ -4098,20 +4181,13 @@ fn check_joined_package(
                 Option::Some(merged) => typer_answers_instead(in merged, in reason.as_slice()),
                 Option::None => false,
             };
-            let generic = match s.merged.try_get(0) {
-                Option::Some(merged) => generic_ownership_gap(in merged, in reason.as_slice()),
-                Option::None => false,
-            };
-            s.unchecked = retry
-                && (generic || pulse_ownership_gap(in s.graph.as_slice(), in reason.as_slice()));
-            s.typer_check = excepted
-                || s.unchecked
-                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
+            s.typer_check = excepted || left_to_typer(in reason.as_slice());
             declined_with(inout s, WHY_PACKAGE_CHECK_DECLINED, in reason.as_slice())
         },
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "`stage2_heap_mark` answers 0 where there is no arena")
 const NO_HEAP_MARK: u64 = 0;
 
 pub fn dh_heap_mark() -> u64 { stage2_heap_mark() }
@@ -4200,7 +4276,6 @@ pub fn dh_retry_session(in s: HostSession) -> HostSession {
     kept.silent_success = s.silent_success;
     kept.vsys = s.vsys;
     kept.typer_check = s.typer_check;
-    kept.unchecked = s.unchecked;
     if !s.package_name.is_empty() {
         kept.package_name.extend(in s.package_name.as_slice());
     } else if s.vsys {
@@ -4235,12 +4310,6 @@ fn can_retry_package(in s: HostSession) -> bool {
 // decline the typer only says what it finds wrong, and the command still fails.
 pub fn dh_typer_accepts(in s: HostSession) -> bool {
     s.typer_check
-}
-
-// Whether a command that goes on warns that part of the package was not
-// checked.
-pub fn dh_unchecked(in s: HostSession) -> bool {
-    s.unchecked
 }
 
 // Whether the Stage 2 front is asked about a package the checker declined: only
@@ -4741,6 +4810,7 @@ fn vsys_ast_for(in s: HostSession) -> Option[Ast] {
         BridgeLowered::BridgeModule(a) => Option::Some(a),
         BridgeLowered::BridgeRefused(_) => Option::None,
         BridgeLowered::BridgeRejected(_) => Option::None,
+        BridgeLowered::BridgeUntyped(_) => Option::None,
         BridgeLowered::BridgeDeclined(_) => Option::None,
     }
 }
@@ -4777,10 +4847,10 @@ fn library_lowering(in s: HostSession) -> Lowering {
 fn vsys_run(
     inout s.{
         refused,
+        as_published,
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         command,
@@ -4788,6 +4858,7 @@ fn vsys_run(
         diagnostic_dawn,
         exclusive,
         fields,
+        file_maps,
         graph,
         include_tests,
         json,
@@ -4809,6 +4880,9 @@ fn vsys_run(
         Option::None => return declined(inout s, WHY_VSYS_NO_ROOT),
     };
     let result = check_libraries(inout s, extract);
+    if result == PASS_DONE && !extract && nursery_typer_due(in s) {
+        return hand_to_typer(inout s);
+    }
     if result == PASS_DONE && !extract && !s.silent_success {
         report_checked_package(in name.as_slice(), s.json);
     }
@@ -4828,12 +4902,12 @@ fn check_libraries(
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         count,
         diagnostic_dawn,
         fields,
+        file_maps,
         graph,
         json,
         merged,
@@ -4884,8 +4958,13 @@ fn check_libraries(
         s.refused = true;
         return failed_with(inout s.text, in unproven.as_slice());
     }
+    let mut untyped = false;
     let lowered = match bridge_lower(in texts, in source.as_str(), sink copy) {
         BridgeLowered::BridgeModule(a) => module_above_garbage(base, sink a),
+        BridgeLowered::BridgeUntyped(a) => {
+            untyped = true;
+            module_above_garbage(base, sink a)
+        },
         BridgeLowered::BridgeRefused(why) => {
             s.refused = true;
             return refused_buffer(inout s.text, in why.as_slice());
@@ -4926,17 +5005,19 @@ fn check_libraries(
         CheckedFields::Declined(reason) => {
             s.retry_package_check = retry;
             let excepted = retry && typer_answers_instead(in lowered, in reason.as_slice());
-            // The checker's view of a foreign library has gaps of its own, so a
-            // give-up here does not stop a build or run, and any it does not
-            // know passes a check the typer accepts, saying so.
-            s.gave_up = true;
+            // The typer answers the give-ups known to be the checker's. Only
+            // for these does a build or run go on when the typer does not.
             let known = excepted
                 || ownership_unwalked(in reason.as_slice(), in s.graph.as_slice())
-                || reason_is(in reason.as_slice(), in REASON_PUSH_GENERATOR);
-            s.unchecked = retry && !known;
-            s.typer_check = known || s.unchecked;
+                || left_to_typer(in reason.as_slice());
+            s.typer_check = known;
+            s.gave_up = s.typer_check;
             return declined_with(inout s, WHY_VSYS_CHECK_DECLINED, in reason.as_slice());
         },
+    }
+    // The check found no error, but the rules on foreign memory have not run.
+    if untyped {
+        return declined_code(inout s, WHY_VSYS_LOWER_DECLINED, DECLINE_BUFFER_TYPES);
     }
     if !has_drop_functions(in lowered) {
         return PASS_DONE;
@@ -4999,12 +5080,12 @@ pub fn dh_check_libraries(
         retry_package_check,
         typer_check,
         gave_up,
-        unchecked,
         explain,
         text,
         count,
         diagnostic_dawn,
         fields,
+        file_maps,
         graph,
         json,
         merged,
@@ -5064,7 +5145,18 @@ fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq
 // their files (`localize_diagnostics_stream`) and printed as
 // `package_diagnostics` prints them, as JSON or against each file's text.
 fn package_report(
-    inout s.{explain, text, count, diagnostic_dawn, fields, graph, json, pairs, quiet}: HostSession
+    inout s.{
+        explain,
+        file_maps,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        json,
+        pairs,
+        quiet
+    }: HostSession
 ) -> i64 eff [Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
@@ -5073,10 +5165,15 @@ fn package_report(
         return wrapping_i64(s.count);
     }
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
+    let authored = authored_fields(
+        in files.as_slice(),
+        in s.file_maps.as_slice(),
+        in s.fields.as_slice(),
+    );
     let localized = localize_diagnostics_stream(
         in files.as_slice(),
         in s.pairs.as_slice(),
-        in s.fields.as_slice(),
+        in authored.as_slice(),
     );
     s.text.clear();
     if s.json {
@@ -5117,7 +5214,7 @@ fn package_report(
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
-        let text = match graph_text_of(in files.as_slice(), in display) {
+        let text = match authored_text_of(in files.as_slice(), in display) {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_REPORT_FILE_NOT_UTF8),
         };
@@ -5136,6 +5233,192 @@ fn package_report(
     }
     dh_print(STREAM_STDERR, in terminal.as_slice());
     wrapping_i64(s.count)
+}
+
+// The source maps at `r` (the `maps` section of `assembled_words`).
+fn assembled_file_maps(inout r: WordReader, in b: Slice[u8]) -> ChunkSeq[FileMap] {
+    let mut maps = ChunkSeq::new[FileMap]();
+    let count = r.word(in b);
+    for _ in 0..count {
+        let display = assembled_text(inout r, in b);
+        let len = r.word(in b);
+        let mut rows = ChunkSeq::with_capacity[u64](len);
+        for _ in 0..len {
+            rows.push(r.word(in b));
+        }
+        maps.push(FileMap { display, rows });
+    }
+    maps
+}
+
+// The map of the file shown as `display`, by its index in `maps`.
+fn file_map_index(in maps: Slice[FileMap], in display: Slice[u8]) -> Option[u64] {
+    for i in 0..maps.len() {
+        if let Option::Some(map) = maps.try_get(i) {
+            if display.eq(in map.display.as_slice()) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// A span of the file shown as `display`, as its author wrote it: a span of
+// an expansion is where the text came from.
+fn authored_span(
+    in maps: Slice[FileMap],
+    in display: Slice[u8],
+    start: u64,
+    end: u64,
+) -> (u64, u64) {
+    let Option::Some(i) = file_map_index(in maps, in display) else {
+        return (start, end);
+    };
+    match maps.try_get(i) {
+        Option::Some(map) => original_span_words(in map.rows, start, end),
+        Option::None => (start, end),
+    }
+}
+
+// An expanded file of the graph: its range in the joined source, its map's
+// index, and where the text its author wrote stands.
+copy struct ExpandedFile {
+    base: u64,
+    end: u64,
+    map: u64,
+    authored: Option[u64],
+}
+
+// The diagnostics `fields` of a check of the joined source, with the spans
+// in expansions moved to the text their authors wrote. That text follows
+// the expansion among `files`, under the same shown path.
+fn authored_fields(
+    in files: Slice[u8],
+    in maps: Slice[FileMap],
+    in fields: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut authored = ChunkSeq::new[u8]();
+    authored.extend(in fields);
+    if maps.is_empty() {
+        return authored;
+    }
+    let mut expanded = ChunkSeq::new[ExpandedFile]();
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    for _ in 0..count {
+        let base = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..at +% shown_len];
+        at = at +% shown_len;
+        let text_len = read_word(in files, inout at);
+        at = at +% text_len;
+        let Option::Some(map) = file_map_index(in maps, in shown) else {
+            continue;
+        };
+        let mut known = false;
+        for i in 0..expanded.len() {
+            if let Option::Some(file) = expanded.try_get(i) {
+                if file.map == map {
+                    let _ = expanded.try_set(
+                        i,
+                        ExpandedFile {
+                            base: file.base,
+                            end: file.end,
+                            map,
+                            authored: Option::Some(base),
+                        },
+                    );
+                    known = true;
+                }
+            }
+        }
+        if !known {
+            expanded.push(ExpandedFile {
+                base,
+                end: base +% text_len,
+                map,
+                authored: Option::None,
+            });
+        }
+    }
+    let mut pos: u64 = 0;
+    let diagnostics = read_word(in fields, inout pos);
+    for _ in 0..diagnostics {
+        // The code and the message.
+        skip_text(in fields, inout pos);
+        skip_text(in fields, inout pos);
+        move_span(inout authored, in expanded.as_slice(), in maps, in fields, inout pos);
+        let related = read_word(in fields, inout pos);
+        for _ in 0..related {
+            move_span(inout authored, in expanded.as_slice(), in maps, in fields, inout pos);
+            skip_text(in fields, inout pos);
+        }
+        if read_word(in fields, inout pos) == HELP_PRESENT {
+            skip_text(in fields, inout pos);
+        }
+    }
+    authored
+}
+
+fn skip_text(in fields: Slice[u8], inout pos: u64) {
+    let len = read_word(in fields, inout pos);
+    pos = pos +% len;
+}
+
+// Moves the span at `pos` of `fields` to its author's text in `authored`.
+fn move_span(
+    inout authored: ChunkSeq[u8],
+    in expanded: Slice[ExpandedFile],
+    in maps: Slice[FileMap],
+    in fields: Slice[u8],
+    inout pos: u64,
+) {
+    let start_at = pos;
+    let start = read_word(in fields, inout pos);
+    let end_at = pos;
+    let end = read_word(in fields, inout pos);
+    for i in 0..expanded.len() {
+        let Option::Some(file) = expanded.try_get(i) else {
+            continue;
+        };
+        if start < file.base || start > file.end || end < start || end > file.end {
+            continue;
+        }
+        let Option::Some(base) = file.authored else {
+            return;
+        };
+        if let Option::Some(map) = maps.try_get(file.map) {
+            let (first, last) = original_span_words(
+                in map.rows,
+                start -% file.base,
+                end -% file.base,
+            );
+            let _ = authored.try_write_u64_le(start_at, base +% first);
+            let _ = authored.try_write_u64_le(end_at, base +% last);
+        }
+        return;
+    }
+}
+
+// The text its author wrote of the file shown as `display`: the last text
+// under that path, which follows the file's expansion if it has one.
+fn authored_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
+    let mut at: u64 = 0;
+    let count = read_word(in files, inout at);
+    let mut found: Option[(u64, u64)] = Option::None;
+    for _ in 0..count {
+        let _ = read_word(in files, inout at);
+        let shown_len = read_word(in files, inout at);
+        let shown = files[at..at +% shown_len];
+        at = at +% shown_len;
+        let text_len = read_word(in files, inout at);
+        if shown.eq(in display) {
+            found = Option::Some((at, at +% text_len));
+        }
+        at = at +% text_len;
+    }
+    let (start, end) = found?;
+    String::from_utf8(in files[start..end])
 }
 
 // The text of the file shown as `display` in a files stream.
@@ -5162,6 +5445,28 @@ fn graph_text_of(in files: Slice[u8], in display: Slice[u8]) -> Option[String] {
 test {
     use @vesper/check-lower-input::lower_input_words;
     use @vesper/ir-opt::simd::optimize_vectors;
+
+    @test
+    fn test_interface_written_names_uses_whole_internal_identity() -> bool {
+        let mut pairs = ChunkSeq::new[u8]();
+        put_u64(inout pairs, 5);
+        put_len_bytes(inout pairs, in "const$X".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::X".as_bytes());
+        put_len_bytes(inout pairs, in "fixture__pkg__c__X".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::X".as_bytes());
+        put_len_bytes(inout pairs, in "trait$X".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::X".as_bytes());
+        put_len_bytes(inout pairs, in "const$Group::Member".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::Group::Member".as_bytes());
+        // A shorter mapped prefix must not match the unmapped const$Other.
+        put_len_bytes(inout pairs, in "const".as_bytes());
+        put_len_bytes(inout pairs, in "@fixture/pkg::WrongPrefix".as_bytes());
+        let json = "{\"exports\":{\"@fixture/pkg::type::X\":{},\"@fixture/pkg::const::const$X\":{},\"@fixture/pkg::trait::fixture__pkg__c__X\":{},\"@fixture/pkg::const::const$Other\":{},\"@fixture/pkg::const::const$Group::Member\":{},\"@fixture/pkg::impl::X::trait$X\":{},\"@other/pkg::const::const$X\":{}}}";
+        let expected = "{\"exports\":{\"@fixture/pkg::type::X\":{},\"@fixture/pkg::const::X\":{},\"@fixture/pkg::trait::X\":{},\"@fixture/pkg::const::const$Other\":{},\"@fixture/pkg::const::Group::Member\":{},\"@fixture/pkg::impl::X::@fixture/pkg::X\":{},\"@other/pkg::const::const$X\":{}}}";
+        written_names(in json.as_bytes(), in "@fixture/pkg".as_bytes(), in pairs.as_slice())
+            .as_slice()
+            .eq(in expected.as_bytes())
+    }
 
     @test
     fn test_shared_buffer_needs_no_fip_reuse() -> bool {
@@ -5250,6 +5555,7 @@ impl HostSession {
         inout self.{
             explain,
             fields,
+            file_maps,
             first,
             graph,
             merged,
@@ -5315,6 +5621,8 @@ impl HostSession {
             put_len_bytes(inout pairs, in internal.as_slice());
             put_len_bytes(inout pairs, in shown.as_slice());
         }
+        let maps_at = r.pos;
+        let maps = assembled_file_maps(inout r, in bytes);
         let count = r.word(in bytes);
         if count == 0 {
             self.vsys = graph_vsys_count(in graph) != 0;
@@ -5337,6 +5645,11 @@ impl HostSession {
             self.pairs = kept.pairs;
             self.root_public = kept.own;
             self.sugar.extend(in kept.sugar.as_slice());
+            // Read again, because `kept_assembled` rewound the heap that
+            // holds `maps`.
+            let kept_bytes = word_bytes(in words[(maps_at / WORD_BYTES)..words.len()]);
+            let mut kept_reader = word_reader();
+            self.file_maps = assembled_file_maps(inout kept_reader, in kept_bytes.as_slice());
             return PASS_DONE;
         }
         if regions != NO_SUGAR_ORIGINS {
@@ -5346,11 +5659,12 @@ impl HostSession {
         let mut stream: ChunkSeq[u8] = ChunkSeq::new[u8]();
         put_u64(inout stream, count);
         let mut terminal: ChunkSeq[u8] = ChunkSeq::new[u8]();
+        let files = graph_text(in self.graph.as_slice(), GraphText::DiagnosticFiles);
         for _ in 0..count {
             let file = r.word(in bytes);
             let code = code_text(r.word(in bytes));
-            let start = r.word(in bytes);
-            let end = r.word(in bytes);
+            let joined_start = r.word(in bytes);
+            let joined_end = r.word(in bytes);
             let message = assembled_text(inout r, in bytes);
             let has_help = r.word(in bytes) == HELP_PRESENT;
             let help = if has_help {
@@ -5367,6 +5681,12 @@ impl HostSession {
             if !located.found {
                 return declined(inout self, WHY_ASSEMBLED_FILE_MISSING);
             }
+            let (start, end) = authored_span(
+                in maps.as_slice(),
+                in located.display.as_slice(),
+                joined_start,
+                joined_end,
+            );
             let fields = diagnostic_fields(
                 in code.as_slice(),
                 in message.as_slice(),
@@ -5388,7 +5708,8 @@ impl HostSession {
                     put_len_bytes(inout stream, in help.as_slice());
                 }
             } else {
-                let text = match String::from_utf8(in located.text.as_slice()) {
+                let shown = authored_text_of(in files.as_slice(), in located.display.as_slice());
+                let text = match shown {
                     Option::Some(t) => t,
                     Option::None => return declined(inout self, WHY_ASSEMBLED_TEXT_NOT_UTF8),
                 };
@@ -5438,9 +5759,7 @@ impl HostSession {
             return PASS_DONE;
         }
         let detail = io_error_text(failed -% IO_ERROR_WORD_BIAS);
-        self.text.clear();
-        self.text.extend(in detail.as_slice());
-        PASS_FAILED
+        failed_with(inout self.text, in detail.as_slice())
     }
 }
 

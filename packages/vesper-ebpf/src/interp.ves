@@ -111,6 +111,8 @@ pub const BAD_SOCKET_NOT_HELD: u64 = 16;
 pub const BAD_COMM_SIZE: u64 = 17;
 pub const BAD_COMM_BUFFER: u64 = 18;
 pub const BAD_UNSUPPORTED_HELPER: u64 = 19;
+// `-EFAULT`, what `bpf_probe_read_kernel` answers for a bad address.
+const PROBE_READ_FAULT: u64 = 18446744073709551602;
 
 // Why `run_program` refuses an input.
 pub const INPUT_TRACE_RECORD_TOO_LONG: u64 = 1;
@@ -328,6 +330,7 @@ pub enum PType: u64 {
     SchedCls = 1,
     Tracepoint = 2,
     Kprobe = 3,
+    Lsm = 4,
 }
 
 pub copy struct IErr {
@@ -533,6 +536,8 @@ fn ptype_of(t: u64) -> ProgramType {
         ProgramType::SchedCls
     } else if t == PType::Tracepoint {
         ProgramType::Tracepoint
+    } else if t == PType::Lsm {
+        ProgramType::Lsm
     } else {
         ProgramType::Kprobe
     }
@@ -694,6 +699,11 @@ fn set_spill(inout i.{ptrans, spill, np, pbytes}: I, idx: u64, p: u64) {
             i.ptrans.push(idx);
         }
     }
+}
+
+// The regions a helper may fill: stack, map value or reserved ring record.
+fn helper_writes(kind: u64) -> bool {
+    kind == Region::Stack || kind == Region::MapValue || kind == Region::Ring
 }
 
 // `resolve`: the offset of `[v + off, v + off + n)` in region `p`.
@@ -1379,6 +1389,30 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             shl(gw(in i.cfg.as_slice(), CFG_TGID), 32) | gw(in i.cfg.as_slice(), CFG_PID)
         );
     }
+    if id == Helper::GetCurrentTask {
+        // there is no kernel memory here, so there is no task to point at
+        return scalar(0);
+    }
+    if id == Helper::ProbeReadKernel {
+        // as the kernel on a bad address: zero the buffer and fail
+        let size = a1.v;
+        let at = resolve(in i, pc, a0, 0, size);
+        let r = a0.p;
+        if !helper_writes(rt(in i, r, 0)) {
+            bad(pc, BAD_COMM_BUFFER);
+        }
+        let m = add(rt(in i, r, 2), at);
+        for k in 0..size {
+            i.mem.try_set(add(m, k), 0);
+        }
+        mark_init(inout i, m, size);
+        let first = shr(sub(m, at & 7), 3);
+        let last = shr(add(add(m, size), 7), 3);
+        for w in first..last {
+            i.spill.try_set(w, 0);
+        }
+        return scalar(PROBE_READ_FAULT);
+    }
     if id == Helper::GetCurrentUidGid {
         return scalar(shl(gw(in i.cfg.as_slice(), CFG_GID), 32) | gw(in i.cfg.as_slice(), CFG_UID));
     }
@@ -1402,8 +1436,7 @@ fn call_helper(inout i: I, pc: u64, id: u64) -> Val eff [Fail[IErr]] {
             sub(size, 1)
         };
         let r = a0.p;
-        let kind = rt(in i, r, 0);
-        if !(kind == Region::Stack || kind == Region::MapValue || kind == Region::Ring) {
+        if !helper_writes(rt(in i, r, 0)) {
             bad(pc, BAD_COMM_BUFFER);
         }
         let m = add(rt(in i, r, 2), at);

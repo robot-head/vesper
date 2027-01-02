@@ -676,23 +676,28 @@ impl G {
         }
     }
 
-    // The scope entry of `name`, or NONE64.
-    fn find(in self, name: u32) -> u64 {
+    // The scope entry of `name`.
+    fn find(in self, name: u32) -> Option[u64] {
         let mut i = self.scope.len();
         loop {
             if i == 0 {
-                return NONE64;
+                return Option::None;
             }
             i = i -% 1;
             match self.scope.try_get(i) {
                 Option::Some(entry) => {
                     if entry.name == name {
-                        return i;
+                        return Option::Some(i);
                     }
                 },
                 Option::None => {},
             }
         }
+    }
+
+    // The entry of `name`, or an empty one when it is not in scope.
+    fn named_local(in self, name: u32) -> Local {
+        self.local(self.find(name).unwrap_or(self.scope.len()))
     }
 
     fn local(in self, i: u64) -> Local {
@@ -703,7 +708,7 @@ impl G {
     }
 
     fn has(in self, name: u32) -> bool {
-        self.find(name) != NONE64
+        self.find(name).is_some()
     }
 
     // `current[id]`.
@@ -1109,8 +1114,7 @@ fn declare(inout builder: B, inout gen: G, name: u32, ty: u32) -> u32 {
 
 // `var(name)`: the current Lean local of source local `name`.
 fn var(inout builder: B, in gen: G, name: u32) -> T {
-    let index = gen.find(name);
-    let entry = gen.local(index);
+    let entry = gen.named_local(name);
     lref(inout builder, gen.cur(entry.id))
 }
 
@@ -1209,10 +1213,9 @@ fn inferred2(inout builder: B, in first: Str, in second: Str, body: T) -> T {
 }
 
 fn higher_order_effect(in types: Types, in ctx: Y, name: u32) -> bool {
-    let index = ctx.ast.eff_index(name);
-    if index == NONE {
+    let Option::Some(index) = ctx.ast.eff_index(name) else {
         return false;
-    }
+    };
     let decl = ctx.ast.eff(index);
     for i in 0..decl.op_count {
         let op = ctx.ast.eff_op(decl, i);
@@ -1354,7 +1357,7 @@ fn copy_binding(inout builder: B, inout gen: G, id: u64, inout r#out: ChunkSeq[T
     for i in 0..gen.scope.len() {
         let entry = gen.local(i);
         if entry.id == id
-            && gen.find(entry.name) == i
+            && gen.find(entry.name) == Option::Some(i)
             && (base == NONE32 || name_less(in builder, entry.name, base))
         {
             base = entry.name;
@@ -1779,9 +1782,11 @@ fn place_of(in ctx: Y, in gen: G, expr_id: u64, inout path: ChunkSeq[u32]) -> u3
         return root;
     }
     if kind == X_INDEX {
-        let entry = element_of(in gen, expr_id);
-        let segment = match gen.elements.try_get(entry) {
-            Option::Some(element) => element.segment,
+        let segment = match element_of(in gen, expr_id) {
+            Option::Some(entry) => match gen.elements.try_get(entry) {
+                Option::Some(element) => element.segment,
+                Option::None => NONE32,
+            },
             Option::None => NONE32,
         };
         if segment == NONE32 {
@@ -1797,19 +1802,19 @@ fn place_of(in ctx: Y, in gen: G, expr_id: u64, inout path: ChunkSeq[u32]) -> u3
     NONE32
 }
 
-// The latest `elements` entry for index expression `expr_id`, or NONE64.
-fn element_of(in gen: G, expr_id: u64) -> u64 {
+// The latest `elements` entry for index expression `expr_id`.
+fn element_of(in gen: G, expr_id: u64) -> Option[u64] {
     let mut i = gen.elements.len();
     while i > 0 {
         i = i -% 1;
         match gen.elements.try_get(i) {
             Option::Some(entry) => if entry.expr == expr_id {
-                return i;
+                return Option::Some(i);
             },
             Option::None => {},
         }
     }
-    NONE64
+    Option::None
 }
 
 // Whether `expr_id` indexes a fixed array or a tuple by position.
@@ -2000,11 +2005,10 @@ fn assign(
     value: T,
     inout r#out: ChunkSeq[T],
 ) {
-    let index = gen.find(root);
-    if index == NONE64 {
+    let Option::Some(index) = gen.find(root) else {
         builder.fail(in "assignment to an unknown Lean local");
         return;
-    }
+    };
     let entry = gen.local(index);
     if gen.is_clause_alias(entry.id) {
         gen.alias_written = true;
@@ -2033,11 +2037,10 @@ fn place_term(
     root: u32,
     in path: ChunkSeq[u32],
 ) -> T {
-    let index = gen.find(root);
-    if index == NONE64 {
+    let Option::Some(index) = gen.find(root) else {
         builder.fail(in "unknown Lean place");
         return unit(inout builder);
-    }
+    };
     let entry = gen.local(index);
     let root_ref = lref(inout builder, gen.cur(entry.id));
     get_path(inout builder, inout types, in ctx, root_ref, entry.ty, in path, 0)
@@ -2933,8 +2936,7 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
     if lookup_constructor(in builder, in ctx.env.world, name) != NONE64 {
         return constructor(inout builder, in ctx, name);
     }
-    let local_pos = gen.find(name);
-    if local_pos != NONE64 {
+    if let Option::Some(local_pos) = gen.find(name) {
         let entry = gen.local(local_pos);
         let current_ref = lref(inout builder, gen.cur(entry.id));
         return adapt_callable(
@@ -2950,8 +2952,8 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
     }
     let recursive = gen.in_family(name);
     let func_index = ctx.ast.fn_index(name);
-    if func_index != NONE {
-        let func = ctx.ast.function(func_index);
+    if let Option::Some(found) = func_index {
+        let func = ctx.ast.function(found);
         if scalar_constant(in builder, in types, in ctx, func) {
             return scalar_value(
                 inout builder,
@@ -2966,18 +2968,21 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
             return sref(inout builder, name);
         }
     }
-    let sig_index = ctx.env.fns.find(name);
-    if sig_index == NONE32 {
+    if ctx.env.fns.find(name).is_none() {
         return sref(inout builder, name);
     }
-    let sig = ctx.env.fns.sig(w(sig_index));
+    let sig = ctx.env.fns.sig_of(name);
     let mut fargs = empty();
     if recursive {
-        if func_index == NONE
-            || !fn_effectful(in types, in ctx, func_index)
-            || gen.monad_id
-            || takes_sync(in types, in ctx, func_index)
-        {
+        let closed = match func_index {
+            Option::Some(found) => {
+                !fn_effectful(in types, in ctx, found)
+                    || gen.monad_id
+                    || takes_sync(in types, in ctx, found)
+            }
+            Option::None => true,
+        };
+        if closed {
             fail_with_name(
                 inout builder,
                 in "a fuel companion cannot pass the recursive function '",
@@ -2989,8 +2994,8 @@ fn name_expr(inout builder: B, in types: Types, in ctx: Y, in gen: G, expr_id: u
         let fuel_value = named(inout builder, in FUEL);
         fargs.push(named_arg(inout builder, in FUEL, fuel_value));
     }
-    if func_index != NONE {
-        let reqs = requirements(in types, in ctx, func_index);
+    if let Option::Some(found) = func_index {
+        let reqs = requirements(in types, in ctx, found);
         for index in 0..reqs.len() {
             let req = types.effect_at(u64_at(in reqs, index));
             if req.label != 0 {
@@ -3435,7 +3440,7 @@ fn let_type(in ctx: Y, in gen: G, block_id: u64, at: u64, init_id: u64) -> u32 {
     if fallback != NONE32 {
         fallback
     } else if ctx.ast.kind(init_id) == X_NAME && gen.has(ctx.ast.xs(init_id, 0)) {
-        gen.local(gen.find(ctx.ast.xs(init_id, 0))).ty
+        gen.named_local(ctx.ast.xs(init_id, 0)).ty
     } else {
         ctx.infer
     }
@@ -3990,17 +3995,18 @@ fn index_expr(
         let mut exprs: ChunkSeq[u64] = two(base, index);
         return seq_op(inout builder, inout types, in ctx, inout gen, Q_GET, in exprs, inout r#out);
     }
-    let lent = inout_range(in gen, expr_id);
-    if route == INDEX_INTERVAL && lent != NONE64 {
-        return lent_range(
-            inout builder,
-            inout types,
-            in ctx,
-            inout gen,
-            expr_id,
-            lent,
-            inout r#out,
-        );
+    if route == INDEX_INTERVAL {
+        if let Option::Some(lent) = inout_range(in gen, expr_id) {
+            return lent_range(
+                inout builder,
+                inout types,
+                in ctx,
+                inout gen,
+                expr_id,
+                lent,
+                inout r#out,
+            );
+        }
     }
     if route == INDEX_INTERVAL {
         let mut exprs: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
@@ -4054,8 +4060,7 @@ fn index_expr(
         inout r#out,
     );
     // An element lent `inout` keeps its index for the write-back.
-    let lent_element = element_of(in gen, expr_id);
-    if lent_element != NONE64 {
+    if let Option::Some(lent_element) = element_of(in gen, expr_id) {
         if partial(in ctx, expr_id) {
             builder.fail(in FALLIBLE_ELEMENT);
             return unit(inout builder);
@@ -4129,19 +4134,19 @@ fn index_expr(
     lref(inout builder, tmp)
 }
 
-// The latest `inout_ranges` entry for argument `arg`, or NONE64.
-fn inout_range(in gen: G, arg: u64) -> u64 {
+// The latest `inout_ranges` entry for argument `arg`.
+fn inout_range(in gen: G, arg: u64) -> Option[u64] {
     let mut i = gen.inout_ranges.len();
     while i > 0 {
         i = i -% 1;
         match gen.inout_ranges.try_get(i) {
             Option::Some(entry) => if entry.arg == arg {
-                return i;
+                return Option::Some(i);
             },
             Option::None => {},
         }
     }
-    NONE64
+    Option::None
 }
 
 // A fixed array is a tuple here. Its elements as a sequence, to take slices of.
@@ -4173,7 +4178,7 @@ fn array_holding(inout builder: B, in types: Types, elements: T, old: T, ty: u32
 // The type of the place `place`: a local's declared type, else the checked one.
 fn place_ty(in ctx: Y, in gen: G, place: u64) -> u32 {
     if ctx.ast.kind(place) == X_NAME && gen.has(ctx.ast.xs(place, 0)) {
-        gen.local(gen.find(ctx.ast.xs(place, 0))).ty
+        gen.named_local(ctx.ast.xs(place, 0)).ty
     } else {
         type_of(in ctx, place)
     }
@@ -4193,7 +4198,7 @@ fn written_ty(in types: Types, in ctx: Y, in gen: G, place: u64) -> u32 {
 
 // The place the `inout` argument `arg` writes: the base of a range.
 fn lent_place(in ctx: Y, in gen: G, arg: u64) -> u64 {
-    if inout_range(in gen, arg) != NONE64 {
+    if inout_range(in gen, arg).is_some() {
         ctx.ast.x(arg, 0)
     } else {
         arg
@@ -4297,10 +4302,9 @@ fn writable_slice_place(
     if !spells(in builder, node.name, in "Slice") || kind != X_NAME {
         return false;
     }
-    let local_index = gen.find(ctx.ast.xs(place, 0));
-    if local_index == NONE64 {
+    let Option::Some(local_index) = gen.find(ctx.ast.xs(place, 0)) else {
         return false;
-    }
+    };
     let id = gen.local(local_index).id;
     id >= gen.params_start && id < gen.params_end
 }
@@ -4317,11 +4321,10 @@ fn spliced(
     entry: InoutRange,
     value: T,
 ) -> T {
-    let local_index = gen.find(root);
-    if local_index == NONE64 {
+    let Option::Some(local_index) = gen.find(root) else {
         builder.fail(in "assignment to an unknown Lean local");
         return value;
-    }
+    };
     let local = gen.local(local_index);
     let current = lref(inout builder, gen.cur(local.id));
     let stored = get_path(inout builder, inout types, in ctx, current, local.ty, in path, 0);
@@ -4433,13 +4436,13 @@ fn view_replacement(in builder: B, in ast: Ast, in gen: G, id: u64) -> u64 {
     let callee = ast.xs(ast.x(call, 0), 0);
     let target = ast.x(call, CALL_FIRST_VALUE);
     let value = ast.x(call, CALL_SECOND_VALUE);
-    if gen.find(callee) != NONE
-        || ast.fn_index(callee) != NONE
+    if gen.find(callee).is_some()
+        || ast.fn_index(callee).is_some()
         || ast.kind(target) != X_NAME
         || ast.xs(target, 0) != slot
         || ast.kind(value) != X_NAME
         || ast.xs(value, 0) == slot
-        || gen.find(ast.xs(value, 0)) == NONE
+        || gen.find(ast.xs(value, 0)).is_none()
     {
         return NONE;
     }
@@ -5039,7 +5042,7 @@ fn call(
         let base = ctx.ast.x(callee, 0);
         let receiver = if ctx.ast.kind(base) == X_NAME {
             if gen.has(ctx.ast.xs(base, 0)) {
-                gen.local(gen.find(ctx.ast.xs(base, 0))).ty
+                gen.named_local(ctx.ast.xs(base, 0)).ty
             } else {
                 NONE32
             }
@@ -5056,7 +5059,7 @@ fn call(
             put(inout spelling, in "::");
             builder.names.write(method, inout spelling);
             let method_name = builder.names.lookup(in spelling.as_slice());
-            if method_name != NONE32 && ctx.env.fns.find(method_name) != NONE32 {
+            if method_name != NONE32 && ctx.env.fns.find(method_name).is_some() {
                 let mut actual: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
                 actual.push(base);
                 for i in 0..args.len() {
@@ -5084,9 +5087,9 @@ fn call(
             let label = ctx.ast.xs(base, 0);
             let cap = gen.cap(label);
             if !cap.removed {
-                let mut layer = NONE64;
+                let mut layer: Option[u64] = Option::None;
                 if cap.depth > 0 && gen.layer(cap.depth -% 1).inst.label == label {
-                    layer = cap.depth -% 1;
+                    layer = Option::Some(cap.depth -% 1);
                 }
                 let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
                 return perform_op(
@@ -5119,7 +5122,7 @@ fn call(
         builder.fail(in "Lean extraction of method and indirect calls requires named functions");
         return unit(inout builder);
     }
-    let is_fn = ctx.env.fns.find(callee_name) != NONE32;
+    let is_fn = ctx.env.fns.find(callee_name).is_some();
     let local = gen.has(callee_name);
     if rewritten == NONE32 {
         let float = ctx.ast.x(expr_id, add(route, 6));
@@ -5243,11 +5246,11 @@ fn call(
         let cap = gen.unlabeled_cap(in ctx.ast, expr_id, eff, inferred);
         if !cap.removed {
             let label = cap.inst.label;
-            let mut layer = NONE64;
+            let mut layer: Option[u64] = Option::None;
             if cap.depth > 0 {
                 let entry = gen.layer(cap.depth -% 1);
                 if entry.inst.label != NONE32 && entry.inst.label == label {
-                    layer = cap.depth -% 1;
+                    layer = Option::Some(cap.depth -% 1);
                 }
             }
             let cap_evidence = evidence(inout builder, in types, in ctx, in gen, cap);
@@ -5270,11 +5273,11 @@ fn call(
         } else {
             NONE32
         };
-        let mut layer = NONE64;
+        let mut layer: Option[u64] = Option::None;
         if key != NONE32 {
             layer = last_layer(in gen, key, true);
         }
-        if layer == NONE64 {
+        if layer.is_none() {
             layer = last_layer(in gen, eff, false);
         }
         let none = no_t();
@@ -5331,36 +5334,40 @@ fn call(
         fail_with_name(inout builder, in "unknown Lean callee ", callee_name, in "");
         return unit(inout builder);
     }
-    let sig = ctx.env.fns.sig(w(ctx.env.fns.find(callee_name)));
+    let sig = ctx.env.fns.sig_of(callee_name);
     let func_index = ctx.ast.fn_index(callee_name);
-    if func_index != NONE
-        && scalar_constant(in builder, in types, in ctx, ctx.ast.function(func_index))
-    {
-        if !args.is_empty() {
-            builder.fail(in SCALAR_REFUSAL);
-            return unit(inout builder);
+    if let Option::Some(found) = func_index {
+        if scalar_constant(in builder, in types, in ctx, ctx.ast.function(found)) {
+            if !args.is_empty() {
+                builder.fail(in SCALAR_REFUSAL);
+                return unit(inout builder);
+            }
+            return scalar_value(
+                inout builder,
+                in types,
+                in ctx,
+                in gen,
+                ctx.ast.function(found),
+                type_of(in ctx, expr_id),
+            );
         }
-        return scalar_value(
-            inout builder,
-            in types,
-            in ctx,
-            in gen,
-            ctx.ast.function(func_index),
-            type_of(in ctx, expr_id),
-        );
     }
     // Beta-reduce only a transparent, single-use pure callback. Never
     // coerce a divergent fuel computation into a pure return value.
-    if gen.fuel && !gen.in_family(callee_name) && func_index != NONE && !args.is_empty() {
+    if gen.fuel && !gen.in_family(callee_name) && func_index.is_some() && !args.is_empty() {
         let callback = u64_at(in args, 0);
         if ctx.ast.kind(callback) == X_NAME {
             let target = ctx.ast.xs(callback, 0);
             let target_index = ctx.ast.fn_index(target);
-            if !gen.has(target)
-                && gen.in_family(target)
-                && target_index != NONE
-                && forwards_once(in types, in ctx, func_index, target_index)
-            {
+            let forwards = match (func_index, target_index) {
+                (Option::Some(from), Option::Some(to)) => {
+                    !gen.has(target)
+                        && gen.in_family(target)
+                        && forwards_once(in types, in ctx, from, to)
+                }
+                _ => false,
+            };
+            if forwards {
                 let mut rest = take_vector[u64](inout builder.work.words);
                 for i in 1..args.len() {
                     rest.push(u64_at(in args, i));
@@ -5383,8 +5390,8 @@ fn call(
     }
     let call_index = ctx.env.fns.call(ctx.ast.start(expr_id), ctx.ast.end(expr_id));
     let mut vars = vars_new();
-    if call_index != NONE32 {
-        let call_row = ctx.env.fns.call_at(w(call_index));
+    if let Option::Some(at) = call_index {
+        let call_row = ctx.env.fns.call_at(w(at));
         for i in 0..call_row.n {
             match ctx.env.fns.vars.try_get(add(call_row.a, i)) {
                 Option::Some(bound_var) => vars.set(bound_var.name, bound_var.ty),
@@ -5394,7 +5401,7 @@ fn call(
     }
     // Labeled requirements and lexical effect evidence for generator polls.
     let mut evidence_args = empty();
-    if func_index != NONE {
+    if let Option::Some(found) = func_index {
         let poll = if sig.param_count == 1 {
             let receiver = ctx.env.fns.param(sig, 0);
             let owner = types.node(receiver.ty);
@@ -5404,7 +5411,7 @@ fn call(
         } else {
             false
         };
-        let reqs = requirements(in types, in ctx, func_index);
+        let reqs = requirements(in types, in ctx, found);
         for index in 0..reqs.len() {
             let req = types.effect_at(u64_at(in reqs, index));
             if req.n == 0 && spells(in builder, req.name, in PULSE_SCHEDULER) {
@@ -5446,18 +5453,22 @@ fn call(
             }
         }
     }
-    let callback = if func_index != NONE && args.len() == 1 {
-        installer_body(in types, in ctx, ctx.ast.function(func_index))
-    } else {
-        NONE32
+    let callback = match func_index {
+        Option::Some(found) => {
+            if args.len() == 1 {
+                installer_body(in types, in ctx, ctx.ast.function(found))
+            } else {
+                NONE32
+            }
+        }
+        Option::None => NONE32,
     };
     let mut arguments = empty();
     let mut generic_args = vars_new();
     for i in 0..sig.gn {
         let generic = ctx.env.fns.generic(sig, i);
         if !generic.row {
-            let solved = ctx.env.fns.call_var(call_index, generic.name);
-            if solved != NONE32 {
+            if let Option::Some(solved) = ctx.env.fns.call_var(call_index, generic.name) {
                 if callback != NONE32 {
                     generic_args.set(generic.name, solved);
                 }
@@ -5469,14 +5480,17 @@ fn call(
         }
     }
     extend(inout arguments, in evidence_args);
-    let source = if func_index == NONE {
-        CallOperands::PlainOperands
-    } else if callback == NONE32 {
-        CallOperands::FunctionOperands(func_index)
-    } else {
-        // Instantiate the dictionary's type arguments. The ambient
-        // monad supplies the capabilities in the open tail.
-        CallOperands::InstallerOperands(substitute(inout types, callback, in generic_args))
+    let source = match func_index {
+        Option::None => CallOperands::PlainOperands,
+        Option::Some(found) => {
+            if callback == NONE32 {
+                CallOperands::FunctionOperands(found)
+            } else {
+                // Instantiate the dictionary's type arguments. The ambient
+                // monad supplies the capabilities in the open tail.
+                CallOperands::InstallerOperands(substitute(inout types, callback, in generic_args))
+            }
+        }
     };
     let values = evaluated_operands(
         inout builder,
@@ -5505,7 +5519,11 @@ fn call(
             });
         }
     }
-    if func_index != NONE && takes_sync(in types, in ctx, func_index) {
+    let syncs = match func_index {
+        Option::Some(found) => takes_sync(in types, in ctx, found),
+        Option::None => false,
+    };
+    if syncs {
         let mut has_sync = false;
         let sync_value = callee_sync(
             inout builder,
@@ -5544,7 +5562,11 @@ fn call(
     }
     let call_term = app_args(inout builder, callee_ref, in arguments);
     let mut result = no_t();
-    if func_index != NONE && callee_effectful(in types, in ctx, in gen, func_index) {
+    let acts = match func_index {
+        Option::Some(found) => callee_effectful(in types, in ctx, in gen, found),
+        Option::None => false,
+    };
+    if acts {
         result = action(inout builder, inout gen, call_term, inout r#out);
     } else {
         if states.is_empty() {
@@ -5601,18 +5623,17 @@ pub fn split_op(inout builder.{names}: B, name: u32, inout eff: u32, inout op: u
     op = builder.names.intern(in op_bytes.as_slice());
 }
 
-// The last layer whose instance key (`by_key`) or effect name is `sym`, or
-// NONE64.
-fn last_layer(in gen: G, sym: u32, by_key: bool) -> u64 {
+// The last layer whose instance key (`by_key`) or effect name is `sym`.
+fn last_layer(in gen: G, sym: u32, by_key: bool) -> Option[u64] {
     let mut i = gen.layers.len();
     loop {
         if i == 0 {
-            return NONE64;
+            return Option::None;
         }
         i = i -% 1;
         let layer = gen.layer(i);
         if (by_key && layer.inst.key == sym) || (!by_key && layer.inst.name == sym) {
-            return i;
+            return Option::Some(i);
         }
     }
 }
@@ -5656,7 +5677,7 @@ fn callback_action(
     target: u32,
     in captures: ChunkSeq[u32],
 ) -> T {
-    let func = ctx.ast.fn_index(target);
+    let func = ctx.ast.fn_or_end(target);
     let declared = ctx.ast.function(func);
     let row = types.row(types.node(declared.row).r2);
     let mut arguments = empty();
@@ -5719,7 +5740,7 @@ fn callback_dictionary(inout builder: B, in types: Types, in ctx: Y, in gen: G, 
         let start = add(builder.names.start(variant.name), variant_prefix.len());
         let end = builder.names.end(variant.name);
         let target = builder.names.lookup(in builder.names.text[start..end]);
-        if target == NONE32 || ctx.ast.fn_index(target) == NONE {
+        if target == NONE32 || ctx.ast.fn_index(target).is_none() {
             return no_t();
         }
         let mark = builder.at();
@@ -5761,7 +5782,7 @@ fn local_call(
     in args: ChunkSeq[u64],
     inout r#out: ChunkSeq[T],
 ) -> T {
-    let entry = gen.local(gen.find(name));
+    let entry = gen.named_local(name);
     let fn_node = types.node(entry.ty);
     if fn_node.kind != TyKind::Fn {
         builder.fail(in "call of a non-function Lean local");
@@ -6037,8 +6058,11 @@ fn abortable_row(in types: Types, in ctx: Y, row_id: u32) -> bool {
     }
     for k in 0..w(row.n) {
         let entry = types.effect_at(add(w(row.a), k));
-        let decl_index = ctx.ast.eff_index(entry.name);
-        if decl_index == NONE || !ctx.ast.eff(decl_index).linear {
+        let linear = match ctx.ast.eff_index(entry.name) {
+            Option::Some(decl_index) => ctx.ast.eff(decl_index).linear,
+            Option::None => false,
+        };
+        if !linear {
             return true;
         }
     }
@@ -6121,14 +6145,14 @@ fn assign_states(
         }
         let param_ty = substitute(inout types, borrowed.ty, in vars);
         if is_slice(in builder, in types, param_ty)
-            && !writable_slice_place(in builder, in types, in ctx, in gen, place, lent != NONE64)
+            && !writable_slice_place(in builder, in types, in ctx, in gen, place, lent.is_some())
         {
             builder.fail(in INOUT_SLICE);
             return;
         }
         let mut value = tuple_get(inout builder, source, add(index, offset), n);
-        if lent != NONE64 {
-            match gen.inout_ranges.try_get(lent) {
+        if let Option::Some(range) = lent {
+            match gen.inout_ranges.try_get(range) {
                 Option::Some(entry) => {
                     value = spliced(
                         inout builder,
@@ -6241,10 +6265,9 @@ fn assign_environment(
     value: T,
     inout r#out: ChunkSeq[T],
 ) {
-    let local_index = gen.find(root);
-    if local_index == NONE64 {
+    let Option::Some(local_index) = gen.find(root) else {
         return;
-    }
+    };
     let ty = gen.local(local_index).ty;
     let fields = environment_fields(in types, in ctx, in builder, ty);
     for i in 0..fields.len() {
@@ -6328,11 +6351,10 @@ fn callee_sync(
         }
         if !seen {
             roots.push(root);
-            let local_index = gen.find(root);
-            if local_index == NONE64 {
+            let Option::Some(local_index) = gen.find(root) else {
                 builder.fail(in "unknown Lean place");
                 return no_t();
-            }
+            };
             let lean = gen.cur(gen.local(local_index).id);
             let current_ref = lref(inout builder, lean);
             let none = unit(inout builder);
@@ -6345,10 +6367,10 @@ fn callee_sync(
                 gen.local(local_index).ty,
             );
             for j in 0..fields.len() {
-                let field_index = gen.find(sym_at(in fields, j));
-                if field_index == NONE64 {
-                    continue;
-                }
+                let field_index = match gen.find(sym_at(in fields, j)) {
+                    Option::Some(found) => found,
+                    Option::None => continue,
+                };
                 let field_lean = gen.cur(gen.local(field_index).id);
                 let field_ref = lref(inout builder, field_lean);
                 let none = unit(inout builder);
@@ -6421,12 +6443,12 @@ fn op_value_type(
 }
 
 // The vars of an effect's generics applied to a layer's arguments (zip).
-fn effect_vars(in ctx: Y, in gen: G, decl: EffDecl, layer: u64) -> Vars {
+fn effect_vars(in ctx: Y, in gen: G, decl: EffDecl, layer: Option[u64]) -> Vars {
     let mut vars = vars_new();
-    if layer == NONE64 {
+    let Option::Some(at) = layer else {
         return vars;
-    }
-    let entry = gen.layer(layer);
+    };
+    let entry = gen.layer(at);
     for i in 0..decl.gn {
         if i < entry.inst.arg_count {
             vars.set(ctx.ast.eff_generic(decl, i), gen.earg(entry.inst, i));
@@ -6617,17 +6639,16 @@ fn perform_op(
     inout gen: G,
     eff: u32,
     op: u32,
-    layer: u64,
+    layer: Option[u64],
     has_evidence: bool,
     ev: T,
     in args: ChunkSeq[u64],
     inout r#out: ChunkSeq[T],
 ) -> T {
-    let decl_index = ctx.ast.eff_index(eff);
-    if decl_index == NONE {
+    let Option::Some(decl_index) = ctx.ast.eff_index(eff) else {
         builder.fail(in "unknown Lean effect");
         return unit(inout builder);
-    }
+    };
     let decl = ctx.ast.eff(decl_index);
     let op_offset = op_index(in ctx, decl, op);
     if op_offset == NONE {
@@ -6645,7 +6666,8 @@ fn perform_op(
         inout r#out,
     );
     let vars = effect_vars(in ctx, in gen, decl, layer);
-    let mut direct = false;
+    // The layer whose handler takes the operation's borrowed places.
+    let mut direct: Option[u64] = Option::None;
     let mut info = OpInfo {
         name: NONE32,
         implementation: 0,
@@ -6653,30 +6675,30 @@ fn perform_op(
         aliased_count: 0,
         post_access: false,
     };
-    if layer != NONE64 {
-        let handler_layer = gen.layer(layer);
+    if let Option::Some(at) = layer {
+        let handler_layer = gen.layer(at);
         info = gen.info(handler_layer, op);
-        direct = gen.closures == handler_layer.closures
-            && info.name != NONE32
-            && info.aliased_count > 0;
+        if gen.closures == handler_layer.closures && info.name != NONE32 && info.aliased_count > 0 {
+            direct = Option::Some(at);
+        }
     }
     let mut performed = no_t();
-    if direct {
-        let handler_layer = gen.layer(layer);
+    if let Option::Some(at) = direct {
+        let handler_layer = gen.layer(at);
         let mut lenses = empty();
         for k in 0..info.aliased_count {
             let i = gen.ix(add(info.aliased_start, k));
             let arg = args.try_get(i).unwrap_or(0);
             let mut path: ChunkSeq[u32] = take_vector[u32](inout builder.work.ids);
             let root = place_of(in ctx, in gen, arg, inout path);
-            let local_index = if root == NONE32 {
-                NONE64
+            let slot = if root == NONE32 {
+                Option::None
             } else {
                 gen.find(root)
             };
             let mut lens = no_t();
             let mut done = false;
-            if local_index != NONE64 {
+            if let Option::Some(local_index) = slot {
                 let local = gen.local(local_index);
                 let mut frame_slot = NONE64;
                 for j in 0..handler_layer.fz {
@@ -6785,7 +6807,7 @@ fn perform_op(
                     let some = global2(inout builder, in "Option", in "some");
                     lens = app1(inout builder, some, lens_pair);
                     done = true;
-                } else if local.depth > layer && info.post_access {
+                } else if local.depth > at && info.post_access {
                     let mut message: ChunkSeq[u8] = ChunkSeq::new[u8]();
                     put(inout message, in "Lean extraction cannot observe the final value of '");
                     put_sym(in builder, inout message, root);
@@ -6815,7 +6837,7 @@ fn perform_op(
         let call = app(inout builder, impl_ref, in callargs);
         let child_ty = app1(inout builder, handler_layer.child, value_ty);
         let ascribed = ascribe(inout builder, call, child_ty);
-        performed = lift_action(inout builder, in gen, ascribed, inc(layer));
+        performed = lift_action(inout builder, in gen, ascribed, inc(at));
     } else {
         let mut arguments = empty();
         if has_evidence {
@@ -7071,8 +7093,7 @@ fn capture_clause(
 ) {
     for i in 0..clause.free_count {
         let name = ctx.ast.xs(expr_id, add(clause.free_at, i));
-        let local_index = gen.find(name);
-        if local_index != NONE64 {
+        if let Option::Some(local_index) = gen.find(name) {
             let local = gen.local(local_index);
             let lean = fresh(inout builder, inout gen, name);
             let current_ref = lref(inout builder, gen.cur(local.id));
@@ -7266,9 +7287,10 @@ fn routes(in types: Types, in ctx: Y, in gen: G, expr_id: u64, at: u64) -> bool 
         if kind == 1 {
             let arrow = ctx.ast.x(expr_id, add(offset, 2)) != 0;
             if name != NONE32 {
-                let func_index = ctx.ast.fn_index(name);
-                if func_index != NONE && callee_effectful(in types, in ctx, in gen, func_index) {
-                    any = true;
+                if let Option::Some(found) = ctx.ast.fn_index(name) {
+                    if callee_effectful(in types, in ctx, in gen, found) {
+                        any = true;
+                    }
                 }
             }
             if arrow {
@@ -7280,11 +7302,11 @@ fn routes(in types: Types, in ctx: Y, in gen: G, expr_id: u64, at: u64) -> bool 
             let capped = name != NONE32 && !gen.cap(name).removed;
             if !capped {
                 for j in 0..fn_count {
-                    let func_index = ctx.ast.fn_index(ctx.ast.xs(expr_id, add(add(offset, 3), j)));
-                    if func_index != NONE
-                        && callee_effectful(in types, in ctx, in gen, func_index)
-                    {
-                        any = true;
+                    let passed = ctx.ast.xs(expr_id, add(add(offset, 3), j));
+                    if let Option::Some(found) = ctx.ast.fn_index(passed) {
+                        if callee_effectful(in types, in ctx, in gen, found) {
+                            any = true;
+                        }
                     }
                 }
             }
@@ -7433,8 +7455,10 @@ fn child_handler(
         if ctx.ast.kind(callee) != X_NAME {
             return Option::None;
         }
-        let index = gen.find(ctx.ast.xs(callee, 0));
-        if index == NONE64 || !gen.local(index).child {
+        let Option::Some(index) = gen.find(ctx.ast.xs(callee, 0)) else {
+            return Option::None;
+        };
+        if !gen.local(index).child {
             return Option::None;
         }
     }
@@ -7571,8 +7595,7 @@ fn handler(
     let mut frame: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
     for i in 0..written_count {
         let n = ctx.ast.xs(expr_id, add(written_at, i));
-        let local_index = gen.find(n);
-        if local_index != NONE64 {
+        if let Option::Some(local_index) = gen.find(n) {
             frame.push(gen.local(local_index).id);
         }
     }
@@ -7613,11 +7636,10 @@ fn handler(
         frame_values.push(body_tmp);
     }
     let frame0 = tuple(inout builder, in frame_values);
-    let di = ctx.ast.eff_index(eff);
-    if di == NONE {
+    let Option::Some(di) = ctx.ast.eff_index(eff) else {
         builder.fail(in "unknown Lean effect");
         return unit(inout builder);
-    }
+    };
     let decl = ctx.ast.eff(di);
     // the instance: its arguments in the pool
     let arg_start = gen.inst_args.len();
@@ -7893,7 +7915,7 @@ fn handler(
                 );
                 let none3 = unit(inout builder);
                 let_local(inout builder, inout clause_stmts, lean, part_value, false, none3, true);
-                let bind_id = gen.local(gen.find(alias_path.name)).id;
+                let bind_id = gen.named_local(alias_path.name).id;
                 gen.clause_aliases.push(bind_id);
                 let path_start = gen.paths.len();
                 for z in 0..path.len() {
@@ -8297,7 +8319,7 @@ fn closure(
     // the saved scope's ids of the captures
     let mut ids: ChunkSeq[u64] = take_vector[u64](inout builder.work.words);
     for i in 0..captures.len() {
-        ids.push(gen.local(gen.find(sym_at(in captures, i))).id);
+        ids.push(gen.named_local(sym_at(in captures, i)).id);
     }
     let saved = gen.save();
     gen.new_context();
@@ -8407,8 +8429,8 @@ fn closure(
         gen.own_sync_start = gen.index_pool.len();
         for i in 0..pcount {
             if widen_u64(types.param_pass(fn_ty, i)) == TyPass::Inout {
-                let local_index = gen.find(ctx.ast.xs(expr_id, add(2, i)));
-                gen.index_pool.push(gen.local(local_index).id);
+                let lent = gen.named_local(ctx.ast.xs(expr_id, add(2, i)));
+                gen.index_pool.push(lent.id);
             }
         }
         gen.own_sync_count = gen.index_pool.len() -% gen.own_sync_start;
@@ -8492,11 +8514,11 @@ fn counter_name(in ast: Ast, e: u64, name: u32) -> bool {
 fn forwards_once(in types: Types, in ctx: Y, fn_index: u64, target_index: u64) -> bool {
     let f = ctx.ast.function(fn_index);
     let target = ctx.ast.function(target_index);
-    let sig = ctx.env.fns.sig(w(ctx.env.fns.find(f.name)));
+    let sig = ctx.env.fns.sig_of(f.name);
     if fn_effectful(in types, in ctx, fn_index)
         || fn_effectful(in types, in ctx, target_index)
         || sig.gn != 0
-        || ctx.env.fns.sig(w(ctx.env.fns.find(target.name))).gn != 0
+        || ctx.env.fns.sig_of(target.name).gn != 0
         || f.param_count != inc(target.param_count)
     {
         return false;
@@ -8712,7 +8734,7 @@ fn counter_callback(in builder: B, in types: Types, in ast: Ast, func: SrcFn, i:
     let name = ast.param_name(func, i);
     if arrow.kind != TyKind::Fn
         || effectful_arrow(in types, ty)
-        || ast.fn_index(name) != NONE
+        || ast.fn_index(name).is_some()
         || spells(in builder, name, in COUNTER_SUB)
         || spells(in builder, name, in COUNTER_ADD)
         || spells(in builder, name, in COUNTER_MUL)
@@ -8850,14 +8872,16 @@ fn direct_scan(
         return Option::None;
     }
     let name = ctx.ast.xs(ctx.ast.x(probe, 0), 0);
-    let id = ctx.ast.fn_index(name);
-    if id == NONE || name == func.name || fn_effectful(in types, in ctx, id) {
+    let Option::Some(id) = ctx.ast.fn_index(name) else {
+        return Option::None;
+    };
+    if name == func.name || fn_effectful(in types, in ctx, id) {
         return Option::None;
     }
     let target = ctx.ast.function(id);
     if target.body == NONE
         || target.polymorphic
-        || ctx.env.fns.sig(w(ctx.env.fns.find(name))).gn != 0
+        || ctx.env.fns.sig_of(name).gn != 0
         || inc(target.param_count) != func.param_count
         || !is_named(in builder, in types, target.result, in COUNTER_OPTION)
         || types.node(target.result).n != 1
@@ -8918,7 +8942,7 @@ fn decreasing_edge(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Op
     if func.polymorphic
         || func.param_count == 0
         || record && !counter_record(in builder, in types, in ctx.env.world, func.result)
-        || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0
+        || ctx.env.fns.sig_of(func.name).gn != 0
     {
         return Option::None;
     }
@@ -9048,7 +9072,7 @@ pub fn termination(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Te
         return Termination { kind: K_MEASURED, parameter: 0 };
     }
     let body = counter_tail(in ctx.ast, func.body);
-    if body == NONE || func.polymorphic || ctx.env.fns.sig(w(ctx.env.fns.find(func.name))).gn != 0 {
+    if body == NONE || func.polymorphic || ctx.env.fns.sig_of(func.name).gn != 0 {
         return fallback;
     }
     if structural_fold(in builder, in types, in ctx.ast, func, body) {
@@ -9059,10 +9083,9 @@ pub fn termination(in builder: B, in types: Types, in ctx: Y, func: SrcFn) -> Te
         Option::None => return fallback,
     };
     if edge.target != func.name {
-        let peer = ctx.ast.fn_index(edge.target);
-        if peer == NONE {
+        let Option::Some(peer) = ctx.ast.fn_index(edge.target) else {
             return fallback;
-        }
+        };
         match decreasing_edge(in builder, in types, in ctx, ctx.ast.function(peer)) {
             Option::Some(back) => {
                 if back.target != func.name || back.parameter != edge.parameter {
@@ -9126,8 +9149,7 @@ pub fn function(
     func_index: u64,
 ) -> T {
     let func = ctx.ast.function(func_index);
-    let sig_index = ctx.env.fns.find(func.name);
-    let sig = ctx.env.fns.sig(w(sig_index));
+    let sig = ctx.env.fns.sig_of(func.name);
     // A fuel companion is always over `m` (`Generator::new(world, m)`).
     let polymorphic = func.polymorphic || gen.fuel;
     if polymorphic {
@@ -9307,8 +9329,8 @@ pub fn function(
         gen.own_sync_start = gen.index_pool.len();
         for i in 0..func.param_count {
             if ctx.ast.param_pass(func, i) == TyPass::Inout {
-                let local_index = gen.find(ctx.ast.param_name(func, i));
-                gen.index_pool.push(gen.local(local_index).id);
+                let lent = gen.named_local(ctx.ast.param_name(func, i));
+                gen.index_pool.push(lent.id);
             }
         }
         gen.own_sync_count = gen.index_pool.len() -% gen.own_sync_start;

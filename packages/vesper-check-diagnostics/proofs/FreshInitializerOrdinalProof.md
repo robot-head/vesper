@@ -9,18 +9,21 @@ is unchanged from FreshInitializerProof.md and FreshInitializerNaryProof.md.
 
 The original source locks in FreshInitializerProof.md identify the tested
 artifact on base `3992a8b5a015c95759ac22b2f95da9dfec8a0957`.
-The production source_proof.ves and source_contracts.ves, Sundance terms.ves
-and dpll.ves remain byte-identical at inspected main
-`0a8d588426680a69e41ece3ce2015af12d829984`.
-The three other live dependency blobs differ:
+The current inspected main `0edb92b8b5c9d3b46ac82c56bf057b2e5b8a2312`
+retains the selected original source declarations and the first 6000 bytes
+of verify_pass (including its projected parameter loops), byte-for-byte.
+Sundance terms.ves and dpll.ves retain their original source locks.
+The other live dependency blobs are:
 
-| Path | Original blob | Inspected main blob | Relevant scope |
-|---|---|---|---|
-| packages/vesper-ast/src/lib.ves | f8d1eb63c58bcd933940d3159e73c6b4afa8a43a | b24f4e8beccbee99e3bfaebefe87494698969822 | Added wire grammar constants and unrelated heap-mark lint allowance; copied row layouts unchanged |
-| packages/vesper-check-data/src/types.ves | b3222345e83dff5ccdb1f3143fa49781048576cd | ead5f7730a8f10f36ceed512df24409f2f62210c | Type caches, interner reserve/defaulting, row substitution; fixture explicitly adapts resolved type facts and does not copy these changed routines |
-| packages/vesper-sundance/src/word_proof.ves | a894623f805d4beca76055c38df4d481fc4fe7f6 | e9680323a219be36458e138767885a87cd10f6cc | Sugar guard import and test-local match-to-guard changes; actual copied producer logic unchanged |
+| Path | Inspected main blob | Relevant scope |
+|---|---|---|
+| packages/vesper-check-diagnostics/src/source_proof.ves | ebcef5d697e19146b1140dcabeb9eba37220748e | The 25 selected declarations are identical; other match/refinement logic differs outside the projection |
+| packages/vesper-check-diagnostics/src/source_contracts.ves | fef9cfc9297fd21a7601c7d5f48424a49bca6f67 | Actual Decision declaration is identical; other contract helpers differ outside the projection |
+| packages/vesper-ast/src/lib.ves | af43d5baf5619a4b8d7da38c68defec8810ac30f | Copied row layouts unchanged; call-row normalization and additional grammar/lint changes outside the finite adapter |
+| packages/vesper-check-data/src/types.ves | 66ece8be531b7b05f630f6bf6371e39d1141a24f | Resolved type facts are explicit fixture adapters; unrelated type/defaulting/label routines are outside projection |
+| packages/vesper-sundance/src/word_proof.ves | e9680323a219be36458e138767885a87cd10f6cc | Actual copied producer logic unchanged |
 
-The old locks remain exact for replay. No all-live-locks-unchanged or
+The original locks remain exact for replay. No all-live-locks-unchanged or
 current full checker equivalence claim follows from this comparison.
 
 ## Actual recursive source-initializer theorem

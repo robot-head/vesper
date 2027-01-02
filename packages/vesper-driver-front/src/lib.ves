@@ -55,11 +55,15 @@ use @vesper/driver::{
 use @vesper/driver::triple::{is_freestanding, is_wasi_target};
 use @vesper/verify-source::DEFAULT_SEARCH_BUDGET;
 use self::host::{
+    CHECK_FAILED,
+    CheckRefusal,
     HostSession,
     dh_build_goes_unchecked,
     dh_build_needs_typer,
     dh_check_libraries,
+    dh_check_refusal,
     dh_close,
+    dh_first_diagnostic,
     dh_front_begin,
     dh_has_vsys,
     dh_may_go_unchecked,
@@ -69,12 +73,12 @@ use self::host::{
     dh_refused,
     dh_reports_success,
     dh_retry_package_check,
+    dh_set_quiet,
     dh_set_vsys,
     dh_text,
     dh_typer_accepts,
     dh_typer_check,
     dh_typer_interface,
-    dh_unchecked,
     dh_uses_declined_traits,
     host_session_new,
 };
@@ -94,19 +98,23 @@ use @vesper/loom-calculus::loader::{parse_manifest};
 // The package assembly of the package load.
 use self::assemble::{assembled_words, assembled_words_from, parse_diagnostic_words};
 // The package graph read of the package load.
+use @vesper-std/sugar::guard;
+use @vesper/export-build::{Stage2Front, typer_front};
 use self::load::{
-    GraphRead,
-    SourceOverlay,
     APPEND_BUFFER_CELL_REFUSAL,
     ATOMIC_BOX_CELL_REFUSAL,
+    GENERATED_OVERLAY_PREFIX,
+    GraphRead,
     SHARED_HANDOFF_REFUSAL,
+    SourceOverlay,
+    host_source_triple,
     names_append_buffer_cell,
     names_atomic_box_cell,
     names_shared_handoff,
     read_graph,
-    GENERATED_OVERLAY_PREFIX,
     read_graph_overlays,
     read_script_graph,
+    source_os,
     standalone_vsys_target,
 };
 pub use self::load::{editor_sys_triple};
@@ -461,6 +469,69 @@ fn load_with_proofs(
         return count_error(r, in "package error(s)");
     }
     0
+}
+
+// `check`'s answer about the package at `root`, for a command that only goes
+// on with a package `check` accepts: nothing when it does, else why not.
+pub fn check_refusal(in root: Slice[u8]) -> Option[CheckRefusal] eff [Ffi[StdFs]] {
+    let mut s = host_session_new();
+    dh_set_quiet(inout s);
+    let mut failure = ChunkSeq::new[u8]();
+    let loaded = load_package(
+        inout s,
+        in root,
+        false,
+        in "".as_bytes(),
+        false,
+        false,
+        inout failure,
+    );
+    if loaded != 0 || !failure.is_empty() {
+        if failure.is_empty() {
+            failure = dh_first_diagnostic(in s);
+        }
+        return Option::Some(
+            CheckRefusal { file: ChunkSeq::new[u8](), message: failure, typer: false },
+        );
+    }
+    let answer = if dh_has_vsys(in s) {
+        dh_check_libraries(inout s)
+    } else {
+        check(inout s)
+    };
+    guard let Option::Some(refusal) = dh_check_refusal(in s, answer) else {
+        return Option::None;
+    };
+    if !refusal.typer {
+        return Option::Some(refusal);
+    }
+    typer_refusal(in root, dh_has_vsys(in s), sink refusal)
+}
+
+// A decline of `check` that the Stage 2 typer answers: none when the typer
+// accepts the package, its diagnostics when it finds the package wrong, and the
+// decline when it cannot answer either.
+fn typer_refusal(
+    in root: Slice[u8],
+    libraries: bool,
+    sink declined: CheckRefusal,
+) -> Option[CheckRefusal] eff [Ffi[StdFs]] {
+    guard let Option::Some(os) = source_os(false, in "".as_bytes()) else {
+        return Option::Some(declined);
+    };
+    let triple = host_source_triple();
+    match typer_front(in root, in os.as_slice(), in triple.as_slice(), libraries) {
+        Stage2Front::Stage2Clean => Option::None,
+        Stage2Front::Stage2Errors(why) => {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in CHECK_FAILED.as_bytes());
+            message.extend(in why.as_slice());
+            Option::Some(
+                CheckRefusal { file: ChunkSeq::new[u8](), message, typer: false },
+            )
+        },
+        Stage2Front::Stage2Declined => Option::Some(declined),
+    }
 }
 
 // `packages::load_for_target`: the driver reads the package graph itself
@@ -1046,10 +1117,6 @@ fn drive_front_with_jit(
         // Package JIT reloads and checks the graph before verifying and evaluating it.
         // Only retry a checker decline with no pending diagnostics.
         if c == cmd_jit() && dh_typer_accepts(in s) {
-            if dh_unchecked(in s) {
-                let why = text(in s);
-                warn_unchecked_part(in why.as_slice());
-            }
             return FrontEnd::FrontChecked(source, held);
         }
         return FrontEnd::FrontPackageCheck(r);
@@ -1111,7 +1178,6 @@ const BUILD_ENTRY: Str = "main";
 const TARGET_BPF: Str = "bpf";
 const UNCHECKED_BUILD: Str = "vesper: warning: the check declined this package with system libraries; building it unchecked";
 const UNCHECKED_RUN: Str = "vesper: warning: the check declined this package with system libraries; running it unchecked";
-const UNCHECKED_PART: Str = "vesper: warning: part of this package is not checked: the checker gave up on it (issues 11892, 11904 and 11954)";
 // What the check before a package's build or run found.
 pub enum BuildCheck {
     // The command goes on: the package is clean, or is not for this check.
@@ -1124,10 +1190,9 @@ pub enum BuildCheck {
     // The check declined the package and the CLI runs the Stage 2 typer: the
     // decline, whether the package has `.vsys` libraries, whether the build
     // goes on with a warning when the typer does not answer
-    // (`dh_may_go_unchecked`), whether the typer's acceptance passes the
-    // package (`dh_typer_accepts`), and whether it then warns that part of
-    // the package is not checked (`dh_unchecked`).
-    BuildNeedsTyper(ChunkSeq[u8], bool, bool, bool, bool),
+    // (`dh_may_go_unchecked`), and whether the typer's acceptance passes the
+    // package (`dh_typer_accepts`).
+    BuildNeedsTyper(ChunkSeq[u8], bool, bool, bool),
 }
 
 // What the check before a command found for a decline with the code `r`.
@@ -1138,7 +1203,6 @@ fn declined_build(in s: HostSession, r: i64, libraries: bool) -> BuildCheck eff 
             libraries,
             dh_may_go_unchecked(in s),
             dh_typer_accepts(in s),
-            dh_unchecked(in s),
         )
     } else {
         BuildCheck::BuildFails(pass_failed(in s, r))
@@ -1408,12 +1472,6 @@ pub fn warn_unchecked_package(running: bool, in why: Slice[u8]) eff [Ffi[StdFs]]
         UNCHECKED_BUILD
     };
     warn_of_decline(in warning, in why);
-}
-
-// Warns that a command goes on although the checker gave up on part of a
-// package, naming that part by the decline `why`.
-pub fn warn_unchecked_part(in why: Slice[u8]) eff [Ffi[StdFs]] {
-    warn_of_decline(in UNCHECKED_PART, in why);
 }
 
 fn warn_of_decline(in warning: Str, in why: Slice[u8]) eff [Ffi[StdFs]] {

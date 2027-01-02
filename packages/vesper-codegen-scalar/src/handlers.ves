@@ -20,7 +20,14 @@ use @vesper/check-data::names::{
     function_region_lookup,
     region_identity_lookup,
 };
-use @vesper/check-data::types::{EffNode, STATE_CELL_PREFIX, TYPE_ID_PREFIX, TyKind, default_type};
+use @vesper/check-data::types::{
+    EffNode,
+    RowNode,
+    STATE_CELL_PREFIX,
+    TYPE_ID_PREFIX,
+    TyKind,
+    default_type,
+};
 use @vesper/check-data::util::{add, inc, n32, u32_at, u64_at};
 use @vesper/check-data::world::{bounds_new, is_copy_type};
 use @vesper/codegen-aggregates::{contains_box, type_needs_drop};
@@ -49,6 +56,7 @@ use super::body::{
     CALL_ARG_WORDS,
     DATA_HEADER_WORDS,
     DATA_PAIR_WORDS,
+    DROP_SLOT,
     FIELDS_SLOT,
     Header,
     JUMP_ARGUMENTS,
@@ -535,9 +543,9 @@ pub fn read_pool_handler_facts(
     }
     facts.present = true;
     let n = reader.word(in bytes);
-    let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::new[HandlerRow]();
-    let mut pools: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut pool_order: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut keyed: ChunkSeq[HandlerRow] = ChunkSeq::with_capacity[HandlerRow](n);
+    let mut pools: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
+    let mut pool_order: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](n);
     for k in 0..n {
         pools.push(reader.word(in bytes));
         pool_order.push(k);
@@ -546,15 +554,20 @@ pub fn read_pool_handler_facts(
     sort_pool_index(inout pools, inout pool_order);
     // The graphs by their names' symbols.
     // Reuse the function counts buffer while resolving graph names.
-    for fi in 0..program.fn_count() {
-        let name = widen_u64(program.function(fi).name);
-        loop {
-            if facts.fn_n.len() > name {
-                break;
+    let fn_count = program.fn_count();
+    if fn_count != 0 {
+        let mut max_name: u64 = 0;
+        for fi in 0..fn_count {
+            let name = widen_u64(program.function(fi).name);
+            if name > max_name {
+                max_name = name;
             }
-            facts.fn_n.push(NO_GRAPH);
         }
-        let ok = facts.fn_n.try_set(name, fi);
+        facts.fn_n.resize(add(max_name, 1), NO_GRAPH);
+        for fi in 0..fn_count {
+            let name = widen_u64(program.function(fi).name);
+            let ok = facts.fn_n.try_set(name, fi);
+        }
     }
     for k in 0..keyed.len() {
         let mut r = keyed.try_get(k).unwrap_or(handler_row_none());
@@ -570,7 +583,8 @@ pub fn read_pool_handler_facts(
         let ok = facts.ops.try_set(j, op);
     }
     facts.fn_n.clear();
-    for fi in 0..program.fn_count() {
+    facts.fn_a.reserve(fn_count);
+    for fi in 0..fn_count {
         facts.fn_a.push(facts.rows.len());
         let f = program.function(fi);
         let mut count: u64 = 0;
@@ -635,6 +649,14 @@ pub struct CallSlots {
     calls: ChunkSeq[u64],
     rows: ChunkSeq[u64],
     bases: ChunkSeq[u64],
+}
+
+pub fn call_slots_empty() -> CallSlots {
+    CallSlots {
+        calls: ChunkSeq::new[u64](),
+        rows: ChunkSeq::new[u64](),
+        bases: ChunkSeq::new[u64](),
+    }
 }
 
 // The prefix of a handled body or clause graph's name.
@@ -840,12 +862,13 @@ impl Gen {
         if depth >= INLINE_DEPTH {
             return 0;
         }
-        let targets = stored_closures(
+        let targets = stored_closures_scan(
             in self.program,
             in self.ctx,
             self.ops.assign,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             fi,
             in env,
             x,
@@ -895,10 +918,11 @@ impl Gen {
             // The calls of the closures an indirect call expands
             // (`native::graph_calls`), under the functions their captures
             // bind, and a call slot for each closure past the first.
-            let targets = indirect_targets(
+            let targets = indirect_targets_scan(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
+                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -915,10 +939,11 @@ impl Gen {
                         in self.ctx.names,
                         target -% inc(CLOSURE_TARGET),
                     );
-                    let captures = site_captures(
+                    let captures = site_captures_scan(
                         in self.program,
                         in self.inline_by_name,
                         in self.fn_by_name,
+                        in self.fn_scan,
                         fi,
                         in env,
                         x,
@@ -951,11 +976,12 @@ impl Gen {
                 }
                 return n;
             }
-            let targets = record_closures(
+            let targets = record_closures_scan(
                 in self.program,
                 in self.ctx.names,
                 in self.inline_by_name,
                 in self.fn_by_name,
+                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -969,10 +995,11 @@ impl Gen {
         if callee == NONE64 || depth >= INLINE_DEPTH {
             return 0;
         }
-        let inner = inner_env(
+        let inner = inner_env_scan(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             fi,
             in env,
             x,
@@ -995,6 +1022,10 @@ impl Gen {
         self.slots(fi, 0, true)
     }
 
+    pub fn body_call_slots_into(in self, fi: u64, inout s: CallSlots) {
+        self.slots_into(fi, 0, true, inout s);
+    }
+
     // The number of `Op::Call`s of graph `fi` itself.
     fn own_call_count(in self, fi: u64) -> u64 {
         let f = self.program.function(fi);
@@ -1013,11 +1044,15 @@ impl Gen {
     // The call slots of graph `fi` from `base`; `split` numbers its own
     // calls from 0 and its handlers' nested calls after them.
     fn slots(in self, fi: u64, base: u64, split: bool) -> CallSlots {
-        let mut s = CallSlots {
-            calls: ChunkSeq::new[u64](),
-            rows: ChunkSeq::new[u64](),
-            bases: ChunkSeq::new[u64](),
-        };
+        let mut s = call_slots_empty();
+        self.slots_into(fi, base, split, inout s);
+        s
+    }
+
+    fn slots_into(in self, fi: u64, base: u64, split: bool, inout s: CallSlots) {
+        s.calls.clear();
+        s.rows.clear();
+        s.bases.clear();
         let f = self.program.function(fi);
         let first = self.program.block(f.b0).i0;
         let mut n = if split { self.own_call_count(fi) } else { base };
@@ -1038,10 +1073,11 @@ impl Gen {
                     n = add(n, self.inline_call_count(fi, x, 0, in self.fn_env));
                 } else if split
                     && op == Op::Indirect
-                    && !indirect_targets(
+                    && !indirect_targets_scan(
                         in self.program,
                         in self.inline_by_name,
                         in self.fn_by_name,
+                        in self.fn_scan,
                         fi,
                         in self.fn_env,
                         x,
@@ -1080,7 +1116,6 @@ impl Gen {
                 }
             }
         }
-        s
     }
 
     // The graphs of the closure literals and handlers in graph `fi`, and
@@ -1239,7 +1274,8 @@ impl Gen {
     // with that label while the row's function is expanded: an operation
     // that names no label goes to it, from that function and the ones it
     // calls, unless a handler installed since is nearer. A row that names an
-    // effect with two labels binds the first.
+    // effect with two labels binds the first, and one that also names it
+    // without a label leaves such an operation to the nearest handler.
     pub fn bind_labels(inout self, effects: u32) {
         let row = self.ctx.types.row(effects);
         let mut k = widen_u64(row.n);
@@ -1247,7 +1283,7 @@ impl Gen {
         while k != 0 {
             k = k -% 1;
             let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
-            if eff.label == 0 {
+            if eff.label == 0 || self.names_unlabelled(row, eff.name) {
                 continue;
             }
             let target = self.labelled_handler(eff.name, widen_u64(eff.label));
@@ -1260,6 +1296,17 @@ impl Gen {
         }
     }
 
+    // Whether `row` names `effect` without a label.
+    fn names_unlabelled(in self, row: RowNode, effect: u32) -> bool {
+        for k in 0..widen_u64(row.n) {
+            let eff = self.ctx.types.effect_at(add(widen_u64(row.a), k));
+            if eff.name == effect && eff.label == 0 {
+                return true;
+            }
+        }
+        false
+    }
+
     // Binds the labelled entries of the row `effects` of a function being
     // expanded, as `bind_labels` does. A row argument names the handler in
     // scope where it is written (manuscript §5.6), and gives the entry a
@@ -1267,7 +1314,9 @@ impl Gen {
     // `$fncap:<function>:<i>` for a capability the function it is written in
     // holds itself. A handler installed since does not take its place, so
     // each such entry takes the handler it names, and the handlers above it
-    // that a labelled operation would find first are masked. `saved` is left
+    // that a labelled operation would find first are masked. As in
+    // `bind_labels`, an effect the row also names without a label leaves an
+    // operation that names none to the nearest handler. `saved` is left
     // empty, or holds the handler stack to give `unmask`. False when the
     // handler a label names is not to be told, or handlers of more than one
     // instance of its effect stand, which the masking does not tell apart.
@@ -1299,7 +1348,7 @@ impl Gen {
                 taken.push(k);
                 taken.push(target);
             }
-            if target != NONE64 {
+            if target != NONE64 && !self.names_unlabelled(row, eff.name) {
                 let base = self.hstack.len();
                 self.bindings.push(base);
                 self.bindings.push(widen_u64(eff.name));
@@ -1849,7 +1898,8 @@ impl Gen {
         }
         o.push(h.lname.len());
         let fn_layout = layout(in self.program, f);
-        let homed = self.body_homed_with(f, in fn_layout);
+        let mut homed = self.take_words();
+        self.body_homed_into(f, in fn_layout, inout homed);
         let handler_homes = self.handler_homes(fi);
         for k in 0..h.lname.len() {
             let t = n32(u64_at(in h.lty, k));
@@ -1862,6 +1912,7 @@ impl Gen {
             // level (the `raise` clause's bound error, a struct the handled
             // body binds, #2829).
             if lane == 0 {
+                self.recycle_words(sink homed);
                 return self.handle_refused(HANDLE_NESTED_LOCAL);
             }
             o.push(name);
@@ -1905,7 +1956,11 @@ impl Gen {
             } else {
                 o.push(kind | regs | drop);
             }
+            if (drop & DROP_SLOT) != 0 {
+                self.body_bound_blocks(f, name, self.body_is_param(in h, name), inout o);
+            }
         }
+        self.recycle_words(sink homed);
         o.push(h.vty.len());
         for k in 0..h.vty.len() {
             // A product value (an error raised from this graph, #2657) holds
@@ -1917,7 +1972,10 @@ impl Gen {
             o.push(lane);
         }
         self.mark_region_registers(in h, f, inout o);
-        if !self.body_layout_with(in h, f, in fn_layout, inout o) {
+        let mut sealed = self.take_words();
+        let layout_ok = self.body_layout_with_buf(in h, f, in fn_layout, inout o, inout sealed);
+        self.recycle_words(sink sealed);
+        if !layout_ok {
             return self.handle_refused(HANDLE_NESTED_LAYOUT);
         }
         let slots = self.call_slots(fi, base);
@@ -2822,10 +2880,11 @@ impl Gen {
         }
         let callee = self.inline_site(fi, x, in env);
         if callee != NONE64 {
-            let inner = inner_env(
+            let inner = inner_env_scan(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
+                in self.fn_scan,
                 fi,
                 in env,
                 x,
@@ -2844,10 +2903,11 @@ impl Gen {
         if self.program.inst(x).op != Op::Indirect {
             return false;
         }
-        let targets = indirect_targets(
+        let targets = indirect_targets_scan(
             in self.program,
             in self.inline_by_name,
             in self.fn_by_name,
+            in self.fn_scan,
             fi,
             in env,
             x,
@@ -2860,10 +2920,11 @@ impl Gen {
                     in self.ctx.names,
                     target -% inc(CLOSURE_TARGET),
                 );
-                let captures = site_captures(
+                let captures = site_captures_scan(
                     in self.program,
                     in self.inline_by_name,
                     in self.fn_by_name,
+                    in self.fn_scan,
                     fi,
                     in env,
                     x,
@@ -3294,10 +3355,11 @@ impl Gen {
             if returned == NONE64 {
                 return 0;
             }
-            let inner = inner_env(
+            let inner = inner_env_scan(
                 in self.program,
                 in self.inline_by_name,
                 in self.fn_by_name,
+                in self.fn_scan,
                 fi,
                 in env,
                 at,
@@ -4322,7 +4384,7 @@ fn run_time_closures(
     found
 }
 
-fn indirect_targets_scan(
+pub fn indirect_targets_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4566,7 +4628,7 @@ fn closure_captures(
     none
 }
 
-fn site_captures_scan(
+pub fn site_captures_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4726,7 +4788,7 @@ fn site_bound(
     mask
 }
 
-fn site_target_scan(
+pub fn site_target_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -4805,7 +4867,7 @@ fn is_site(
             && !indirect_targets(in program, in inline, in fns, fi, in env, x).is_empty())
 }
 
-fn inner_env_scan(
+pub fn inner_env_scan(
     in program: Program,
     in inline: ChunkSeq[u64],
     in fns: ChunkSeq[u64],
@@ -5033,7 +5095,7 @@ fn indirect_call_insts(
     }
 }
 
-fn stored_closures_scan(
+pub fn stored_closures_scan(
     in program: Program,
     in ctx: Ctx,
     assign: u32,
@@ -5189,7 +5251,7 @@ fn stored_call_insts(
     }
 }
 
-fn record_closures_scan(
+pub fn record_closures_scan(
     in program: Program,
     in names: Names,
     in inline: ChunkSeq[u64],

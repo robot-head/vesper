@@ -33,7 +33,7 @@ use self::recording::{
     widget_sub,
     widget_sub_count,
 };
-use self::util::{dec, event_valid, inc, op, property_valid};
+use self::util::{dec, event_valid, fits, inc, op, property_valid};
 
 // Recorded event tags (Op in lib.ves, decoded by src/ported/codec.rs);
 // constants, not code functions, so that `record` inlines them.
@@ -84,6 +84,9 @@ pub fn patch_bind_slot(
     if vtag == ValueTag::Text && tlen > lim.text {
         return budget(Budget::Text);
     }
+    if vtag == ValueTag::Text && !fits(tstart, tlen, text.len()) {
+        return invalid(Invalid::Property);
+    }
     let at = if vtag == ValueTag::Text {
         push_text(inout s, in text, tstart, tlen)
     } else {
@@ -130,6 +133,9 @@ pub fn patch_set_slot(
     }
     if vtag == ValueTag::Text && tlen > lim.text {
         return budget(Budget::Text);
+    }
+    if vtag == ValueTag::Text && !fits(tstart, tlen, text.len()) {
+        return invalid(Invalid::Property);
     }
     let same = if old.tag != vtag {
         false
@@ -357,5 +363,213 @@ pub fn patch_children(
         let dest = move_target(in s, parent, at, to);
         move_edge(inout s, at, dest);
         record(inout s, lim, op(EV_CHILD_MOVED, parent, child, index, to))
+    }
+}
+
+test {
+    use self::{Recorder, recorder_new, recorder_apply};
+    use self::winui::{winui_stage, winui_text_bytes};
+    use self::codes::{Prop};
+    const SP_SESSION: u64 = 27;
+    const SP_ROOT: u64 = 41;
+    const SP_SLOT: u64 = 42;
+    const SP_LIMIT: u64 = 16;
+    const SP_PATCH: u64 = 10;
+    const SP_BIND: u64 = SP_PATCH *% 2;
+
+    fn new_slot_recorder() -> Recorder {
+        let limits = [SP_LIMIT; 8];
+        recorder_new(in limits[0..8])
+    }
+
+    fn mount_slot_words(start: u64, len: u64) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.resize(SP_PATCH *% 3, 0);
+        words.try_set(0, OpTag::Create);
+        words.try_set(1, SP_SESSION);
+        words.try_set(2, SP_ROOT);
+        words.try_set(3, WidgetKind::Text);
+        words.try_set(SP_PATCH, OpTag::SetRoot);
+        words.try_set(SP_PATCH +% 1, 1);
+        words.try_set(SP_PATCH +% 2, SP_SESSION);
+        words.try_set(SP_PATCH +% 3, SP_ROOT);
+        words.try_set(SP_BIND, OpTag::BindSlot);
+        words.try_set(SP_BIND +% 1, SP_SESSION);
+        words.try_set(SP_BIND +% 2, SP_ROOT);
+        words.try_set(SP_BIND +% 3, Prop::Text);
+        words.try_set(SP_BIND +% 4, SP_SESSION);
+        words.try_set(SP_BIND +% 5, SP_SLOT);
+        words.try_set(SP_BIND +% 6, ValueTag::Text);
+        words.try_set(SP_BIND +% 8, start);
+        words.try_set(SP_BIND +% 9, len);
+        words
+    }
+
+    fn set_slot_words(start: u64, len: u64) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.resize(SP_PATCH, 0);
+        words.try_set(0, OpTag::SetSlot);
+        words.try_set(1, SP_SESSION);
+        words.try_set(2, SP_SLOT);
+        words.try_set(3, ValueTag::Text);
+        words.try_set(5, start);
+        words.try_set(6, len);
+        words
+    }
+
+    fn bad_slot_range() -> Option[BackendFault] {
+        Option::Some(BackendFault::Invalid(Invalid::Property))
+    }
+
+    fn has_text(in rec: Recorder, in expected: Slice[u8]) -> bool {
+        match winui_text_bytes(in rec, SP_SESSION, SP_SLOT) {
+            Option::Some(bytes) => bytes.as_slice().eq(in expected),
+            Option::None => false,
+        }
+    }
+
+    fn fresh(in rec: Recorder) -> bool {
+        rec.st.revision == 0
+            && !rec.st.has_session
+            && !rec.st.has_root
+            && rec.st.high_water == 0
+            && rec.st.nwidgets == 0
+            && rec.st.nslots == 0
+            && rec.st.text.is_empty()
+            && rec.st.events.is_empty()
+    }
+
+    fn original_slot(in rec: Recorder) -> bool {
+        rec.st.revision == 1
+            && rec.st.root == SP_ROOT
+            && rec.st.nslots == 1
+            && rec.st.high_water == SP_SLOT
+            && rec.st.events.len() == 3
+            && has_text(in rec, in "old".as_bytes())
+    }
+
+    fn slot_span_case(start: u64, len: u64) -> bool {
+        let text = "abc".as_bytes();
+        let valid = start <= text.len() && len <= text.len() -% start;
+        let mut rec = new_slot_recorder();
+        let mount = mount_slot_words(start, len);
+        let fault = recorder_apply(inout rec, SP_SESSION, 0, 1, in mount.as_slice(), in text);
+        if valid {
+            if fault != Option::None
+                || rec.st.revision != 1
+                || !has_text(in rec, in text[start..start +% len])
+            {
+                return false;
+            }
+        } else {
+            if fault != bad_slot_range() || !fresh(in rec) {
+                return false;
+            }
+            let retry = mount_slot_words(0, 3);
+            if recorder_apply(inout rec, SP_SESSION, 0, 1, in retry.as_slice(), in text)
+                != Option::None
+                || !has_text(in rec, in text)
+            {
+                return false;
+            }
+        }
+        let mut live = new_slot_recorder();
+        let original = mount_slot_words(0, 3);
+        if recorder_apply(inout live, SP_SESSION, 0, 1, in original.as_slice(), in "old".as_bytes())
+            != Option::None
+        {
+            return false;
+        }
+        let write = set_slot_words(start, len);
+        let staged = winui_stage(in live, SP_SESSION, 1, 2, in write.as_slice(), in text);
+        if valid {
+            match staged {
+                Result::Ok(next) =>
+                    if next.st.revision != 2 || !has_text(in next, in text[start..start +% len])
+                {
+                    return false;
+                },
+                Result::Err(_) => return false,
+            }
+        } else {
+            match staged {
+                Result::Err(fault) => if Option::Some(fault) != bad_slot_range() {
+                    return false;
+                },
+                Result::Ok(_) => return false,
+            }
+        }
+        if !original_slot(in live) {
+            return false;
+        }
+        let fault = recorder_apply(inout live, SP_SESSION, 1, 2, in write.as_slice(), in text);
+        if valid {
+            fault == Option::None
+                && live.st.revision == 2
+                && has_text(in live, in text[start..start +% len])
+        } else {
+            if fault != bad_slot_range() || !original_slot(in live) {
+                return false;
+            }
+            let retry = set_slot_words(0, 2);
+            recorder_apply(inout live, SP_SESSION, 1, 2, in retry.as_slice(), in "ok".as_bytes())
+                == Option::None
+                && live.st.revision == 2
+                && has_text(in live, in "ok".as_bytes())
+        }
+    }
+
+    fn test_slot_text_ranges_are_validated_before_publication() -> bool {
+        for start in 0..6 {
+            for len in 0..6 {
+                if !slot_span_case(start, len) {
+                    return false;
+                }
+            }
+        }
+        slot_span_case(MAX_U64, 0) && slot_span_case(MAX_U64, 1)
+    }
+
+    fn test_slot_text_range_preserves_budget_priority_and_nontext_tags() -> bool {
+        let mut rec = new_slot_recorder();
+        let oversized = mount_slot_words(MAX_U64, SP_LIMIT +% 1);
+        if recorder_apply(inout rec, SP_SESSION, 0, 1, in oversized.as_slice(), in "".as_bytes())
+            != Option::Some(BackendFault::Budget(Budget::Text))
+            || !fresh(in rec)
+        {
+            return false;
+        }
+        let mut boolean = mount_slot_words(MAX_U64, MAX_U64);
+        boolean.try_set(SP_BIND +% 3, Prop::Enabled);
+        boolean.try_set(SP_BIND +% 6, ValueTag::Bool);
+        boolean.try_set(SP_BIND +% 7, 1);
+        if recorder_apply(inout rec, SP_SESSION, 0, 1, in boolean.as_slice(), in "".as_bytes())
+            != Option::None
+            || rec.st.revision != 1
+            || rec.st.nslots != 1
+            || !rec.st.text.is_empty()
+        {
+            return false;
+        }
+        let mut set_bool = set_slot_words(MAX_U64, MAX_U64);
+        set_bool.try_set(3, ValueTag::Bool);
+        if recorder_apply(inout rec, SP_SESSION, 1, 2, in set_bool.as_slice(), in "".as_bytes())
+            != Option::None
+            || rec.st.revision != 2
+            || !rec.st.text.is_empty()
+        {
+            return false;
+        }
+        let mut live = new_slot_recorder();
+        let valid = mount_slot_words(0, 3);
+        if recorder_apply(inout live, SP_SESSION, 0, 1, in valid.as_slice(), in "old".as_bytes())
+            != Option::None
+        {
+            return false;
+        }
+        let oversized_set = set_slot_words(MAX_U64, SP_LIMIT +% 1);
+        recorder_apply(inout live, SP_SESSION, 1, 2, in oversized_set.as_slice(), in "".as_bytes())
+            == Option::Some(BackendFault::Budget(Budget::Text))
+            && original_slot(in live)
     }
 }

@@ -6,6 +6,7 @@ use @vesper/check-data::names::{Names, SEQUENCE_IS_EMPTY};
 use @vesper/check-data::types::{TyKind, TyMode, TyPass, Types, default_type, display};
 use @vesper/check-data::util::{add, inc, n32, return_vector, take_vector, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::{Bounds, bounds_new, is_copy_type, set_by_symbol};
+use @vesper/place-ir::Program;
 use @vesper/place-ir-lower::ast::{
     Ast as LowerAst,
     BLOCK_STATEMENT_PATTERN_OFFSET,
@@ -34,7 +35,7 @@ use @vesper/place-ir-lower::lower::{
     outer_written_names,
 };
 use @vesper/place-ir-lower::ops::{is_seq_type, is_slice_type, resolve_seq_call, resolve_tiled};
-use @vesper/place-ir::codes::{Lit, Pat};
+use @vesper/place-ir::codes::{Lit, Op, Pat};
 use self::ast::{
     Ast,
     EffDecl,
@@ -118,6 +119,7 @@ use self::cfg::{
     POP,
     RESERVE,
     RESIZE,
+    SEQ_RECEIVER_PASS,
     STRING_AS_BYTES,
     STRING_LEN,
     STRING_PUSH,
@@ -1932,6 +1934,37 @@ fn collect_handle_routes(
     }
 }
 
+fn lends_mutable_view(in names: Names, method: u32) -> bool {
+    spells(in names, method, in "try_get_mut") || spells(in names, method, in "$checked_index_mut")
+}
+
+// Lend the receiver of each mutable element view `inout` in the blocks. The
+// CFG extractor reads an element and has no way to write one back, so it
+// leaves such a function to the structured extractor, which writes the loan
+// back or refuses it.
+pub fn mark_lent_views(in ast: LowerAst, in names: Names, inout program: Program) {
+    for i in 0..ast.exs.len() {
+        let call = ast.ex(i);
+        if widen_u64(call.kind) != X_CALL || call.n != 1 {
+            continue;
+        }
+        let field = ast.ex(call.a);
+        if widen_u64(field.kind) == X_FIELD && lends_mutable_view(in names, n32(field.b)) {
+            lend_view_at(inout program, call.s0, call.s1);
+        }
+    }
+}
+
+// The view of a call is the `Seq` instruction at the call's span.
+fn lend_view_at(inout program: Program, start: u64, end: u64) {
+    for i in 0..program.insts.len() {
+        let inst = program.inst(i);
+        if inst.op == Op::Seq && inst.s0 == start && inst.s1 == end {
+            program.ops.try_set(add(inst.a, SEQ_RECEIVER_PASS), widen_u64(TyPass::Inout));
+        }
+    }
+}
+
 // The lowered-source input has no separate element-view table. Recover the
 // checked mutable loan from the same receiver, method and place as the checker.
 fn mutable_view_match(inout low.{ctx, ast}: L, value: u64) -> bool {
@@ -1943,10 +1976,7 @@ fn mutable_view_match(inout low.{ctx, ast}: L, value: u64) -> bool {
     if widen_u64(field.kind) != X_FIELD || place_root(in low.ast, field.a) == NONE32 {
         return false;
     }
-    let method = n32(field.b);
-    if !spells(in low.ctx.names, method, in "try_get_mut")
-        && !spells(in low.ctx.names, method, in "$checked_index_mut")
-    {
+    if !lends_mutable_view(in low.ctx.names, n32(field.b)) {
         return false;
     }
     let receiver = low.ast.ex(field.a);

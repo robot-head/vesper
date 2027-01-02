@@ -27,8 +27,15 @@ use @vesper/ast::{
     none,
     type_at,
 };
+use @vesper/ast::ebpf_attrs::{LsmProgram, XdpArguments, XdpProgram, lsm_programs, xdp_programs};
 use @vesper/ast::lower::lower_source;
-use @vesper/ast::wire_views::{XDP_CONTEXT_NAME, XDP_VIEW_METHOD, xdp_context_items};
+use @vesper/ast::wire_views::{
+    XDP_CONTEXT_NAME,
+    XDP_VIEW_METHOD,
+    ebpf_target_items,
+    names_xdp_context,
+    wire_view_items,
+};
 use @vesper/check-data::input::Ctx;
 use @vesper/check-data::names::Names;
 use @vesper/check-data::types::TyKind;
@@ -38,7 +45,7 @@ use @vesper/check-lower-input::lowered_of;
 use @vesper/ebpf-backend::ebpf_backend_build_lowered;
 use @vesper/ebpf-backend::extra::{Extra, XEff, XFn, XOp, XParam, XWire, XWireField};
 use @vesper/place-ir-lower::lower::L;
-use self::wires::add_wires;
+use self::wires::{add_kernel_structs, add_wires};
 
 // `ItemNode.kind` of the module items the spans come from.
 const ITEM_ADT: u8 = 1;
@@ -48,6 +55,11 @@ const ITEM_IMPL: u8 = 4;
 // The `::` between the type and the method in an impl method's world key.
 const COLON: u8 = 58;
 const SEPARATOR_LEN: u64 = 2;
+
+// The entry `--target bpf` compiles when none is asked for.
+const DEFAULT_ENTRY: Str = "main";
+// The sections of LSM programs are `lsm/<hook>`.
+const LSM_PREFIX: Str = "lsm/";
 
 // A span the parsed module does not give (a declaration it does not name).
 const NO_SPAN: u64 = 0;
@@ -236,10 +248,10 @@ fn extra_of(
     inout l.{ctx.names, ast.effs, ast.eops, ast.fns, ast.pms, ctx.types, ctx.world.adts}: L,
     in a: Ast,
     in source: Str,
-    in entry: Str,
+    in entry: Slice[u8],
     in file: Str,
 ) -> Extra {
-    let entry_name = l.ctx.names.intern(in entry.as_bytes());
+    let entry_name = l.ctx.names.intern(in entry);
     let file_name = l.ctx.names.intern(in file.as_bytes());
     let mut extra = Extra {
         entry: entry_name,
@@ -260,6 +272,8 @@ fn extra_of(
         view_method: 0,
         wires: ChunkSeq::new[XWire](),
         wire_fields: ChunkSeq::new[XWireField](),
+        section: 0,
+        stack_budget: 0,
     };
     extra.source.extend(in source.as_bytes());
     for i in 0..l.ctx.world.adts.len() {
@@ -371,20 +385,23 @@ pub fn ebpf_build_source(
     inout tail: ChunkSeq[u8],
     inout code: u64,
 ) -> u64 {
-    let items = xdp_context_items(in source.as_bytes(), in a);
+    // A module that reads wire structs from bytes outside the kernel program
+    // gets the same declarations `check` gives it.
+    let mut items = wire_view_items(in source.as_bytes(), in a, in "");
+    items.push_str(in ebpf_target_items(in source.as_bytes(), in a).as_str());
     if items.is_empty() {
         return build_module(
             in source,
             in a,
+            in a,
             in entry,
             in file,
-            false,
             inout object,
             inout tail,
             inout code,
         );
     }
-    // The XDP context's declarations go after the source, so its spans stay.
+    // The target's declarations go after the source, so its spans stay.
     let mut text = String::new();
     text.push_str(in source);
     text.push_str(in "\n");
@@ -393,23 +410,105 @@ pub fn ebpf_build_source(
     build_module(
         in text.as_str(),
         in declared,
+        in a,
         in entry,
         in file,
-        true,
         inout object,
         inout tail,
         inout code,
     )
 }
 
-// Builds the module `a` of `source`; `context` when it declares the XDP
-// context.
-fn build_module(
+fn declares_function(in a: Ast, in name: Str) -> bool {
+    for k in 0..a.m_items.len() {
+        let item = item_node(in a, a.m_items.try_get(k).unwrap_or(none()));
+        if item.kind == ITEM_FUNCTION
+            && a.names.spells(widen_u64(fn_node(in a, item.node).name), in name.as_bytes())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+// The function `--target bpf` compiles: `entry`, or the module's one
+// `@xdp_prog` or `@lsm_prog` function when the default entry names no
+// function.
+fn chosen_entry(
     in source: Str,
     in a: Ast,
     in entry: Str,
+    in xdp: Slice[XdpProgram],
+    in lsm: Slice[LsmProgram],
+) -> ChunkSeq[u8] {
+    let mut chosen = ChunkSeq::new[u8]();
+    if entry == DEFAULT_ENTRY
+        && xdp.len() +% lsm.len() == 1
+        && !declares_function(in a, in DEFAULT_ENTRY)
+    {
+        if let Option::Some(program) = xdp.try_get(0) {
+            let name = program.function;
+            chosen.extend(in source.as_bytes()[name.start..name.end]);
+            return chosen;
+        }
+        if let Option::Some(program) = lsm.try_get(0) {
+            let name = program.function;
+            chosen.extend(in source.as_bytes()[name.start..name.end]);
+            return chosen;
+        }
+    }
+    chosen.extend(in entry.as_bytes());
+    chosen
+}
+
+// The section `lsm/<hook>` of the `@lsm_prog` function `entry`, if it is one.
+fn lsm_section(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in programs: Slice[LsmProgram],
+) -> Option[ChunkSeq[u8]] {
+    for k in 0..programs.len() {
+        let Option::Some(program) = programs.try_get(k) else {
+            continue;
+        };
+        let name = program.function;
+        if source[name.start..name.end].eq(in entry) {
+            let hook = program.hook;
+            let mut section = ChunkSeq::new[u8]();
+            section.extend(in LSM_PREFIX.as_bytes());
+            section.extend(in source[hook.start..hook.end]);
+            return Option::Some(section);
+        }
+    }
+    Option::None
+}
+
+// The arguments of the `@xdp_prog` function `entry`.
+fn arguments_of(
+    in source: Slice[u8],
+    in entry: Slice[u8],
+    in programs: Slice[XdpProgram],
+) -> Option[XdpArguments] {
+    for k in 0..programs.len() {
+        let Option::Some(program) = programs.try_get(k) else {
+            continue;
+        };
+        let name = program.function;
+        if source[name.start..name.end].eq(in entry) {
+            return Option::Some(program.arguments);
+        }
+    }
+    Option::None
+}
+
+// Builds the module `a` of `source`; `written` is it without the target's
+// declarations.
+fn build_module(
+    in source: Str,
+    in a: Ast,
+    in written: Ast,
+    in entry: Str,
     in file: Str,
-    context: bool,
     inout object: ChunkSeq[u8],
     inout tail: ChunkSeq[u8],
     inout code: u64,
@@ -422,9 +521,35 @@ fn build_module(
         Option::Some(l) => l,
         Option::None => return 1,
     };
-    let mut extra = extra_of(inout l, in a, in source, in entry, in file);
+    let programs = xdp_programs(in source.as_bytes());
+    let hooks = lsm_programs(in source.as_bytes());
+    let entry = chosen_entry(
+        in source,
+        in a,
+        in entry,
+        in programs.as_slice(),
+        in hooks.as_slice(),
+    );
+    let mut extra = extra_of(inout l, in a, in source, in entry.as_slice(), in file);
     add_wires(inout extra, inout l.ctx.names, in a);
-    if context {
+    add_kernel_structs(inout extra, inout l.ctx.names, in a, in written, in source.as_bytes());
+    let found = arguments_of(in source.as_bytes(), in entry.as_slice(), in programs.as_slice());
+    if let Option::Some(arguments) = found {
+        let written = arguments.section;
+        if written.end != written.start {
+            let section = source.as_bytes()[written.start..written.end];
+            extra.section = l.ctx.names.intern(in section);
+        }
+        extra.stack_budget = arguments.stack_budget;
+    }
+    if let Option::Some(section) = lsm_section(
+        in source.as_bytes(),
+        in entry.as_slice(),
+        in hooks.as_slice(),
+    ) {
+        extra.section = l.ctx.names.intern(in section.as_slice());
+    }
+    if names_xdp_context(in source.as_bytes()) {
         extra.packet_ctx = l.ctx.names.intern(in XDP_CONTEXT_NAME.as_bytes());
         extra.view_method = l.ctx.names.intern(in XDP_VIEW_METHOD.as_bytes());
     }

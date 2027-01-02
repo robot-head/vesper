@@ -1,0 +1,999 @@
+// Three replicas, the network between them and the client that drives them.
+// The client does what the live swarm's coordinator does, one message at a
+// time, so that a tier chooses the order of delivery and the faults. After
+// every request it reads the replica's state and holds it against Raft's
+// guarantees.
+use self::member::{Member, Torn, arm_torn_write, ask, restart, start};
+use @vesper-test/tempest-coordinator::json::{
+    Snapshot,
+    acknowledge,
+    append,
+    apply,
+    campaign,
+    cursor,
+    elect,
+    inspect,
+    prepare,
+    propose,
+    read_bool,
+    read_bytes,
+    read_prepared,
+    read_snapshot,
+    read_vote,
+    vote,
+};
+use @vesper-test/tempest-replica::fail::push_number;
+
+pub const NODES: u64 = 3;
+const QUORUM: u64 = 2;
+// How far the logical clock moves between two elections.
+const ROUND_NS: u64 = 50000;
+// Room between the kinds of choice in their numbering.
+const ID_STRIDE: u64 = 1024;
+// The kinds of choice, in the order their identifiers sort.
+const KIND_CAMPAIGN: u64 = 0;
+const KIND_DELIVER: u64 = 1;
+const KIND_DROP: u64 = 2;
+const KIND_REPLICATE: u64 = 3;
+const KIND_PROPOSE: u64 = 4;
+const KIND_RESTART: u64 = 5;
+const KIND_TEAR: u64 = 6;
+const KIND_ISOLATE: u64 = 7;
+const KIND_HEAL: u64 = 8;
+// A tear names a replica and one of its two disks.
+const DISKS_PER_REPLICA: u64 = 2;
+// FNV-1a.
+const HASH_OFFSET: u64 = 14695981039346656037;
+const HASH_PRIME: u64 = 1099511628211;
+// What a replica's history records besides its requests.
+const MARK_RESTART: u64 = 1;
+const MARK_TEAR_LOG: u64 = 2;
+const MARK_TEAR_WAL: u64 = 3;
+const SPACE: u8 = 32;
+
+// What a tier may do next.
+pub copy enum Choice {
+    Campaign(u64),
+    Deliver(u64),
+    Drop(u64),
+    // The leader sends its log to a peer.
+    Replicate(u64, u64),
+    Propose(u64),
+    Restart(u64),
+    Tear(u64, Torn),
+    Isolate(u64),
+    Heal,
+}
+
+pub copy struct Numbered {
+    pub id: u64,
+    pub choice: Choice,
+}
+
+// How often each thing may happen in one run.
+pub copy struct Budget {
+    pub campaigns: u64,
+    pub proposals: u64,
+    pub rounds: u64,
+    pub restarts: u64,
+    pub tears: u64,
+    pub drops: u64,
+    pub partitions: u64,
+}
+
+// The disks a restarted replica finds: the ones it left, or new empty ones,
+// which is what a disk that lied about a sync amounts to.
+pub copy enum Disks {
+    Kept,
+    Amnesia,
+}
+
+pub copy enum Violation {
+    TwoLeaders,
+    LostCommit,
+    LeaderMissingCommit,
+    RowsNotInLog,
+    Forgot,
+    Unbootable,
+    Malformed,
+    // A request ended a replica that had no fault armed.
+    Halted,
+}
+
+// How often a run got as far as each event, to show what it covered.
+pub copy struct Seen {
+    pub elections: u64,
+    pub commits: u64,
+    pub restarts: u64,
+    pub halts: u64,
+}
+
+copy enum Packet {
+    VoteRequest,
+    VoteGranted,
+    VoteRefused,
+    Append,
+    Appended,
+}
+
+copy struct Message {
+    packet: Packet,
+    from: u64,
+    to: u64,
+    // The term of the campaign or leader the message belongs to.
+    term: u64,
+    last: u64,
+    at: u64,
+    len: u64,
+}
+
+affine struct Slot {
+    id: u64,
+    member: Option[Member],
+    // The replica's state after its latest request.
+    held: Snapshot,
+    // Everything that reached the replica, hashed. Its state is a function of
+    // this.
+    history: u64,
+    // The term of its latest campaign, the votes it has and whether the client
+    // asked it to take the election.
+    campaign: u64,
+    votes: u64,
+    asked: bool,
+    // The term it leads, or zero.
+    leads: u64,
+    torn: bool,
+}
+
+pub affine struct World {
+    first: Slot,
+    second: Slot,
+    third: Slot,
+    messages: ChunkSeq[Message],
+    bytes: ChunkSeq[u8],
+    disks: Disks,
+    used: Budget,
+    // The node cut off from the others, or `NODES`.
+    isolated: u64,
+    // The terms and winners of every election.
+    terms: ChunkSeq[u64],
+    winners: ChunkSeq[u64],
+    // The longest committed log any replica has reported.
+    record_terms: ChunkSeq[u64],
+    record_cmds: ChunkSeq[u64],
+    pub violation: Option[Violation],
+    pub seen: Seen,
+}
+
+fn empty_snapshot() -> Snapshot {
+    Snapshot {
+        term: 0,
+        voted_for: Option::None,
+        log_terms: ChunkSeq::new[u64](),
+        log_cmds: ChunkSeq::new[u64](),
+        committed: 0,
+        values: ChunkSeq::new[u64](),
+    }
+}
+
+fn fold(hash: u64, word: u64) -> u64 {
+    (hash ^ word) *% HASH_PRIME
+}
+
+fn fold_bytes(hash: u64, in bytes: Slice[u8]) -> u64 {
+    let mut acc = fold(hash, bytes.len());
+    for byte in bytes {
+        acc = fold(acc, widen_u64(byte));
+    }
+    acc
+}
+
+fn slot(id: u64) -> Slot eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    Slot {
+        id,
+        member: start(NODES, id),
+        held: empty_snapshot(),
+        history: HASH_OFFSET,
+        campaign: 0,
+        votes: 0,
+        asked: false,
+        leads: 0,
+        torn: false,
+    }
+}
+
+pub fn world(disks: Disks) -> World eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    World {
+        first: slot(0),
+        second: slot(1),
+        third: slot(2),
+        messages: ChunkSeq::new[Message](),
+        bytes: ChunkSeq::new[u8](),
+        disks,
+        used: Budget {
+            campaigns: 0,
+            proposals: 0,
+            rounds: 0,
+            restarts: 0,
+            tears: 0,
+            drops: 0,
+            partitions: 0,
+        },
+        isolated: NODES,
+        terms: ChunkSeq::new[u64](),
+        winners: ChunkSeq::new[u64](),
+        record_terms: ChunkSeq::new[u64](),
+        record_cmds: ChunkSeq::new[u64](),
+        violation: Option::None,
+        seen: Seen { elections: 0, commits: 0, restarts: 0, halts: 0 },
+    }
+}
+
+// Sends `request` to the slot's replica and returns its reply, or `None` when
+// the request ended it.
+fn call(inout s.{history, member}: Slot, in request: Slice[u8]) -> Option[ChunkSeq[u8]]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    s.history = fold_bytes(s.history, in request);
+    let Option::Some(taken) = replace(inout s.member, Option::None) else {
+        return Option::None;
+    };
+    let mut member = taken;
+    let reply = ask(inout member, in request);
+    s.member = Option::Some(member);
+    reply
+}
+
+// The replica's state as it reports it, which changes nothing in it.
+fn look(inout s.{member}: Slot) -> Option[Snapshot] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let Option::Some(taken) = replace(inout s.member, Option::None) else {
+        return Option::None;
+    };
+    let mut member = taken;
+    let request = inspect();
+    let reply = ask(inout member, in request.as_slice());
+    s.member = Option::Some(member);
+    let Option::Some(bytes) = reply else {
+        return Option::None;
+    };
+    let mut c = cursor(sink bytes);
+    match read_snapshot(inout c) {
+        Result::Ok(found) => Option::Some(found),
+        Result::Err(_) => Option::None,
+    }
+}
+
+fn starts_with(in all: Slice[u64], in prefix: Slice[u64]) -> bool {
+    if prefix.len() > all.len() {
+        return false;
+    }
+    for i in 0..prefix.len() {
+        if all.try_get(i).unwrap_or(0) != prefix.try_get(i).unwrap_or(1) {
+            return false;
+        }
+    }
+    true
+}
+
+fn equal(in a: Slice[u64], in b: Slice[u64]) -> bool {
+    a.len() == b.len() && starts_with(in a, in b)
+}
+
+// What a replica must still know after a restart. `between` requests it keeps
+// everything it held; `during` one, it keeps what it had already answered for:
+// its term, its vote in that term and its applied rows.
+fn remembers(in before: Snapshot, in after: Snapshot, during: bool) -> bool {
+    if after.term < before.term
+        || !starts_with(in after.values.as_slice(), in before.values.as_slice())
+    {
+        return false;
+    }
+    if after.term == before.term
+        && before.voted_for.is_some()
+        && after.voted_for != before.voted_for
+    {
+        return false;
+    }
+    during
+        || (after.term == before.term
+            && after.voted_for == before.voted_for
+            && equal(in after.log_terms.as_slice(), in before.log_terms.as_slice())
+            && equal(in after.log_cmds.as_slice(), in before.log_cmds.as_slice())
+            && equal(in after.values.as_slice(), in before.values.as_slice()))
+}
+
+// Cuts the replica's power and boots it again. `during` says that a request
+// ended it.
+fn reboot(
+    inout s.{asked, history, leads, member, torn, id}: Slot,
+    disks: Disks,
+    during: bool,
+) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    s.history = fold(s.history, MARK_RESTART);
+    s.leads = 0;
+    s.torn = false;
+    s.asked = true;
+    let Option::Some(taken) = replace(inout s.member, Option::None) else {
+        return Option::Some(Violation::Unbootable);
+    };
+    s.member = match disks {
+        Disks::Kept => restart(sink taken, NODES, s.id),
+        Disks::Amnesia => start(NODES, s.id),
+    };
+    Option::None
+}
+
+// Restarts the replica and, when it kept its disks, checks what it kept.
+fn crash(
+    inout s.{asked, held, history, id, leads, member, torn}: Slot,
+    disks: Disks,
+    during: bool,
+) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    if let Option::Some(found) = reboot(inout s, disks, during) {
+        return Option::Some(found);
+    }
+    let Option::Some(after) = look(inout s) else {
+        return Option::Some(Violation::Unbootable);
+    };
+    let kept = match disks {
+        Disks::Kept => remembers(in s.held, in after, during),
+        Disks::Amnesia => true,
+    };
+    s.held = after;
+    if kept {
+        Option::None
+    } else {
+        Option::Some(Violation::Forgot)
+    }
+}
+
+// Holds the replica's state against the committed record, which grows with
+// what it reports.
+fn agree(
+    in held: Snapshot,
+    inout record_terms: ChunkSeq[u64],
+    inout record_cmds: ChunkSeq[u64],
+) -> Option[Violation] {
+    let committed = held.committed;
+    if committed > held.log_cmds.len() || held.values.len() > committed {
+        return Option::Some(Violation::LostCommit);
+    }
+    if !starts_with(in held.log_cmds.as_slice(), in held.values.as_slice()) {
+        return Option::Some(Violation::RowsNotInLog);
+    }
+    for i in 0..committed {
+        let term = held.log_terms.try_get(i).unwrap_or(0);
+        let cmd = held.log_cmds.try_get(i).unwrap_or(0);
+        if i < record_cmds.len() {
+            if record_terms.try_get(i).unwrap_or(0) != term
+                || record_cmds.try_get(i).unwrap_or(0) != cmd
+            {
+                return Option::Some(Violation::LostCommit);
+            }
+        } else {
+            record_terms.push(term);
+            record_cmds.push(cmd);
+        }
+    }
+    Option::None
+}
+
+fn post(
+    inout messages: ChunkSeq[Message],
+    inout arena: ChunkSeq[u8],
+    packet: Packet,
+    from: u64,
+    to: u64,
+    term: u64,
+    last: u64,
+    in frame: Slice[u8],
+) {
+    messages.push(Message { packet, from, to, term, last, at: arena.len(), len: frame.len() });
+    arena.extend(in frame);
+}
+
+fn isolated_from(isolated: u64, a: u64, b: u64) -> bool {
+    (isolated == a) != (isolated == b)
+}
+
+fn in_flight(in messages: Slice[Message], a: u64, b: u64) -> bool {
+    for m in messages {
+        let replication = m.packet == Packet::Append || m.packet == Packet::Appended;
+        if replication && ((m.from == a && m.to == b) || (m.from == b && m.to == a)) {
+            return true;
+        }
+    }
+    false
+}
+
+fn packet_word(packet: Packet) -> u64 {
+    match packet {
+        Packet::VoteRequest => 1,
+        Packet::VoteGranted => 2,
+        Packet::VoteRefused => 3,
+        Packet::Append => 4,
+        Packet::Appended => 5,
+    }
+}
+
+fn slot_word(hash: u64, in s: Slot) -> u64 {
+    let mut acc = fold(hash, s.history);
+    acc = fold(acc, s.campaign);
+    acc = fold(acc, s.votes);
+    acc = fold(acc, s.leads);
+    acc = fold(acc, if s.asked { 1 } else { 0 });
+    fold(acc, if s.torn { 1 } else { 0 })
+}
+
+// A digest of everything that decides what can happen next. The order of the
+// messages in flight does not.
+pub fn fingerprint(in w: World) -> u64 {
+    let mut hash = slot_word(
+        slot_word(slot_word(HASH_OFFSET, in w.first), in w.second),
+        in w.third,
+    );
+    let mut network: u64 = 0;
+    for m in w.messages.as_slice() {
+        let mut one = fold(HASH_OFFSET, packet_word(m.packet));
+        one = fold(one, m.from);
+        one = fold(one, m.to);
+        one = fold(one, m.term);
+        one = fold(one, m.last);
+        let end = m.at +% m.len;
+        one = fold_bytes(one, in w.bytes.as_slice()[m.at..end]);
+        network = network +% one;
+    }
+    hash = fold(hash, network);
+    hash = fold(hash, w.used.campaigns);
+    hash = fold(hash, w.used.proposals);
+    hash = fold(hash, w.used.rounds);
+    hash = fold(hash, w.used.restarts);
+    hash = fold(hash, w.used.tears);
+    hash = fold(hash, w.used.drops);
+    hash = fold(hash, w.used.partitions);
+    fold(hash, w.isolated)
+}
+
+fn offer(inout list: ChunkSeq[Numbered], kind: u64, sub: u64, choice: Choice) {
+    list.push(Numbered { id: kind *% ID_STRIDE +% sub, choice });
+}
+
+fn leads(in w: World, id: u64) -> u64 {
+    match id {
+        0 => w.first.leads,
+        1 => w.second.leads,
+        _ => w.third.leads,
+    }
+}
+
+fn torn(in w: World, id: u64) -> bool {
+    match id {
+        0 => w.first.torn,
+        1 => w.second.torn,
+        _ => w.third.torn,
+    }
+}
+
+// The choices open in `w`, in ascending id order.
+pub fn enabled(in w: World, budget: Budget) -> ChunkSeq[Numbered] {
+    let mut list = ChunkSeq::new[Numbered]();
+    if w.used.campaigns < budget.campaigns {
+        for i in 0..NODES {
+            offer(inout list, KIND_CAMPAIGN, i, Choice::Campaign(i));
+        }
+    }
+    for i in 0..w.messages.len() {
+        if let Option::Some(m) = w.messages.try_get(i) {
+            if !isolated_from(w.isolated, m.from, m.to) {
+                offer(inout list, KIND_DELIVER, i, Choice::Deliver(i));
+            }
+        }
+    }
+    if w.used.drops < budget.drops {
+        for i in 0..w.messages.len() {
+            offer(inout list, KIND_DROP, i, Choice::Drop(i));
+        }
+    }
+    if w.used.rounds < budget.rounds {
+        for l in 0..NODES {
+            for p in 0..NODES {
+                if l != p && leads(in w, l) != 0 && !in_flight(in w.messages.as_slice(), l, p) {
+                    offer(inout list, KIND_REPLICATE, l *% NODES +% p, Choice::Replicate(l, p));
+                }
+            }
+        }
+    }
+    if w.used.proposals < budget.proposals {
+        for l in 0..NODES {
+            if leads(in w, l) != 0 {
+                offer(inout list, KIND_PROPOSE, l, Choice::Propose(l));
+            }
+        }
+    }
+    if w.used.restarts < budget.restarts {
+        for i in 0..NODES {
+            offer(inout list, KIND_RESTART, i, Choice::Restart(i));
+        }
+    }
+    if w.used.tears < budget.tears {
+        for i in 0..NODES {
+            if !torn(in w, i) {
+                let log = i *% DISKS_PER_REPLICA;
+                offer(inout list, KIND_TEAR, log, Choice::Tear(i, Torn::RaftLog));
+                offer(inout list, KIND_TEAR, log +% 1, Choice::Tear(i, Torn::QuarryWal));
+            }
+        }
+    }
+    if w.isolated == NODES {
+        if w.used.partitions < budget.partitions {
+            for i in 0..NODES {
+                offer(inout list, KIND_ISOLATE, i, Choice::Isolate(i));
+            }
+        }
+    } else {
+        offer(inout list, KIND_HEAL, 0, Choice::Heal);
+    }
+    list
+}
+
+// A request ended the replica, as it would end its process. That is a
+// violation unless a torn write was armed. It restarts.
+fn halt(
+    inout s.{asked, held, history, id, leads, member, torn}: Slot,
+    disks: Disks,
+    inout seen.{halts}: Seen,
+) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    seen.halts = seen.halts +% 1;
+    if !s.torn {
+        return Option::Some(Violation::Halted);
+    }
+    crash(inout s, disks, true)
+}
+
+// What one delivered or issued request does to the client: the replica's
+// reply is posted to the network, and its state is checked.
+fn handle_on(
+    inout s: Slot,
+    inout w_messages: ChunkSeq[Message],
+    inout arena: ChunkSeq[u8],
+    inout seen.{elections, halts, restarts}: Seen,
+    disks: Disks,
+    task: Task,
+    now: u64,
+) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    match task {
+        Task::Campaign(term) => {
+            s.campaign = term;
+            s.votes = 1;
+            s.asked = false;
+            s.leads = 0;
+            let Option::Some(reply) = call(inout s, in campaign(term).as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let mut c = cursor(sink reply);
+            let Result::Ok(frame) = read_bytes(inout c) else {
+                return Option::Some(Violation::Malformed);
+            };
+            for peer in 0..NODES {
+                if peer != s.id {
+                    post(
+                        inout w_messages,
+                        inout arena,
+                        Packet::VoteRequest,
+                        s.id,
+                        peer,
+                        term,
+                        0,
+                        in frame.as_slice(),
+                    );
+                }
+            }
+        },
+        Task::Vote(m) => {
+            let end = m.at +% m.len;
+            let request = vote(in arena.as_slice()[m.at..end]);
+            let Option::Some(reply) = call(inout s, in request.as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let mut c = cursor(sink reply);
+            let Result::Ok(answer) = read_vote(inout c) else {
+                return Option::Some(Violation::Malformed);
+            };
+            let packet = if answer.granted && answer.term == m.term {
+                Packet::VoteGranted
+            } else {
+                Packet::VoteRefused
+            };
+            let nothing = ChunkSeq::new[u8]();
+            post(
+                inout w_messages,
+                inout arena,
+                packet,
+                s.id,
+                m.from,
+                answer.term,
+                0,
+                in nothing.as_slice(),
+            );
+        },
+        Task::Elect(votes) => {
+            let Option::Some(reply) = call(inout s, in elect(votes, now).as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let mut c = cursor(sink reply);
+            let Result::Ok(won) = read_bool(inout c) else {
+                return Option::Some(Violation::Malformed);
+            };
+            if won {
+                seen.elections = seen.elections +% 1;
+            }
+        },
+        Task::Prepare(peer) => {
+            let Option::Some(reply) = call(
+                inout s,
+                in prepare(wrapping_u32(peer)).as_slice(),
+            ) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let mut c = cursor(sink reply);
+            let Result::Ok(prepared) = read_prepared(inout c) else {
+                return Option::Some(Violation::Malformed);
+            };
+            post(
+                inout w_messages,
+                inout arena,
+                Packet::Append,
+                s.id,
+                peer,
+                s.leads,
+                prepared.last,
+                in prepared.batch.as_slice(),
+            );
+        },
+        Task::Append(m) => {
+            let end = m.at +% m.len;
+            let request = append(in arena.as_slice()[m.at..end]);
+            let Option::Some(reply) = call(inout s, in request.as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let mut c = cursor(sink reply);
+            let Result::Ok(frame) = read_bytes(inout c) else {
+                return Option::Some(Violation::Malformed);
+            };
+            post(
+                inout w_messages,
+                inout arena,
+                Packet::Appended,
+                s.id,
+                m.from,
+                m.term,
+                m.last,
+                in frame.as_slice(),
+            );
+            let Option::Some(_) = call(inout s, in apply().as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+        },
+        Task::Appended(m) => {
+            let end = m.at +% m.len;
+            let request = acknowledge(
+                wrapping_u32(m.from),
+                m.last,
+                now,
+                in arena.as_slice()[m.at..end],
+            );
+            let Option::Some(_) = call(inout s, in request.as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+            let Option::Some(_) = call(inout s, in apply().as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+        },
+        Task::Propose(value) => {
+            let Option::Some(_) = call(inout s, in propose(value).as_slice()) else {
+                return halt(inout s, disks, inout seen);
+            };
+        },
+        Task::Restart => {
+            seen.restarts = seen.restarts +% 1;
+            return crash(inout s, disks, false);
+        },
+    }
+    Option::None
+}
+
+// One thing for one replica to do.
+copy enum Task {
+    Campaign(u64),
+    Vote(Message),
+    Elect(u64),
+    Prepare(u64),
+    Append(Message),
+    Appended(Message),
+    Propose(u64),
+    Restart,
+}
+
+// Runs `task` on the slot and checks what the replica then reports.
+fn run_on(
+    inout s: Slot,
+    inout w_messages: ChunkSeq[Message],
+    inout arena: ChunkSeq[u8],
+    inout seen: Seen,
+    inout record_terms: ChunkSeq[u64],
+    inout record_cmds: ChunkSeq[u64],
+    inout terms: ChunkSeq[u64],
+    inout winners: ChunkSeq[u64],
+    disks: Disks,
+    task: Task,
+    now: u64,
+) -> Option[Violation] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let elected = seen.elections;
+    if let Option::Some(found) = handle_on(
+        inout s,
+        inout w_messages,
+        inout arena,
+        inout seen,
+        disks,
+        task,
+        now,
+    ) {
+        return Option::Some(found);
+    }
+    let Option::Some(state) = look(inout s) else {
+        return Option::Some(Violation::Unbootable);
+    };
+    if state.committed > s.held.committed {
+        seen.commits = seen.commits +% 1;
+    }
+    s.held = state;
+    // A replica that has moved to a later term no longer leads.
+    if s.held.term != s.leads {
+        s.leads = 0;
+    }
+    if let Option::Some(found) = agree(in s.held, inout record_terms, inout record_cmds) {
+        return Option::Some(found);
+    }
+    if seen.elections > elected {
+        // The term it leads is the one it is in, whatever term it campaigned in.
+        s.leads = s.held.term;
+        for i in 0..terms.len() {
+            if terms.try_get(i).unwrap_or(0) == s.leads && winners.try_get(i).unwrap_or(0) != s.id {
+                return Option::Some(Violation::TwoLeaders);
+            }
+        }
+        terms.push(s.leads);
+        winners.push(s.id);
+        if !starts_with(in s.held.log_cmds.as_slice(), in record_cmds.as_slice()) {
+            return Option::Some(Violation::LeaderMissingCommit);
+        }
+    }
+    Option::None
+}
+
+fn perform(
+    inout w.{
+        bytes,
+        first,
+        messages,
+        record_cmds,
+        record_terms,
+        second,
+        seen,
+        terms,
+        third,
+        violation,
+        winners,
+        disks,
+        used.campaigns
+    }: World,
+    id: u64,
+    task: Task,
+) eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let now = w.used.campaigns *% ROUND_NS;
+    let disks = w.disks;
+    let found = if id == 0 {
+        run_on(
+            inout w.first,
+            inout w.messages,
+            inout w.bytes,
+            inout w.seen,
+            inout w.record_terms,
+            inout w.record_cmds,
+            inout w.terms,
+            inout w.winners,
+            disks,
+            task,
+            now,
+        )
+    } else if id == 1 {
+        run_on(
+            inout w.second,
+            inout w.messages,
+            inout w.bytes,
+            inout w.seen,
+            inout w.record_terms,
+            inout w.record_cmds,
+            inout w.terms,
+            inout w.winners,
+            disks,
+            task,
+            now,
+        )
+    } else {
+        run_on(
+            inout w.third,
+            inout w.messages,
+            inout w.bytes,
+            inout w.seen,
+            inout w.record_terms,
+            inout w.record_cmds,
+            inout w.terms,
+            inout w.winners,
+            disks,
+            task,
+            now,
+        )
+    };
+    if let Option::Some(violation) = found {
+        w.violation = Option::Some(violation);
+    }
+}
+
+// Counts a vote at its candidate. True when it now has a quorum it has not
+// yet been asked to use.
+fn tally(inout s.{asked, votes, campaign}: Slot, m: Message) -> Option[u64] {
+    if m.packet != Packet::VoteGranted || m.term != s.campaign {
+        return Option::None;
+    }
+    s.votes = s.votes +% 1;
+    if s.asked || s.votes < QUORUM {
+        return Option::None;
+    }
+    s.asked = true;
+    Option::Some(s.votes)
+}
+
+fn remove(inout messages: ChunkSeq[Message], at: u64) -> Option[Message] {
+    let found = messages.try_get(at);
+    if found.is_some() {
+        if let Option::Some(last) = messages.pop() {
+            if at < messages.len() {
+                let _ = messages.try_set(at, last);
+            }
+        }
+    }
+    found
+}
+
+fn deliver(
+    inout w.{
+        bytes,
+        disks,
+        first,
+        messages,
+        record_cmds,
+        record_terms,
+        second,
+        seen,
+        terms,
+        third,
+        used.campaigns,
+        violation,
+        winners
+    }: World,
+    at: u64,
+) eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let Option::Some(m) = remove(inout w.messages, at) else {
+        return;
+    };
+    match m.packet {
+        Packet::VoteRequest => perform(inout w, m.to, Task::Vote(m)),
+        Packet::VoteGranted | Packet::VoteRefused => {
+            let quorum = if m.to == 0 {
+                tally(inout w.first, m)
+            } else if m.to == 1 {
+                tally(inout w.second, m)
+            } else {
+                tally(inout w.third, m)
+            };
+            if let Option::Some(votes) = quorum {
+                perform(inout w, m.to, Task::Elect(votes));
+            }
+        },
+        Packet::Append => perform(inout w, m.to, Task::Append(m)),
+        Packet::Appended => perform(inout w, m.to, Task::Appended(m)),
+    }
+}
+
+fn arm(inout s.{history, member, torn}: Slot, at: Torn) {
+    let Option::Some(taken) = replace(inout s.member, Option::None) else {
+        return;
+    };
+    let mut member = taken;
+    arm_torn_write(inout member, at);
+    s.member = Option::Some(member);
+    s.torn = true;
+    s.history = fold(
+        s.history,
+        match at {
+            Torn::RaftLog => MARK_TEAR_LOG,
+            Torn::QuarryWal => MARK_TEAR_WAL,
+        },
+    );
+}
+
+impl World {
+    pub fn in_flight_count(in self) -> u64 {
+        self.messages.len()
+    }
+}
+
+fn number(inout line: ChunkSeq[u8], value: Option[u64]) {
+    if let Option::Some(n) = value {
+        line.push(SPACE);
+        push_number(inout line, n);
+    }
+}
+
+// The choice as a line of a failing run's trace. Replicas are numbered from 0;
+// a delivery or a drop names the slot of the message in the network.
+pub fn describe(choice: Choice, inout line: ChunkSeq[u8]) {
+    let none: Option[u64] = Option::None;
+    let (name, first, second) = match choice {
+        Choice::Campaign(id) => ("campaign", Option::Some(id), none),
+        Choice::Deliver(at) => ("deliver", Option::Some(at), none),
+        Choice::Drop(at) => ("drop", Option::Some(at), none),
+        Choice::Replicate(leader, peer) => ("replicate", Option::Some(leader), Option::Some(peer)),
+        Choice::Propose(leader) => ("propose", Option::Some(leader), none),
+        Choice::Restart(id) => ("restart", Option::Some(id), none),
+        Choice::Tear(id, Torn::RaftLog) => ("tear-log", Option::Some(id), none),
+        Choice::Tear(id, Torn::QuarryWal) => ("tear-wal", Option::Some(id), none),
+        Choice::Isolate(id) => ("isolate", Option::Some(id), none),
+        Choice::Heal => ("heal", none, none),
+    };
+    line.extend(in name.as_bytes());
+    number(inout line, first);
+    number(inout line, second);
+}
+
+// Takes one choice from `enabled`.
+pub fn take(inout w: World, choice: Choice) eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    match choice {
+        Choice::Campaign(id) => {
+            w.used.campaigns = w.used.campaigns +% 1;
+            perform(inout w, id, Task::Campaign(w.used.campaigns));
+        },
+        Choice::Deliver(at) => deliver(inout w, at),
+        Choice::Drop(at) => {
+            w.used.drops = w.used.drops +% 1;
+            let _ = remove(inout w.messages, at);
+        },
+        Choice::Replicate(leader, peer) => {
+            w.used.rounds = w.used.rounds +% 1;
+            perform(inout w, leader, Task::Prepare(peer));
+        },
+        Choice::Propose(leader) => {
+            w.used.proposals = w.used.proposals +% 1;
+            perform(inout w, leader, Task::Propose(w.used.proposals));
+        },
+        Choice::Restart(id) => {
+            w.used.restarts = w.used.restarts +% 1;
+            perform(inout w, id, Task::Restart);
+        },
+        Choice::Tear(id, at) => {
+            w.used.tears = w.used.tears +% 1;
+            if id == 0 {
+                arm(inout w.first, at);
+            } else if id == 1 {
+                arm(inout w.second, at);
+            } else {
+                arm(inout w.third, at);
+            }
+        },
+        Choice::Isolate(id) => {
+            w.used.partitions = w.used.partitions +% 1;
+            w.isolated = id;
+        },
+        Choice::Heal => w.isolated = NODES,
+    }
+}

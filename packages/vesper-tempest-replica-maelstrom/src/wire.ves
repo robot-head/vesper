@@ -1,0 +1,444 @@
+// The messages of Maelstrom's JSON line protocol: the clients' `lin-kv`
+// requests and replies, and what the nodes send each other.
+//
+// Protocol: https://github.com/jepsen-io/maelstrom/blob/main/doc/protocol.md
+use @vesper/json-doc::json::{
+    ARRAY,
+    Doc,
+    Node,
+    OBJECT,
+    STRING,
+    failed,
+    field,
+    is_true,
+    item,
+    items,
+    kind,
+    parse,
+    put,
+    put_str_of,
+    put_string,
+    put_u64,
+    root,
+    str_is,
+    u64_value,
+};
+use @vesper-test/tempest::history::{
+    ERR_KEY_DOES_NOT_EXIST,
+    ERR_NOT_SUPPORTED,
+    ERR_PRECONDITION_FAILED,
+    ERR_TEMPORARILY_UNAVAILABLE,
+};
+use self::names::{Names, add, names};
+use self::registers::{Command, KEY_LIMIT, Kind, VALUE_LIMIT};
+
+const LINE_FEED: u8 = 10;
+const COMMA: u8 = 44;
+const LEFT_BRACKET: u8 = 91;
+const RIGHT_BRACKET: u8 = 93;
+const RIGHT_BRACE: u8 = 125;
+
+const TYPE_INIT: Str = "init";
+const TYPE_INIT_OK: Str = "init_ok";
+const TYPE_READ: Str = "read";
+const TYPE_READ_OK: Str = "read_ok";
+const TYPE_WRITE: Str = "write";
+const TYPE_WRITE_OK: Str = "write_ok";
+const TYPE_CAS: Str = "cas";
+const TYPE_CAS_OK: Str = "cas_ok";
+const TYPE_ERROR: Str = "error";
+const TYPE_REQUEST_VOTE: Str = "request_vote";
+const TYPE_VOTE: Str = "vote";
+const TYPE_APPEND: Str = "append_entries";
+const TYPE_ACK: Str = "append_reply";
+const TYPE_FORWARD: Str = "forward";
+const TYPE_ANSWER: Str = "forwarded";
+
+pub copy enum Type {
+    Init,
+    // A client's `read`, `write` or `cas`.
+    Request,
+    RequestVote,
+    Vote,
+    Append,
+    Ack,
+    // A client's request, sent on to the leader.
+    Forward,
+    // The leader's answer to a request that was sent on.
+    Forwarded,
+}
+
+// What a client is told.
+pub copy enum Answer {
+    ReadOk(u64),
+    WriteOk,
+    CasOk,
+    Error(u16),
+}
+
+// A message for this node. The members a type does not use are zero or empty.
+pub affine struct Message {
+    pub kind: Type,
+    pub src: ChunkSeq[u8],
+    pub msg_id: u64,
+    // The term of the campaign or the leader the message belongs to.
+    pub term: u64,
+    // In a `vote`, the voter's own term.
+    pub voter_term: u64,
+    pub granted: bool,
+    // In an append and its reply, the last index of the batch.
+    pub last: u64,
+    pub frame: ChunkSeq[u8],
+    // A client's request, and whether its key and values fit a command.
+    pub command: Command,
+    pub fits: bool,
+    // In a forwarded request and its answer, the client.
+    pub client: ChunkSeq[u8],
+    pub answer: Answer,
+    // In `init`, this node's name and every node's.
+    pub node_id: ChunkSeq[u8],
+    pub node_ids: Names,
+}
+
+fn number(in doc: Doc, node: Node, in name: Str) -> u64 {
+    u64_value(in doc, field(in doc, node, in name)).unwrap_or(0)
+}
+
+fn text_of(in doc: Doc, node: Node) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    put_str_of(inout r#out, in doc, node);
+    r#out
+}
+
+fn bytes_of(in doc: Doc, node: Node) -> ChunkSeq[u8] {
+    let mut r#out = ChunkSeq::new[u8]();
+    for i in 0..items(in doc, node) {
+        r#out.push(wrapping_u8(u64_value(in doc, item(in doc, node, i)).unwrap_or(0)));
+    }
+    r#out
+}
+
+// The integer `name` of `node` when it is at most `limit`.
+fn small(in doc: Doc, node: Node, in name: Str, limit: u64) -> Option[u64] {
+    let Option::Some(value) = u64_value(in doc, field(in doc, node, in name)) else {
+        return Option::None;
+    };
+    if value > limit {
+        return Option::None;
+    }
+    Option::Some(value)
+}
+
+fn named(in doc: Doc, node: Node, in name: Str) -> bool {
+    str_is(in doc, node, in name.as_bytes())
+}
+
+// The command a request body asks for, and whether it fits a command.
+fn command_of(in doc: Doc, body: Node) -> (Command, bool) {
+    let name = field(in doc, body, in "type");
+    let kind = if named(in doc, name, in TYPE_WRITE) {
+        Kind::Write
+    } else if named(in doc, name, in TYPE_CAS) {
+        Kind::Cas
+    } else {
+        Kind::Read
+    };
+    let key = small(in doc, body, in "key", KEY_LIMIT);
+    let (from, to) = match kind {
+        Kind::Write => (Option::Some(0), small(in doc, body, in "value", VALUE_LIMIT)),
+        Kind::Cas => (
+            small(in doc, body, in "from", VALUE_LIMIT),
+            small(in doc, body, in "to", VALUE_LIMIT),
+        ),
+        _ => (Option::Some(0), Option::Some(0)),
+    };
+    let command = Command {
+        kind,
+        key: key.unwrap_or(0),
+        from: from.unwrap_or(0),
+        to: to.unwrap_or(0),
+        create: is_true(in doc, field(in doc, body, in "create_if_not_exists")),
+    };
+    (command, key.is_some() && from.is_some() && to.is_some())
+}
+
+// The type of a body, or `None` for one this node does not take.
+fn type_of(in doc: Doc, name: Node) -> Option[Type] {
+    if named(in doc, name, in TYPE_INIT) {
+        return Option::Some(Type::Init);
+    }
+    if named(in doc, name, in TYPE_READ)
+        || named(in doc, name, in TYPE_WRITE)
+        || named(in doc, name, in TYPE_CAS)
+    {
+        return Option::Some(Type::Request);
+    }
+    if named(in doc, name, in TYPE_REQUEST_VOTE) {
+        return Option::Some(Type::RequestVote);
+    }
+    if named(in doc, name, in TYPE_VOTE) {
+        return Option::Some(Type::Vote);
+    }
+    if named(in doc, name, in TYPE_APPEND) {
+        return Option::Some(Type::Append);
+    }
+    if named(in doc, name, in TYPE_ACK) {
+        return Option::Some(Type::Ack);
+    }
+    if named(in doc, name, in TYPE_FORWARD) {
+        return Option::Some(Type::Forward);
+    }
+    if named(in doc, name, in TYPE_ANSWER) {
+        return Option::Some(Type::Forwarded);
+    }
+    Option::None
+}
+
+fn answer_of(in doc: Doc, body: Node) -> Answer {
+    let name = field(in doc, body, in "answer");
+    if named(in doc, name, in TYPE_READ_OK) {
+        Answer::ReadOk(number(in doc, body, in "value"))
+    } else if named(in doc, name, in TYPE_WRITE_OK) {
+        Answer::WriteOk
+    } else if named(in doc, name, in TYPE_CAS_OK) {
+        Answer::CasOk
+    } else {
+        Answer::Error(wrapping_u16(number(in doc, body, in "code")))
+    }
+}
+
+// The message on `line`, or `None` for a line that is not one.
+pub fn read(in line: Slice[u8]) -> Option[Message] {
+    let doc = parse(in line);
+    if failed(in doc) {
+        return Option::None;
+    }
+    let message = root(in doc);
+    let source = field(in doc, message, in "src");
+    let body = field(in doc, message, in "body");
+    if kind(in doc, source) != STRING || kind(in doc, body) != OBJECT {
+        return Option::None;
+    }
+    let Option::Some(found) = type_of(in doc, field(in doc, body, in "type")) else {
+        return Option::None;
+    };
+    // A forwarded request carries the client's body inside its own.
+    let request = if found == Type::Forward {
+        field(in doc, body, in "request")
+    } else {
+        body
+    };
+    let (command, fits) = command_of(in doc, request);
+    let mut node_ids = names();
+    let listed = field(in doc, body, in "node_ids");
+    if kind(in doc, listed) == ARRAY {
+        for i in 0..items(in doc, listed) {
+            let listed_name = text_of(in doc, item(in doc, listed, i));
+            let _ = add(inout node_ids, in listed_name.as_slice());
+        }
+    }
+    Option::Some(Message {
+        kind: found,
+        src: text_of(in doc, source),
+        msg_id: number(in doc, request, in "msg_id"),
+        term: number(in doc, body, in "term"),
+        voter_term: number(in doc, body, in "voter_term"),
+        granted: is_true(in doc, field(in doc, body, in "granted")),
+        last: number(in doc, body, in "last"),
+        frame: bytes_of(in doc, field(in doc, body, in "frame")),
+        command,
+        fits,
+        client: text_of(in doc, field(in doc, body, in "client")),
+        answer: answer_of(in doc, body),
+        node_id: text_of(in doc, field(in doc, body, in "node_id")),
+        node_ids,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Writing.
+
+fn member(inout r#out: ChunkSeq[u8], in name: Str, value: u64) {
+    put(inout r#out, in ",\"");
+    put(inout r#out, in name);
+    put(inout r#out, in "\":");
+    put_u64(inout r#out, value);
+}
+
+fn text_member(inout r#out: ChunkSeq[u8], in name: Str, in value: Slice[u8]) {
+    put(inout r#out, in ",\"");
+    put(inout r#out, in name);
+    put(inout r#out, in "\":");
+    put_string(inout r#out, in value);
+}
+
+fn flag_member(inout r#out: ChunkSeq[u8], in name: Str, value: bool) {
+    put(inout r#out, in ",\"");
+    put(inout r#out, in name);
+    put(inout r#out, in "\":");
+    if value {
+        put(inout r#out, in "true");
+    } else {
+        put(inout r#out, in "false");
+    }
+}
+
+fn frame_member(inout r#out: ChunkSeq[u8], in frame: Slice[u8]) {
+    put(inout r#out, in ",\"frame\":");
+    r#out.push(LEFT_BRACKET);
+    let mut first = true;
+    for byte in frame {
+        if !first {
+            r#out.push(COMMA);
+        }
+        first = false;
+        put_u64(inout r#out, widen_u64(byte));
+    }
+    r#out.push(RIGHT_BRACKET);
+}
+
+fn open(in name: Str) -> ChunkSeq[u8] {
+    let mut body = ChunkSeq::new[u8]();
+    put(inout body, in "{\"type\":\"");
+    put(inout body, in name);
+    put(inout body, in "\"");
+    body
+}
+
+// Appends `{"src":…,"dest":…,"body":<body>}` and a line feed. `body` is an
+// object still open for its closing brace.
+pub fn envelope(
+    inout r#out: ChunkSeq[u8],
+    in src: Slice[u8],
+    in dest: Slice[u8],
+    in body: Slice[u8],
+) {
+    put(inout r#out, in "{\"src\":");
+    put_string(inout r#out, in src);
+    text_member(inout r#out, in "dest", in dest);
+    put(inout r#out, in ",\"body\":");
+    r#out.extend(in body);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(RIGHT_BRACE);
+    r#out.push(LINE_FEED);
+}
+
+pub fn init_ok(msg_id: u64) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_INIT_OK);
+    member(inout body, in "in_reply_to", msg_id);
+    body
+}
+
+fn answer_name(answer: Answer) -> Str {
+    match answer {
+        Answer::ReadOk(_) => TYPE_READ_OK,
+        Answer::WriteOk => TYPE_WRITE_OK,
+        Answer::CasOk => TYPE_CAS_OK,
+        Answer::Error(_) => TYPE_ERROR,
+    }
+}
+
+fn error_text(code: u16) -> Str {
+    if code == ERR_KEY_DOES_NOT_EXIST {
+        "key does not exist"
+    } else if code == ERR_PRECONDITION_FAILED {
+        "value does not match"
+    } else if code == ERR_NOT_SUPPORTED {
+        "unsupported key or value"
+    } else if code == ERR_TEMPORARILY_UNAVAILABLE {
+        "not committed: try again"
+    } else {
+        "error"
+    }
+}
+
+fn error_members(inout body: ChunkSeq[u8], code: u16) {
+    member(inout body, in "code", widen_u64(widen_u32(code)));
+    text_member(inout body, in "text", in error_text(code).as_bytes());
+}
+
+fn answer_members(inout body: ChunkSeq[u8], answer: Answer) {
+    match answer {
+        Answer::ReadOk(value) => member(inout body, in "value", value),
+        Answer::Error(code) => error_members(inout body, code),
+        _ => {},
+    }
+}
+
+// The reply to a client's request.
+pub fn client_reply(msg_id: u64, answer: Answer) -> ChunkSeq[u8] {
+    let mut body = open(in answer_name(answer));
+    member(inout body, in "in_reply_to", msg_id);
+    answer_members(inout body, answer);
+    body
+}
+
+// The answer to a forwarded request, for the node that sent it on.
+pub fn forwarded(in client: Slice[u8], msg_id: u64, answer: Answer) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_ANSWER);
+    text_member(inout body, in "client", in client);
+    member(inout body, in "msg_id", msg_id);
+    text_member(inout body, in "answer", in answer_name(answer).as_bytes());
+    answer_members(inout body, answer);
+    body
+}
+
+fn cas_members(inout request: ChunkSeq[u8], command: Command) {
+    member(inout request, in "from", command.from);
+    member(inout request, in "to", command.to);
+    flag_member(inout request, in "create_if_not_exists", command.create);
+}
+
+// A client's request, sent on to the leader.
+pub fn forward(in client: Slice[u8], msg_id: u64, command: Command) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_FORWARD);
+    text_member(inout body, in "client", in client);
+    let name = match command.kind {
+        Kind::Write => TYPE_WRITE,
+        Kind::Cas => TYPE_CAS,
+        _ => TYPE_READ,
+    };
+    put(inout body, in ",\"request\":");
+    let mut request = open(in name);
+    member(inout request, in "msg_id", msg_id);
+    member(inout request, in "key", command.key);
+    match command.kind {
+        Kind::Write => member(inout request, in "value", command.to),
+        Kind::Cas => cas_members(inout request, command),
+        _ => {},
+    }
+    body.extend(in request.as_slice());
+    body.push(RIGHT_BRACE);
+    body
+}
+
+pub fn request_vote(term: u64, in frame: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_REQUEST_VOTE);
+    member(inout body, in "term", term);
+    frame_member(inout body, in frame);
+    body
+}
+
+pub fn vote(term: u64, voter_term: u64, granted: bool) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_VOTE);
+    member(inout body, in "term", term);
+    member(inout body, in "voter_term", voter_term);
+    flag_member(inout body, in "granted", granted);
+    body
+}
+
+pub fn append_entries(term: u64, last: u64, in frame: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_APPEND);
+    member(inout body, in "term", term);
+    member(inout body, in "last", last);
+    frame_member(inout body, in frame);
+    body
+}
+
+pub fn append_reply(term: u64, last: u64, in frame: Slice[u8]) -> ChunkSeq[u8] {
+    let mut body = open(in TYPE_ACK);
+    member(inout body, in "term", term);
+    member(inout body, in "last", last);
+    frame_member(inout body, in frame);
+    body
+}

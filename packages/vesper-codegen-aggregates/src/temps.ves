@@ -4,21 +4,10 @@
 // (block, instruction or `AT_ENTRY`, value).
 use @vesper/check-data::input::{Ctx};
 use @vesper/check-data::types::{TyKind, Types, default_type};
-use @vesper/check-data::util::{
-    add,
-    inc,
-    n32,
-    return_vector,
-    stage2_heap_mark,
-    take_vector,
-    u32_at,
-    u64_at,
-    u8_at,
-    w,
-};
+use @vesper/check-data::util::{add, inc, n32, stage2_heap_mark, u32_at, u64_at, u8_at, w};
 use @vesper/check-data::world::World;
 use @vesper/place-ir::Program;
-use @vesper/place-ir::codes::{Op, Pat, Term};
+use @vesper/place-ir::codes::{Op, Pat};
 use super::{
     EnumWords,
     Env,
@@ -30,10 +19,11 @@ use super::{
     arg_count,
     arg_word,
     env_new,
+    graph_empty,
     graph_of,
+    graph_of_into,
     holds_sequence,
     needs_drop,
-    push_operands,
     replace_drops,
     scalar_result,
     seq_drop_plan,
@@ -82,6 +72,62 @@ pub fn unoptimized_temporaries(inout c: Ctx, in p: Program) -> EnumWords {
     r#out
 }
 
+pub fn temp_one_graph_keep_syms(
+    inout e: Env,
+    inout c: Ctx,
+    in p: Program,
+    in g: G,
+    in syms: Syms,
+    fi: u64,
+    inout r#out: EnumWords,
+) {
+    let seq_drops = seq_drop_plan(inout e, inout c, in p, in g, in syms);
+    temporary_drops(
+        in e,
+        inout c,
+        in p,
+        in g,
+        in syms,
+        in seq_drops,
+        inout r#out.tb,
+        inout r#out.ti,
+        inout r#out.tv,
+    );
+    // The writes that free what they replace, by their place in the
+    // graph (`replace_drops` flags each by its instruction).
+    let replaced = replace_drops(in e, inout c, in p, in g, in syms);
+    for bi in 0..g.nb {
+        let blk = p.block(add(g.b0, bi));
+        for ii in 0..blk.ic {
+            let found = u8_at(in replaced, add(blk.i0 -% g.i0, ii));
+            if found != 0 {
+                r#out.rep.push(fi);
+                r#out.rep.push(bi);
+                r#out.rep.push(
+                    if found == REPLACE_HELD {
+                        ii
+                    } else {
+                        add(ii, MOVED_FIELD_INST)
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn temp_one_graph(
+    inout e: Env,
+    inout c: Ctx,
+    in p: Program,
+    in g: G,
+    inout syms: Syms,
+    fi: u64,
+    inout r#out: EnumWords,
+) {
+    temp_one_graph_keep_syms(inout e, inout c, in p, in g, in syms, fi, inout r#out);
+    syms.reset();
+}
+
 pub fn graph_temporaries(
     inout e: Env,
     inout c: Ctx,
@@ -93,46 +139,20 @@ pub fn graph_temporaries(
         r#out.reserve_rows(ROOM_ROWS);
     }
     let mut room = room_new(inout e, inout syms, r#out.rows());
+    let mut g_reuse = graph_empty();
     for fi in 0..p.fn_count() {
         let b = before_graph(in c, in e, in syms, 0);
         r#out.tbase.push(r#out.tb.len());
         let before = r#out.tb.len();
         let name = p.function(fi).name;
         if (e.fn_bits(name) & FN_FIP) == 0 {
-            let g = graph_of(in p, inout c, inout syms, fi);
-            let seq_drops = seq_drop_plan(inout e, inout c, in p, in g, in syms);
-            temporary_drops(
-                in e,
-                inout c,
-                in p,
-                in g,
-                in syms,
-                in seq_drops,
-                inout r#out.tb,
-                inout r#out.ti,
-                inout r#out.tv,
-            );
-            // The writes that free what they replace, by their place in the
-            // graph (`replace_drops` flags each by its instruction).
-            let replaced = replace_drops(in e, inout c, in p, in g, in syms);
-            for bi in 0..g.nb {
-                let blk = p.block(add(g.b0, bi));
-                for ii in 0..blk.ic {
-                    let found = u8_at(in replaced, add(blk.i0 -% g.i0, ii));
-                    if found != 0 {
-                        r#out.rep.push(fi);
-                        r#out.rep.push(bi);
-                        r#out.rep.push(
-                            if found == REPLACE_HELD {
-                                ii
-                            } else {
-                                add(ii, MOVED_FIELD_INST)
-                            },
-                        );
-                    }
-                }
+            if !room.freeing {
+                graph_of_into(inout g_reuse, in p, inout c, inout syms, fi);
+                temp_one_graph(inout e, inout c, in p, in g_reuse, inout syms, fi, inout r#out);
+            } else {
+                let g = graph_of(in p, inout c, inout syms, fi);
+                temp_one_graph(inout e, inout c, in p, in g, inout syms, fi, inout r#out);
             }
-            syms.reset();
         }
         r#out.tcount.push(r#out.tb.len() -% before);
         // Freed here, not in a callee: see room.ves `respine_pass`.
@@ -229,80 +249,111 @@ fn view_result(inout types: Types, in world: World, ty: u32) -> bool {
         && ((node.n == 0 && node.name == known.str_) || (node.n == 1 && node.name == known.slice))
 }
 
-fn mentions(in values: ChunkSeq[u32], value: u32) -> bool {
-    for i in 0..values.len() {
-        if u32_at(in values, i) == value {
-            return true;
+fn slice_has_u32(in s: Slice[u32], start: u64, end: u64, target: u32) -> bool {
+    for k in start..end {
+        if let Option::Some(v) = s.try_get(k) {
+            if v == target {
+                return true;
+            }
         }
     }
     false
+}
+
+fn slice_count_u32(in s: Slice[u32], start: u64, end: u64, target: u32) -> u64 {
+    let mut n: u64 = 0;
+    for k in start..end {
+        if let Option::Some(v) = s.try_get(k) {
+            if v == target {
+                n = inc(n);
+            }
+        }
+    }
+    n
 }
 
 // Where the view that instruction `i` of block `b` makes is read last,
 // directly or through a further view, as (block, instruction): in `b`, or in
 // the one other block that reads it, as when an inlined call splits the block.
 // (`b`, `NONE32_64`) when the view may be held past that block or by anything
-// but a reader. `read` is scratch.
-fn view_end(
-    in e: Env,
-    inout c: Ctx,
-    in p: Program,
-    in g: G,
-    b: u64,
-    i: u64,
-    inout read: ChunkSeq[u32],
-) -> (u64, u64) {
-    let blk = p.block(add(g.b0, b));
-    let view = p.inst(add(blk.i0, i)).dest;
+// but a reader.
+fn view_end(in e: Env, inout c: Ctx, in p: Program, in g: G, b: u64, i: u64) -> (u64, u64) {
+    let blocks_s = p.blocks.as_slice();
+    let insts_s = p.insts.as_slice();
+    let opv_s = g.opv.as_slice();
+    let tv_s = g.tv.as_slice();
+    let oa_s = g.oa.as_slice();
+    let on_s = g.on.as_slice();
+    let ta_s = g.ta.as_slice();
+    let tn_s = g.tn.as_slice();
     let held = (b, NONE32_64);
+    let Option::Some(blk) = blocks_s.try_get(add(g.b0, b)) else {
+        return held;
+    };
+    let Option::Some(def_inst) = insts_s.try_get(add(blk.i0, i)) else {
+        return held;
+    };
+    let view = def_inst.dest;
+    let total_uses = w(u32_at(in g.uses, w(view)));
+    if total_uses == 0 {
+        return (b, i);
+    }
+    let mut local_uses: u64 = 0;
+    if blk.ic > 0 {
+        let first_gi = blk.i0 -% g.i0;
+        let last_gi = add(first_gi, blk.ic -% 1);
+        let start_b = oa_s.try_get(first_gi).unwrap_or(0);
+        let end_b = add(oa_s.try_get(last_gi).unwrap_or(0), on_s.try_get(last_gi).unwrap_or(0));
+        local_uses = slice_count_u32(in opv_s, start_b, end_b, view);
+    }
     let mut home = b;
-    for other in 0..g.nb {
-        let row = p.block(add(g.b0, other));
-        read.clear();
-        if row.term == Term::Jump {
-            for k in 0..p.op(add(row.ta, 1)) {
-                read.push(n32(p.op(add(add(row.ta, 2), k))));
-            }
-        } else {
-            let at = u64_at(in g.ta, other);
-            for k in 0..u64_at(in g.tn, other) {
-                read.push(u32_at(in g.tv, add(at, k)));
-            }
-        }
-        if mentions(in read, view) {
-            return held;
-        }
-        if other == b {
-            continue;
-        }
-        read.clear();
-        for k in 0..row.ic {
-            push_operands(in p, add(row.i0, k), inout read);
-        }
-        if mentions(in read, view) {
-            if home != b {
+    if local_uses != total_uses {
+        for other in 0..g.nb {
+            let t0 = ta_s.try_get(other).unwrap_or(0);
+            let t1 = add(t0, tn_s.try_get(other).unwrap_or(0));
+            if slice_has_u32(in tv_s, t0, t1, view) {
                 return held;
             }
-            home = other;
+            if other == b {
+                continue;
+            }
+            if let Option::Some(other_blk) = blocks_s.try_get(add(g.b0, other)) {
+                if other_blk.ic > 0 {
+                    let k0 = other_blk.i0 -% g.i0;
+                    let k1 = add(k0, other_blk.ic -% 1);
+                    let s0 = oa_s.try_get(k0).unwrap_or(0);
+                    let s1 = add(oa_s.try_get(k1).unwrap_or(0), on_s.try_get(k1).unwrap_or(0));
+                    if slice_has_u32(in opv_s, s0, s1, view) {
+                        if home != b {
+                            return held;
+                        }
+                        home = other;
+                    }
+                }
+            }
         }
     }
-    let row = p.block(add(g.b0, home));
+    let Option::Some(row) = blocks_s.try_get(add(g.b0, home)) else {
+        return held;
+    };
     let first = if home == b { add(i, 1) } else { 0 };
     let mut end = if home == b { i } else { 0 };
     // Where a further view is read past `home`.
     let mut far = home;
     let mut far_end: u64 = 0;
     for j in first..row.ic {
-        let at = add(row.i0, j);
-        read.clear();
-        push_operands(in p, at, inout read);
-        if !mentions(in read, view) {
+        let gi = add(row.i0 -% g.i0, j);
+        let s0 = oa_s.try_get(gi).unwrap_or(0);
+        let s1 = add(s0, on_s.try_get(gi).unwrap_or(0));
+        if !slice_has_u32(in opv_s, s0, s1, view) {
             continue;
         }
-        let user = p.inst(at);
+        let Option::Some(user) = insts_s.try_get(add(row.i0, j)) else {
+            continue;
+        };
         let mut last = j;
         if user.op == Op::Seq && view_result(inout c.types, in c.world, user.ty) {
-            let (block, inner) = view_end(in e, inout c, in p, in g, home, j, inout read);
+            let (block, inner) = view_end(in e, inout c, in p, in g, home, j);
             if inner == NONE32_64 {
                 return held;
             }
@@ -324,7 +375,7 @@ fn view_end(
             {
                 return held;
             }
-        } else if user.op != Op::Bind || p.op(inc(user.a)) != Pat::Wild {
+        } else if user.op != Op::Binary && (user.op != Op::Bind || p.op(inc(user.a)) != Pat::Wild) {
             return held;
         }
         if last > end {
@@ -358,9 +409,7 @@ pub fn seq_borrows(
         if !view_result(inout c.types, in c.world, inst.ty) {
             return (b, i);
         }
-        let mut read = take_vector[u32](inout c.types.work.ids);
-        let (block, last) = view_end(in e, inout c, in p, in g, b, i, inout read);
-        return_vector(inout c.types.work.ids, sink read);
+        let (block, last) = view_end(in e, inout c, in p, in g, b, i);
         if last == NONE32_64 {
             return (b, i);
         }

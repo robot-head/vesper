@@ -366,6 +366,7 @@ structure ScopeFrame (before after : Body) : Prop where
   captures : after.scapture_size = before.scapture_size
   bound : after.sbound = before.sbound
   addresses : after.saddr.size = before.saddr.size
+  blocks : after.blocks = before.blocks
 
 theorem ScopeFrame.preserve {before after : Body} (frame : ScopeFrame before after)
     (scope : Scoped before) : Scoped after ∧ ∀ name, boundSlot after name = boundSlot before name := by
@@ -395,7 +396,7 @@ theorem tree_frame (w : Words) (start : UInt64) (n : Nat) (i : UInt64) (body : B
   | succ n ih =>
     rw [copyTree]
     have step := ih (i+1) (appendTreeWord body w start i)
-    exact ⟨step.names,step.slots,step.vars,step.registers,step.captures,step.bound,step.addresses⟩
+    exact ⟨step.names,step.slots,step.vars,step.registers,step.captures,step.bound,step.addresses,step.blocks⟩
 
 theorem finish_frame (body : Body) (r : NestedLocalRow) (slot : UInt64) (fresh : Bool) :
     ScopeFrame body (finishLocal body r slot fresh) := by
@@ -403,7 +404,7 @@ theorem finish_frame (body : Body) (r : NestedLocalRow) (slot : UInt64) (fresh :
   split
   · split
     · have step := tree_frame r.rest r.treeStart r.treeLength.toNat 0 (registerFields body r slot)
-      exact ⟨step.names,step.slots,step.vars,step.registers,step.captures,step.bound,step.addresses⟩
+      exact ⟨step.names,step.slots,step.vars,step.registers,step.captures,step.bound,step.addresses,step.blocks⟩
     · constructor <;> rfl
   · constructor <;> rfl
 
@@ -414,7 +415,7 @@ theorem spill_frame (k : Nat) (body : Body) (b : SessionBuilder) (r : NestedLoca
   dsimp only at success
   split at success
   · obtain ⟨state,_,rfl⟩ := Option.map_eq_some_iff.mp success
-    exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,Array.size_setIfInBounds⟩
+    exact ⟨rfl,rfl,rfl,rfl,rfl,rfl,Array.size_setIfInBounds,rfl⟩
   · cases success
     constructor <;> rfl
 
@@ -448,6 +449,19 @@ theorem local_scope {search : LocalSearch} {seed : Seeds} {r : NestedLocalRow}
     · unfold reusedBinding
       split <;> rfl
 
+theorem local_blocks {search : LocalSearch} {seed : Seeds} {r : NestedLocalRow}
+    {body : Body} {b : SessionBuilder} {lanes k : Nat} {answer : BindingResult}
+    (installed : InstalledBinding search seed r body b lanes answer) (out : SpillResult)
+    (success : spillFuel k r answer.slot answer.body answer.builder = some out) :
+    (finishLocal out.2.1 r answer.slot answer.fresh).blocks = body.blocks := by
+  rw [(finish_frame out.2.1 r answer.slot answer.fresh).blocks,
+    (spill_frame _ _ _ _ _ out success).blocks]
+  have binding := installed.binding
+  split at binding <;> rw [binding.1]
+  · rfl
+  · unfold reusedBinding
+    split <;> rfl
+
 -- Resource requirements for the remaining rows. Each binding needs space
 -- only on a miss. Spill termination concerns one call, never the locals loop.
 -- Thread a postcondition through reachable rows. Taking it to be True
@@ -456,7 +470,7 @@ def LocalResources (post : SessionBuilder → Prop) (search : LocalSearch) (seed
     Nat → UInt64 → U → Words → Body → SessionBuilder → Prop
   | 0, _, _, _, _, b => post b
   | n+1, i, names, w, body, b =>
-    let r := decodedLocal i stop ptr names w
+    let r := enterLocal body.blocks.size (decodedLocal i stop ptr names w)
     ∃ lanes,
       ((∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some («Words::next» w).1) →
         RegisterRoom b (lanes+1)) ∧
@@ -465,11 +479,11 @@ def LocalResources (post : SessionBuilder → Prop) (search : LocalSearch) (seed
           LocalResources post search seed ptr stop n (i+1) r.names r.rest
             (finishLocal out.2.1 r answer.slot answer.fresh) out.2.2
 
-def localPacket (ptr : Ty) (stop : UInt64) : Nat → UInt64 → U → Words → Words × U
+def localPacket (blocks : Nat) (ptr : Ty) (stop : UInt64) : Nat → UInt64 → U → Words → Words × U
   | 0, _, names, w => (w,names)
   | n+1, i, names, w =>
-    let r := decodedLocal i stop ptr names w
-    localPacket ptr stop n (i+1) r.names r.rest
+    let r := enterLocal blocks (decodedLocal i stop ptr names w)
+    localPacket blocks ptr stop n (i+1) r.names r.rest
 
 theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt64)
     (n : Nat) (i : UInt64) (names : U) (w : Words) (body : Body) (b : SessionBuilder)
@@ -480,7 +494,7 @@ theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
       state.snames.size ≤ body.snames.size + n ∧
       ∃ bound, ∀ k ≥ bound,
         «$block_Body::graph_locals_1$fuel» (m := Option) k i stop ptr b names body w =
-          some ((),state,builder,localPacket ptr stop n i names w) := by
+          some ((),state,builder,localPacket body.blocks.size ptr stop n i names w) := by
   induction n generalizing i names w body b with
   | zero =>
     refine ⟨body,b,room,scope,Nat.le_refl _,Nat.le_refl _,2,?_⟩
@@ -489,10 +503,10 @@ theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
     rw [← Nat.sub_add_cancel hk]
     exact (local_stop i stop done ptr names w body b (k-2)).2
   | succ n ih =>
-    let r := decodedLocal i stop ptr names w
+    let r := enterLocal body.blocks.size (decodedLocal i stop ptr names w)
     have more : i < stop := by rw [UInt64.lt_iff_toNat_lt]; omega
     have index : r.index = i ∧ r.stop = stop ∧ r.ptr = ptr := by
-      dsimp only [r,decodedLocal]
+      dsimp only [r,enterLocal,decodedLocal]
       split <;> exact ⟨rfl,rfl,rfl⟩
     rw [LocalResources] at room
     obtain ⟨lanes,space,resources⟩ := room
@@ -514,18 +528,21 @@ theorem local_rows (search : LocalSearch) (seed : Seeds) (ptr : Ty) (stop : UInt
       ih (i+1) r.names r.rest next out.2.2 (by
         rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
         omega) valid (by omega) (by omega) rest
-    let cost := finishDepth r answer.fresh + 8 + depth + 3
+    let cost := finishDepth r answer.fresh + 8 + depth + 5
     refine ⟨state,builder,kept,final,by omega,by omega,max start (max limit tail) + cost,?_⟩
     intro k hk
     let j := k - cost
     have enough : j ≥ max start (max limit tail) := by unfold j; omega
-    have fuel : k = j + finishDepth r answer.fresh + 8 + depth + 3 := by
+    have fuel : k = j + finishDepth r answer.fresh + 8 + depth + 5 := by
       unfold j cost at *
       omega
     rw [fuel,(step j (by omega)).2,run _ (by omega)]
     change continueFuel j r answer.slot answer.fresh out = _
     unfold continueFuel
     rw [index.1,index.2.1,index.2.2]
+    have same : next.blocks.size = body.blocks.size :=
+      congrArg Array.size (local_blocks installed out (run limit (Nat.le_refl _)))
+    rw [same] at loop
     exact loop j (by omega)
 
 theorem graph_locals (search : LocalSearch) (seed : Seeds) (ptr : Ty) (names : U)
@@ -538,7 +555,7 @@ theorem graph_locals (search : LocalSearch) (seed : Seeds) (ptr : Ty) (names : U
     ∃ state builder, post builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
       state.snames.size ≤ body.snames.size + stop.toNat ∧
       ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
-        some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
+        some ((),state,builder,localPacket body.blocks.size ptr stop stop.toNat 0 names («Words::next» w).2) := by
   intro stop
   obtain ⟨state,builder,kept,valid,vs,ns,bound,run⟩ :=
     local_rows search seed ptr stop stop.toNat 0 names («Words::next» w).2 body b

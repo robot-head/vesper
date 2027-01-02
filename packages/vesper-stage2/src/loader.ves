@@ -82,6 +82,7 @@ use @vesper/preludes::{
     trace_source,
     workers_source,
 };
+use @vesper/silicon-host::mapped::{MappedItems, mapped_apply, mapped_items, mapped_sites};
 use @vesper/sugar::driver::{
     BootstrapSugarOutput,
     FREE_NAME_WORDS,
@@ -126,6 +127,7 @@ use @vesper-std/fs::{
     read_path,
 };
 use @vesper-std/fs::walk::{Entries, entry_count, entry_join, entry_kind, entry_path, list_dir_path};
+use @vesper-std/sugar::guard;
 use @vesper-std/toml::{Doc, parse as parse_toml};
 
 fn put_u64(inout o: ChunkSeq[u8], v: u64) {
@@ -272,6 +274,8 @@ const INTO_STREAM_NAME: Str = "IntoStream";
 const SINK_NAME: Str = "Sink";
 const EMIT_NAME: Str = "Emit";
 const GEN_NAME: Str = "gen";
+const SUGAR_KEYWORD: Str = "sugar";
+const VIEW_ATTRIBUTE: Str = "@view";
 
 pub fn contains_word(in source: Slice[u8], in word: Str) -> bool {
     let bytes = word.as_bytes();
@@ -2117,6 +2121,38 @@ fn json_string(in bytes: Slice[u8]) -> ChunkSeq[u8] {
     r#out
 }
 
+// The word that says a module may hold `@svd_pac` structs.
+const SVD_PAC_NAME: Str = "svd_pac";
+
+// `@svd_pac` (§27.1): the module text with the methods each annotated struct
+// gets from its description, or `None` when there is none to add. The check
+// loader refuses a description it cannot read, so this one leaves such a
+// module as written.
+fn expand_mapped(in pkg_dir: Slice[u8], in s: Slice[u8]) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !contains_word(in s, in SVD_PAC_NAME) {
+        return Option::None;
+    }
+    let sites = match mapped_sites(in s) {
+        Result::Ok(found) => found,
+        Result::Err(_) => return Option::None,
+    };
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let mut items: ChunkSeq[MappedItems] = ChunkSeq::new();
+    for site in sites.as_slice() {
+        let path = join_path(in pkg_dir, in site.file.as_bytes());
+        let Option::Some(description) = try_read_file(in path.as_slice()) else {
+            return Option::None;
+        };
+        match mapped_items(in site, in description.as_slice()) {
+            Result::Ok(added) => items.push(sink added),
+            Result::Err(_) => return Option::None,
+        }
+    }
+    Option::Some(mapped_apply(in s, in sites, in items))
+}
+
 fn collect_mod_files(
     inout index: ModuleKeys,
     pkg_idx: u64,
@@ -2137,6 +2173,11 @@ fn collect_mod_files(
     index.modules.index_row(in index.key.as_slice(), mods.len());
     let expanded = expand_includes(in pkg_dir, in text.as_slice());
     let text = match expanded {
+        Option::Some(t) => t,
+        Option::None => text,
+    };
+    let mapped = expand_mapped(in pkg_dir, in text.as_slice());
+    let text = match mapped {
         Option::Some(t) => t,
         Option::None => text,
     };
@@ -6076,13 +6117,17 @@ fn expand_caller(
         let planned = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
         let linear = imported_linear_effects(in effects, in source.text.as_slice());
         let plan = with_linear_effects(sink planned, sink linear);
-        let mark = stage2_heap_mark();
-        match expand_bootstrap_module(in source.text, in plan) {
-            Result::Ok(expanded) => return Option::Some(Expansion::SimpleExpansion(expanded)),
-            Result::Err(_) => {},
-        }
-        if mark != 0 {
-            stage2_heap_reset(mark);
+        // The fast expander reads sugar uses alone: a `@view` function needs
+        // the full one.
+        if !contains_word(in source.text.as_slice(), in VIEW_ATTRIBUTE) {
+            let mark = stage2_heap_mark();
+            match expand_bootstrap_module(in source.text, in plan) {
+                Result::Ok(expanded) => return Option::Some(Expansion::SimpleExpansion(expanded)),
+                Result::Err(_) => {},
+            }
+            if mark != 0 {
+                stage2_heap_reset(mark);
+            }
         }
         let result = if bounded {
             expand_module_bounded(in source.text, in plan, EXPANSION_WORK)
@@ -6241,9 +6286,15 @@ fn expand_graph_module(
     Option::Some(BootstrapSugarOutput { source: expanded.source, mappings: expanded.mappings })
 }
 
+// Whether a module's text may declare or use something the sugar pass
+// expands: a `sugar`, or a `@view` function.
+fn names_sugar(in source: Slice[u8]) -> bool {
+    contains_word(in source, in SUGAR_KEYWORD) || contains_word(in source, in VIEW_ATTRIBUTE)
+}
+
 fn has_bootstrap_sugar_candidate(in source: ChunkSeq[u8]) -> bool {
     let scratch = stage2_heap_mark();
-    let possible = contains_word(in source.as_slice(), in "sugar") && may_declare_sugar(in source);
+    let possible = names_sugar(in source.as_slice()) && may_declare_sugar(in source);
     if scratch != 0 {
         stage2_heap_reset(scratch);
     }
@@ -6251,14 +6302,14 @@ fn has_bootstrap_sugar_candidate(in source: ChunkSeq[u8]) -> bool {
 }
 
 // Whether the sugar pass must parse `source`: a module of a package near a
-// sugar that names `sugar`, `use` or `Option`. The word scans' temporaries
-// are freed, since the self-built compiler frees nothing in a loop and
-// they add up over every module's bytes.
+// sugar or a `@view` that names `sugar`, `@view`, `use` or `Option`. The word
+// scans' temporaries are freed, since the self-built compiler frees nothing
+// in a loop and they add up over every module's bytes.
 fn surface_words(in source: ChunkSeq[u8]) -> u64 {
     let mark = stage2_heap_mark();
     let text = source.as_slice();
     let mut flags = SUGAR_SCANNED;
-    if contains_word(in text, in "sugar") {
+    if names_sugar(in text) {
         flags = flags | SUGAR_SURFACE_MASK;
     } else if contains_word(in text, in "use") || contains_word(in text, in "Option") {
         flags = flags | SUGAR_CANDIDATE;
@@ -6526,11 +6577,12 @@ fn prepare_sugar_graph(
 }
 
 // For each package, whether it or a package it depends on (directly or
-// not) has a module that names `sugar`. A module of any other package can
-// neither declare a sugar nor import one, so the sugar pass need not parse
-// it: its surface tree would only use up the scratch heap, which the
-// self-built compiler cannot free piece by piece (@vesper/stage2's
-// own closure beside one package with a sugar would outgrow 4 GiB).
+// not) has a module that names `sugar` or `@view`. A module of any other
+// package can neither declare a sugar, import one nor hold a view, so the
+// sugar pass need not parse it: its surface tree would only use up the
+// scratch heap, which the self-built compiler cannot free piece by piece
+// (@vesper/stage2's own closure beside one package with a sugar would
+// outgrow 4 GiB).
 fn packages_near_sugar(
     in pkgs: Slice[PkgNode],
     in mods: Slice[ModEntry],
@@ -6620,6 +6672,7 @@ fn copy_surface(in src: SugarModuleSurface) -> SugarModuleSurface {
     SugarModuleSurface {
         has_sugar: src.has_sugar,
         has_calls: src.has_calls,
+        has_view: src.has_view,
         shadows_bootstrap_prelude: src.shadows_bootstrap_prelude,
         declarations,
         imports,
@@ -6678,7 +6731,7 @@ fn mentions_sugar(in m: ModEntry) -> bool {
     if (flags & SUGAR_SCANNED) != 0 {
         return (flags & SUGAR_WORD) != 0;
     }
-    contains_word(in m.text.as_slice(), in "sugar")
+    names_sugar(in m.text.as_slice())
 }
 
 fn inspect_one(in mods: Slice[ModEntry], index: u64) -> Option[SugarModuleSurface] {
@@ -6723,6 +6776,7 @@ fn inspect_modules(
 }
 
 copy struct SugarUse {
+    view: bool,
     surface: bool,
     imported: bool,
     shadowed: bool,
@@ -6743,7 +6797,8 @@ struct ExpansionWords {
 }
 
 fn sugar_use(in sources: Slice[SugarUse], i: u64) -> SugarUse {
-    sources.try_get(i).unwrap_or(SugarUse { surface: false, imported: false, shadowed: false })
+    sources.try_get(i)
+        .unwrap_or(SugarUse { view: false, surface: false, imported: false, shadowed: false })
 }
 
 fn record_surface(
@@ -6772,8 +6827,10 @@ fn record_surface(
         imports.push(NEWLINE);
     }
     SugarUse {
+        view: surface.has_view,
         surface: surface.has_sugar,
-        imported: surface.has_calls && !surface.declarations.is_empty(),
+        // A view expands in its own module, as a call of its own sugar does.
+        imported: surface.has_view || surface.has_calls && !surface.declarations.is_empty(),
         shadowed: surface.shadows_bootstrap_prelude,
     }
 }
@@ -6800,7 +6857,10 @@ fn confirm_sugar_caller(in mods: Slice[ModEntry], inout uses: ChunkSeq[SugarUse]
             stage2_heap_reset(mark);
         }
         if valid {
-            let _ = uses.try_set(i, SugarUse { surface: active, imported: false, shadowed });
+            let _ = uses.try_set(
+                i,
+                SugarUse { view: usage.view, surface: active, imported: false, shadowed },
+            );
         }
         return valid;
     }
@@ -6834,7 +6894,12 @@ fn prepare_sugar_graph_in_scratch(
         let (surfaces, ceiling) = inspect_modules(inout mods, in near_sugar.as_slice());
         for module in 0..mods.len() {
             let mut import_text = ChunkSeq::new[u8]();
-            let mut usage = SugarUse { surface: false, imported: false, shadowed: false };
+            let mut usage = SugarUse {
+                view: false,
+                surface: false,
+                imported: false,
+                shadowed: false,
+            };
             if let Option::Some(source) = mods.try_get(module) {
                 if source.inspect {
                     let mut done = false;
@@ -6871,7 +6936,11 @@ fn prepare_sugar_graph_in_scratch(
         if ceiling != 0 {
             stage2_release_map(ceiling);
         }
-        if !catalogue.is_empty() {
+        let mut views = false;
+        for module in 0..uses.len() {
+            views = views || sugar_use(in uses.as_slice(), module).view;
+        }
+        if views || !catalogue.is_empty() {
             let mut index = ChunkSeq::new[u8]();
             encode_package_graph(
                 inout index,
@@ -7226,7 +7295,12 @@ fn encode_package_graph(
             Option::None => {},
         }
     }
-    if !catalogue.is_empty() {
+    // The later sections follow the catalogue's count, even when it is empty.
+    if !catalogue.is_empty()
+        || !source_segments.is_empty()
+        || !sugar_policy_words.is_empty()
+        || !sugar_scopes.is_empty()
+    {
         put_u64(inout r#out, catalogue.len());
         for i in 0..catalogue.len() {
             match catalogue.try_get(i) {
@@ -7703,13 +7777,12 @@ test {
     }
 
     fn test_imported_sugar_policies_keep_caller_order() -> bool {
-        let bytes = match fixture_graph_callers(
+        guard let Option::Some(bytes) = fixture_graph_callers(
             in "use @fixture/dep::twice; use self::peer::other; pub fn main() -> u64 { let x: u64 = 21; twice x {} }",
             in "pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } } }",
             in "use @fixture/dep::twice; pub fn other() -> u64 { let y: u64 = 3; twice y {} }",
-        ) {
-            Option::Some(bytes) => bytes,
-            Option::None => return false,
+        ) else {
+            return false;
         };
         let assembly = assembly_begin_bytes(in bytes.as_slice());
         if assembly_parse_errors(in assembly) != 0 {
@@ -7979,9 +8052,8 @@ test {
         let source = fixture_bytes(
             in "use @fixture/dep::word as renamed; pub sugar twice: expr { rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } } }",
         );
-        let surface = match inspect_surface(in source) {
-            Option::Some(s) => s,
-            Option::None => return false,
+        guard let Option::Some(surface) = inspect_surface(in source) else {
+            return false;
         };
         // Reuse both the reserved header space and the parser's old arena.
         let mut reuse = ChunkSeq::new[u8]();

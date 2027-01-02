@@ -1,0 +1,164 @@
+// Both tiers over the replica's node code. The state-space search must finish
+// without a violation and the chaos seeds must pass, and each must catch a
+// cluster whose disks come back empty after a restart.
+use self::chaos::chaos_run;
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-test/tempest-replica::fail::push_number;
+use @vesper-test/tempest::explore::Limits;
+use self::space::{Start, explore_cluster};
+use self::world::{Budget, Choice, Disks, Violation, describe};
+
+const EXIT_PASSED: u64 = 0;
+const EXIT_SPACE_FAILED: u64 = 1;
+const EXIT_SPACE_DEFECT_MISSED: u64 = 2;
+const EXIT_CHAOS_FAILED: u64 = 3;
+const EXIT_CHAOS_DEFECT_MISSED: u64 = 4;
+const LINE_FEED: u8 = 10;
+const SPACE: u8 = 32;
+const SPACE_DEPTH: u64 = 12;
+const SPACE_STATES: u64 = 6000;
+const CHAOS_SEEDS: u64 = 500;
+const CHAOS_STEPS: u64 = 150;
+
+// Two campaigns and a restart, in every order.
+fn election_budget() -> Budget {
+    Budget { campaigns: 2, proposals: 0, rounds: 0, restarts: 1, tears: 0, drops: 0, partitions: 0 }
+}
+
+// After the prelude's commit: another proposal, two more rounds of
+// replication, a second campaign and a restart.
+fn replication_budget() -> Budget {
+    Budget { campaigns: 2, proposals: 2, rounds: 4, restarts: 1, tears: 0, drops: 0, partitions: 0 }
+}
+
+// What it takes to lose a commit once a disk comes back empty: an entry that
+// one follower holds and the other does not, a restart and a campaign.
+fn amnesia_budget() -> Budget {
+    Budget { campaigns: 2, proposals: 2, rounds: 3, restarts: 1, tears: 0, drops: 0, partitions: 0 }
+}
+
+fn chaos_budget() -> Budget {
+    Budget {
+        campaigns: 6,
+        proposals: 6,
+        rounds: 40,
+        restarts: 3,
+        tears: 2,
+        drops: 6,
+        partitions: 2,
+    }
+}
+
+fn violation_name(violation: Option[Violation]) -> Str {
+    let Option::Some(found) = violation else {
+        return "none";
+    };
+    match found {
+        Violation::TwoLeaders => "two leaders in a term",
+        Violation::LostCommit => "a committed entry changed",
+        Violation::LeaderMissingCommit => "a leader without a committed entry",
+        Violation::RowsNotInLog => "rows that are not in the log",
+        Violation::Forgot => "a restart forgot durable state",
+        Violation::Unbootable => "a replica could not start",
+        Violation::Malformed => "a reply that does not parse",
+        Violation::Halted => "a replica ended without a fault",
+    }
+}
+
+fn print(in text: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stdout(in text);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn say(in name: Str, in fields: Slice[u64], in violation: Str) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in name.as_bytes());
+    for value in fields {
+        line.push(SPACE);
+        push_number(inout line, value);
+    }
+    line.push(SPACE);
+    line.extend(in violation.as_bytes());
+    line.push(LINE_FEED);
+    print(in line.as_slice());
+}
+
+// The choices of a failing run, one to a line.
+fn show(in trace: Slice[Choice]) eff [Ffi[StdFs]] {
+    let mut lines = ChunkSeq::new[u8]();
+    for choice in trace {
+        describe(choice, inout lines);
+        lines.push(LINE_FEED);
+    }
+    print(in lines.as_slice());
+}
+
+// The states, transitions, committing transitions and the length of the path
+// to the violation.
+fn state_space(in name: Str, start: Start, budget: Budget, disks: Disks) -> bool
+    eff [Ffi[durable_os], Ffi[QuarryOs], Ffi[StdFs]] {
+    let limits = Limits { max_states: SPACE_STATES, max_depth: SPACE_DEPTH };
+    let found = explore_cluster(start, budget, disks, limits);
+    let mut fields = ChunkSeq::new[u64]();
+    fields.push(found.states);
+    fields.push(found.transitions);
+    fields.push(found.commits);
+    say(in name, in fields.as_slice(), violation_name(found.violation));
+    if disks == Disks::Kept {
+        show(in found.witness.as_slice());
+    }
+    found.sound && found.violation.is_none()
+}
+
+// The seeds run, the elections, commits, restarts and halts they saw, and the
+// first failing seed.
+fn chaos(disks: Disks) -> bool eff [Ffi[durable_os], Ffi[QuarryOs], Ffi[StdFs]] {
+    let mut elections: u64 = 0;
+    let mut commits: u64 = 0;
+    let mut restarts: u64 = 0;
+    let mut halts: u64 = 0;
+    let mut failed: Option[Violation] = Option::None;
+    let mut seed: u64 = 0;
+    while seed < CHAOS_SEEDS && failed.is_none() {
+        let run = chaos_run(seed, CHAOS_STEPS, chaos_budget(), disks);
+        elections = elections +% run.seen.elections;
+        commits = commits +% run.seen.commits;
+        restarts = restarts +% run.seen.restarts;
+        halts = halts +% run.seen.halts;
+        failed = run.violation;
+        if failed.is_some() && disks == Disks::Kept {
+            show(in run.trace.as_slice());
+        }
+        seed = seed +% 1;
+    }
+    let mut fields = ChunkSeq::new[u64]();
+    fields.push(seed);
+    fields.push(elections);
+    fields.push(commits);
+    fields.push(restarts);
+    fields.push(halts);
+    say(in "chaos", in fields.as_slice(), violation_name(failed));
+    failed.is_none() && commits > 0
+}
+
+pub fn main() -> u64 eff [Ffi[durable_os], Ffi[QuarryOs], Ffi[StdFs]] {
+    if !state_space(in "elections", Start::Empty, election_budget(), Disks::Kept)
+        || !state_space(in "replication", Start::Committed, replication_budget(), Disks::Kept)
+    {
+        return EXIT_SPACE_FAILED;
+    }
+    if state_space(in "amnesia", Start::Committed, amnesia_budget(), Disks::Amnesia) {
+        return EXIT_SPACE_DEFECT_MISSED;
+    }
+    if !chaos(Disks::Kept) {
+        return EXIT_CHAOS_FAILED;
+    }
+    if chaos(Disks::Amnesia) {
+        return EXIT_CHAOS_DEFECT_MISSED;
+    }
+    EXIT_PASSED
+}

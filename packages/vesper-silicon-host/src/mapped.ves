@@ -1,0 +1,1135 @@
+// `@svd_pac` (§27.1): what a program's struct gets from the description of a
+// chip. The struct reaches one peripheral through `.vsys` mappings at the
+// addresses the description gives. Each CMSIS-SVD register becomes a field of
+// the struct, with its own type that has only the accessors that are
+// hazard-free for its class, as `mmio` gives them on the software bus: no
+// `modify` on a write-clear register and no plain `read` where a read
+// consumes. A devicetree node has an address and a size only, so its struct
+// reads and writes by offset. This writes source text; the package loaders add
+// it to the module that declares the struct.
+use @vesper-std/fmt::text::{push_hex_u64, push_u64};
+use self::error::{DtbError, MemRange, error_text, is_text, push_text, text_copy, text_of};
+use self::model::{DeviceModel, FieldAccess, RegisterClass, RegisterModel, SvdError};
+use self::pac::{PacError, pac_ident, pac_type_name, sanitized, str_text};
+use self::tree::{DeviceTree, parse_tree};
+
+const ATTRIBUTE: Str = "svd_pac";
+const PERIPHERAL_KEY: Str = "peripheral";
+const MAPPING_KEY: Str = "mapping";
+const INITIAL_KEY: Str = "initial";
+// What a mapping's path starts with; a module and a type name follow.
+const MAPPING_ROOT: Str = "self::sys::";
+const PATH_SEPARATOR: Str = "::";
+const DEVICETREE_SUFFIX: Str = ".dtb";
+// The name of the field that holds the mapping.
+const FIELD: Str = "registers";
+const BYTE_BITS: u64 = 8;
+// The register widths a mapping reads and writes.
+const WIDTH_8: u64 = 8;
+const WIDTH_16: u64 = 16;
+const WIDTH_32: u64 = 32;
+const WIDTH_64: u64 = 64;
+const ASCII_LIMIT: u8 = 128;
+
+// One `@svd_pac` struct of a module.
+pub struct MappedSite {
+    // The description, as a path from the package's directory.
+    pub file: String,
+    // The peripheral's name, or a devicetree node's path.
+    pub peripheral: String,
+    pub mapping: String,
+    // The state `take` gives, empty for a struct with no state parameter.
+    pub initial: String,
+    pub name: String,
+    pub state_name: String,
+    pub public: bool,
+    // The offset just inside the struct's empty braces.
+    pub body: u64,
+}
+
+// The word, string or punctuation at `start..end`.
+copy struct Token {
+    start: u64,
+    end: u64,
+}
+
+fn is_word_byte(c: u8) -> bool {
+    c == b'_'
+        || (c >= b'0' && c <= b'9')
+        || (c >= b'a' && c <= b'z')
+        || (c >= b'A' && c <= b'Z')
+        || c >= ASCII_LIMIT
+}
+
+fn byte_at(in src: Slice[u8], i: u64) -> u8 {
+    match src.try_get(i) {
+        Option::Some(c) => c,
+        Option::None => 0,
+    }
+}
+
+// The tokens of `src`, without comments. A string is one token with its
+// quotes, and `::` is one.
+fn tokens(in src: Slice[u8]) -> ChunkSeq[Token] {
+    let mut found: ChunkSeq[Token] = ChunkSeq::new();
+    let n = src.len();
+    let mut i: u64 = 0;
+    while i < n {
+        let c = byte_at(in src, i);
+        let next = byte_at(in src, i +% 1);
+        let start = i;
+        if c == b'/' && next == b'/' {
+            while i < n && byte_at(in src, i) != b'\n' {
+                i = i +% 1;
+            }
+            continue;
+        }
+        if c == b'/' && next == b'*' {
+            i = i +% 2;
+            while i < n && !(byte_at(in src, i) == b'*' && byte_at(in src, i +% 1) == b'/') {
+                i = i +% 1;
+            }
+            i = i +% 2;
+            continue;
+        }
+        if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
+            i = i +% 1;
+            continue;
+        }
+        if c == b'"' || c == b'\'' {
+            i = i +% 1;
+            while i < n && byte_at(in src, i) != c && byte_at(in src, i) != b'\n' {
+                if byte_at(in src, i) == b'\\' {
+                    i = i +% 1;
+                }
+                i = i +% 1;
+            }
+            i = i +% 1;
+        } else if is_word_byte(c) {
+            while i < n && is_word_byte(byte_at(in src, i)) {
+                i = i +% 1;
+            }
+        } else if c == b':' && next == b':' {
+            i = i +% 2;
+        } else {
+            i = i +% 1;
+        }
+        found.push(Token { start, end: if i < n { i } else { n } });
+    }
+    found
+}
+
+// A module's source and its tokens.
+struct Scan {
+    tokens: ChunkSeq[Token],
+}
+
+impl Scan {
+    fn text(in self, in src: Slice[u8], at: u64) -> String {
+        match self.tokens.try_get(at) {
+            Option::Some(t) => text_of(in src[t.start..t.end]),
+            Option::None => String::new(),
+        }
+    }
+
+    fn is(in self, in src: Slice[u8], at: u64, in word: Str) -> bool {
+        match self.tokens.try_get(at) {
+            Option::Some(t) => src[t.start..t.end].eq(in word.as_bytes()),
+            Option::None => false,
+        }
+    }
+
+    fn end(in self, at: u64) -> u64 {
+        match self.tokens.try_get(at) {
+            Option::Some(t) => t.end,
+            Option::None => 0,
+        }
+    }
+
+    // Steps over `word`, or refuses with `want`.
+    fn expect(in self, in src: Slice[u8], inout at: u64, in word: Str, in want: Str) -> ()
+        eff [Fail[String]] {
+        if !self.is(in src, at, word) {
+            refuse(want);
+        }
+        at = at +% 1;
+    }
+}
+
+fn refuse(in why: Str) -> Never eff [Fail[String]] {
+    let mut text = str_text(in "@svd_pac ");
+    push_text(inout text, in why);
+    Fail::raise(sink text)
+}
+
+// What a string token holds; the paths and names it takes have no escapes.
+fn unquoted(in text: String) -> String eff [Fail[String]] {
+    let bytes = text.as_bytes();
+    let n = bytes.len();
+    if n < 2 || byte_at(in bytes, 0) != b'"' || byte_at(in bytes, n -% 1) != b'"' {
+        refuse("takes strings for the description and the peripheral");
+    }
+    let inner = text_of(in bytes[1..n -% 1]);
+    for c in inner.as_bytes() {
+        if c == b'\\' {
+            refuse("takes strings without escapes");
+        }
+    }
+    inner
+}
+
+// The `"file", peripheral = "P", mapping = PATH, initial = S` of one attribute,
+// from the token after its `(`.
+fn read_arguments(in src: Slice[u8], in scan: Scan, inout at: u64, inout site: MappedSite) -> ()
+    eff [Fail[String]] {
+    site.file = unquoted(in scan.text(in src, at));
+    at = at +% 1;
+    while scan.is(in src, at, ",") {
+        at = at +% 1;
+        if scan.is(in src, at, ")") {
+            break;
+        }
+        let key = scan.text(in src, at);
+        at = at +% 1;
+        scan.expect(in src, inout at, "=", "takes `name = value` after the description");
+        if is_text(in key, PERIPHERAL_KEY) {
+            site.peripheral = unquoted(in scan.text(in src, at));
+            at = at +% 1;
+        } else if is_text(in key, MAPPING_KEY) {
+            let mut path = scan.text(in src, at);
+            at = at +% 1;
+            while scan.is(in src, at, PATH_SEPARATOR) {
+                let part = scan.text(in src, at +% 1);
+                path.push_str(in PATH_SEPARATOR);
+                path.push_str(in part.as_str());
+                at = at +% 2;
+            }
+            site.mapping = path;
+        } else if is_text(in key, INITIAL_KEY) {
+            site.initial = scan.text(in src, at);
+            at = at +% 1;
+        } else {
+            refuse("takes `peripheral`, `mapping` and `initial`");
+        }
+    }
+    scan.expect(in src, inout at, ")", "takes its arguments in parentheses");
+}
+
+// The struct the attribute before token `at` stands on.
+fn read_struct(in src: Slice[u8], in scan: Scan, inout at: u64, inout site: MappedSite) -> ()
+    eff [Fail[String]] {
+    if scan.is(in src, at, "pub") {
+        site.public = true;
+        at = at +% 1;
+    }
+    scan.expect(in src, inout at, "linear", "stands on a `linear struct`");
+    scan.expect(in src, inout at, "struct", "stands on a `linear struct`");
+    site.name = scan.text(in src, at);
+    at = at +% 1;
+    if scan.is(in src, at, "[") {
+        site.state_name = scan.text(in src, at +% 1);
+        at = at +% 2;
+        scan.expect(in src, inout at, "]", "takes a struct with at most one state parameter");
+    }
+    if !scan.is(in src, at, "{") || !scan.is(in src, at +% 1, "}") {
+        refuse("takes a struct with an empty body, `{}`");
+    }
+    site.body = scan.end(at);
+}
+
+fn check_site(in site: MappedSite) -> () eff [Fail[String]] {
+    if site.file.as_bytes().is_empty() {
+        refuse("takes the description's path first");
+    }
+    if site.peripheral.as_bytes().is_empty() {
+        refuse("needs `peripheral = \"NAME\"`");
+    }
+    if capability_of(in site.mapping).as_bytes().is_empty() {
+        refuse("needs `mapping = self::sys::MODULE::TYPE`, a mapping of a `[vsys.MODULE]` module");
+    }
+    if site.state_name.as_bytes().is_empty() != site.initial.as_bytes().is_empty() {
+        refuse("needs `initial = STATE` for a struct with a state parameter, and only for one");
+    }
+}
+
+// The module of the mapping at `path`, which names its `Ffi` effect; empty for
+// a path of another shape.
+fn capability_of(in path: String) -> String {
+    let bytes = path.as_bytes();
+    let root = MAPPING_ROOT.as_bytes();
+    let n = bytes.len();
+    if n <= root.len() || !bytes[0..root.len()].eq(in root) {
+        return String::new();
+    }
+    let mut end = root.len();
+    while end < n && byte_at(in bytes, end) != b':' {
+        end = end +% 1;
+    }
+    let type_start = end +% PATH_SEPARATOR.as_bytes().len();
+    if type_start >= n {
+        return String::new();
+    }
+    for i in type_start..n {
+        if !is_word_byte(byte_at(in bytes, i)) {
+            return String::new();
+        }
+    }
+    text_of(in bytes[root.len()..end])
+}
+
+fn no_site() -> MappedSite {
+    MappedSite {
+        file: String::new(),
+        peripheral: String::new(),
+        mapping: String::new(),
+        initial: String::new(),
+        name: String::new(),
+        state_name: String::new(),
+        public: false,
+        body: 0,
+    }
+}
+
+fn sites_of(in src: Slice[u8]) -> ChunkSeq[MappedSite] eff [Fail[String]] {
+    let scan = Scan { tokens: tokens(in src) };
+    let mut sites: ChunkSeq[MappedSite] = ChunkSeq::new();
+    let mut i: u64 = 0;
+    while i < scan.tokens.len() {
+        if !scan.is(in src, i, "@") || !scan.is(in src, i +% 1, ATTRIBUTE) {
+            i = i +% 1;
+            continue;
+        }
+        let mut at = i +% 2;
+        let mut site = no_site();
+        scan.expect(in src, inout at, "(", "takes its arguments in parentheses");
+        read_arguments(in src, in scan, inout at, inout site);
+        read_struct(in src, in scan, inout at, inout site);
+        check_site(in site);
+        sites.push(sink site);
+        i = at;
+    }
+    sites
+}
+
+// The `@svd_pac` structs of a module's source, or why one cannot be read.
+pub fn mapped_sites(in src: Slice[u8]) -> Result[ChunkSeq[MappedSite], String] {
+    handle Fail[String] in {
+        let sites = sites_of(in src);
+        Result::Ok[ChunkSeq[MappedSite], String](sites)
+    } with {
+        return v => v,
+        raise(why, _) => Result::Err[ChunkSeq[MappedSite], String](why),
+    }
+}
+
+fn type_of_width(bits: u64) -> Str {
+    if bits == WIDTH_8 {
+        "u8"
+    } else if bits == WIDTH_16 {
+        "u16"
+    } else if bits == WIDTH_32 {
+        "u32"
+    } else if bits == WIDTH_64 {
+        "u64"
+    } else {
+        ""
+    }
+}
+
+// The effects of a method that reaches the device.
+fn push_effects(inout text: String, in site: MappedSite) {
+    push_text(inout text, in " eff [Ffi[");
+    let capability = capability_of(in site.mapping);
+    push_text(inout text, in capability.as_str());
+    push_text(inout text, in "]]");
+}
+
+// `self.registers.read_volatile_uN(0)`.
+fn push_load(inout text: String, in kind: Str) {
+    push_text(inout text, in "self.registers.read_volatile_");
+    push_text(inout text, in kind);
+    push_text(inout text, in "(0)");
+}
+
+// One accessor's head, up to the body of its `handle`. Its access cannot
+// fail: its mapping is the register, which is aligned.
+fn push_method(
+    inout text: String,
+    in site: MappedSite,
+    in name: Str,
+    in parameters: Str,
+    in result: Str,
+) {
+    push_text(inout text, in "    ");
+    if site.public {
+        push_text(inout text, in "pub ");
+    }
+    push_text(inout text, in "fn ");
+    push_text(inout text, in name);
+    push_text(inout text, in "(inout self");
+    push_text(inout text, in parameters);
+    push_text(inout text, in ")");
+    if !result.as_bytes().is_empty() {
+        push_text(inout text, in " -> ");
+        push_text(inout text, in result);
+    }
+    push_effects(inout text, in site);
+    push_text(inout text, in " {\n        handle Fail[RuntimeError] in {\n");
+}
+
+fn push_method_end(inout text: String, in fallback: Str) {
+    push_text(inout text, in "        } with {\n            return v => v,\n");
+    push_text(inout text, in "            raise(_error) => ");
+    push_text(inout text, in fallback);
+    push_text(inout text, in ",\n        }\n    }\n");
+}
+
+// `read` or `consume`, which returns the register.
+fn push_reader(inout text: String, in site: MappedSite, in name: Str, in kind: Str) {
+    push_method(inout text, in site, name, "", kind);
+    push_text(inout text, in "            ");
+    push_load(inout text, kind);
+    push_text(inout text, in "\n");
+    push_method_end(inout text, "0");
+}
+
+fn push_store(inout text: String, in kind: Str) {
+    push_text(inout text, in "            self.registers.write_volatile_");
+    push_text(inout text, in kind);
+    push_text(inout text, in "(0, ");
+}
+
+fn parameter(in name: Str, in kind: Str) -> String {
+    let mut text = str_text(in ", ");
+    push_text(inout text, in name);
+    push_text(inout text, in ": ");
+    push_text(inout text, in kind);
+    text
+}
+
+fn push_writer(inout text: String, in site: MappedSite, in kind: Str) {
+    let value = parameter("value", kind);
+    push_method(inout text, in site, "write", value.as_str(), "");
+    push_store(inout text, kind);
+    push_text(inout text, in "value);\n");
+    push_method_end(inout text, "()");
+}
+
+fn push_modify(inout text: String, in site: MappedSite, in kind: Str) {
+    let mut parameters = parameter("clear", kind);
+    let set = parameter("set", kind);
+    parameters.push_str(in set.as_str());
+    push_method(inout text, in site, "modify", parameters.as_str(), "");
+    push_text(inout text, in "            let value = ");
+    push_load(inout text, kind);
+    push_text(inout text, in ";\n");
+    push_store(inout text, kind);
+    push_text(inout text, in "(value & ~clear) | set);\n");
+    push_method_end(inout text, "()");
+}
+
+fn push_hex(inout text: String, x: u64) {
+    push_text(inout text, in "0x");
+    push_hex_u64(inout text, x, 1);
+}
+
+// Acknowledges the write-clear bits of `mask`. The other write-clear bits are
+// written with the value that leaves them, and plain read/write bits keep
+// theirs, so a pending bit outside `mask` survives.
+fn push_write_clear(
+    inout text: String,
+    in site: MappedSite,
+    in model: RegisterModel,
+    in kind: Str,
+) {
+    let mut ones: u64 = 0;
+    let mut zeros: u64 = 0;
+    let mut plain: u64 = 0;
+    for field in model.fields {
+        match field.access {
+            FieldAccess::AccWrite1ToClear => ones = ones | field.mask(),
+            FieldAccess::AccWrite0ToClear => zeros = zeros | field.mask(),
+            FieldAccess::AccReadWrite => plain = plain | field.mask(),
+            _ => {},
+        }
+    }
+    let mask = parameter("mask", kind);
+    push_method(inout text, in site, "write_clear_mask", mask.as_str(), "");
+    if plain != 0 {
+        push_text(inout text, in "            let kept = ");
+        push_load(inout text, kind);
+        push_text(inout text, in " & ");
+        push_hex(inout text, plain);
+        push_text(inout text, in ";\n");
+    }
+    push_store(inout text, kind);
+    if plain != 0 {
+        push_text(inout text, in "kept | ");
+    }
+    if zeros != 0 {
+        push_text(inout text, in "(");
+        push_hex(inout text, zeros);
+        push_text(inout text, in " & ~mask) | ");
+    }
+    push_text(inout text, in "(mask & ");
+    push_hex(inout text, ones);
+    push_text(inout text, in "));\n");
+    push_method_end(inout text, "()");
+}
+
+// The type of one register, `type_name`, with the accessors its class allows.
+fn push_register(
+    inout text: String,
+    in site: MappedSite,
+    in type_name: String,
+    in model: RegisterModel,
+) {
+    let kind = type_of_width(model.size_bits);
+    if site.public {
+        push_text(inout text, in "pub ");
+    }
+    push_text(inout text, in "struct ");
+    push_text(inout text, in type_name.as_str());
+    push_text(inout text, in " {\n    registers: ");
+    push_text(inout text, in site.mapping.as_str());
+    push_text(inout text, in ",\n}\nimpl ");
+    push_text(inout text, in type_name.as_str());
+    push_text(inout text, in " {\n");
+    match model.class() {
+        RegisterClass::ClassReadOnly => push_reader(inout text, in site, "read", kind),
+        RegisterClass::ClassWriteOnly => push_writer(inout text, in site, kind),
+        RegisterClass::ClassReadToClear => push_reader(inout text, in site, "consume", kind),
+        RegisterClass::ClassConsumeWrite => {
+            push_reader(inout text, in site, "consume", kind);
+            push_writer(inout text, in site, kind);
+        },
+        RegisterClass::ClassWriteClear => {
+            push_reader(inout text, in site, "read", kind);
+            push_write_clear(inout text, in site, in model, kind);
+        },
+        RegisterClass::ClassReadWrite => {
+            push_reader(inout text, in site, "read", kind);
+            push_writer(inout text, in site, kind);
+            push_modify(inout text, in site, kind);
+        },
+    }
+    push_text(inout text, in "}\n");
+}
+
+// Takes `name`; a second use of it in this struct is a clash.
+fn claim(inout taken: ChunkSeq[String], in name: String) -> () eff [Fail[String]] {
+    for other in taken {
+        if is_text(in other, name.as_str()) {
+            let mut why = str_text(in "has two registers or fields named `");
+            push_text(inout why, in name.as_str());
+            push_text(inout why, in "`");
+            refuse(why.as_str());
+        }
+    }
+    taken.push(text_copy(in name));
+}
+
+fn identifier(in raw: String, upper: bool) -> String eff [Fail[String]] {
+    handle Fail[PacError] in {
+        sanitized(in raw, upper)
+    } with {
+        return v => v,
+        raise(_error) => refuse("cannot name a register or field of the description"),
+    }
+}
+
+// The register's path without the peripheral in front.
+fn local_name(in peripheral: Str, in path: Str) -> String {
+    let bytes = path.as_bytes();
+    let n = peripheral.as_bytes().len();
+    if bytes.len() > n && bytes[0..n].eq(in peripheral.as_bytes()) && byte_at(in bytes, n) == b'.' {
+        return text_of(in bytes[n +% 1..bytes.len()]);
+    }
+    str_text(in path)
+}
+
+fn push_const(inout text: String, in site: MappedSite, in name: String, in kind: Str) {
+    if site.public {
+        push_text(inout text, in "pub ");
+    }
+    push_text(inout text, in "const ");
+    push_text(inout text, in name.as_str());
+    push_text(inout text, in ": ");
+    push_text(inout text, in kind);
+    push_text(inout text, in " = ");
+}
+
+// The mask of each field, as `STRUCT_REGISTER_FIELD_MASK`, with the shift.
+fn push_fields(
+    inout text: String,
+    inout taken: ChunkSeq[String],
+    in site: MappedSite,
+    in register: String,
+    in model: RegisterModel,
+) -> () eff [Fail[String]] {
+    let kind = type_of_width(model.size_bits);
+    let owner = identifier(in site.name, true);
+    let upper = identifier(in register, true);
+    for field in model.fields {
+        let mut stem = text_copy(in owner);
+        push_text(inout stem, in "_");
+        push_text(inout stem, in upper.as_str());
+        push_text(inout stem, in "_");
+        let named = identifier(in field.name, true);
+        push_text(inout stem, in named.as_str());
+        let mut shift = text_copy(in stem);
+        push_text(inout shift, in "_SHIFT");
+        claim(inout taken, in shift);
+        push_const(inout text, in site, in shift, "u32");
+        push_u64(inout text, field.offset);
+        push_text(inout text, in ";\n");
+        let mut mask = stem;
+        push_text(inout mask, in "_MASK");
+        push_const(inout text, in site, in mask, kind);
+        push_hex(inout text, field.mask());
+        push_text(inout text, in ";\n");
+    }
+}
+
+// The type `take` and the accessors are declared on: `Spi1`, or
+// `Spi1[STATE]`.
+fn push_type(inout text: String, in site: MappedSite, in state: String) {
+    push_text(inout text, in site.name.as_str());
+    if !state.as_bytes().is_empty() {
+        push_text(inout text, in "[");
+        push_text(inout text, in state.as_str());
+        push_text(inout text, in "]");
+    }
+}
+
+// `impl Spi1 {` or `impl[State] Spi1[State] {`.
+fn push_impl(inout text: String, in site: MappedSite) {
+    push_text(inout text, in "impl");
+    if !site.state_name.as_bytes().is_empty() {
+        push_text(inout text, in "[");
+        push_text(inout text, in site.state_name.as_str());
+        push_text(inout text, in "]");
+    }
+    push_text(inout text, in " ");
+    push_type(inout text, in site, in site.state_name);
+    push_text(inout text, in " {\n");
+}
+
+// One field of a struct the description fills: its name, the type of its
+// register or empty for the mapping itself, and where its mapping lies.
+struct Field {
+    name: String,
+    register: String,
+    address: u64,
+    length: u64,
+}
+
+// `take`, which claims the peripheral at `base`, maps every field and makes the
+// struct. It answers `None` while the claim is held, so one peripheral has one
+// owner; `release` gives the claim back.
+fn push_ownership(inout text: String, in site: MappedSite, in fields: ChunkSeq[Field], base: u64) {
+    push_text(inout text, in "impl ");
+    push_type(inout text, in site, in site.initial);
+    push_text(inout text, in " {\n    ");
+    if site.public {
+        push_text(inout text, in "pub ");
+    }
+    push_text(inout text, in "fn take() -> Option[");
+    push_type(inout text, in site, in site.initial);
+    push_text(inout text, in "]");
+    push_effects(inout text, in site);
+    push_text(inout text, in " {\n        if !");
+    push_text(inout text, in site.mapping.as_str());
+    push_text(inout text, in "::claim(");
+    push_u64(inout text, base);
+    push_text(inout text, in ") {\n            return Option::None;\n        }\n");
+    let mut at: u64 = 0;
+    for field in fields {
+        push_text(inout text, in "        let mapped");
+        push_u64(inout text, at);
+        push_text(inout text, in " = ");
+        push_text(inout text, in site.mapping.as_str());
+        push_text(inout text, in "::from_raw(");
+        push_u64(inout text, field.address);
+        push_text(inout text, in ", ");
+        push_u64(inout text, field.length);
+        push_text(inout text, in ")?;\n");
+        at = at +% 1;
+    }
+    push_text(inout text, in "        Option::Some(\n            ");
+    push_text(inout text, in site.name.as_str());
+    push_text(inout text, in " {\n");
+    at = 0;
+    for field in fields {
+        push_text(inout text, in "                ");
+        push_text(inout text, in field.name.as_str());
+        push_text(inout text, in ": ");
+        if !field.register.as_bytes().is_empty() {
+            push_text(inout text, in field.register.as_str());
+            push_text(inout text, in " { registers: mapped");
+            push_u64(inout text, at);
+            push_text(inout text, in " },\n");
+        } else {
+            push_text(inout text, in "mapped");
+            push_u64(inout text, at);
+            push_text(inout text, in ",\n");
+        }
+        at = at +% 1;
+    }
+    push_text(inout text, in "            },\n        )\n    }\n}\n");
+}
+
+// `STRUCT { a, b }`, with `_` for every field when they are dropped.
+fn push_pattern(
+    inout text: String,
+    in site: MappedSite,
+    in fields: ChunkSeq[Field],
+    dropped: bool,
+) {
+    push_text(inout text, in site.name.as_str());
+    push_text(inout text, in " { ");
+    for field in fields {
+        push_text(inout text, in field.name.as_str());
+        if dropped {
+            push_text(inout text, in ": _");
+        }
+        push_text(inout text, in ", ");
+    }
+    push_text(inout text, in "}");
+}
+
+fn push_moves(inout text: String, in site: MappedSite, in fields: ChunkSeq[Field], base: u64) {
+    // Private, so only the module that declares the struct changes its state.
+    if !site.state_name.as_bytes().is_empty() {
+        push_text(inout text, in "    fn into_state[Next](sink self) -> ");
+        push_text(inout text, in site.name.as_str());
+        push_text(inout text, in "[Next] {\n        let ");
+        push_pattern(inout text, in site, in fields, false);
+        push_text(inout text, in " = self;\n        ");
+        push_pattern(inout text, in site, in fields, false);
+        push_text(inout text, in "\n    }\n");
+    }
+    push_text(inout text, in "    ");
+    if site.public {
+        push_text(inout text, in "pub ");
+    }
+    push_text(inout text, in "fn release(sink self)");
+    push_effects(inout text, in site);
+    push_text(inout text, in " {\n        let ");
+    push_pattern(inout text, in site, in fields, true);
+    push_text(inout text, in " = self;\n        ");
+    push_text(inout text, in site.mapping.as_str());
+    push_text(inout text, in "::release_claim(");
+    push_u64(inout text, base);
+    push_text(inout text, in ");\n    }\n");
+}
+
+// What goes in the struct's braces. The fields of a struct with a state are
+// private: only its module may take it apart, or its state would mean nothing.
+fn body_of(in site: MappedSite, in fields: ChunkSeq[Field]) -> String {
+    let mut body = String::new();
+    for field in fields {
+        if site.public && site.state_name.as_bytes().is_empty() {
+            push_text(inout body, in "pub ");
+        }
+        push_text(inout body, in field.name.as_str());
+        push_text(inout body, in ": ");
+        if field.register.as_bytes().is_empty() {
+            push_text(inout body, in site.mapping.as_str());
+        } else {
+            push_text(inout body, in field.register.as_str());
+        }
+        push_text(inout body, in ", ");
+    }
+    body
+}
+
+fn push_heading(inout text: String, in site: MappedSite) {
+    push_text(inout text, in "\n// Generated by `@svd_pac` for `");
+    push_text(inout text, in site.name.as_str());
+    push_text(inout text, in "`.\n");
+}
+
+fn svd_refusal(in error: SvdError) -> String {
+    let mut why = str_text(in "cannot read the description: ");
+    match error {
+        SvdError::SvdParse(what) => push_text(inout why, in what.as_str()),
+        SvdError::SvdUnsupportedAccess { register, .. } => {
+            push_text(inout why, in "unsupported field access in ");
+            push_text(inout why, in register.as_str());
+        },
+        SvdError::SvdMissingSize(register) => {
+            push_text(inout why, in "no register size for ");
+            push_text(inout why, in register.as_str());
+        },
+        SvdError::SvdUnsupportedSize { register, .. } => {
+            push_text(inout why, in "unsupported register size of ");
+            push_text(inout why, in register.as_str());
+        },
+        SvdError::SvdFieldOutOfRange { register, field } => {
+            push_text(inout why, in "a field outside its register: ");
+            push_text(inout why, in register.as_str());
+            push_text(inout why, in ".");
+            push_text(inout why, in field.as_str());
+        },
+        SvdError::SvdFieldOverlap { register, field } => {
+            push_text(inout why, in "overlapping fields: ");
+            push_text(inout why, in register.as_str());
+            push_text(inout why, in ".");
+            push_text(inout why, in field.as_str());
+        },
+        SvdError::SvdDuplicateRegister(register) => {
+            push_text(inout why, in "two registers named ");
+            push_text(inout why, in register.as_str());
+        },
+        SvdError::SvdAddressOverflow(what) => {
+            push_text(inout why, in "an address past 64 bits at ");
+            push_text(inout why, in what.as_str());
+        },
+    }
+    why
+}
+
+fn read_model(in description: Slice[u8]) -> DeviceModel eff [Fail[String]] {
+    handle Fail[SvdError] in {
+        DeviceModel::from_svd(in description)
+    } with {
+        return v => v,
+        raise(error, _) => {
+            let why = svd_refusal(in error);
+            refuse(why.as_str())
+        },
+    }
+}
+
+// Every register must be a width a mapping reads, at an aligned address.
+fn check_register(in register: RegisterModel) -> () eff [Fail[String]] {
+    if type_of_width(register.size_bits).as_bytes().is_empty() {
+        let mut why = str_text(in "takes registers of 8, 16, 32 or 64 bits, not ");
+        push_text(inout why, in register.path.as_str());
+        refuse(why.as_str());
+    }
+    let bytes = register.size_bits / BYTE_BITS;
+    if register.address & (bytes -% 1) != 0 {
+        let mut why = str_text(in "cannot reach the register at an unaligned address, ");
+        push_text(inout why, in register.path.as_str());
+        refuse(why.as_str());
+    }
+}
+
+fn type_name_of(in raw: String) -> String eff [Fail[String]] {
+    handle Fail[PacError] in {
+        pac_type_name(in raw)
+    } with {
+        return v => v,
+        raise(_error) => refuse("cannot name a register of the description"),
+    }
+}
+
+fn field_name_of(in raw: String) -> String eff [Fail[String]] {
+    handle Fail[PacError] in {
+        pac_ident(in raw)
+    } with {
+        return v => v,
+        raise(_error) => refuse("cannot name a register of the description"),
+    }
+}
+
+// Adds the register types and the methods of an SVD peripheral to `text`, and
+// answers the struct's fields.
+fn svd_items(inout text: String, in site: MappedSite, in description: Slice[u8]) -> ChunkSeq[Field]
+    eff [Fail[String]] {
+    let model = read_model(in description);
+    let at = match model.peripheral(site.peripheral.as_str()) {
+        Option::Some(found) => found,
+        Option::None => {
+            let mut why = str_text(in "finds no peripheral ");
+            push_text(inout why, in site.peripheral.as_str());
+            refuse(why.as_str())
+        },
+    };
+    let peripheral = match model.duplicate_peripheral(at) {
+        Option::Some(found) => found,
+        Option::None => refuse("finds no peripheral"),
+    };
+    if peripheral.registers.is_empty() {
+        refuse("names a peripheral with no registers");
+    }
+    let mut consts: ChunkSeq[String] = ChunkSeq::new();
+    let mut names: ChunkSeq[String] = ChunkSeq::new();
+    let mut types: ChunkSeq[String] = ChunkSeq::new();
+    let mut fields: ChunkSeq[Field] = ChunkSeq::new();
+    push_heading(inout text, in site);
+    for register in peripheral.registers {
+        check_register(in register);
+        let local = local_name(in peripheral.name.as_str(), in register.path.as_str());
+        let name = field_name_of(in local);
+        claim(inout names, in name);
+        let mut type_name = text_copy(in site.name);
+        let suffix = type_name_of(in local);
+        push_text(inout type_name, in suffix.as_str());
+        claim(inout types, in type_name);
+        push_fields(inout text, inout consts, in site, in local, in register);
+        push_register(inout text, in site, in type_name, in register);
+        fields.push(
+            Field {
+                name,
+                register: type_name,
+                address: register.address,
+                length: register.size_bits / BYTE_BITS,
+            },
+        );
+    }
+    push_impl(inout text, in site);
+    push_moves(inout text, in site, in fields, peripheral.base_address);
+    push_text(inout text, in "}\n");
+    push_ownership(inout text, in site, in fields, peripheral.base_address);
+    fields
+}
+
+// One access of `bits` bits at an offset the caller gives.
+fn push_offset_access(inout text: String, in site: MappedSite, bits: u64) {
+    let kind = type_of_width(bits);
+    for store in 0..2 {
+        push_text(inout text, in "    ");
+        if site.public {
+            push_text(inout text, in "pub ");
+        }
+        push_text(inout text, in if store == 0 { "fn read_" } else { "fn write_" });
+        push_text(inout text, in kind);
+        push_text(inout text, in "(inout self, offset: u64");
+        if store == 0 {
+            push_text(inout text, in ") -> ");
+            push_text(inout text, in kind);
+        } else {
+            let value = parameter("value", kind);
+            push_text(inout text, in value.as_str());
+            push_text(inout text, in ")");
+        }
+        let capability = capability_of(in site.mapping);
+        push_text(inout text, in " eff [Ffi[");
+        push_text(inout text, in capability.as_str());
+        push_text(inout text, in "], Fail[RuntimeError]] {\n        self.registers.");
+        push_text(
+            inout text,
+            in if store == 0 {
+                "read_volatile_"
+            } else {
+                "write_volatile_"
+            },
+        );
+        push_text(inout text, in kind);
+        push_text(
+            inout text,
+            in if store == 0 {
+                "(offset)\n"
+            } else {
+                "(offset, value);\n"
+            },
+        );
+        push_text(inout text, in "    }\n");
+    }
+}
+
+// The first `reg` range of the node at `path`, translated to the CPU's
+// addresses, or why the node has none to give.
+fn find_range(in tree: DeviceTree, in path: String) -> Result[MemRange, String]
+    eff [Fail[DtbError]] {
+    let node = match tree.find(path.as_str()) {
+        Option::Some(found) => found,
+        Option::None =>
+            return Result::Err[MemRange, String](str_text(in "finds no devicetree node ")),
+    };
+    if !tree.enabled(node) {
+        return Result::Err[MemRange, String](str_text(in "names a disabled devicetree node "));
+    }
+    match tree.reg_translated(node).try_get(0) {
+        Option::Some(range) => Result::Ok[MemRange, String](range),
+        Option::None =>
+            Result::Err[MemRange, String](str_text(in "finds no `reg` on the devicetree node ")),
+    }
+}
+
+fn translated_range(in description: Slice[u8], in path: String) -> Result[MemRange, String]
+    eff [Fail[DtbError]] {
+    let tree = parse_tree(in description);
+    find_range(in tree, in path)
+}
+
+fn node_range(in description: Slice[u8], in path: String) -> MemRange eff [Fail[String]] {
+    let found = handle Fail[DtbError] in {
+        translated_range(in description, in path)
+    } with {
+        return v => v,
+        raise(error, _) => {
+            let mut why = str_text(in "cannot read the devicetree: ");
+            let what = error_text(in error);
+            push_text(inout why, in what.as_str());
+            refuse(why.as_str())
+        },
+    };
+    match found {
+        Result::Ok(range) => range,
+        Result::Err(what) => {
+            let mut why = text_copy(in what);
+            push_text(inout why, in path.as_str());
+            refuse(why.as_str())
+        },
+    }
+}
+
+fn devicetree_items(
+    inout text: String,
+    in site: MappedSite,
+    in description: Slice[u8],
+) -> ChunkSeq[Field] eff [Fail[String]] {
+    let range = node_range(in description, in site.peripheral);
+    if range.size == 0 {
+        refuse("names a devicetree node of no size");
+    }
+    let mut fields: ChunkSeq[Field] = ChunkSeq::new();
+    fields.push(
+        Field {
+            name: str_text(in FIELD),
+            register: String::new(),
+            address: range.base,
+            length: range.size,
+        },
+    );
+    push_heading(inout text, in site);
+    push_impl(inout text, in site);
+    push_moves(inout text, in site, in fields, range.base);
+    push_offset_access(inout text, in site, WIDTH_8);
+    push_offset_access(inout text, in site, WIDTH_16);
+    push_offset_access(inout text, in site, WIDTH_32);
+    push_offset_access(inout text, in site, WIDTH_64);
+    push_text(inout text, in "}\n");
+    push_ownership(inout text, in site, in fields, range.base);
+    fields
+}
+
+fn is_devicetree(in file: String) -> bool {
+    let bytes = file.as_bytes();
+    let suffix = DEVICETREE_SUFFIX.as_bytes();
+    bytes.len() > suffix.len() && bytes[bytes.len() -% suffix.len()..bytes.len()].eq(in suffix)
+}
+
+// What one `@svd_pac` struct adds to its module: the fields in its braces and
+// the items after the module's own.
+pub struct MappedItems {
+    pub body: String,
+    pub items: String,
+}
+
+// What `site` adds, from the bytes of its description, or why it cannot.
+pub fn mapped_items(in site: MappedSite, in description: Slice[u8]) -> Result[MappedItems, String] {
+    handle Fail[String] in {
+        let mut items = String::new();
+        let fields = if is_devicetree(in site.file) {
+            devicetree_items(inout items, in site, in description)
+        } else {
+            svd_items(inout items, in site, in description)
+        };
+        let body = body_of(in site, in fields);
+        Result::Ok[MappedItems, String](MappedItems { body, items })
+    } with {
+        return v => v,
+        raise(why, _) => Result::Err[MappedItems, String](why),
+    }
+}
+
+// `src` with each site's fields in its braces and its items at the end.
+pub fn mapped_apply(
+    in src: Slice[u8],
+    in sites: ChunkSeq[MappedSite],
+    in added: ChunkSeq[MappedItems],
+) -> ChunkSeq[u8] {
+    let mut text: ChunkSeq[u8] = ChunkSeq::new();
+    let mut copied: u64 = 0;
+    let mut at: u64 = 0;
+    for site in sites {
+        text.extend(in src[copied..site.body]);
+        copied = site.body;
+        match added.try_get(at) {
+            Option::Some(one) => text.extend(in one.body.as_bytes()),
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    text.extend(in src[copied..src.len()]);
+    for one in added {
+        text.extend(in one.items.as_bytes());
+    }
+    text
+}
+
+test {
+    // Whether `text` holds `part`.
+    fn holds(in text: String, in part: Str) -> bool {
+        let bytes = text.as_bytes();
+        let wanted = part.as_bytes();
+        let n = wanted.len();
+        if bytes.len() < n {
+            return false;
+        }
+        for at in 0..bytes.len() -% n +% 1 {
+            if bytes[at..at +% n].eq(in wanted) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // What a struct of peripheral `P` gets, with one register of one field
+    // whose writes mean `write_values`.
+    fn items_of(in write_values: Str) -> Option[String] {
+        let source = "@svd_pac(\"c.svd\", peripheral = \"P\", mapping = self::sys::m::M)\nlinear struct X {}\n";
+        let mut chip = str_text(
+            in "<device><name>C</name><size>32</size><peripherals><peripheral><name>P</name><baseAddress>0x1000</baseAddress><registers><register><name>R</name><addressOffset>0</addressOffset><fields><field><name>F</name><bitOffset>0</bitOffset><bitWidth>1</bitWidth><modifiedWriteValues>"
+        );
+        push_text(inout chip, in write_values);
+        push_text(
+            inout chip,
+            in "</modifiedWriteValues></field></fields></register></registers></peripheral></peripherals></device>",
+        );
+        let Result::Ok(sites) = mapped_sites(in source.as_bytes()) else {
+            return Option::None;
+        };
+        for site in sites.as_slice() {
+            match mapped_items(in site, in chip.as_bytes()) {
+                Result::Ok(added) => return Option::Some(text_copy(in added.items)),
+                Result::Err(_) => return Option::None,
+            }
+        }
+        Option::None
+    }
+
+    fn test_only_a_plain_register_can_be_modified() -> bool {
+        let Option::Some(clear) = items_of(in "oneToClear") else {
+            return false;
+        };
+        let Option::Some(plain) = items_of(in "modify") else {
+            return false;
+        };
+        holds(in clear, "fn write_clear_mask")
+            && !holds(in clear, "fn modify")
+            && holds(in plain, "fn modify")
+    }
+
+    fn test_one_peripheral_is_taken_once_until_released() -> bool {
+        let Option::Some(items) = items_of(in "modify") else {
+            return false;
+        };
+        // 4096 is the peripheral's base address, the key of its claim.
+        holds(in items, "if !self::sys::m::M::claim(4096) {\n            return Option::None;")
+            && holds(in items, "self::sys::m::M::release_claim(4096);")
+    }
+
+    fn test_a_struct_with_a_body_is_refused() -> bool {
+        let source = "@svd_pac(\"c.svd\", peripheral = \"P\", mapping = self::sys::m::M)\nlinear struct X { a: u64 }\n";
+        match mapped_sites(in source.as_bytes()) {
+            Result::Ok(_) => false,
+            Result::Err(why) => holds(in why, "empty body"),
+        }
+    }
+}

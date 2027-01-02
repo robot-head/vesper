@@ -1801,20 +1801,23 @@ pub fn library_kind(in ir: SysModuleIr) -> SysLinkKind eff [Fail[ModuleError]] {
     library_link(in ir).kind
 }
 
+fn no_library_link() -> SysLink {
+    SysLink {
+        kind: SysLinkKind::YlNoLink,
+        name: no_name(),
+        pkg_config: no_name(),
+        soname: no_name(),
+        span: no_span(),
+    }
+}
+
 // The one library the functions link with. A `link bundled` one has no name of
 // its own.
 fn library_link(in ir: SysModuleIr) -> SysLink eff [Fail[ModuleError]] {
     if ir.links.len() != 1 {
         return refuse(SysRefusal::YrUnsupportedLink, no_span());
     }
-    let none = SysLink {
-        kind: SysLinkKind::YlNoLink,
-        name: no_name(),
-        pkg_config: no_name(),
-        soname: no_name(),
-        span: no_span(),
-    };
-    let link = ir.links.try_get(0).unwrap_or(none);
+    let link = ir.links.try_get(0).unwrap_or(no_library_link());
     let named = link.kind == SysLinkKind::YlSystem
         || link.kind == SysLinkKind::YlDynamic
         || link.kind == SysLinkKind::YlStatic
@@ -2728,7 +2731,7 @@ fn put_domain_directive(
 pub fn library_domains(in ir: SysModuleIr, in module: Slice[u8]) -> ChunkSeq[u8]
     eff [Fail[ModuleError]] {
     let mut text_out: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    if !has_callables(in ir) {
+    if !has_callables(in ir) && !declares_a_mapping(in ir) {
         return text_out;
     }
     for item in 0..ir.resources.len() {
@@ -3050,8 +3053,10 @@ fn put_c_string_maker(inout text_out: ChunkSeq[u8], wide: bool) {
 
 // Whether a function takes or returns the resource at `item`.
 fn uses_resource(in ir: SysModuleIr, item: u64) -> bool {
-    // Each method of an interface takes its resource as `self`.
-    if resource_at(in ir, item).interface.is_some() {
+    // Each method of an interface takes its resource as `self`, and
+    // `from_raw` makes a mapping that no function returns.
+    let resource = resource_at(in ir, item);
+    if resource.interface.is_some() || resource.mapping {
         return true;
     }
     for i in 0..callable_count(in ir) {
@@ -3162,6 +3167,16 @@ fn put_split_on_none(inout text_out: ChunkSeq[u8], in ir: SysModuleIr, fun: SysF
         put(inout text_out, "\n        } else {\n            Result::Ok(Option::None)\n        }");
     }
     put(inout text_out, ",\n    }\n");
+}
+
+// Whether the module declares a mapping.
+fn declares_a_mapping(in ir: SysModuleIr) -> bool {
+    for item in 0..ir.resources.len() {
+        if resource_at(in ir, item).mapping {
+            return true;
+        }
+    }
+    false
 }
 
 // Whether the library of `ir` declares any function.
@@ -3443,22 +3458,22 @@ fn add_library_parameter(
     let param = param_at(in ir, index);
     let kind = passing(in ir, fun, index);
     let write = param.mode != SysMode::YmIn;
-    let mut name = ChunkSeq::new[u8]();
+    let mut text = ChunkSeq::new[u8]();
     match kind {
         Passing::PsContext => {
             // The callback's name says which context this is.
-            put(inout name, USERDATA_NAME);
+            put(inout text, USERDATA_NAME);
             let owner = context_owner(in ir, fun, index).unwrap_or(PAST_ANY_TABLE);
-            put_name(inout name, in ir, param_at(in ir, owner).name);
+            put_name(inout text, in ir, param_at(in ir, owner).name);
         },
         Passing::PsDestroy => {
-            put(inout name, DESTROY_NAME);
+            put(inout text, DESTROY_NAME);
             let owner = destroy_owner(in ir, fun, index).unwrap_or(PAST_ANY_TABLE);
-            put_name(inout name, in ir, param_at(in ir, owner).name);
+            put_name(inout text, in ir, param_at(in ir, owner).name);
         },
-        _ => put_name(inout name, in ir, param.name),
+        _ => put_name(inout text, in ir, param.name),
     }
-    let spelled = name.as_slice();
+    let spelled = text.as_slice();
     match kind {
         Passing::PsContext | Passing::PsDestroy =>
             add_value_parameter(inout library, in spelled, in "usize".as_bytes()),
@@ -3658,11 +3673,11 @@ fn add_errno_imports(inout library: Library, in ir: SysModuleIr, target: SysTarg
     }
 }
 
-// The library of the module `module`: none when it declares no function and no
-// capability.
+// The library of the module `module`: none when it declares no function, no
+// mapping and no capability.
 pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -> Option[Library]
     eff [Fail[ModuleError], Fail[VsysError]] {
-    if !has_callables(in ir) {
+    if !has_callables(in ir) && !declares_a_mapping(in ir) {
         // A module that names a capability declares it, although it has no
         // functions on this target: a library that nothing links. A library
         // declares at least one item.
@@ -3674,7 +3689,12 @@ pub fn library_of(in ir: SysModuleIr, in module: Slice[u8], target: SysTarget) -
         return Option::Some(library);
     }
     check_interface_target(in ir, target);
-    let link = library_link(in ir);
+    // A module of mappings alone links no library.
+    let link = if has_callables(in ir) {
+        library_link(in ir)
+    } else {
+        no_library_link()
+    };
     // A bundled library is its module's own C sources, so it takes the module's
     // name and links as those of a package's objects do.
     let statically = link.kind == SysLinkKind::YlStatic || link.kind == SysLinkKind::YlBundled;

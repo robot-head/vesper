@@ -427,6 +427,32 @@ pub fn pmu_decode_group(
     if bytes.try_read_u64_le(0).unwrap_or(0) != count || running > enabled {
         return group_error(GROUP_METADATA);
     }
+    // The two-event group only needs two direct ID comparisons per row.
+    // Keep the general parser's first-match rule and error precedence,
+    // and publish neither count until both kernel IDs are validated.
+    if count == PAIR_COUNT {
+        let id0 = ids.try_get(0).unwrap_or(0);
+        let id1 = ids.try_get(1).unwrap_or(0);
+        let first = bytes.try_read_u64_le(GROUP_HEADER +% WORD_BYTES).unwrap_or(0);
+        let first_slot0 = first == id0;
+        if !first_slot0 && first != id1 {
+            return group_error(GROUP_UNKNOWN_ID);
+        }
+        let second = bytes.try_read_u64_le(GROUP_HEADER +% EVENT_BYTES +% WORD_BYTES).unwrap_or(0);
+        let second_slot0 = second == id0;
+        if !second_slot0 && second != id1 {
+            return group_error(GROUP_UNKNOWN_ID);
+        }
+        if first_slot0 == second_slot0 {
+            return group_error(GROUP_DUPLICATE_ID);
+        }
+        let a = bytes.try_read_u64_le(GROUP_HEADER).unwrap_or(0);
+        let b = bytes.try_read_u64_le(GROUP_HEADER +% EVENT_BYTES).unwrap_or(0);
+        let (v0, v1) = if first_slot0 { (a, b) } else { (b, a) };
+        let _ = values.try_set(0, v0);
+        let _ = values.try_set(1, v1);
+        return GroupHeader { status: STATUS_OK, enabled, running };
+    }
     // Validate all IDs before publishing any counts. Pack the source
     // positions in a word, one byte per requested slot.
     let mut seen: u64 = 0;
@@ -1290,4 +1316,85 @@ pub fn pmu_alloc_begin(active: bool) -> u32 {
 
 pub fn pmu_alloc_end(active: bool) -> u32 {
     if !active { STALE_TOKEN } else { WINDOW_OK }
+}
+
+test {
+    fn pair_bytes(first: u64, second: u64) -> ChunkSeq[u8] {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(GROUP_HEADER +% PAIR_COUNT *% EVENT_BYTES, 0);
+        bytes.try_write_u64_le(0, PAIR_COUNT);
+        bytes.try_write_u64_le(ENABLED_AT, 100);
+        bytes.try_write_u64_le(RUNNING_AT, 99);
+        bytes.try_write_u64_le(GROUP_HEADER, 12);
+        bytes.try_write_u64_le(GROUP_HEADER +% WORD_BYTES, first);
+        bytes.try_write_u64_le(GROUP_HEADER +% EVENT_BYTES, 34);
+        bytes.try_write_u64_le(GROUP_HEADER +% EVENT_BYTES +% WORD_BYTES, second);
+        bytes
+    }
+
+    fn test_group_pair_reorders_values() -> bool {
+        let ids: [u64; 2] = [11, 22];
+        let mut values: [u64; 2] = [0, 0];
+        let bytes = pair_bytes(22, 11);
+        let header = pmu_decode_group(in bytes.as_slice(), in ids[0..2], inout values[0..2]);
+        header.status == STATUS_OK
+            && header.enabled == 100
+            && header.running == 99
+            && values[0] == 34
+            && values[1] == 12
+    }
+
+    fn test_group_pair_refuses_before_publishing() -> bool {
+        let ids: [u64; 2] = [11, 22];
+        let mut values: [u64; 2] = [7, 8];
+        let unknown = pair_bytes(11, 33);
+        let duplicate = pair_bytes(22, 22);
+        let wrong_first = pair_bytes(33, 33);
+        pmu_decode_group(in unknown.as_slice(), in ids[0..2], inout values[0..2]).status
+            == GROUP_UNKNOWN_ID
+            && pmu_decode_group(in duplicate.as_slice(), in ids[0..2], inout values[0..2]).status
+                == GROUP_DUPLICATE_ID
+            && pmu_decode_group(in wrong_first.as_slice(), in ids[0..2], inout values[0..2]).status
+                == GROUP_UNKNOWN_ID
+            && values[0] == 7
+            && values[1] == 8
+    }
+
+    fn test_group_pair_requested_ids_keep_first_match() -> bool {
+        let duplicate_ids: [u64; 2] = [11, 11];
+        let zero_ids: [u64; 2] = [0, 22];
+        let mut values: [u64; 2] = [7, 8];
+        let duplicate = pair_bytes(11, 11);
+        let zero = pair_bytes(22, 0);
+        if pmu_decode_group(in duplicate.as_slice(), in duplicate_ids[0..2], inout values[0..2])
+            .status
+            != GROUP_DUPLICATE_ID
+            || pmu_decode_pair(in duplicate.as_slice(), in duplicate_ids[0..2], inout values[0..2])
+                .status
+                != GROUP_METADATA
+            || pmu_decode_pair(in zero.as_slice(), in zero_ids[0..2], inout values[0..2]).status
+                != GROUP_METADATA
+            || values[0] != 7
+            || values[1] != 8
+        {
+            return false;
+        }
+        pmu_decode_group(in zero.as_slice(), in zero_ids[0..2], inout values[0..2]).status
+            == STATUS_OK
+            && values[0] == 34
+            && values[1] == 12
+    }
+
+    fn test_group_pair_shape_and_metadata_priority() -> bool {
+        let ids: [u64; 2] = [11, 22];
+        let mut values: [u64; 2] = [7, 8];
+        let mut bytes = pair_bytes(33, 33);
+        bytes.try_write_u64_le(RUNNING_AT, 101);
+        pmu_decode_group(in bytes.as_slice()[0..55], in ids[0..2], inout values[0..2]).status
+            == GROUP_LENGTH
+            && pmu_decode_group(in bytes.as_slice(), in ids[0..2], inout values[0..2]).status
+                == GROUP_METADATA
+            && values[0] == 7
+            && values[1] == 8
+    }
 }

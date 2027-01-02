@@ -817,4 +817,187 @@ test {
             _ => false,
         }
     }
+
+    // An operation of a random transaction on one of two keys. A read sees
+    // what the plan appended before it, less the last value or with the first
+    // and last swapped for some draws.
+    @derive(Arbitrary)
+    copy enum Step {
+        Put(bool),
+        Get(bool, u8),
+    }
+
+    @derive(Arbitrary)
+    copy struct Plan {
+        process: bool,
+        start: u8,
+        length: u8,
+        steps: (Step, Step, Step),
+        used: u8,
+    }
+
+    struct Trial {
+        txns: ChunkSeq[Transaction],
+        ops: ChunkSeq[MicroOp],
+        observed: ChunkSeq[u64],
+    }
+
+    const MOMENTS: u8 = 8;
+    const MOST_PLANS: u64 = 4;
+    const MOST_STEPS: u8 = 3;
+    const READ_KINDS: u8 = 8;
+    const LAST_MISSING: u8 = 0;
+    const ENDS_SWAPPED: u8 = 1;
+
+    fn key_of(second: bool) -> u64 {
+        if second { 1 } else { 0 }
+    }
+
+    fn add_read(inout history: Trial, in appended: ChunkSeq[(u64, u64)], key: u64, kind: u8) {
+        let mut values = ChunkSeq::new[u64]();
+        for (to, value) in appended {
+            if to == key {
+                values.push(value);
+            }
+        }
+        if kind == LAST_MISSING {
+            let _ = values.pop();
+        } else if kind == ENDS_SWAPPED && !values.is_empty() {
+            exchange(inout values, 0, values.len() -% 1);
+        }
+        let first = history.observed.len();
+        history.observed.extend(in values.as_slice());
+        history.ops.push(MicroOp::Read(key, first, values.len()));
+    }
+
+    fn history_of(in plans: ChunkSeq[Plan]) -> Trial {
+        let mut history = Trial {
+            txns: ChunkSeq::new[Transaction](),
+            ops: ChunkSeq::new[MicroOp](),
+            observed: ChunkSeq::new[u64](),
+        };
+        let mut appended = ChunkSeq::new[(u64, u64)]();
+        for plan in plans {
+            if history.txns.len() == MOST_PLANS {
+                break;
+            }
+            let first_op = history.ops.len();
+            let (a, b, c) = plan.steps;
+            for i in 0..=(plan.used % MOST_STEPS) {
+                let step = if i == 0 {
+                    a
+                } else if i == 1 {
+                    b
+                } else {
+                    c
+                };
+                match step {
+                    Step::Put(second) => {
+                        let value = appended.len();
+                        appended.push((key_of(second), value));
+                        history.ops.push(MicroOp::Append(key_of(second), value));
+                    },
+                    Step::Get(second, draw) => {
+                        add_read(inout history, in appended, key_of(second), draw % READ_KINDS);
+                    },
+                }
+            }
+            let invoke_ns = widen_u64(plan.start % MOMENTS);
+            history.txns.push(Transaction {
+                id: history.txns.len(),
+                process: (if plan.process { 1 } else { 0 }),
+                invoke_ns,
+                commit_ns: (invoke_ns +% widen_u64(plan.length % MOMENTS)),
+                first_op,
+                op_count: (history.ops.len() -% first_op),
+            });
+        }
+        history
+    }
+
+    // Whether running the transactions one by one in `order` respects real
+    // time and each process, and gives every read the values it saw.
+    fn explains(in history: Trial, in order: ChunkSeq[u64]) -> bool {
+        let mut appended = ChunkSeq::new[(u64, u64)]();
+        let mut done = ChunkSeq::new[Transaction]();
+        for index in order {
+            let Option::Some(txn) = history.txns.try_get(index) else {
+                return false;
+            };
+            for before in done {
+                if txn.commit_ns < before.invoke_ns
+                    || (txn.process == before.process && txn.invoke_ns < before.invoke_ns)
+                {
+                    return false;
+                }
+            }
+            done.push(txn);
+            for i in txn.first_op..(txn.first_op +% txn.op_count) {
+                match history.ops.try_get(i) {
+                    Option::Some(MicroOp::Append(key, value)) => appended.push((key, value)),
+                    Option::Some(MicroOp::Read(key, first, length)) => {
+                        let mut seen: u64 = 0;
+                        for (to, value) in appended {
+                            if to == key {
+                                if seen == length
+                                    || history.observed.try_get(first +% seen)
+                                        != Option::Some(value)
+                                {
+                                    return false;
+                                }
+                                seen = seen +% 1;
+                            }
+                        }
+                        if seen != length {
+                            return false;
+                        }
+                    },
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    fn exchange(inout order: ChunkSeq[u64], a: u64, b: u64) {
+        if let (Option::Some(x), Option::Some(y)) = (order.try_get(a), order.try_get(b)) {
+            order.try_set(a, y);
+            order.try_set(b, x);
+        }
+    }
+
+    fn any_order_explains(in history: Trial, inout order: ChunkSeq[u64], from: u64) -> bool {
+        if from == order.len() {
+            return explains(in history, in order);
+        }
+        for i in from..order.len() {
+            exchange(inout order, from, i);
+            let found = any_order_explains(in history, inout order, from +% 1);
+            exchange(inout order, from, i);
+            if found {
+                return true;
+            }
+        }
+        false
+    }
+
+    // A history is valid exactly when some serial order explains it.
+    @fuzz_prop(cases = 200)
+    fn prop_a_verdict_matches_every_serial_order(in plans: ChunkSeq[Plan]) -> bool {
+        let history = history_of(in plans);
+        let mut order = ChunkSeq::new[u64]();
+        for i in 0..history.txns.len() {
+            order.push(i);
+        }
+        let expected = any_order_explains(in history, inout order, 0);
+        let verdict = check(
+            in history.txns.as_slice(),
+            in history.ops.as_slice(),
+            in history.observed.as_slice(),
+        );
+        match verdict {
+            ElleVerdict::Valid => expected,
+            _ => !expected,
+        }
+    }
 }

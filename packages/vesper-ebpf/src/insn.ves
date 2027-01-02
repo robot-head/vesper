@@ -1043,3 +1043,86 @@ pub fn insn_slots(i: Insn) -> usize {
         _ => 1,
     }
 }
+
+test {
+    const ONE_IN: u8 = 4;
+
+    // One of `small` most of the time and `any` otherwise, so a slot has few
+    // reserved fields set.
+    fn field(pick: u8, any: i32) -> i32 {
+        if pick % ONE_IN == 0 { any } else { 0 }
+    }
+
+    fn slot(code: u8, regs: u16, picks: u16, off: i16, imm: i32) -> RawInsn {
+        let dst = wrapping_i32(widen_u32(regs)) & 15;
+        let src = wrapping_i32(wrapping_shr_u32(widen_u32(regs), 4)) & 15;
+        let p = wrapping_u8(picks);
+        // The wide load tells its kinds apart by small register numbers.
+        let from = if p % ONE_IN == 1 {
+            src & 3
+        } else {
+            field(p, src)
+        };
+        let q = wrapping_u8(wrapping_shr_u16(picks, 8));
+        raw(
+            code,
+            wrapping_u8(wrapping_u32(dst)),
+            wrapping_u8(wrapping_u32(from)),
+            wrapping_i16(field(p / ONE_IN, widen_i32(off))),
+            field(q, if q > 127 { imm } else { imm & 127 }),
+        )
+    }
+
+    fn same(a: RawInsn, b: RawInsn) -> bool {
+        encode_raw_word(a) == encode_raw_word(b)
+    }
+
+    fn decoded(lo: RawInsn, hi: RawInsn) -> Option[Insn] {
+        handle Fail[DecodeError] in {
+            decode(0, 2, lo, hi)
+        } with {
+            return i => Option::Some(i),
+            raise(_, _) => Option::None,
+        }
+    }
+
+    // An instruction that decodes says everything its slots hold: encoding it
+    // gives the same slots. A jump that fits the short form is written in it.
+    @fuzz_prop(cases = 4000)
+    fn prop_a_decoded_instruction_encodes_to_its_slots(
+        code: u8,
+        next_code: u8,
+        regs: u16,
+        picks: u16,
+        next_picks: u16,
+        off: i16,
+        imm: i32,
+        next_imm: i32,
+    ) -> bool {
+        // A quarter of the instructions are loads, whose class has few codes, and
+        // half of those the wide load of an immediate.
+        let code = if next_code < 32 {
+            BpfSize::Dw
+        } else if next_code < 64 {
+            code & 248
+        } else {
+            code
+        };
+        let lo = slot(code, regs, picks, off, imm);
+        let hi = slot(if next_code > 200 { next_code } else { 0 }, 0, next_picks, off, next_imm);
+        let Option::Some(i) = decoded(lo, hi) else {
+            return true;
+        };
+        let e = encode(i);
+        let Option::Some(back) = decoded(e.lo, e.hi) else {
+            return false;
+        };
+        let again = encode(back);
+        let short = lo.code == (BpfClass::Jmp32 | BpfJmp::Ja)
+            && lo.imm >= -32768
+            && lo.imm <= 32767;
+        same(e.lo, again.lo)
+            && same(e.hi, again.hi)
+            && (short || same(e.lo, lo) && (e.n == 1 || same(e.hi, hi)))
+    }
+}

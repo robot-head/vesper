@@ -6,6 +6,10 @@
 // frame unmeasured, so code with either is refused. The objects are read
 // before they are linked, where the address literals inside the code are
 // still zero and cannot read as instructions.
+//
+// An x86_64 instruction has no fixed width, so its patterns are looked for at
+// every byte: bytes inside another instruction that happen to match can only
+// add to a frame or refuse an image, never pass one that would not fit.
 
 use self::codes::{Absent, Stt};
 use self::error::{fail_stack, push_number};
@@ -27,15 +31,41 @@ const ROOT_MAIN: Str = "vesper_freestanding_main";
 const ROOT_TRAP: Str = "vesper_freestanding_trap";
 // The exit stub is assembled, not encoded: its stack use is given.
 const BOARD_EXIT: Str = "vesper_board_exit";
+// The stub's clock routines, which use no more stack than its exit.
+const BOARD_TICKS: Str = "vesper_board_ticks";
+const BOARD_FREQUENCY: Str = "vesper_board_frequency";
 
 const TARGET_RISCV: u64 = 0;
 const TARGET_AARCH64: u64 = 1;
+const TARGET_X86_64: u64 = 2;
 const INSTRUCTION_BYTES: u64 = 4;
 
 const R_RISCV_CALL: u32 = 18;
 const R_RISCV_CALL_PLT: u32 = 19;
 const R_AARCH64_JUMP26: u32 = 282;
 const R_AARCH64_CALL26: u32 = 283;
+const R_X86_64_PC32: u32 = 2;
+const R_X86_64_PLT32: u32 = 4;
+// What an x86_64 displacement is measured from: the end of its four bytes.
+const X86_DISPLACEMENT_BYTES: u64 = 4;
+// Each x86_64 frame holds the return address its caller pushed and, after
+// `push rbp`, the caller's frame pointer.
+const X86_WORD_BYTES: u64 = 8;
+const X86_PUSH_RBP: u8 = 0x55;
+// The REX.W prefixes, and `sub rsp, imm8`, `sub rsp, imm32` and
+// `sub rsp, r64` after them.
+const X86_REX_W: u8 = 0x48;
+const X86_REX_WR: u8 = 0x4c;
+const X86_GROUP_IMM8: u8 = 0x83;
+const X86_GROUP_IMM32: u8 = 0x81;
+const X86_SUB_RSP: u8 = 0xec;
+const X86_SUB_REGISTER: u8 = 0x29;
+const X86_SUB_REGISTER_RSP_MASK: u8 = 0xc7;
+const X86_SUB_REGISTER_RSP: u8 = 0xc4;
+// `call r64`: `FF /2` with a register operand.
+const X86_GROUP_CALL: u8 = 0xff;
+const X86_CALL_REGISTER_MASK: u8 = 0xf8;
+const X86_CALL_REGISTER: u8 = 0xd0;
 
 // `addi sp, sp, imm12`: the opcode, registers and funct3, and the sign bit of
 // the immediate above them.
@@ -120,8 +150,54 @@ fn same_name(in req: Slice[u8], a: Span, b: Span) -> bool {
     req[a.start..add(a.start, a.len)].eq(in req[b.start..add(b.start, b.len)])
 }
 
+fn byte_at(in req: Slice[u8], at: u64) -> u8 {
+    req.try_get(at).unwrap_or(0)
+}
+
+// `read_code` for x86_64.
+fn read_x86(in req: Slice[u8], at: u64, size: u64) -> (u64, u8) {
+    let mut frame: u64 = X86_WORD_BYTES;
+    let mut bound: u8 = Bound::Measured;
+    if size > 0 && byte_at(in req, at) == X86_PUSH_RBP {
+        frame = add(frame, X86_WORD_BYTES);
+    }
+    for i in 0..size {
+        let first = byte_at(in req, add(at, i));
+        let second = if i +% 1 < size {
+            byte_at(in req, add(at, i +% 1))
+        } else {
+            0
+        };
+        let third = if i +% 2 < size {
+            byte_at(in req, add(at, i +% 2))
+        } else {
+            0
+        };
+        if first == X86_REX_W && second == X86_GROUP_IMM8 && third == X86_SUB_RSP {
+            frame = add(frame, widen_u64(byte_at(in req, add(at, i +% 3))));
+        }
+        if first == X86_REX_W && second == X86_GROUP_IMM32 && third == X86_SUB_RSP {
+            let bytes = req.try_read_u32_le(add(at, i +% 3)).unwrap_or(0);
+            frame = add(frame, widen_u64(bytes));
+        }
+        if (first == X86_REX_W || first == X86_REX_WR)
+            && second == X86_SUB_REGISTER
+            && (third & X86_SUB_REGISTER_RSP_MASK) == X86_SUB_REGISTER_RSP
+        {
+            bound = Bound::UnreadFrame;
+        }
+        if first == X86_GROUP_CALL && (second & X86_CALL_REGISTER_MASK) == X86_CALL_REGISTER {
+            bound = Bound::IndirectCall;
+        }
+    }
+    (frame, bound)
+}
+
 // The frame bytes of the code at `req[at..at + size]`, and its `Bound`.
 fn read_code(target: u64, in req: Slice[u8], at: u64, size: u64) -> (u64, u8) {
+    if target == TARGET_X86_64 {
+        return read_x86(in req, at, size);
+    }
     let mut frame: u64 = 0;
     let mut bound: u8 = Bound::Measured;
     let mut t1: u32 = 0;
@@ -257,6 +333,10 @@ fn add_functions(
 fn is_call(target: u64, r_type: u32) -> bool {
     if target == TARGET_RISCV {
         r_type == R_RISCV_CALL || r_type == R_RISCV_CALL_PLT
+    } else if target == TARGET_X86_64 {
+        // `call` and `lea` of a local symbol alike; a data symbol is no
+        // function and adds no edge.
+        r_type == R_X86_64_PLT32 || r_type == R_X86_64_PC32
     } else {
         r_type == R_AARCH64_CALL26 || r_type == R_AARCH64_JUMP26
     }
@@ -291,16 +371,24 @@ fn add_calls(
                 }
                 let symbol = sym(in req, obj, rel.sym_index);
                 let name = Span { start: symbol.name_at, len: symbol.name_len };
-                let to = if name_is(in req, name, in BOARD_EXIT) {
+                let to = if name_is(in req, name, in BOARD_EXIT)
+                    || name_is(in req, name, in BOARD_TICKS)
+                    || name_is(in req, name, in BOARD_FREQUENCY)
+                {
                     BOARD
                 } else if sym_undefined(symbol) {
                     global_function(in req, in functions, name)
                 } else {
+                    let addend = if target == TARGET_X86_64 {
+                        add(rel.addend, X86_DISPLACEMENT_BYTES)
+                    } else {
+                        rel.addend
+                    };
                     containing(
                         in functions,
                         obj_index,
                         widen_u64(symbol.shndx),
-                        add(symbol.value, rel.addend),
+                        add(symbol.value, addend),
                     )
                 };
                 // An unresolved callee is the linker's error.
@@ -412,11 +500,12 @@ fn depth_of(
 // The object of the image that holds the program's own functions.
 const USER_OBJECT_INDEX: u64 = 1;
 
-// A `@stack_limit` function of the program's object: its symbol and the
-// bytes it allows.
+// A function of the program's object with a stack budget: its symbol, the
+// bytes it allows, and whether an `@isr` rather than a `@stack_limit` set them.
 pub copy struct StackLimit {
     pub name: Span,
     pub bytes: u64,
+    pub isr: bool,
 }
 
 // The depths of `main` and the trap handler over the objects
@@ -539,7 +628,12 @@ pub fn stack_depths(
             let mut why = ChunkSeq::new[u8]();
             why.extend(in "` needs ".as_bytes());
             push_number(inout why, need);
-            why.extend(in " bytes of stack, over its @stack_limit of ".as_bytes());
+            why.extend(in " bytes of stack, over its ".as_bytes());
+            if limit.isr {
+                why.extend(in "@isr stack_budget_bytes of ".as_bytes());
+            } else {
+                why.extend(in "@stack_limit of ".as_bytes());
+            }
             push_number(inout why, limit.bytes);
             fail_limit(in req, inout err, limit, why.as_slice());
             return false;
@@ -566,6 +660,25 @@ fn fail_stack_budget(inout err: ChunkSeq[u8], need: u64, reserved: u64) {
 }
 
 test {
+    // `push rbp; mov rbp, rsp; sub rsp, 32; sub rsp, 4096`, and `call rax`.
+    fn test_x86_frames_and_indirect_calls_are_read() -> bool {
+        let words: [u8; 15] = [
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x20, 0x48, 0x81, 0xec, 0x00, 0x10, 0x00,
+            0x00,
+        ];
+        let call: [u8; 2] = [0xff, 0xd0];
+        let mut code = ChunkSeq::new[u8]();
+        for i in 0..15 {
+            code.push(words[i]);
+        }
+        let (frame, bound) = read_code(TARGET_X86_64, in code.as_slice(), 0, code.len());
+        for i in 0..2 {
+            code.push(call[i]);
+        }
+        let (_, indirect) = read_code(TARGET_X86_64, in code.as_slice(), 0, code.len());
+        frame == 8 + 8 + 32 + 4096 && bound == Bound::Measured && indirect == Bound::IndirectCall
+    }
+
     // `sub sp, sp, #2048`, `#0xca0` and `#3, lsl #12`, whose immediates
     // reach bits 10 to 21.
     fn test_every_aarch64_frame_immediate_counts() -> bool {
