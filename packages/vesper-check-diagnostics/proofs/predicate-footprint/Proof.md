@@ -328,6 +328,36 @@ arbitrary metadata collection, global nominal/special semantics, AIG
 valuation, linked SMT solver truth, concrete runtime equivalence or
 complete item 7.
 
+## Finite actual scalar entry preparation
+
+`ActualScalarForward` derives the original emitted successful scalar fresh
+loop result by induction on the remaining width, including the actual
+ordered wire schedule and Context/cursor result. Its actual ordinary
+unsigned forward branch retains the precise residual metadata queries
+and original intern result. The eight actual scalar parameter returns
+in cases 2, 3, 10 and 11 replay the recorded selected arena and Context
+projection via the forward theorem and derive recursive physical
+realization with conservative input room. Unrelated adapter fields are
+explicit defaults, not whole original state equality.
+
+[EntryProjectionReplay.md](EntryProjectionReplay.md) documents the exact
+normally emitted selected original initial five arena field and ordered
+parameter-entry projection. Removing the appended new declaration
+ranges reconstructs the complete old Common emission byte-for-byte.
+The two actual source case10 and case11 formal sequences use selected
+recorded before/after metadata and nonerased branch observations. The
+projected finite entry loop derives both ordered entry and frame local
+pushes from actual emitted scalar returns and guard outcomes, without
+assuming the returned descriptor. Its projected missing-row,
+unsupported-shape and unknown-child refusal cases publish no local.
+The last retains actual returned producer state. The projection uses
+explicit metadata rows; it does not claim full original verify_pass
+extraction, actual solver truth, arbitrary nominal/special metadata,
+logical AIG valuation or concrete runtime equivalence. The 53 additional
+named audits cover these finite scalar and projected entry results;
+an entire nested observed parameter-return replay remains outside
+this proof. The existing native source evidence is unchanged.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -402,6 +432,9 @@ checked before inserting this witness. Compile CHChunk0 through CHChunk11
 in sequence with Lean `--trust=0 -DmaxRecDepth=32000`, writing each module's
 olean. Define `CommonHooksSplit.lean` in scratch with the single line
 `import CHChunk11` and LF, and compile it.
+
+Construct the exact additional `EntryProjectionEmitted.lean` from the
+normal emission per EntryProjectionReplay.md before compiling it.
 
 Copy the adjacent Lean proof modules to that scratch directory (their
 basenames are their module names), and compile in the following order, with
@@ -601,6 +634,16 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `ObservedOrdinaryMetadata21.lean`
 - `ObservedOrdinaryMetadata22.lean`
 - `ObservedOrdinaryMetadata22Negative.lean`
+
+- `ActualScalarForward.lean`
+- `ActualScalarObserved10.lean`
+- `ActualScalarObserved11.lean`
+- `ActualScalarObserved3.lean`
+- `ActualScalarObserved2.lean`
+- `EntryProjectionEmitted.lean`
+- `EntryProjectionCuts.lean`
+- `EntryProjectionObserved.lean`
+- `EntryProjectionRefusal.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
