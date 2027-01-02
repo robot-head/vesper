@@ -88,14 +88,40 @@ against the actual append-only arena, including the original kind-gated
 is claimed. `ArenaPack` and `ArenaJoint` derive exact selected successful
 Option, Result, sequence and enum terminal descriptors, ordered rows and
 restored pending prefixes under explicit pending balance, representable
-length and pool capacity guards. `ordinary_rows_next_actual` supplies
-the admitted ordinary iteration's child arena and custody facts directly
-from an actual child return using the two finite-fuel family theorems;
-it leaves exact child pending equality explicit alongside the actual
-healthy-child and finite scheduling conditions. General arbitrary
-recursive pending restoration and semantic descriptor shape are separate
-obligations. No arbitrary source typing, runtime equivalence or linked
-solver soundness is established by these state-footprint theorems.
+length and pool capacity guards. `ordinary_rows_next_actual` supplies the admitted ordinary
+iteration's child arena and custody facts directly from an actual child
+return, leaving child pending equality explicit in that intermediate
+lemma.
+
+`PendingCore` establishes the original emitted `make_product` and
+`abandon_product` fixed pending-prefix truncation on both success and
+refusal, together with the representable mark and paired-push budget
+bounds. `PendingFamilyPartJoin` proves general guarded pending restoration
+by finite-fuel induction over the same 108 original emitted successor
+blocks and four producer entrypoints. The resource premise
+`PendingBudget p fuel` consists of aligned input pending kid/label lengths
+and the natural-number inequality `p.pending_kids.size + 3 * fuel < 2^64`.
+This ensures representability of the actual UInt64 mark and allows the
+predecessor-fuel paired append step. Ordinary and enum marked internal
+cuts restore the current prefix through their original captured mark;
+sequence preappend cuts use equality of the mark with the pending length,
+since the refusal path can return unchanged. The proof retains genuine
+full-state child callbacks, including both Result children, and the
+restricted ctx/wires tag callbacks. Exact child pending restoration is
+derived by the predecessor-fuel induction rather than assumed.
+
+`PendingJoin` combines the proved append-only arena, custody and
+guarded pending families into `InitPrefix` and `FreshCustody` for any
+returned state of each of the four producer entrypoints satisfying the
+explicit input budget. `ordinary_rows_next_guarded` discharges the
+intermediate ordinary schedule's child arena, pending and custody
+premises from the actual child return, leaving the actual healthy-child
+condition, representable aligned budget, finite trace and terminal
+guards. These facts concern returned states, including semantic refusal;
+a fuel exhaustion has no returned state. The proofs do not assert
+arbitrary descriptor semantic validity, source metadata correctness,
+arbitrary source typing, source/runtime equivalence or linked solver
+soundness.
 
 ## Source locks
 
@@ -317,6 +343,29 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `ArenaRead.lean`
 - `ArenaPack.lean`
 - `ArenaJoint.lean`
+- `PendingCore.lean`
+- `PendingBind.lean`
+- `PendingFamilyPartSpec.lean`
+- `PendingFamilyPartSteps0.lean`
+- `PendingFamilyPartSteps1.lean`
+- `PendingFamilyPartSteps2.lean`
+- `PendingFamilyPartSteps3.lean`
+- `PendingFamilyPartSteps4.lean`
+- `PendingFamilyPartSteps5.lean`
+- `PendingFamilyPartSteps6.lean`
+- `PendingFamilyPartSteps7.lean`
+- `PendingFamilyPartSteps8.lean`
+- `PendingFamilyPartSteps9.lean`
+- `PendingFamilyPartSteps10.lean`
+- `PendingFamilyPartSteps11.lean`
+- `PendingFamilyPartSteps12.lean`
+- `PendingFamilyPartSteps13.lean`
+- `PendingFamilyPartSteps14.lean`
+- `PendingFamilyPartSteps15.lean`
+- `PendingFamilyPartSteps16.lean`
+- `PendingFamilyPartSteps17.lean`
+- `PendingFamilyPartJoin.lean`
+- `PendingJoin.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
