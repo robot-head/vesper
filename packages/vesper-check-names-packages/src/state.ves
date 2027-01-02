@@ -29,6 +29,20 @@ pub const REFERENCE_REST: u8 = 3;
 pub const REFERENCE_REST_MEMBER: u8 = 4;
 const MAX_REFERENCE_ROWS: u64 = 4096;
 
+// A single contributing rest declaration in the actual resolved graph.
+// The enum owner is the authored owner symbol, not an inferred module.
+// The canonical reference key remains ReferenceRow.definition.
+pub copy struct RestImportOrigin {
+    pub use_row: u64,
+    pub target_module: u32,
+    pub written_enum_owner: u32,
+    pub public: bool,
+    pub declaration_start: u32,
+    pub declaration_end: u32,
+    pub marker_start: u32,
+    pub marker_end: u32,
+}
+
 pub copy struct ReferenceRow {
     pub start: u32,
     pub end: u32,
@@ -36,6 +50,10 @@ pub copy struct ReferenceRow {
     pub definition: u64,
     pub namespace: u8,
     pub origin: u8,
+    // None for named/own bindings, unverifiable marker spans, or multiple
+    // same-canonical contributing rows. Shared is distinct from unobserved.
+    pub rest: Option[RestImportOrigin],
+    pub shared_rest: bool,
 }
 
 // Public rest uses a per-spelling chain, rather than the single legacy
@@ -741,6 +759,8 @@ pub fn record_reference(
     origin: u8,
     start: u32,
     end: u32,
+    rest: Option[RestImportOrigin],
+    shared_rest: bool,
 ) {
     if loader.reference_module == none()
         || scope != loader.reference_module
@@ -763,8 +783,16 @@ pub fn record_reference(
         loader.reference_truncated = true;
         return;
     }
-    loader.reference_rows
-        .push(ReferenceRow { start, end, spelling, definition, namespace, origin });
+    loader.reference_rows.push(ReferenceRow {
+        start,
+        end,
+        spelling,
+        definition,
+        namespace,
+        origin,
+        rest,
+        shared_rest,
+    });
 }
 
 // The ordinary binder inserts own declarations under their own item key;
@@ -789,7 +817,108 @@ pub fn record_bound_reference(
     } else {
         REFERENCE_NAMED_IMPORT
     };
-    record_reference(inout loader, scope, spelling, definition, namespace, origin, start, end);
+    record_reference(
+        inout loader,
+        scope,
+        spelling,
+        definition,
+        namespace,
+        origin,
+        start,
+        end,
+        Option::None,
+        false,
+    );
+}
+
+// Validate provenance of an actual contributing row, never search for an
+// import by the written reference spelling. The ordinary rest grammar's
+// marker is the final unaliased name in that row.
+fn rest_import_origin(in loader: St, scope: u32, row: u64) -> Option[RestImportOrigin] {
+    let first = w(at32(in loader.mod_use_first, w(scope)));
+    let count = w(at32(in loader.mod_use_len, w(scope)));
+    if row < first || row >= (first +% count) || row >= loader.use_package.len() {
+        return Option::None;
+    }
+    let target_module = at32(in loader.rest_target, row);
+    if target_module == none() {
+        return Option::None;
+    }
+    let names = w(at32(in loader.use_names_first, row));
+    let len = w(at32(in loader.use_names_len, row));
+    if len == 0 || names >= loader.import_name.len() || len > (loader.import_name.len() -% names) {
+        return Option::None;
+    }
+    let marker = names +% len -% 1;
+    let symbol = at32(in loader.import_name, marker);
+    if at32(in loader.import_alias, marker) != none()
+        || sym_len(in loader, symbol) != 2
+        || sym_byte(in loader, symbol, 0) != b'.'
+        || sym_byte(in loader, symbol, 1) != b'.'
+    {
+        return Option::None;
+    }
+    let declaration_start = at32(in loader.use_start, row);
+    let declaration_end = at32(in loader.use_end, row);
+    let marker_start = at32(in loader.import_start, marker);
+    let marker_end = at32(in loader.import_end, marker);
+    if declaration_start > marker_start
+        || marker_start >= marker_end
+        || marker_end > declaration_end
+        || w(declaration_end) > loader.reference_source.len()
+        || w(marker_end) -% w(marker_start) != 2
+        || !loader.reference_source
+            .as_slice()[w(marker_start)..w(marker_end)]
+            .eq(in "..".as_bytes())
+    {
+        return Option::None;
+    }
+    Option::Some(RestImportOrigin {
+        use_row: row,
+        target_module,
+        written_enum_owner: at32(in loader.use_enum_owner, row),
+        public: at8(in loader.use_public, row) != 0,
+        declaration_start,
+        declaration_end,
+        marker_start,
+        marker_end,
+    })
+}
+
+// Only a unique contributing row has a single rest origin. Equal canonical
+// candidates still resolve normally but do not justify choosing one row.
+pub fn record_rest_reference(
+    inout loader: St,
+    scope: u32,
+    spelling: u32,
+    definition: u64,
+    namespace: u8,
+    origin: u8,
+    start: u32,
+    end: u32,
+    row: u64,
+    shared: bool,
+) {
+    if loader.reference_module == none() || scope != loader.reference_module {
+        return;
+    }
+    let rest = if shared {
+        Option::None
+    } else {
+        rest_import_origin(in loader, scope, row)
+    };
+    record_reference(
+        inout loader,
+        scope,
+        spelling,
+        definition,
+        namespace,
+        origin,
+        start,
+        end,
+        rest,
+        shared,
+    );
 }
 
 // Appends the text of `sym` to `out`.
