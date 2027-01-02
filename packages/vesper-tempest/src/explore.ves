@@ -775,4 +775,221 @@ test {
             _ => false,
         }
     }
+
+    const PLACES: u64 = 4;
+    const MOVES: u64 = 3;
+    const EVERY_PLACE: u64 = 15;
+    const BOTH_CLASSES: u64 = 3;
+
+    // One possible move of a random machine: whether its place offers it,
+    // where it leads, and its fairness class, if it has one.
+    @derive(Arbitrary)
+    copy struct Move {
+        offered: bool,
+        to: u8,
+        class: Option[bool],
+    }
+
+    // Move `i` belongs to place `i / MOVES`.
+    struct Machine {
+        moves: ChunkSeq[Move],
+        // None for a machine that is safe everywhere.
+        unsafe_place: Option[u64],
+        goal: Option[u64],
+    }
+
+    fn move_of(in machine: Machine, place: u64, action: u64) -> Option[Move] {
+        match machine.moves.try_get(place *% MOVES +% action) {
+            Option::Some(found) if found.offered => Option::Some(found),
+            _ => Option::None,
+        }
+    }
+
+    fn target_of(found: Move) -> u64 {
+        widen_u64(found.to) % PLACES
+    }
+
+    fn class_of(found: Move) -> Option[u64] {
+        match found.class {
+            Option::Some(second) => Option::Some(if second { 1 } else { 0 }),
+            Option::None => Option::None,
+        }
+    }
+
+    fn has(set: u64, place: u64) -> bool {
+        set & (1 << place % PLACES) != 0
+    }
+
+    fn joined(set: u64, place: u64) -> u64 {
+        set | (1 << place % PLACES)
+    }
+
+    // The places that moves inside `within` reach from `start`.
+    fn reached_in(in machine: Machine, start: u64, within: u64) -> u64 {
+        let mut set = joined(0, start);
+        for _ in 0..PLACES {
+            for place in 0..PLACES {
+                for action in 0..MOVES {
+                    if let Option::Some(found) = move_of(in machine, place, action) {
+                        if has(set, place) && has(within, target_of(found)) {
+                            set = joined(set, target_of(found));
+                        }
+                    }
+                }
+            }
+        }
+        set
+    }
+
+    // Whether a run can stay in `set` for ever and visit all of it, taking or
+    // finding disabled every fairness class on the way.
+    fn stays_fairly(in machine: Machine, set: u64) -> bool {
+        let mut moves_inside = false;
+        let mut missing_somewhere: u64 = 0;
+        let mut taken: u64 = 0;
+        for place in 0..PLACES {
+            if !has(set, place) {
+                continue;
+            }
+            if reached_in(in machine, place, set) & set != set {
+                return false;
+            }
+            let mut offered: u64 = 0;
+            for action in 0..MOVES {
+                if let Option::Some(found) = move_of(in machine, place, action) {
+                    let inside = has(set, target_of(found));
+                    moves_inside = moves_inside || inside;
+                    if let Option::Some(second) = found.class {
+                        let class: u64 = if second { 1 } else { 0 };
+                        offered = joined(offered, class);
+                        if inside {
+                            taken = joined(taken, class);
+                        }
+                    }
+                }
+            }
+            missing_somewhere = missing_somewhere | ~offered;
+        }
+        moves_inside && (missing_somewhere | taken) & BOTH_CLASSES == BOTH_CLASSES
+    }
+
+    // Where the actions lead from the first place, if the machine offers them.
+    fn replay(in machine: Machine, from: u64, in actions: ChunkSeq[u64]) -> Option[u64] {
+        let mut place = from;
+        for action in actions {
+            match move_of(in machine, place, action) {
+                Option::Some(found) => {
+                    place = target_of(found);
+                },
+                Option::None => return Option::None,
+            }
+        }
+        Option::Some(place)
+    }
+
+    fn choices(in machine: Machine, place: u64) -> ChunkSeq[Action] {
+        let mut actions = ChunkSeq::new[Action]();
+        for action in 0..MOVES {
+            if let Option::Some(found) = move_of(in machine, place, action) {
+                actions.push(Action { id: action, fairness: class_of(found) });
+            }
+        }
+        actions
+    }
+
+    fn place_or_none(raw: u8) -> Option[u64] {
+        let place = widen_u64(raw);
+        if place < PLACES {
+            Option::Some(place)
+        } else {
+            Option::None
+        }
+    }
+
+    // The verdict on a small machine is the one that trying every place and
+    // every set of places gives, and a witness runs to what it claims.
+    @fuzz_prop(cases = 300)
+    fn prop_a_verdict_matches_every_run(
+        in moves: ChunkSeq[Move],
+        unsafe_place: u8,
+        goal: u8,
+    ) -> bool {
+        let mut machine_moves = ChunkSeq::new[Move]();
+        machine_moves.extend(in moves.as_slice());
+        let machine = Machine {
+            moves: machine_moves,
+            unsafe_place: place_or_none(unsafe_place % 16),
+            goal: place_or_none(goal % 8),
+        };
+        let reachable = reached_in(in machine, 0, EVERY_PLACE);
+        let mut waiting = EVERY_PLACE;
+        if let Option::Some(place) = machine.goal {
+            waiting = waiting & ~(1 << place % PLACES);
+        }
+        // The places reached before the goal ever held.
+        let before_goal = if has(waiting, 0) {
+            reached_in(in machine, 0, waiting)
+        } else {
+            0
+        };
+        let mut unsafe_reached = false;
+        if let Option::Some(place) = machine.unsafe_place {
+            unsafe_reached = has(reachable, place);
+        }
+        let mut stuck = false;
+        for place in 0..PLACES {
+            if has(before_goal, place) && choices(in machine, place).is_empty() {
+                stuck = true;
+            }
+        }
+        let mut lasso = false;
+        for set in 1..=EVERY_PLACE {
+            if set & before_goal == set && stays_fairly(in machine, set) {
+                lasso = true;
+            }
+        }
+        let mut initial = ChunkSeq::new[u64]();
+        initial.push(0);
+        let verdict = check(
+            in initial.as_slice(),
+            Limits { max_states: 100, max_depth: 100 },
+            |place: u64| place,
+            |place: u64| choices(in machine, place),
+            |place: u64, action: u64| match move_of(in machine, place, action) {
+                Option::Some(found) => target_of(found),
+                Option::None => place,
+            },
+            |place: u64| Option::Some(place) != machine.unsafe_place,
+            |place: u64| Option::Some(place) == machine.goal,
+        );
+        match verdict {
+            ExploreVerdict::Unsafe(found) => {
+                unsafe_reached && replay(in machine, 0, in found.action_ids) == machine.unsafe_place
+            },
+            ExploreVerdict::Deadlock(found) => match replay(in machine, 0, in found.action_ids) {
+                Option::Some(place) =>
+                    !unsafe_reached && stuck && choices(in machine, place).is_empty(),
+                Option::None => false,
+            },
+            ExploreVerdict::FairLasso(found, cycle) => {
+                match replay(in machine, 0, in found.action_ids) {
+                    Option::Some(place) =>
+                        !unsafe_reached
+                            && !stuck
+                            && lasso
+                            && !cycle.is_empty()
+                            && replay(in machine, place, in cycle) == Option::Some(place),
+                    Option::None => false,
+                }
+            },
+            ExploreVerdict::Complete(reached) => {
+                let goal_reached = match machine.goal {
+                    Option::Some(place) => has(reachable, place),
+                    Option::None => false,
+                };
+                !unsafe_reached && !stuck && !lasso && reached == goal_reached
+            },
+            _ => false,
+        }
+    }
 }

@@ -359,7 +359,7 @@ pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
         let mut progress = false;
         // Compact the pending indices in place after each pass.
         let mut kept: u64 = 0;
-        let mut first = none();
+        let mut first: Option[u64] = Option::None;
         let np = pending.len();
         for k in 0..np {
             let idx = word_at(in pending, k);
@@ -370,8 +370,8 @@ pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
                 set_word(inout proofs, idx, r);
                 progress = true;
             } else if t == q_ambig() {
-                if first == none() {
-                    first = field_a(in s, r);
+                if first.is_none() {
+                    first = Option::Some(field_a(in s, r));
                 }
                 set_word(inout pending, kept, idx);
                 kept = inc(kept);
@@ -388,10 +388,12 @@ pub fn drive(inout s: S, env: u64, inout cx: ChunkSeq[u64], goals: u64) -> u64 {
             if g == 0 {
                 return dup_err(inout s);
             }
-            let amb = if tag_of(in s, first) == am_stalled() {
-                first
+            // A pass without progress kept at least one ambiguity.
+            let cause = first.unwrap_or(0);
+            let amb = if tag_of(in s, cause) == am_stalled() {
+                cause
             } else if kept == 1 {
-                first
+                cause
             } else {
                 intern1(inout s, am_stalled(), g)
             };
@@ -595,6 +597,18 @@ fn cohyp_leaf(inout s: S, goal: u64) -> u64 {
     intern2(inout s, d_node(), goal, st)
 }
 
+// Records that the goal stack entry `at` depends on the entry `depth`,
+// keeping the shallowest one.
+fn lower_min(inout s.{sk_min}: S, at: u64, depth: u64) {
+    let lower = match s.sk_min.try_get(at).unwrap_or(Option::None) {
+        Option::Some(m) => depth < m,
+        Option::None => true,
+    };
+    if lower {
+        let _ = s.sk_min.try_set(at, Option::Some(depth));
+    }
+}
+
 pub fn solve_key(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
     let at = ck_slot(in s, env, goal);
     if word_at(in s.ck_goal, at) != 0 {
@@ -611,10 +625,7 @@ pub fn solve_key(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
                 }
             }
             let top = dec(depth);
-            let m = word_at(in s.sk_min, top);
-            if i < m {
-                set_word(inout s.sk_min, top, i);
-            }
+            lower_min(inout s, top, i);
             if co {
                 set_word(inout s.sk_uco, i, 1);
                 s.st_cocyc = inc(s.st_cocyc);
@@ -662,14 +673,14 @@ pub fn solve_key(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
     s.sk_pind.push(ind);
     s.sk_uco.push(0);
     s.sk_uind.push(0);
-    s.sk_min.push(none());
+    s.sk_min.push(Option::None);
     let index = depth;
     let mut iterations: u64 = 0;
     let mut result: u64 = 0;
     loop {
         set_word(inout s.sk_uco, index, 0);
         set_word(inout s.sk_uind, index, 0);
-        set_word(inout s.sk_min, index, none());
+        let _ = s.sk_min.try_set(index, Option::None);
         let r = evaluate(inout s, env, goal, binders);
         let uco = word_at(in s.sk_uco, index) != 0;
         let uind = word_at(in s.sk_uind, index) != 0;
@@ -706,7 +717,7 @@ pub fn solve_key(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
             set_word(inout s.sk_pind, index, r);
         }
     }
-    let min = word_at(in s.sk_min, index);
+    let min = s.sk_min.try_get(index).unwrap_or(Option::None);
     s.sk_env.truncate(index);
     s.sk_goal.truncate(index);
     s.sk_co.truncate(index);
@@ -715,12 +726,13 @@ pub fn solve_key(inout s: S, env: u64, goal: u64, binders: u64) -> u64 {
     s.sk_uco.truncate(index);
     s.sk_uind.truncate(index);
     s.sk_min.truncate(index);
-    if min < index {
+    let below = match min {
+        Option::Some(m) => m < index,
+        Option::None => false,
+    };
+    if below {
         if index > 0 {
-            let p = dec(index);
-            if min < word_at(in s.sk_min, p) {
-                set_word(inout s.sk_min, p, min);
-            }
+            lower_min(inout s, dec(index), min.unwrap_or(index));
         }
     } else if tag_of(in s, result) != q_over() {
         ck_insert(inout s, env, goal, result);

@@ -12,6 +12,12 @@ edit the native Typst sources it is generated from. The implementation covers a
 subset of the specification; command help, source, and tests describe the
 behavior available in this checkout.
 
+## Download
+
+[The latest release](https://github.com/robot-head/vesper/releases/latest) has
+the compiler and tools for Linux, macOS and Windows; see
+[releases](docs/releases.md).
+
 ## Build and run
 
 Install [Bazelisk](https://github.com/bazelbuild/bazelisk) as `bazel`, then run:

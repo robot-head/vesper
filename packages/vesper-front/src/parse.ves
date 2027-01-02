@@ -1316,6 +1316,9 @@ fn const_field_ahead(in p: P, offset: u64) -> bool {
     at_word(in p, offset, w_const()) && nth(in p, inc(offset)) == k_lower()
 }
 
+// The name after `@` of the schema id expression.
+fn span_schema_word() -> String { "span_schema" }
+
 // The padding type, and the name of its one value, in a `const` wire field.
 fn zero_pad_word() -> String { "ZeroPad" }
 
@@ -1362,6 +1365,111 @@ fn fip_attr(inout p: P) -> bool {
     }
 }
 
+fn choreography_word() -> String {
+    "choreography"
+}
+
+// `@choreography(roles = [A, B], via = E)`, at the `@`. The lowering of
+// @vesper/ast projects the function onto each role.
+fn choreography_attr(inout p: P) {
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    if !at_lower(in p, 0, in "roles") {
+        err(inout p, in "expected `roles = [..]` in @choreography");
+    }
+    bump(inout p);
+    expect(inout p, k_eq());
+    expect(inout p, k_l_bracket());
+    let mut roles: u64 = 0;
+    while at(in p, k_upper()) {
+        bump(inout p);
+        roles = roles +% 1;
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    expect(inout p, k_r_bracket());
+    if roles < SMALLEST_CHOREOGRAPHY {
+        err(inout p, in "@choreography needs at least two roles");
+    }
+    if eat(inout p, k_comma()) {
+        if !at_lower(in p, 0, in "via") {
+            err(inout p, in "expected `via = Effect` in @choreography");
+        }
+        bump(inout p);
+        expect(inout p, k_eq());
+        upper(inout p);
+    }
+    expect(inout p, k_r_paren());
+}
+
+const SMALLEST_CHOREOGRAPHY: u64 = 2;
+
+// The `R.` that says which role has a name, in a `@choreography` function.
+fn role_qualifier(inout p: P) {
+    if p.choreography && at(in p, k_upper()) && nth(in p, 1) == k_dot() {
+        bump(inout p);
+        bump(inout p);
+    }
+}
+
+fn role_word(inout p: P) {
+    if at(in p, k_upper()) {
+        bump(inout p);
+    } else {
+        err(inout p, in "expected a role of the choreography");
+    }
+}
+
+// The statements only a choreography has: `comm`, `rdma_write_imm` and
+// `select`. Their words are names elsewhere.
+fn choreography_statement(inout p: P) -> bool {
+    let called = opens_group(nth(in p, 1));
+    if at_lower(in p, 0, in "comm") && !called {
+        bump(inout p);
+        pass(inout p);
+        role_qualifier(inout p);
+        lower(inout p);
+        expect(inout p, k_arrow());
+        role_word(inout p);
+        if !at(in p, k_r_brace()) {
+            expect(inout p, k_semi());
+        }
+        return true;
+    }
+    if at_lower(in p, 0, in "rdma_write_imm") && !called {
+        bump(inout p);
+        role_qualifier(inout p);
+        expect(inout p, k_l_paren());
+        while at(in p, k_lower()) {
+            bump(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_paren());
+        expect(inout p, k_arrow());
+        role_qualifier(inout p);
+        lower(inout p);
+        expect(inout p, k_semi());
+        return true;
+    }
+    if at_lower(in p, 0, in "select") && nth(in p, 1) == k_upper() {
+        bump(inout p);
+        role_word(inout p);
+        expect(inout p, k_arrow());
+        role_word(inout p);
+        expect(inout p, k_semi());
+        return true;
+    }
+    false
+}
+
+fn opens_group(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_paren() || k == k_l_bracket()
+}
+
 // `Parser::attr_paren_args`: a balanced `(...)` list for `@test(...)` or
 // `@test_case(...)` or `@case(...)`.
 fn attr_paren_args(inout p: P) {
@@ -1386,6 +1494,11 @@ fn attr_paren_args(inout p: P) {
 
 pub const MUST_INSPECT: Str = "must_inspect";
 pub const REALTIME_ATTRIBUTE: Str = "realtime";
+// The eBPF attributes of Chapter 28: an XDP program, and a struct that views a
+// kernel struct.
+pub const XDP_ATTRIBUTE: Str = "xdp_prog";
+pub const BTF_ATTRIBUTE: Str = "btf_core";
+pub const LSM_ATTRIBUTE: Str = "lsm_prog";
 // The arguments of `@realtime(..)`, each a positive integer.
 pub const REALTIME_STACK_BUDGET: Str = "stack_budget_bytes";
 pub const REALTIME_PERIOD: Str = "period_us";
@@ -1393,8 +1506,15 @@ pub const REALTIME_PERIOD: Str = "period_us";
 pub const STACK_LIMIT_ATTRIBUTE: Str = "stack_limit";
 // Its one argument, a positive integer.
 pub const STACK_LIMIT_BYTES: Str = "bytes";
+// `@isr(irq = N, stack_budget_bytes = M)` (§27.3) marks an interrupt handler.
+// Its budget argument is named as `@realtime`'s is.
+pub const ISR_ATTRIBUTE: Str = "isr";
+pub const ISR_IRQ: Str = "irq";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
+// `@svd_pac(..)` (§27.1) on a struct. The package loaders read its arguments
+// and write the methods from its description.
+pub const SVD_PAC_ATTRIBUTE: Str = "svd_pac";
 // The attribute of a type alias whose `Option` packs into its value (§2.2).
 pub const SENTINEL_PACKED_ATTRIBUTE: Str = "sentinel_packed";
 pub const LINT_ALLOW: Str = "allow";
@@ -1410,6 +1530,23 @@ fn at_realtime(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at()
         && nth(in p, name) == k_lower()
         && tok_is(in p, idx(in p, name), in REALTIME_ATTRIBUTE)
+}
+
+fn at_svd_pac(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in SVD_PAC_ATTRIBUTE)
+}
+
+fn svd_pac_attr(inout p: P) -> bool {
+    if !at_svd_pac(in p, 0) {
+        return false;
+    }
+    bump(inout p);
+    bump(inout p);
+    attr_paren_args(inout p);
+    true
 }
 
 fn at_bench(in p: P, offset: u64) -> bool {
@@ -1453,6 +1590,29 @@ fn at_sentinel_packed(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at()
         && nth(in p, name) == k_lower()
         && tok_is(in p, idx(in p, name), in SENTINEL_PACKED_ATTRIBUTE)
+}
+
+fn at_ebpf_attr(in p: P, offset: u64, in name: Str) -> bool {
+    let at = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, at) == k_lower()
+        && tok_is(in p, idx(in p, at), in name)
+}
+
+// `@xdp_prog` or `@btf_core` with its argument list, which lowering checks.
+fn ebpf_attr(inout p: P, in name: Str, seen: bool) -> bool {
+    if !at_ebpf_attr(in p, 0, in name) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate eBPF attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    if at(in p, k_l_paren()) {
+        attr_paren_args(inout p);
+    }
+    true
 }
 
 fn realtime_attr(inout p: P, seen: bool) -> bool {
@@ -1503,6 +1663,61 @@ fn stack_limit_attr(inout p: P, seen: bool) -> bool {
     }
     if !at(in p, k_r_paren()) {
         bump(inout p);
+    }
+    expect(inout p, k_r_paren());
+    true
+}
+
+fn at_isr(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in ISR_ATTRIBUTE)
+}
+
+// `@isr(irq = N, stack_budget_bytes = M)`, the arguments in either order.
+fn isr_attr(inout p: P, seen: bool) -> bool {
+    if !at_isr(in p, 0) {
+        return false;
+    }
+    if seen {
+        err(inout p, in "duplicate @isr attribute");
+    }
+    bump(inout p);
+    bump(inout p);
+    expect(inout p, k_l_paren());
+    let mut irq = false;
+    let mut budget = false;
+    loop {
+        if at(in p, k_r_paren()) || at(in p, k_eof()) {
+            break;
+        }
+        let number = realtime_argument(in p, in ISR_IRQ);
+        let bytes = realtime_argument(in p, in REALTIME_STACK_BUDGET);
+        if (!number && !bytes) || (number && irq) || (bytes && budget) {
+            err(inout p, in "@isr takes irq = N and stack_budget_bytes = M");
+        }
+        irq = irq || number;
+        budget = budget || bytes;
+        bump(inout p);
+        expect(inout p, k_eq());
+        let (parsed, value) = if at(in p, k_int()) {
+            int_value(in p, idx(in p, 0))
+        } else {
+            (false, 0)
+        };
+        if !parsed || (bytes && value == 0) {
+            err(inout p, in "@isr takes integers, and a positive stack_budget_bytes");
+        }
+        if !at(in p, k_r_paren()) && !at(in p, k_comma()) {
+            bump(inout p);
+        }
+        if !eat(inout p, k_comma()) {
+            break;
+        }
+    }
+    if !irq || !budget {
+        err(inout p, in "@isr takes irq = N and stack_budget_bytes = M");
     }
     expect(inout p, k_r_paren());
     true
@@ -1564,10 +1779,26 @@ pub fn significant(in tokens: Tokens, i: u64) -> u64 {
     at
 }
 
+// The byte every attribute starts with.
+const ATTRIBUTE_MARK: u8 = 64;
+
+fn has_attribute_mark(in text: Slice[u8]) -> bool {
+    for i in 0..text.len() {
+        if text.try_get(i) == Option::Some(ATTRIBUTE_MARK) {
+            return true;
+        }
+    }
+    false
+}
+
 // The integer argument `name = N` of the function attribute `@attribute(..)`.
 // `declaration` is the function's source text from the first attribute on;
 // the parser has already accepted it.
 fn attribute_integer(in declaration: Slice[u8], in attribute: Str, in name: Str) -> Option[u64] {
+    // Most declarations have no attribute: skip lexing those.
+    if !has_attribute_mark(in declaration) {
+        return Option::None;
+    }
     let mut diags = diags_new();
     let tokens = lex(in declaration, inout diags);
     let count = token_count(in tokens);
@@ -1614,6 +1845,16 @@ pub fn realtime_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
 // The bytes that the `@stack_limit` attribute of a function names.
 pub fn stack_limit_bytes(in declaration: Slice[u8]) -> Option[u64] {
     attribute_integer(in declaration, in STACK_LIMIT_ATTRIBUTE, in STACK_LIMIT_BYTES)
+}
+
+// The interrupt number that the `@isr` attribute of a function names.
+pub fn isr_irq(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in ISR_ATTRIBUTE, in ISR_IRQ)
+}
+
+// The bytes of stack that the `@isr` attribute of a function budgets.
+pub fn isr_stack_budget(in declaration: Slice[u8]) -> Option[u64] {
+    attribute_integer(in declaration, in ISR_ATTRIBUTE, in REALTIME_STACK_BUDGET)
 }
 
 pub fn token_is(in source: Slice[u8], in tokens: Tokens, i: u64, in word: Str) -> bool {
@@ -1739,12 +1980,68 @@ fn import_root(in p: P, n: u64) -> bool {
         || (at_word(in p, n, w_sys()) && nth(in p, n +% 1) == k_colon_colon())
 }
 
+// The attribute of a generated codec and its arguments.
+fn wire_grammar_word() -> String {
+    "wire_grammar"
+}
+
+fn canonical_word() -> String { "canonical" }
+
+fn payload_len_word() -> String { "payload_len" }
+
+fn der_payload_word() -> String { "der_payload" }
+
+// `@wire_grammar` or `@wire_grammar(canonical = true)` before a `wire struct`.
+fn at_wire_grammar(in p: P, offset: u64) -> bool {
+    nth(in p, offset) == k_at() && at_lower(in p, inc(offset), in wire_grammar_word())
+}
+
+// The attribute. Only canonical formats are generated.
+fn wire_grammar_attr(inout p: P) {
+    bump(inout p);
+    bump(inout p);
+    if !eat(inout p, k_l_paren()) {
+        return;
+    }
+    if at_lower(in p, 0, in canonical_word())
+        && nth(in p, 1) == k_eq()
+        && nth(in p, 2) == k_true()
+    {
+        bump(inout p);
+        bump(inout p);
+        bump(inout p);
+    } else {
+        err(inout p, in "@wire_grammar takes `canonical = true`");
+    }
+    if eat(inout p, k_comma()) && !at(in p, k_r_paren()) {
+        wire_grammar_payload(inout p);
+    }
+    expect(inout p, k_r_paren());
+}
+
+// What follows the layout: `payload_len = field` or `der_payload = true`.
+fn wire_grammar_payload(inout p: P) {
+    let length = at_lower(in p, 0, in payload_len_word()) && nth(in p, 2) == k_lower();
+    let der = at_lower(in p, 0, in der_payload_word()) && nth(in p, 2) == k_true();
+    if (length || der) && nth(in p, 1) == k_eq() {
+        bump(inout p);
+        bump(inout p);
+        bump(inout p);
+    } else {
+        err(
+            inout p,
+            in "after `canonical = true` comes `payload_len = field` or `der_payload = true`",
+        );
+    }
+}
+
 // The item kinds `pub` may precede in `Parser::declaration`.
 fn pub_item_follows(in p: P) -> bool {
     at_word(in p, 1, w_trait())
         || (at_word(in p, 1, w_wire()) && nth(in p, 2) == k_struct())
         || (at_word(in p, 1, w_tiled()) && nth(in p, 2) == k_l_paren())
         || at_quotient(in p, 1)
+        || at_wire_grammar(in p, 1)
         || at_ghost_decl(in p, 1)
         || at_ghost_fn(in p, 1)
         || at_decl_mode_spec(in p, 1)
@@ -1762,8 +2059,13 @@ fn pub_item_follows(in p: P) -> bool {
         || at_inspect(in p, 1)
         || at_realtime(in p, 1)
         || at_stack_limit(in p, 1)
+        || at_ebpf_attr(in p, 1, in XDP_ATTRIBUTE)
+        || at_ebpf_attr(in p, 1, in BTF_ATTRIBUTE)
+        || at_isr(in p, 1)
+        || at_ebpf_attr(in p, 1, in LSM_ATTRIBUTE)
         || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
+        || at_svd_pac(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -1908,6 +2210,7 @@ fn declaration(inout p: P) -> bool {
         return false;
     }
     p.item_start = cur_start(in p);
+    p.choreography = false;
     let cli = at(in p, k_at())
         && at_lower(in p, 1, in "cli")
         && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0));
@@ -1928,14 +2231,44 @@ fn declaration(inout p: P) -> bool {
     let mut trusted = false;
     let mut realtime = false;
     let mut stack_limit = false;
+    let mut isr = false;
     let mut bench = false;
     let mut has_test_attr = false;
     let mut exported = false;
+    let mut grammar = false;
     let mut inspect = false;
     let mut packed = false;
     let mut derive_requests: u8 = 0;
+    let mut xdp = false;
+    let mut btf = false;
+    let mut choreography = false;
+    let mut lsm = false;
     let mut public = false;
+    // `@view`: the function's body is a tree of elements, which the sugar
+    // pass expands. Only the surface profile reads it.
+    let mut view = false;
     loop {
+        if ebpf_attr(inout p, in XDP_ATTRIBUTE, xdp) {
+            xdp = true;
+            continue;
+        }
+        if ebpf_attr(inout p, in BTF_ATTRIBUTE, btf) {
+            btf = true;
+            continue;
+        }
+        if ebpf_attr(inout p, in LSM_ATTRIBUTE, lsm) {
+            lsm = true;
+            continue;
+        }
+        if p.surface && at_view_attribute(in p) {
+            if view {
+                err(inout p, in "duplicate @view attribute");
+            }
+            bump(inout p);
+            bump(inout p);
+            view = true;
+            continue;
+        }
         if fip_attr(inout p) {
             fip = true;
             continue;
@@ -1950,6 +2283,10 @@ fn declaration(inout p: P) -> bool {
         }
         if stack_limit_attr(inout p, stack_limit) {
             stack_limit = true;
+            continue;
+        }
+        if isr_attr(inout p, isr) {
+            isr = true;
             continue;
         }
         if at_bench(in p, 0) {
@@ -1978,6 +2315,9 @@ fn declaration(inout p: P) -> bool {
             bump(inout p);
             continue;
         }
+        if svd_pac_attr(inout p) {
+            continue;
+        }
         if parse_test_attribute(inout p) {
             has_test_attr = true;
             continue;
@@ -1995,6 +2335,22 @@ fn declaration(inout p: P) -> bool {
             derive_requests = derive_attr(inout p, derive_requests);
             continue;
         }
+        if at_wire_grammar(in p, 0) {
+            if grammar {
+                err(inout p, in "duplicate @wire_grammar attribute");
+            }
+            grammar = true;
+            wire_grammar_attr(inout p);
+            continue;
+        }
+        if at(in p, k_at()) && at_lower(in p, 1, in choreography_word()) {
+            if choreography {
+                err(inout p, in "duplicate @choreography attribute");
+            }
+            choreography = true;
+            choreography_attr(inout p);
+            continue;
+        }
         if !public && at_word(in p, 0, w_pub()) && pub_item_follows(in p) {
             bump(inout p);
             public = true;
@@ -2005,6 +2361,13 @@ fn declaration(inout p: P) -> bool {
     if fip && !at(in p, k_fn()) {
         err(inout p, in "@fip may only annotate a fn declaration");
     }
+    if choreography && !at(in p, k_fn()) {
+        err(inout p, in "@choreography may only annotate a fn declaration");
+    }
+    p.choreography = choreography && at(in p, k_fn());
+    if view && !at(in p, k_fn()) {
+        err(inout p, in "@view may only annotate a fn declaration");
+    }
     if trusted && !at(in p, k_fn()) {
         err(inout p, in "@trusted may only annotate a fn declaration");
     }
@@ -2013,6 +2376,9 @@ fn declaration(inout p: P) -> bool {
     }
     if stack_limit && !at(in p, k_fn()) {
         err(inout p, in "@stack_limit may only annotate a fn declaration");
+    }
+    if isr && !at(in p, k_fn()) {
+        err(inout p, in "@isr may only annotate a fn declaration");
     }
     if bench && !at(in p, k_fn()) {
         err(inout p, in "@bench may only annotate a fn declaration");
@@ -2042,6 +2408,9 @@ fn declaration(inout p: P) -> bool {
             || at_word(in p, 0, w_tiled()))
     {
         err(inout p, in "@derive may only annotate a struct declaration");
+    }
+    if grammar && !(at_word(in p, 0, w_wire()) && nth(in p, 1) == k_struct()) {
+        err(inout p, in "@wire_grammar may only annotate a wire struct");
     }
     if cli && !(at(in p, k_struct()) || (is_mode_kind(kind(in p)) && nth(in p, 1) == k_struct())) {
         err(inout p, in "@cli must precede a non-generic struct");
@@ -2246,7 +2615,11 @@ fn declaration(inout p: P) -> bool {
         if !public && !fip {
             p.item_start = cur_start(in p);
         }
-        function(inout p, false);
+        if view {
+            view_function(inout p);
+        } else {
+            function(inout p, false);
+        }
         true
     } else if k == k_impl() {
         bump(inout p);
@@ -2578,6 +2951,7 @@ fn function_header(inout p: P, generator: bool) -> bool {
         expect(inout p, k_arrow());
         ty(inout p);
     } else if eat(inout p, k_arrow()) {
+        role_qualifier(inout p);
         ghost_signature_type(inout p);
         ty(inout p);
     }
@@ -2859,6 +3233,116 @@ fn function(inout p: P, op: bool) {
     vals_restore(inout p, vals);
 }
 
+fn at_view_attribute(in p: P) -> bool {
+    at(in p, k_at())
+        && at_lower(in p, 1, in "view")
+        && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0))
+}
+
+fn view_function(inout p: P) {
+    let rows = p.rows_trail.len();
+    let vals = p.vals_trail.len();
+    function_header(inout p, false);
+    if at(in p, k_l_brace()) {
+        view_body(inout p);
+    } else {
+        err(inout p, in "a @view function has a body of elements in braces");
+    }
+    rows_restore(inout p, rows);
+    vals_restore(inout p, vals);
+}
+
+fn view_body(inout p: P) {
+    if !enter(inout p) {
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    view_children(inout p);
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+// `{ element* }`, where an element is `Name`, its arguments and its children,
+// or an `if` over more elements.
+fn view_children(inout p: P) {
+    expect(inout p, k_l_brace());
+    loop {
+        if at(in p, k_r_brace()) || at(in p, k_eof()) {
+            break;
+        }
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else if at(in p, k_upper()) {
+            view_element(inout p);
+        } else {
+            err(inout p, in "expected an element or `if` in a @view body");
+            bump(inout p);
+        }
+    }
+    expect(inout p, k_r_brace());
+}
+
+fn view_element(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    if eat(inout p, k_l_paren()) {
+        loop {
+            if at(in p, k_r_paren()) || at(in p, k_eof()) {
+                break;
+            }
+            if at(in p, k_lower()) && nth(in p, 1) == k_colon() {
+                bump(inout p);
+                bump(inout p);
+            }
+            // A node of its own, which the expansion reads the argument from.
+            trivia(inout p);
+            start_node(inout p, NodeKind::Expr);
+            eat(inout p, k_in());
+            expr(inout p);
+            finish_node(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_paren());
+    }
+    if at(in p, k_l_brace()) {
+        view_children(inout p);
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+fn view_branch(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    trivia(inout p);
+    start_node(inout p, NodeKind::Expr);
+    let _ = restricted(inout p);
+    finish_node(inout p);
+    view_children(inout p);
+    if eat(inout p, k_else()) {
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else {
+            view_children(inout p);
+        }
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
 // The first `HeaderNote`: the scope sets are the symbols whose counts are
 // live, row names first.
 fn header_note(inout p: P, start: u64, clean: bool, nongeneric: bool) {
@@ -2912,6 +3396,9 @@ fn params(inout p: P, end: u8) {
             && ghost_type_modifier(inout p);
         let inout_mode = at(in p, k_inout());
         let root_mode = pass(inout p);
+        if header {
+            role_qualifier(inout p);
+        }
         let receiver = at(in p, k_self_kw());
         let name = lower(inout p);
         let sym = tsym(in p, name);
@@ -3523,6 +4010,7 @@ fn use_item(inout p: P) {
     } else {
         bump(inout p);
     }
+    let mut member_path = false;
     loop {
         if !eat(inout p, k_colon_colon()) {
             err(inout p, in "expected `::` and an imported item");
@@ -3533,6 +4021,12 @@ fn use_item(inout p: P) {
             let mut names: u64 = 0;
             loop {
                 if at(in p, k_r_brace()) || at(in p, k_eof()) {
+                    break;
+                }
+                if at(in p, k_dot_dot()) {
+                    bump(inout p);
+                    names = inc(names);
+                    eat(inout p, k_comma());
                     break;
                 }
                 let before = p.pos;
@@ -3548,11 +4042,25 @@ fn use_item(inout p: P) {
             }
             break;
         }
-        if (at(in p, k_lower()) || at_contextual_name(in p)) && nth(in p, 1) == k_colon_colon() {
-            bump(inout p);
-            continue;
+        if !member_path && nth(in p, 1) == k_colon_colon() {
+            if at(in p, k_upper()) {
+                member_path = true;
+                bump(inout p);
+                continue;
+            }
+            if at(in p, k_lower()) || at_contextual_name(in p) {
+                bump(inout p);
+                continue;
+            }
         }
-        use_name(inout p);
+        if at(in p, k_dot_dot()) {
+            bump(inout p);
+        } else {
+            if member_path && !at(in p, k_upper()) {
+                err(inout p, in "expected an enum member name");
+            }
+            use_name(inout p);
+        }
         break;
     }
     expect(inout p, k_semi());
@@ -3992,6 +4500,12 @@ fn block_inner(inout p: P) -> Ex {
         let before = p.pos;
         if at_word(in p, 0, w_use()) && at_word(in p, 1, w_model()) {
             use_model(inout p);
+            continue;
+        }
+        if p.choreography && choreography_statement(inout p) {
+            if before == p.pos {
+                bump(inout p);
+            }
             continue;
         }
         if p.surface && at_sugar_phrase(in p) {
@@ -5602,6 +6116,7 @@ fn primary(inout p: P) -> Ex {
 }
 
 fn primary_inner(inout p: P) -> Ex {
+    role_qualifier(inout p);
     let start = cur_start(in p);
     if at_generator_expression(in p) {
         return inline_generator(inout p);
@@ -5617,7 +6132,7 @@ fn primary_inner(inout p: P) -> Ex {
     // `@span_schema`, the schema id of this call site: an integer that the
     // lowering computes, so it parses as a literal does.
     if at(in p, k_at())
-        && at_lower(in p, 1, in "span_schema")
+        && at_lower(in p, 1, in span_schema_word())
         && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0))
     {
         bump(inout p);
@@ -5992,6 +6507,7 @@ fn pattern(inout p: P) {
 }
 
 fn pattern_inner(inout p: P) {
+    role_qualifier(inout p);
     start_node(inout p, NodeKind::Pattern);
     pattern_range(inout p);
     while p.allow_or_pattern && eat(inout p, k_pipe()) {
@@ -6023,6 +6539,13 @@ fn pattern_atom(inout p: P) {
         let name = lower(inout p);
         p.binds.push(tsym(in p, name));
         return;
+    }
+    if !negative && at_word(in p, 0, w_mut()) && nth(in p, 1) == k_lower() {
+        err(
+            inout p,
+            in "only `if let` and `while let` take `mut` in a pattern: use `let mut` for the binding",
+        );
+        bump(inout p);
     }
     if !negative && p.surface && at_pattern_phrase(in p) {
         pattern_phrase(inout p);
@@ -6351,6 +6874,7 @@ fn parse_tokens_new(
         deferred_int: 0,
         deferred_misfit: false,
         pipe_params: false,
+        choreography: false,
         surface: false,
         template_scopes: false,
         before_handler_in: false,

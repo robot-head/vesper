@@ -1,6 +1,7 @@
 // SPSC ring operations on a borrowed mmap. The socket owner decides
 // which UMEM chunks are free, and when a driver wakeup is required.
 use self::sys::xdp_atomic::{load, store};
+use @vesper-std/sugar::guard;
 use @vesper/warp-xdp-codec::{
     ADDRESS_STRIDE,
     DESCRIPTOR_BYTES,
@@ -98,9 +99,8 @@ fn cursor(in ring: XdpRing, layout: Layout, stride: u64, send: bool) -> Option[C
     let consumer = ring.address +% layout.tail;
     let head = load(producer, ACQUIRE);
     let tail = load(consumer, ACQUIRE);
-    let offset = match slot_offset(layout.entries, head, tail, send) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    guard let Option::Some(offset) = slot_offset(layout.entries, head, tail, send) else {
+        return Option::None;
     };
     let index = offset / DESCRIPTOR_BYTES;
     let slot = ring.address +% layout.slots +% index *% stride;
@@ -122,9 +122,8 @@ pub fn fill(
     if address >= capacity || (address & (size -% 1)) != 0 || size > capacity -% address {
         return false;
     }
-    let at = match cursor(in ring, layout, ADDRESS_STRIDE, true) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(at) = cursor(in ring, layout, ADDRESS_STRIDE, true) else {
+        return false;
     };
     set_address(inout scratch.entry.as_slice_mut(), address);
     let _ = memcpy(at.slot, in scratch.entry[0..ADDRESS_STRIDE]);
@@ -138,9 +137,8 @@ pub fn completion(
     layout: Layout,
     inout scratch.{entry}: QueueScratch,
 ) -> Option[u64] eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let at = match cursor(in ring, layout, ADDRESS_STRIDE, false) {
-        Option::Some(v) => v,
-        Option::None => return Option::None,
+    guard let Option::Some(at) = cursor(in ring, layout, ADDRESS_STRIDE, false) else {
+        return Option::None;
     };
     bcopy(at.slot, inout scratch.entry[0..ADDRESS_STRIDE]);
     store(at.counter, at.next, RELEASE);
@@ -163,9 +161,8 @@ pub fn send(
     if address >= memory.length || (address & (size -% 1)) != 0 || size > memory.length -% address {
         return false;
     }
-    let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, true) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(at) = cursor(in ring, layout, DESCRIPTOR_BYTES, true) else {
+        return false;
     };
     let n = xdp_transmit(
         inout scratch.entry.as_slice_mut(),
@@ -210,9 +207,8 @@ pub fn send_frame(
     {
         return false;
     }
-    let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, true) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(at) = cursor(in ring, layout, DESCRIPTOR_BYTES, true) else {
+        return false;
     };
     let start = address +% offset;
     if !write_desc(inout scratch.entry.as_slice_mut(), 0, start, wrapping_u32(frame.len()), 0) {
@@ -242,9 +238,8 @@ pub fn receive(
     inout dst: Slice[u8],
     inout scratch.{entry, packet}: QueueScratch,
 ) -> (Option[u64], u64) eff [Ffi[XdpSys], Ffi[Atomic]] {
-    let at = match cursor(in ring, layout, DESCRIPTOR_BYTES, false) {
-        Option::Some(v) => v,
-        Option::None => return (Option::None, 0),
+    guard let Option::Some(at) = cursor(in ring, layout, DESCRIPTOR_BYTES, false) else {
+        return (Option::None, 0);
     };
     bcopy(at.slot, inout scratch.entry.as_slice_mut());
     let address = match scratch.entry.as_slice().try_read_u64_le(0) {
@@ -308,41 +303,50 @@ pub fn replay_forward(in source: Socket, in target: Socket) -> bool eff [Ffi[Xdp
     if source.fd != Option::None || target.fd != Option::None {
         return false;
     }
-    let tx = match cursor(in source.tx, source.tx_layout, DESCRIPTOR_BYTES, false) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(tx) = cursor(
+        in source.tx,
+        source.tx_layout,
+        DESCRIPTOR_BYTES,
+        false,
+    ) else {
+        return false;
     };
-    let done = match cursor(
+    guard let Option::Some(done) = cursor(
         in source.completion_ring,
         source.completion_layout,
         ADDRESS_STRIDE,
         true,
-    ) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    ) else {
+        return false;
     };
-    let free = match cursor(in target.fill_ring, target.fill_layout, ADDRESS_STRIDE, false) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(free) = cursor(
+        in target.fill_ring,
+        target.fill_layout,
+        ADDRESS_STRIDE,
+        false,
+    ) else {
+        return false;
     };
-    let rx = match cursor(in target.rx, target.rx_layout, DESCRIPTOR_BYTES, true) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(rx) = cursor(
+        in target.rx,
+        target.rx_layout,
+        DESCRIPTOR_BYTES,
+        true,
+    ) else {
+        return false;
     };
     let mut desc = ChunkSeq::new[u8]();
     desc.resize(DESCRIPTOR_BYTES, 0);
     bcopy(tx.slot, inout desc.as_slice_mut());
-    let from = match desc.as_slice().try_read_u64_le(0) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(from) = desc.as_slice().try_read_u64_le(0) else {
+        return false;
     };
     let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     let mut addr = ChunkSeq::new[u8]();
     addr.resize(ADDRESS_STRIDE, 0);
     bcopy(free.slot, inout addr.as_slice_mut());
-    let base = match addr.as_slice().try_read_u64_le(0) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(base) = addr.as_slice().try_read_u64_le(0) else {
+        return false;
     };
     let tx_size = widen_u64(source.config.frame_size);
     let rx_size = widen_u64(target.config.frame_size);
@@ -522,16 +526,19 @@ fn exercise_raw_frame(inout source: Socket, inout target: Socket) -> bool
     {
         return false;
     }
-    let at = match cursor(in target.rx, target.rx_layout, DESCRIPTOR_BYTES, false) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(at) = cursor(
+        in target.rx,
+        target.rx_layout,
+        DESCRIPTOR_BYTES,
+        false,
+    ) else {
+        return false;
     };
     let mut desc = ChunkSeq::new[u8]();
     desc.resize(DESCRIPTOR_BYTES, 0);
     bcopy(at.slot, inout desc.as_slice_mut());
-    let address = match desc.as_slice().try_read_u64_le(0) {
-        Option::Some(v) => v,
-        Option::None => return false,
+    guard let Option::Some(address) = desc.as_slice().try_read_u64_le(0) else {
+        return false;
     };
     let n = widen_u64(desc.as_slice().try_read_u32_le(LENGTH_OFFSET).unwrap_or(0));
     if n != frame.len() || address >= target.memory.length || n > target.memory.length -% address {

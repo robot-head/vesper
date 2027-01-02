@@ -223,18 +223,24 @@ fn build_cfi(
     functions: Vec<(String, u64, u64, UnwindInfo)>,
 ) -> Result<CfiTable, CfiError> {
     // Cranelift emits System V CFI even for the Windows calling convention.
+    // The frame table takes the `gimli` types of Cranelift's own version.
     let cie = isa.create_systemv_cie().ok_or(CfiError::NoCie)?;
-    let mut table = gimli::write::FrameTable::default();
+    let mut table = cranelift_codegen::gimli::write::FrameTable::default();
     let cie = table.add_cie(cie);
     let mut ranges = Vec::with_capacity(functions.len());
     for (name, start, len, info) in functions {
         let UnwindInfo::SystemV(info) = info else {
             return Err(CfiError::NotSystemV(name));
         };
-        table.add_fde(cie, info.to_fde(gimli::write::Address::Constant(start)));
+        table.add_fde(
+            cie,
+            info.to_fde(cranelift_codegen::gimli::write::Address::Constant(start)),
+        );
         ranges.push(CfiFunction { name, start, len });
     }
-    let mut eh = gimli::write::EhFrame(gimli::write::EndianVec::new(gimli::LittleEndian));
+    let mut eh = cranelift_codegen::gimli::write::EhFrame(
+        cranelift_codegen::gimli::write::EndianVec::new(cranelift_codegen::gimli::LittleEndian),
+    );
     table
         .write_eh_frame(&mut eh)
         .map_err(|e| CfiError::Write(e.to_string()))?;

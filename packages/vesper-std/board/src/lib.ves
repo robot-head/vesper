@@ -1,0 +1,69 @@
+//! The board under a bare-metal image: its serial console and its clock.
+//! `with_board` handles a service's `Stdio` and `Clock` effects with them.
+use @vesper-std/io::{IoError, Stdio};
+pub use @vesper-std/pulse::Clock;
+use self::sys::board::{console_write, vesper_board_frequency, vesper_board_ticks};
+
+const STDOUT_FD: usize = 1;
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+// `ticks` at `hz` ticks a second, in nanoseconds. Whole seconds and the rest
+// are converted apart, so the products stay in a word.
+fn nanoseconds(ticks: u64, hz: u64) -> u64 {
+    if hz == 0 {
+        return 0;
+    }
+    let whole = (ticks / hz) *% NANOS_PER_SECOND;
+    let rest = (ticks % hz) *% NANOS_PER_SECOND;
+    whole +% rest / hz
+}
+
+fn board_now(hz: u64) -> u64 eff [Ffi[VesperBoard]] {
+    nanoseconds(vesper_board_ticks(), hz)
+}
+
+// Waits on the counter: the image has one processor and no interrupts.
+fn board_sleep(duration_ns: u64, hz: u64) eff [Ffi[VesperBoard]] {
+    let started = board_now(hz);
+    loop {
+        if board_now(hz) -% started >= duration_ns {
+            break;
+        }
+    }
+}
+
+fn console(in bytes: Slice[u8]) -> Result[Unit, IoError] eff [Ffi[VesperBoard]] {
+    let _ = console_write(STDOUT_FD, in bytes);
+    Result::Ok(())
+}
+
+/// Runs `task` with its standard output and standard error on the serial
+/// console and its `Clock` on the board's counter. Standard input is at its
+/// end.
+pub fn with_board[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Stdio, Clock, e],
+) -> T eff [Ffi[VesperBoard], e] {
+    let hz = vesper_board_frequency();
+    handle Clock in {
+        handle Stdio in {
+            task()
+        } with {
+            return v => v,
+            read_stdin(_, resume) => resume(Result::Ok(ChunkSeq::new[u8]())),
+            write_stdout(src, resume) => resume(console(in src.as_slice())),
+            write_stderr(src, resume) => resume(console(in src.as_slice())),
+            flush_stdout(resume) => resume(Result::Ok(())),
+            stdin_is_tty(resume) => resume(false),
+            stdout_is_tty(resume) => resume(false),
+            stderr_is_tty(resume) => resume(false),
+            stderr_accepts_ansi(resume) => resume(false),
+        }
+    } with {
+        return v => v,
+        now_ns(resume) => resume(board_now(hz)),
+        sleep_ns(duration_ns, resume) => {
+            board_sleep(duration_ns, hz);
+            resume(())
+        },
+    }
+}

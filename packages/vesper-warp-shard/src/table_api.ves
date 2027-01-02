@@ -192,13 +192,22 @@ pub fn table_core_lookup(in c: TableCore, hash: u64, key: CidKey) -> Option[(u64
 pub fn table_core_lookup_scan(in c: TableCore, key: CidKey, vector: bool) -> Option[(u64, u64)] {
     if vector {
         if Isa::supported[Baseline128]() {
-            let slot = lookup_scan_vec(
-                in c.kw[0..c.kw.len()],
-                in c.occupied[0..c.occupied.len()],
-                c.tiles,
-                c.cid_words,
-                key,
-            );
+            let slot = if c.cid_words == 2 {
+                lookup_scan_two_vec(
+                    in c.kw[0..c.kw.len()],
+                    in c.occupied[0..c.occupied.len()],
+                    c.tiles,
+                    key,
+                )
+            } else {
+                lookup_scan_vec(
+                    in c.kw[0..c.kw.len()],
+                    in c.occupied[0..c.occupied.len()],
+                    c.tiles,
+                    c.cid_words,
+                    key,
+                )
+            };
             let Option::Some(found) = slot else {
                 return Option::None;
             };
@@ -212,6 +221,46 @@ pub fn table_core_lookup_scan(in c: TableCore, key: CidKey, vector: bool) -> Opt
             return Option::Some((slot, c.gen_of(slot)));
         }
     }
+    Option::None
+}
+
+// Two-word CIDs have a fixed pair of rows. Keep the generic vector loop
+// separate so its register allocation is not affected by this specialization.
+fn lookup_scan_two_vec(
+    in kw: Slice[u32],
+    in occupied: Slice[u64],
+    tiles: u64,
+    key: CidKey,
+) -> Option[u64] eff [Isa[Baseline128]] {
+    let k0 = Vec::splat[u32, 4](wrapping_u32(key.w0));
+    let k1 = Vec::splat[u32, 4](wrapping_u32(key.w1));
+    for t in 0..tiles {
+        let m = occupied.try_get(t).unwrap_or(0);
+        if m == 0 {
+            continue;
+        }
+        let base = t *% 80;
+        let a0 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, base), k0));
+        let a1 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, base +% 4), k0));
+        let a2 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, base +% 8), k0));
+        let a3 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, base +% 12), k0));
+        let first = m
+            & (a0 | wrapping_shl_u64(a1, 4) | wrapping_shl_u64(a2, 8) | wrapping_shl_u64(a3, 12));
+        if first == 0 {
+            continue;
+        }
+        let at = base +% 16;
+        let b0 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at), k1));
+        let b1 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 4), k1));
+        let b2 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 8), k1));
+        let b3 = Mask::bitmask(Vec::eq(Vec::load_masked[u32, 4](in kw, at +% 12), k1));
+        let hit = first
+            & (b0 | wrapping_shl_u64(b1, 4) | wrapping_shl_u64(b2, 8) | wrapping_shl_u64(b3, 12));
+        if hit != 0 {
+            return Option::Some((t *% 16) +% low_bit(hit));
+        }
+    }
+
     Option::None
 }
 

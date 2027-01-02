@@ -43,10 +43,11 @@ private theorem slotLoop_iff (read : Nat → UInt64) (size tombs : UInt64)
 def header (cap size vals hashes mask : UInt64) :=
   !(cap == 0 || (cap &&& (cap - 1)) != 0 || mask != cap - 1 || vals != size || hashes != size)
 
--- The production position uses the all-ones word for absence. A successful
--- address names a live slot, whose encoded index is one greater than its row.
-noncomputable def positionWord (laws : LawfulKeys eq hash) (s : Table K V) (k : K) : UInt64 :=
-  ((position laws s k).map UInt64.ofNat).getD tombstoneWord
+-- The production position is the dense row as a word, or `none` for an absent
+-- key. A successful address names a live slot, whose encoded index is one
+-- greater than its row.
+noncomputable def positionWord (laws : LawfulKeys eq hash) (s : Table K V) (k : K) : Option UInt64 :=
+  (position laws s k).map UInt64.ofNat
 
 noncomputable def address (mask h : UInt64) : Nat → UInt64
   | 0 => h &&& mask
@@ -133,11 +134,10 @@ private theorem find_hit (h : UInt64) (q : K) (slots : Nat → UInt64)
         · exact rest found
 
 noncomputable def physicalPosition (s : Table K V) (eq : K → K → Bool) (hash : K → UInt64)
-    (k : K) : UInt64 :=
+    (k : K) : Option UInt64 :=
   let hit := findRawSlot eq (hash k) k (words s.slots) (rows s.keys)
       (fun j => (rows s.hashes j).getD 0) (physicalPath s (hash k))
-  let slot := (hit.map UInt64.ofNat).getD tombstoneWord
-  if slot == tombstoneWord then tombstoneWord else (s.slots[slot.toNat]?).getD 1 - 1
+  (hit.map UInt64.ofNat).map fun slot => (s.slots[slot.toNat]?).getD 1 - 1
 
 theorem physical_position_eq (laws : LawfulKeys eq hash) (s : Table K V) (k : K)
     (cap : s.slots.size < UInt64.size) (power : s.slots.size.isPowerOfTwo)
@@ -154,23 +154,18 @@ theorem physical_position_eq (laws : LawfulKeys eq hash) (s : Table K V) (k : K)
     have pos : 0 < s.slots.size := hp ▸ Nat.two_pow_pos p
     have inside := (path_covers laws _ pos _ a).mp hit.1
     have cast := UInt64.toNat_ofNat_of_lt' (show a < UInt64.size by omega)
-    have notTomb : UInt64.ofNat a ≠ tombstoneWord := by
-      intro same
-      have := congrArg UInt64.toNat same
-      rw [cast, tombstoneWord, UInt64.toNat_ofNat_of_lt' (by decide)] at this
-      omega
     have nonzero := hit.2
     simp [words, inside] at nonzero
     have positive : 0 < s.slots[a].toNat := Nat.pos_of_ne_zero (fun hz => nonzero (UInt64.toNat_inj.mp hz))
     have sub := UInt64.toNat_sub_of_le s.slots[a] 1 (UInt64.le_iff_toNat_le.mpr positive)
-    simp [notTomb, cast, inside, denseIndex, words]
+    simp [cast, inside, denseIndex, words]
     simp only [UInt64.toNat_one] at sub
     rw [← sub, UInt64.ofNat_toNat]
 
 noncomputable def denseOK (laws : LawfulKeys eq hash) (s : Table K V) (i : Nat) : Bool :=
   match s.keys[i]? with
   | none => false
-  | some k => s.hashes[i]? == some (hash k) && positionWord laws s k == UInt64.ofNat i
+  | some k => s.hashes[i]? == some (hash k) && positionWord laws s k == some (UInt64.ofNat i)
 
 noncomputable def indexValid (laws : LawfulKeys eq hash) (s : Table K V) : Bool :=
   let cap := UInt64.ofNat s.slots.size
@@ -185,15 +180,10 @@ private theorem cast_eq {a b : Nat} (ha : a < UInt64.size) (hb : b < UInt64.size
 
 private theorem dense_word_iff (laws : LawfulKeys eq hash) (s : Table K V) (k : K) (i : Nat)
     (bound : i < UInt64.size - 1) :
-    positionWord laws s k = UInt64.ofNat i ↔ position laws s k = some i := by
+    positionWord laws s k = some (UInt64.ofNat i) ↔ position laws s k = some i := by
   unfold positionWord position rawPosition
   cases found : rawFind laws (words s.slots) (rows s.keys) (rows s.hashes) s.slots.size k with
-  | none =>
-    constructor
-    · intro same
-      have equal := (cast_eq (by decide : UInt64.size - 1 < UInt64.size) (by omega : i < UInt64.size)).mp same
-      omega
-    · intro impossible; cases impossible
+  | none => simp
   | some a =>
     have fits : denseIndex (words s.slots a) < UInt64.size := by
       have := (words s.slots a).toNat_lt
@@ -252,7 +242,7 @@ noncomputable def physicalDenseOK (s : Table K V) (eq : K → K → Bool)
     (hash : K → UInt64) (i : Nat) : Bool :=
   match s.keys[i]? with
   | none => false
-  | some k => s.hashes[i]? == some (hash k) && physicalPosition s eq hash k == UInt64.ofNat i
+  | some k => s.hashes[i]? == some (hash k) && physicalPosition s eq hash k == some (UInt64.ofNat i)
 
 noncomputable def physicalCheck (s : Table K V) (eq : K → K → Bool) (hash : K → UInt64) : Bool :=
   let cap := UInt64.ofNat s.slots.size

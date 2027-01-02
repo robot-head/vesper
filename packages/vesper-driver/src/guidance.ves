@@ -2,15 +2,146 @@
 // catalog shared by `vesper lint`, `vesper check`, and the frontend diagnostic
 // enricher. Contains no I/O and no ambient state.
 
+test {
+    fn test_region_checkpoint_guidance_preserves_selected_value() -> bool {
+        let Option::Some(feature) = feature_entry(9) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "regions-and-fip")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let first = scratch.box(a); let second = scratch.box(b); if scratch.get(first) == target { scratch.get(first) } else { scratch.get(second) } } }",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let mark = scratch.checkpoint(); let first = scratch.box(a); let selected = scratch.get(first); scratch.rewind(sink mark); if selected == target { selected } else { let keep = scratch.checkpoint(); let second = scratch.box(b); let value = scratch.get(second); scratch.commit(sink keep); value } } }",
+            )
+    }
+}
+
 const CONTEXT_BEFORE: u64 = 48;
 const CONTEXT_AFTER: u64 = 48;
 const MAX_IDENT_BYTES: u64 = 64;
 const LABEL_FEATURE: Str = "Feature: ";
 const LABEL_CODES: Str = "Codes: ";
+test {
+    fn test_moved_value_diagnostic_preserves_snapshot_and_transfer() -> bool {
+        let Option::Some(doc) = diag_entry(3) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0303")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let moved = consume(sink token);\n    let snapshot = inspect(in token);\n    snapshot +% moved\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let snapshot = inspect(in token);\n    let moved = consume(sink token);\n    snapshot +% moved\n}",
+            )
+            && match explain_topic(in "E0303".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_DOUBLE_QUOTE: u8 = 34;
+test {
+    fn test_type_mismatch_guidance_widens_before_arithmetic() -> bool {
+        let Option::Some(doc) = diag_entry(1) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0200")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a;\n    let y: u64 = b;\n    x +% y\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a :> u64;\n    let y: u64 = b :> u64;\n    x +% y\n}",
+            )
+            && match explain_topic(in "E0200".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_BACKSLASH: u8 = 92;
+test {
+    fn test_overlap_diagnostic_preserves_disjoint_nested_updates() -> bool {
+        let Option::Some(doc) = diag_entry(2) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0301")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.left);\n    state\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.right);\n    state\n}",
+            )
+            && match explain_topic(in "E0301".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_BACKSPACE: u8 = 8;
+test {
+    fn test_abort_diagnostic_preserves_linear_out_obligations() -> bool {
+        let Option::Some(doc) = diag_entry(5) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0402")
+            && ascii_eq(
+                in doc.summary.as_bytes(),
+                in "A live linear value, including one already written into a partially initialized out destination, can be abandoned by an abort; a non-stationary `inout` may also be rejected at that boundary. In the invalid example fallible preparation follows installation of a linear field. Moving preparation before installation inside the same fallible out helper is not enough on the pinned checker: the caller's uninitialized linear slot may still be considered live across that call. The corrected private API performs typed fallible preparation in the caller before declaring the linear slot, then uses a non-failing initializer and consumes the fully initialized packet on success. The caller handles the exact failure. Only reorder when effects and evaluation order permit, and update compatible callers rather than changing a public ABI silently.",
+            )
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, ok: bool, id: u8, tag: u8) eff [Fail[u64]] {\n    dst.token = Token { id };\n    dst.tag = prepare(ok, tag);\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let mut p: Packet = uninit;\n        fill(out p, ok, id, tag);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, id: u8, prepared: u8) eff [] {\n    dst.token = Token { id };\n    dst.tag = prepared;\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let prepared = prepare(ok, tag);\n        let mut p: Packet = uninit;\n        fill(out p, id, prepared);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            )
+            && match explain_topic(in "E0402".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_FORM_FEED: u8 = 12;
+test {
+    fn test_syntax_diagnostic_has_complete_shared_slice_recipe() -> bool {
+        let Option::Some(doc) = diag_entry(0) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0002")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn checksum(bytes: &Slice<u8>) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b as u64);\n    }\n    h\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn checksum(in bytes: Slice[u8]) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b :> u64);\n    }\n    h\n}",
+            )
+            && match explain_topic(in "E0002".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_LF: u8 = 10;
 const BYTE_CR: u8 = 13;
 const BYTE_TAB: u8 = 9;
@@ -33,19 +164,191 @@ const HEX_NIBBLE_SHIFT: u8 = 4;
 const HEX_NIBBLE_MASK: u8 = 15;
 const DECIMAL_BASE: u8 = 10;
 
+test {
+    fn test_pass_modes_guidance_carries_all_call_site_modes() -> bool {
+        let Option::Some(feature) = feature_entry(0) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "pass-modes")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "linear struct Ticket { amount: u64 }\ncopy struct Settlement { balance: u64, receipt: u64, redeemed: u64 }\nfn post(in ticket: Ticket, inout balance: u64, out receipt: u64) {\n    balance = balance +% ticket.amount;\n    receipt = balance;\n}\nfn retire(sink ticket: Ticket) -> u64 {\n    let Ticket { amount } = ticket;\n    amount\n}\nfn settle(initial: u64, amount: u64) -> Settlement {\n    let ticket = Ticket { amount };\n    let mut balance = initial;\n    let mut receipt: u64 = uninit;\n    post(in ticket, balance, receipt);\n    let redeemed = retire(ticket);\n    Settlement { balance, receipt, redeemed }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "linear struct Ticket { amount: u64 }\ncopy struct Settlement { balance: u64, receipt: u64, redeemed: u64 }\nfn post(in ticket: Ticket, inout balance: u64, out receipt: u64) {\n    balance = balance +% ticket.amount;\n    receipt = balance;\n}\nfn retire(sink ticket: Ticket) -> u64 {\n    let Ticket { amount } = ticket;\n    amount\n}\nfn settle(initial: u64, amount: u64) -> Settlement {\n    let ticket = Ticket { amount };\n    let mut balance = initial;\n    let mut receipt: u64 = uninit;\n    post(in ticket, inout balance, out receipt);\n    let redeemed = retire(sink ticket);\n    Settlement { balance, receipt, redeemed }\n}",
+            )
+    }
+}
+
 pub const HELP_ANGLE_GENERICS: Str = "Vesper uses square brackets [T] for generic parameters (e.g., fn id[T](sink x: T) -> T, struct Box[T]), reserving < and > for comparisons.";
+test {
+    fn test_effect_handler_guidance_preserves_resume_and_return() -> bool {
+        let Option::Some(feature) = feature_entry(2) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "effects-and-handlers")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "fn calculate(n: u64) -> u64 eff [] {\n    let first = n *% 2;\n    let second = (first +% 1) *% 2;\n    (first +% second) +% 3\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "effect Sample { fn read(n: u64) -> u64; }\nfn calculate_with(n: u64) -> u64 eff [Sample] {\n    let first = Sample::read(n);\n    let second = Sample::read(first +% 1);\n    first +% second\n}\nfn calculate(n: u64) -> u64 eff [] {\n    handle Sample in { calculate_with(n) } with {\n        return v => v +% 3,\n        read(n, resume) => resume(n *% 2),\n    }\n}",
+            )
+    }
+}
+
 pub const HELP_ANGLE_TURBOFISH: Str = "Vesper uses square brackets path[T](...) or Type::method[T](...) instead of ::<T> turbofish syntax.";
+test {
+    fn test_closed_enum_feature_is_discoverable_and_executable_recipe() -> bool {
+        let Option::Some(feature) = feature_entry(14) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "closed-enums")
+            && ascii_eq(in feature.codes.as_bytes(), in "L0607, L0634")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "copy struct Summary { tag: u64, payload: u64, known: bool }\nfn inspect(tag: u64, payload: u64) -> Summary {\n    if tag == 1 { Summary { tag, payload, known: true } }\n    else if tag == 2 { Summary { tag, payload: 0, known: true } }\n    else { Summary { tag, payload, known: false } }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "copy struct Summary { tag: u64, payload: u64, known: bool }\ncopy enum Reply { Data(u64), Empty, Unknown(u64, u64) }\nfn decode(tag: u64, payload: u64) -> Reply {\n    if tag == 1 { Reply::Data(payload) }\n    else if tag == 2 { Reply::Empty }\n    else { Reply::Unknown(tag, payload) }\n}\nfn inspect(tag: u64, payload: u64) -> Summary {\n    match decode(tag, payload) {\n        Reply::Data(v) => Summary { tag: 1, payload: v, known: true },\n        Reply::Empty => Summary { tag: 2, payload: 0, known: true },\n        Reply::Unknown(raw_tag, raw_payload) => Summary { tag: raw_tag, payload: raw_payload, known: false },\n    }\n}",
+            )
+            && match explain_topic(in "closed-enums".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 pub const HELP_AMP_MUT: Str = "Vesper uses explicit inout pass modes (fn update(inout x: T) and update(inout val), or disjoint inout x.{a, b}) instead of &mut T references.";
+test {
+    fn test_exhaustiveness_diagnostic_is_discoverable() -> bool {
+        let Option::Some(doc) = diag_entry(7) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0212")
+            && ascii_eq(in doc.feature.as_bytes(), in "structured-control")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "const HIGH_THRESHOLD: u64 = 10;\ncopy enum Sample { Reading(u64), Missing }\ncopy struct Classification { band: u64, value: u64 }\nfn classify(sample: Sample) -> Classification {\n    match sample {\n        Sample::Reading(v) if v > HIGH_THRESHOLD => Classification { band: 1, value: v },\n        Sample::Missing => Classification { band: 0, value: 0 },\n    }\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "const HIGH_THRESHOLD: u64 = 10;\ncopy enum Sample { Reading(u64), Missing }\ncopy struct Classification { band: u64, value: u64 }\nfn classify(sample: Sample) -> Classification {\n    match sample {\n        Sample::Reading(v) if v > HIGH_THRESHOLD => Classification { band: 1, value: v },\n        Sample::Reading(v) => Classification { band: 2, value: v },\n        Sample::Missing => Classification { band: 0, value: 0 },\n    }\n}",
+            )
+            && match explain_topic(in "E0212".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 pub const HELP_AMP_REF: Str = "Vesper uses explicit in pass modes (fn read(in x: T), in Slice[T], in Str) instead of &T shared borrow references.";
+test {
+    fn test_checked_index_guidance_preserves_typed_missing_index() -> bool {
+        let Option::Some(feature) = feature_entry(5) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "checked-indexing")
+            && ascii_eq(
+                in feature.summary.as_bytes(),
+                in "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges. When absence is a typed failure, `s[?i] !? error` makes that mapping explicit while preserving the `Fail` row; the example raises the exact missing index rather than substituting zero. On the pinned compiler, lint may refuse this sugar with `lint Result construction requires explicit closed type arguments`; that is not a lint-clean result. Use the explicit match when checked lint analysis is required. Omitting the live Fail row is rejected in the manual form (E0401); the sugar form may instead decline analysis.",
+            )
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    match s.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => Fail::raise(i),\n    }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    s[?i] !? i\n}",
+            )
+    }
+}
+
 pub const HELP_AS_CAST: Str = "Vesper forbids ambiguous `as` casts: use :> for lossless widening (x :> u64), as? for checked narrowing (raises Fail[ArithOverflow]), as% for modular truncation, or as| for saturating casts.";
+test {
+    fn test_saturating_arithmetic_guidance_preserves_clamped_endpoints() -> bool {
+        let Option::Some(feature) = feature_entry(3) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "total-arithmetic")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "const BYTE_MAX: u8 = 255;\nfn capped_add(a: u8, b: u8) -> u8 eff [] {\n    if b > BYTE_MAX -% a { BYTE_MAX } else { a +% b }\n}\nfn floor_sub(a: u8, b: u8) -> u8 eff [] {\n    if b > a { 0 } else { a -% b }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn capped_add(a: u8, b: u8) -> u8 eff [] { a +| b }\nfn floor_sub(a: u8, b: u8) -> u8 eff [] { a -| b }",
+            )
+    }
+}
+
 pub const HELP_FN_MUT_PARAM: Str = "Vesper separates pass modes from local rebinding: use inout x: T to mutate a caller's place, or x: T with `let mut x = x;` inside the body.";
+
+test {
+    fn test_slice_parameter_guidance_preserves_selected_window() -> bool {
+        let Option::Some(rule) = rule_entry(21) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0613")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn checksum(in xs: ChunkSeq[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc } fn window(in xs: Slice[u64]) -> u64 { let mut owned = ChunkSeq::new[u64](); owned.extend(in xs); checksum(in owned) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn checksum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc } fn window(in xs: Slice[u64]) -> u64 { checksum(in xs) }",
+            )
+    }
+}
 
 fn byte_at(in bytes: Slice[u8], i: u64) -> u8 {
     bytes.try_get(i).unwrap_or(0)
 }
 
+test {
+    fn test_region_guidance_requires_explicit_budget_and_effect_row() -> bool {
+        let Option::Some(rule) = rule_entry(5) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0204")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn pair_sum(a: u64, b: u64) -> u64 eff [Alloc] { let Box(x) = Box::new(a); let Box(y) = Box::new(b); x +% y }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn pair_sum(a: u64, b: u64) -> u64 eff [] { region scratch(64) { let x = scratch.box(a); let y = scratch.box(b); scratch.get(x) +% scratch.get(y) } }",
+            )
+    }
+}
+
 fn is_space(b: u8) -> bool {
     b == BYTE_SPACE || b == BYTE_TAB || b == BYTE_LF || b == BYTE_CR
+}
+
+test {
+    fn test_tiled_scan_guidance_preserves_logical_rows() -> bool {
+        let Option::Some(rule) = rule_entry(22) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0614")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "copy struct Row { key: u64, tag: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 } fn checksum(in rows: ChunkSeq[Row]) -> u64 { let mut acc: u64 = 0; for row in rows { acc = acc *% 10 +% row.key; } acc }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "tiled(8) copy struct Row { hot key: u64, cold tag: u64, cold a: u64, cold b: u64, cold c: u64, cold d: u64, cold e: u64, cold f: u64 } fn checksum(in rows: TiledSeq[Row]) -> u64 { let mut acc: u64 = 0; for i in 0..rows.len() { acc = acc *% 10 +% rows.col_get[@key](i); } acc }",
+            )
+    }
 }
 
 fn is_ident_start(b: u8) -> bool {
@@ -54,8 +357,44 @@ fn is_ident_start(b: u8) -> bool {
         || b == BYTE_UNDERSCORE
 }
 
+test {
+    fn test_operator_guidance_preserves_modular_arithmetic() -> bool {
+        let Option::Some(rule) = rule_entry(26) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0623")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "const LOW_BITS: u64 = 7; fn combine(a: u64, b: u64) -> u64 eff [] { wrapping_add(bit_and(a, LOW_BITS), b) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "const LOW_BITS: u64 = 7; fn combine(a: u64, b: u64) -> u64 eff [] { (a & LOW_BITS) +% b }",
+            )
+    }
+}
+
 fn is_ident_char(b: u8) -> bool {
     is_ident_start(b) || (b >= BYTE_DIGIT_ZERO && b <= BYTE_DIGIT_NINE)
+}
+
+test {
+    fn test_loop_progress_guidance_preserves_continue_paths() -> bool {
+        let Option::Some(rule) = rule_entry(16) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0604")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "const MAX_ITEMS: u64 = 32;\ncopy struct Summary { visits: u64, trace: u64, sum: u64 }\nfn scan(n: u64) -> Option[Summary] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut visits = 0u64;\n    let mut trace = 0u64;\n    let mut sum = 0u64;\n    let mut i = 0u64;\n    while i < n {\n        if visits == n { return Option::None; }\n        let at = i;\n        i = i +% 1;\n        visits = visits +% 1;\n        trace = trace *% 3 +% at +% 1;\n        if (at & 1) == 0 { continue; }\n        sum = sum +% at;\n    }\n    Option::Some(Summary { visits, trace, sum })\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "const MAX_ITEMS: u64 = 32;\ncopy struct Summary { visits: u64, trace: u64, sum: u64 }\nfn scan(n: u64) -> Option[Summary] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut visits = 0u64;\n    let mut trace = 0u64;\n    let mut sum = 0u64;\n    for at in 0..n {\n        if visits == n { return Option::None; }\n        visits = visits +% 1;\n        trace = trace *% 3 +% at +% 1;\n        if (at & 1) == 0 { continue; }\n        sum = sum +% at;\n    }\n    Option::Some(Summary { visits, trace, sum })\n}",
+            )
+    }
 }
 
 fn ascii_eq(in a: Slice[u8], in b: Str) -> bool {
@@ -75,6 +414,22 @@ test {
             && ascii_eq(
                 in feature.after.as_bytes(),
                 in "fn narrow(n: i64) -> u8 eff [Fail[ArithOverflow]] { n as? u8 }",
+            )
+    }
+
+    fn test_field_shorthand_guidance_preserves_linear_transfer_and_aliases() -> bool {
+        let Option::Some(rule) = rule_entry(3) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0104")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "linear struct Ticket { id: u64 }\nlinear struct Envelope { ticket: Ticket, sequence: u64, audit: u64 }\nfn finish(sink e: Envelope) -> u64 {\n    let Envelope { ticket: ticket, sequence: sequence, audit: recorded } = e;\n    let Ticket { id: id } = ticket;\n    (id *% 3) +% (sequence *% 5) +% (recorded *% 7)\n}\nfn roundtrip(id: u64, sequence: u64, audit: u64) -> u64 {\n    let ticket = Ticket { id: id };\n    let packet = Envelope { ticket: ticket, sequence: sequence, audit: audit };\n    finish(sink packet)\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "linear struct Ticket { id: u64 }\nlinear struct Envelope { ticket: Ticket, sequence: u64, audit: u64 }\nfn finish(sink e: Envelope) -> u64 {\n    let Envelope { ticket, sequence, audit: recorded } = e;\n    let Ticket { id } = ticket;\n    (id *% 3) +% (sequence *% 5) +% (recorded *% 7)\n}\nfn roundtrip(id: u64, sequence: u64, audit: u64) -> u64 {\n    let ticket = Ticket { id };\n    let packet = Envelope { ticket, sequence, audit };\n    finish(sink packet)\n}",
             )
     }
 }
@@ -100,12 +455,50 @@ fn ascii_eq_ci(in a: Slice[u8], in b: Str) -> bool {
     true
 }
 
+test {
+    fn test_mixed_projection_guidance_preserves_shared_and_mutable_paths() -> bool {
+        let Option::Some(feature) = feature_entry(1) else {
+            return false;
+        };
+        let Option::Some(rule) = rule_entry(0) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "field-projections")
+            && ascii_eq(in rule.code.as_bytes(), in "L0101")
+            && rule.fixable
+            && feature.before.as_bytes().eq(in rule.before.as_bytes())
+            && feature.after.as_bytes().eq(in rule.after.as_bytes())
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "copy struct Budget { work: u64, cap: u64, audit: u64 } fn charge(b.{inout work, cap}: Budget, delta: u64) { let next = b.work +% delta; b.work = if next > b.cap { b.cap } else { next }; } fn calculate(work: u64, cap: u64, audit: u64, delta: u64) -> Budget { let mut b = Budget { work, cap, audit }; charge(b.{inout work, cap}, delta); b }",
+            )
+    }
+}
+
 fn skip_spaces(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
     let mut i = from;
     while i < limit && is_space(byte_at(in bytes, i)) {
         i = i +% 1;
     }
     i
+}
+
+test {
+    fn test_range_guidance_preserves_element_visits() -> bool {
+        let Option::Some(rule) = rule_entry(15) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0603")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn sum(in xs: Slice[u64], inout visits: u64) -> u64 { let mut acc: u64 = 0; if xs.is_empty() { return 0; } for i in 0..=(xs.len() -% 1) { visits = visits +% 1; acc = acc +% (xs[? i] ?? 0); } acc }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn sum(in xs: Slice[u64], inout visits: u64) -> u64 { let mut acc: u64 = 0; for x in xs { visits = visits +% 1; acc = acc +% x; } acc }",
+            )
+    }
 }
 
 fn read_ident_end(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
@@ -124,12 +517,48 @@ fn read_ident_end(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
     i
 }
 
+test {
+    fn test_sentinel_guidance_preserves_reserved_word() -> bool {
+        let Option::Some(rule) = rule_entry(32) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0607")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "const MISSING_ID: u32 = u32::MAX; fn read_slot(first: u32, second: u32, replacement: u32, i: u64) -> Option[u32] { let mut slots = ChunkSeq::new[u32](); slots.push(first); slots.push(second); let _ = slots.try_set(0, replacement); match slots.try_get(i) { Option::Some(word) => if word != u32::MAX { Option::Some(word) } else { Option::None }, Option::None => Option::None, } } fn legacy(first: u32, second: u32, replacement: u32, i: u64) -> u32 { read_slot(first, second, replacement, i).unwrap_or(MISSING_ID) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "const MISSING_ID: u32 = u32::MAX; @sentinel_packed type Id = { v: u32 | v != u32::MAX }; fn decode(word: u32) -> Option[Id] { if word != u32::MAX { Option::Some(word) } else { Option::None } } fn read_slot(first: u32, second: u32, replacement: u32, i: u64) -> Option[u32] { let mut slots = ChunkSeq::new[Option[Id]](); slots.push(decode(first)); slots.push(decode(second)); let _ = slots.try_set(0, decode(replacement)); match slots.try_get(i) { Option::Some(held) => match held { Option::Some(id) => Option::Some(id), Option::None => Option::None, }, Option::None => Option::None, } } fn legacy(first: u32, second: u32, replacement: u32, i: u64) -> u32 { read_slot(first, second, replacement, i).unwrap_or(MISSING_ID) }",
+            )
+    }
+}
+
 fn is_generic_decl_kw(in word: Slice[u8]) -> bool {
     ascii_eq(in word, in "fn")
         || ascii_eq(in word, in "struct")
         || ascii_eq(in word, in "enum")
         || ascii_eq(in word, in "trait")
         || ascii_eq(in word, in "type")
+}
+
+test {
+    fn test_fip_guidance_preserves_logical_field_order() -> bool {
+        let Option::Some(rule) = rule_entry(6) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0205")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "struct Pair { left: u64, right: u64 } fn transform(sink cell: Box[Pair]) -> Box[Pair] { let Box(Pair { left, right }) = cell; Box::new(Pair { left: right, right: left +% 1 }) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "struct Pair { left: u64, right: u64 } @fip fn transform(sink cell: Box[Pair]) -> Box[Pair] { let (value, slot) = unbox(sink cell); let Pair { left, right } = value; reuse_hole(sink slot, |sink d| { let (first, second) = fill_ctor(sink d, Pair); fill_leaf(sink first, right); fill_leaf(sink second, left +% 1); }) }",
+            )
+    }
 }
 
 fn is_scalar_type_name(in word: Slice[u8]) -> bool {
@@ -146,6 +575,24 @@ fn is_scalar_type_name(in word: Slice[u8]) -> bool {
         || ascii_eq(in word, in "f32")
         || ascii_eq(in word, in "f64")
         || ascii_eq(in word, in "bool")
+}
+
+test {
+    fn test_reserve_guidance_preserves_bound_and_empty_start() -> bool {
+        let Option::Some(rule) = rule_entry(19) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0611")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "const MAX_ITEMS: u64 = 32;\nfn build(n: u64) -> Option[ChunkSeq[u64]] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut xs = ChunkSeq::new[u64]();\n    for i in 0..n {\n        xs.push(i *% 3 +% 1);\n    }\n    Option::Some(xs)\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "const MAX_ITEMS: u64 = 32;\nfn build(n: u64) -> Option[ChunkSeq[u64]] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut xs = ChunkSeq::with_capacity[u64](n);\n    for i in 0..n {\n        xs.push(i *% 3 +% 1);\n    }\n    Option::Some(xs)\n}",
+            )
+    }
 }
 
 // The end of a comment or string literal at `from`, or `from` when
@@ -198,6 +645,24 @@ fn skip_comment_or_string(in bytes: Slice[u8], from: u64, limit: u64) -> u64 {
 // Inspects a small window around a syntax diagnostic span for high-confidence
 // foreign-language syntax patterns that have zero collisions with valid Vesper
 // syntax or existing tests. Returns "" when no pattern matches.
+test {
+    fn test_modal_ownership_guidance_discharges_abort_obligation() -> bool {
+        let Option::Some(feature) = feature_entry(8) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "modal-ownership")
+            && ascii_eq(in feature.codes.as_bytes(), in "L0103, L0205, E0301, E0303, E0402")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "linear struct Ticket { id: u64 } fn consume(sink t: Ticket, n: u64) -> u64 eff [Fail[ArithOverflow]] { let value = t.id + n; let Ticket { id: _ } = t; value }",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "linear struct Ticket { id: u64 } fn consume(sink t: Ticket, n: u64) -> u64 eff [Fail[ArithOverflow]] { let Ticket { id } = t; id + n }",
+            )
+    }
+}
+
 pub fn foreign_syntax_help(in source: Slice[u8], start: u64, end: u64) -> Str {
     if source.is_empty() {
         return "";
@@ -355,6 +820,24 @@ struct FeatureDoc {
     agent_hint: String,
 }
 
+test {
+    fn test_realtime_guidance_preserves_checked_profile() -> bool {
+        let Option::Some(rule) = rule_entry(29) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0633")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "@realtime fn mix(a: u64, b: u64) -> u64 { let mut xs = ChunkSeq::new[u64](); xs.push(a); xs.push(b); let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "@realtime fn mix(a: u64, b: u64) -> u64 { a *% 10 +% b }",
+            )
+    }
+}
+
 struct RuleDoc {
     code: String,
     name: String,
@@ -376,6 +859,22 @@ struct DiagDoc {
 }
 
 test {
+    fn test_canonical_mask_guidance_preserves_producer() -> bool {
+        let Option::Some(doc) = rule_entry(8) else {
+            return false;
+        };
+        doc.fixable
+            && ascii_eq(in doc.code.as_bytes(), in "L0302")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { ((sample(inout calls, x) & mask) & mask) +% 0 }",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { sample(inout calls, x) & mask }",
+            )
+    }
+
     fn test_contract_guidance_preserves_wrapping_domain() -> bool {
         let Option::Some(feature) = feature_entry(13) else {
             return false;
@@ -402,35 +901,35 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             title: "Explicit Pass Modes (in, inout, out, sink)",
             codes: "L0103, L0613, L0614, E0301",
             summary: "Vesper replaces &T and &mut T reference types with explicit calling-convention pass modes at both declaration and call sites.",
-            before: "fn read(x: &Buf) -> u64 { x.len }",
-            after: "fn read(in x: Buf) -> u64 { x.len }",
-            agent_hint: "Use `in` for shared borrows, `inout` for exclusive mutation, `out` for uninitialized output slots, and `sink` for ownership transfer. Mirror `inout`/`sink`/`out` at call sites.",
+            before: "linear struct Ticket { amount: u64 }\ncopy struct Settlement { balance: u64, receipt: u64, redeemed: u64 }\nfn post(in ticket: Ticket, inout balance: u64, out receipt: u64) {\n    balance = balance +% ticket.amount;\n    receipt = balance;\n}\nfn retire(sink ticket: Ticket) -> u64 {\n    let Ticket { amount } = ticket;\n    amount\n}\nfn settle(initial: u64, amount: u64) -> Settlement {\n    let ticket = Ticket { amount };\n    let mut balance = initial;\n    let mut receipt: u64 = uninit;\n    post(in ticket, balance, receipt);\n    let redeemed = retire(ticket);\n    Settlement { balance, receipt, redeemed }\n}",
+            after: "linear struct Ticket { amount: u64 }\ncopy struct Settlement { balance: u64, receipt: u64, redeemed: u64 }\nfn post(in ticket: Ticket, inout balance: u64, out receipt: u64) {\n    balance = balance +% ticket.amount;\n    receipt = balance;\n}\nfn retire(sink ticket: Ticket) -> u64 {\n    let Ticket { amount } = ticket;\n    amount\n}\nfn settle(initial: u64, amount: u64) -> Settlement {\n    let ticket = Ticket { amount };\n    let mut balance = initial;\n    let mut receipt: u64 = uninit;\n    post(in ticket, inout balance, out receipt);\n    let redeemed = retire(sink ticket);\n    Settlement { balance, receipt, redeemed }\n}",
+            agent_hint: "Do not write Rust &T/&mut T reference parameters. Use `in` for shared access (a copy value can be passed by value), `inout` for exclusive mutation, `out` for a destination initialized by the callee, and `sink` for ownership transfer. The before example deliberately omits required call-site modes and does not type-check; the after borrows a linear Ticket for the post, initializes the receipt completely, then consumes the Ticket exactly once. Mirror required modes at calls; never read an uninitialized out place or use a moved owner. A mutable mode is not interchangeable with a shared borrow; preserve caller and ABI contracts, especially failure paths.",
         }),
         1 => Option::Some(FeatureDoc {
             slug: "field-projections",
             title: "Disjoint FieldTree Projections",
             codes: "L0101, E0301",
             summary: "Lock only the specific struct fields a function reads or mutates so callers can borrow sibling fields simultaneously without conflict.",
-            before: "fn bump_x(inout p: Point) { p.x = p.x +% 1; }",
-            after: "fn bump_x(inout p.{x}: Point) { p.x = p.x +% 1; }",
-            agent_hint: "When E0301 or L0101 fires on a struct parameter, project only accessed fields with `inout x.{a, b}` (or nested paths `inout x.{a.b}`).",
+            before: "copy struct Budget { work: u64, cap: u64, audit: u64 } fn charge(inout b: Budget, delta: u64) { let next = b.work +% delta; b.work = if next > b.cap { b.cap } else { next }; } fn calculate(work: u64, cap: u64, audit: u64, delta: u64) -> Budget { let mut b = Budget { work, cap, audit }; charge(inout b, delta); b }",
+            after: "copy struct Budget { work: u64, cap: u64, audit: u64 } fn charge(b.{inout work, cap}: Budget, delta: u64) { let next = b.work +% delta; b.work = if next > b.cap { b.cap } else { next }; } fn calculate(work: u64, cap: u64, audit: u64, delta: u64) -> Budget { let mut b = Budget { work, cap, audit }; charge(b.{inout work, cap}, delta); b }",
+            agent_hint: "Use the exact FieldTree paths actually accessed, with `inout` only on written fields and shared `in` on read-only fields. Mirror the mixed projection at each call site, and leave untouched siblings outside the loan. Preserve arithmetic, ownership, failure behavior and external interfaces; do not narrow a path still used directly or transitively.",
         }),
         2 => Option::Some(FeatureDoc {
             slug: "effects-and-handlers",
             title: "Algebraic Effects & Handlers",
             codes: "L0102, L0401, L0606, E0401, E0402, E0410",
             summary: "Capabilities and failures are explicit in `eff [...]` rows and handled locally with `handle E in { ... } with { ... }`.",
-            before: "fn pure_add(a: u64, b: u64) -> u64 eff [Alloc] { a +% b }",
-            after: "fn pure_add(a: u64, b: u64) -> u64 { a +% b }",
-            agent_hint: "Remove unused capabilities from `eff [...]` (L0102), preserve open row tails, and catch a failure locally with `handle Fail[E] in { ... } with { return v => v, raise(e, _) => ... }`.",
+            before: "fn calculate(n: u64) -> u64 eff [] {\n    let first = n *% 2;\n    let second = (first +% 1) *% 2;\n    (first +% second) +% 3\n}",
+            after: "effect Sample { fn read(n: u64) -> u64; }\nfn calculate_with(n: u64) -> u64 eff [Sample] {\n    let first = Sample::read(n);\n    let second = Sample::read(first +% 1);\n    first +% second\n}\nfn calculate(n: u64) -> u64 eff [] {\n    handle Sample in { calculate_with(n) } with {\n        return v => v +% 3,\n        read(n, resume) => resume(n *% 2),\n    }\n}",
+            agent_hint: "Use lexical handlers to supply local implementations of declared operations without hiding unrelated effects. Here `read` resumes the continuation with the same deterministic response as the direct code; the second read depends on the first and the normal return clause adds the same final adjustment. Preserve operation order, response values, continuation obligations, return transformation and any other effects. For an abortive `Fail[E]`, use a typed lexical handler or propagate the failure, not an unrelated default. Remove only unused capabilities (L0102), preserve open row tails, and declare `eff []` only when the entire body and its callees have no unhandled effects.",
         }),
         3 => Option::Some(FeatureDoc {
             slug: "total-arithmetic",
             title: "Total & Explicit Wrapping Arithmetic",
             codes: "L0301, L0302, L0623, L0633, E0401",
-            summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations.",
-            before: "let h = wrapping_add(a <<% 5, b);",
-            after: "let h = (a <<% 5) +% b;",
+            summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and may require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations. Use `+|`, `-|` and `*|` for saturating arithmetic when clamping at the numeric type's endpoints is the contract; the unsigned byte example replaces explicit clamp guards, not checked failures or modular wrap.",
+            before: "const BYTE_MAX: u8 = 255;\nfn capped_add(a: u8, b: u8) -> u8 eff [] {\n    if b > BYTE_MAX -% a { BYTE_MAX } else { a +% b }\n}\nfn floor_sub(a: u8, b: u8) -> u8 eff [] {\n    if b > a { 0 } else { a -% b }\n}",
+            after: "fn capped_add(a: u8, b: u8) -> u8 eff [] { a +| b }\nfn floor_sub(a: u8, b: u8) -> u8 eff [] { a -| b }",
             agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over equivalent wrapping and bitwise calls. Preserve checked arithmetic and its Fail unless the contract explicitly calls for modular or saturating results.",
         }),
         4 => Option::Some(FeatureDoc {
@@ -446,9 +945,9 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "checked-indexing",
             title: "Checked Indexing & Bounds Discipline",
             codes: "L0603, L0615, E0401",
-            summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges.",
-            before: "if s.len() == 0 { return 0; } let v = s[0];",
-            after: "if s.is_empty() { return 0; } let v = s[?0] ?? 0;",
+            summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges. When absence is a typed failure, `s[?i] !? error` makes that mapping explicit while preserving the `Fail` row; the example raises the exact missing index rather than substituting zero. On the pinned compiler, lint may refuse this sugar with `lint Result construction requires explicit closed type arguments`; that is not a lint-clean result. Use the explicit match when checked lint analysis is required. Omitting the live Fail row is rejected in the manual form (E0401); the sugar form may instead decline analysis.",
+            before: "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    match s.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => Fail::raise(i),\n    }\n}",
+            after: "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    s[?i] !? i\n}",
             agent_hint: "Use `s[?i]` to inspect a potentially missing element. A fallback is equivalent only if absence is impossible or the intended contract defines that fallback; otherwise preserve Fail or handle absence explicitly. Use `for x in s` when the index itself is not needed.",
         }),
         6 => Option::Some(FeatureDoc {
@@ -472,29 +971,29 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
         8 => Option::Some(FeatureDoc {
             slug: "modal-ownership",
             title: "Modal Types (copy, affine, linear)",
-            codes: "L0103, L0205, E0301, E0303",
+            codes: "L0103, L0205, E0301, E0303, E0402",
             summary: "Types carry explicit usage modalities: `copy` (freely duplicable), `affine` (used at most once), and `linear` (must be consumed exactly once).",
-            before: "fn consume(sink t: Token) -> u64 { t.id }",
-            after: "fn consume(sink t: Token) -> u64 { let Token { id } = t; id }",
-            agent_hint: "Keep resource handles `linear` or `affine`, pass them with `sink` when transferring ownership, and avoid widening a parameter's mode beyond what its body needs.",
+            before: "linear struct Ticket { id: u64 } fn consume(sink t: Ticket, n: u64) -> u64 eff [Fail[ArithOverflow]] { let value = t.id + n; let Ticket { id: _ } = t; value }",
+            after: "linear struct Ticket { id: u64 } fn consume(sink t: Ticket, n: u64) -> u64 eff [Fail[ArithOverflow]] { let Ticket { id } = t; id + n }",
+            agent_hint: "The before example attempts checked addition while an owned linear Ticket is live on a possible abort edge. For this value-only Ticket, consume it exactly once by destructuring before the checked operation, retaining the same typed Fail behavior. Real resource handles must perform their actual release or transfer operation on every required path, not be discarded by destructuring. Preserve `sink` ownership, effect rows, and failure behavior; use `affine` only when dropping the value is truly permitted.",
         }),
         9 => Option::Some(FeatureDoc {
             slug: "regions-and-fip",
             title: "Lexical Regions & FIP Reuse",
             codes: "L0204, L0205, L0611, L0612",
-            summary: "Scoped arenas (`region r { ... }`) demote heap `Alloc` effects into bounded lexical memory, and FIP reuses matched constructor cells in place.",
-            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
-            after: "let mut xs = ChunkSeq::with_capacity[u64](n); for i in 0..n { xs.push(i); }",
-            agent_hint: "Reserve capacity before bounded loops (L0611), fuse single-use temporary sequences (L0612), and scope scratch allocations inside `region` (L0204).",
+            summary: "Bounded lexical `region r(bytes) { ... }` scopes scratch storage; LIFO checkpoints can rewind speculative allocations or commit them. FIP reuses matched constructor cells in place.",
+            before: "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let first = scratch.box(a); let second = scratch.box(b); if scratch.get(first) == target { scratch.get(first) } else { scratch.get(second) } } }",
+            after: "fn choose(a: u64, b: u64, target: u64) -> u64 eff [] { region scratch(128) { let mark = scratch.checkpoint(); let first = scratch.box(a); let selected = scratch.get(first); scratch.rewind(sink mark); if selected == target { selected } else { let keep = scratch.checkpoint(); let second = scratch.box(b); let value = scratch.get(second); scratch.commit(sink keep); value } } }",
+            agent_hint: "Reserve capacity before bounded loops and fuse single-use temporary sequences only when resource and effect contracts permit. For bounded non-escaping scratch values, `checkpoint()` creates a linear LIFO mark: consume it exactly once with `commit(sink mark)` or `rewind(sink mark)`, newest first and acquired/consumed directly in the same block. Copy the needed result before rewind; never keep invalidated handles or discard live linear resources. This example preserves the selected value but intentionally changes which scratch allocations occur and their watermark; apply only when that policy change is acceptable. Use checked `@fip` for matching constructor reuse, not a general allocation guarantee.",
         }),
         10 => Option::Some(FeatureDoc {
             slug: "generics-syntax",
             title: "Square-Bracket Generics [T]",
             codes: "E0002",
             summary: "Vesper uses `[T]` everywhere for generic declarations and instantiations, eliminating `<`/`>` parser ambiguity with comparisons.",
-            before: "fn id<T>(x: T) -> T { x } let y = id::<u64>(1);",
-            after: "fn id[T](sink x: T) -> T { x } let y = id[u64](1);",
-            agent_hint: "Never emit `<T>` or `::<T>` in Vesper code; always use `[T]` for generic parameters, type arguments, and turbofish.",
+            before: "linear struct Ticket { id: u64 } copy struct Pair[T: mod copy] { first: T, second: T } fn relay<T: mod linear>(sink x: T) -> T { x } fn duplicate[T: mod copy](x: T) -> Pair[T] { Pair { first: x, second: x } } fn swap[T: mod copy](p: Pair[T]) -> Pair[T] { Pair { first: p.second, second: p.first } } fn roundtrip(id: u64) -> u64 { let t = Ticket { id }; let Ticket { id } = relay::<Ticket>(sink t); id }",
+            after: "linear struct Ticket { id: u64 } copy struct Pair[T: mod copy] { first: T, second: T } fn relay[T: mod linear](sink x: T) -> T { x } fn duplicate[T: mod copy](x: T) -> Pair[T] { Pair { first: x, second: x } } fn swap[T: mod copy](p: Pair[T]) -> Pair[T] { Pair { first: p.second, second: p.first } } fn roundtrip(id: u64) -> u64 { let t = Ticket { id }; let Ticket { id } = relay[Ticket](sink t); id }",
+            agent_hint: "Use `[T]` for generic declarations and explicit instances, never `<T>` or `::<T>`. Preserve the ownership contract and required modality constraints: `mod linear` permits transfer without duplication, and `mod copy` is needed where the implementation duplicates a value. Use explicit `sink` when transferring a non-copy argument; a copy-valued argument may be passed by value. Do not hide linear ownership with a copy bound or weaken a bound to make a call compile.",
         }),
         11 => Option::Some(FeatureDoc {
             slug: "wire-and-bits",
@@ -522,6 +1021,15 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             before: "fn inc(x: u64) -> u64 ensures result == result { x +% 1 }",
             after: "fn inc(x: u64) -> u64 ensures result == x +% 1 { x +% 1 }",
             agent_hint: "Strengthen a vacuous postcondition with the true result relation, preserving the caller domain and effects. Wrapping addition is not monotonic at the maximum value. Do not invent a precondition to make proof easier; validate the property and its boundary cases.",
+        }),
+        14 => Option::Some(FeatureDoc {
+            slug: "closed-enums",
+            title: "Closed Algebraic & Value Enums",
+            codes: "L0607, L0634",
+            summary: "Closed algebraic enums represent alternatives and typed payloads with exhaustive `match`. Value enums instead name explicit scalar representation values; do not confuse a named code with a validated algebraic variant.",
+            before: "copy struct Summary { tag: u64, payload: u64, known: bool }\nfn inspect(tag: u64, payload: u64) -> Summary {\n    if tag == 1 { Summary { tag, payload, known: true } }\n    else if tag == 2 { Summary { tag, payload: 0, known: true } }\n    else { Summary { tag, payload, known: false } }\n}",
+            after: "copy struct Summary { tag: u64, payload: u64, known: bool }\ncopy enum Reply { Data(u64), Empty, Unknown(u64, u64) }\nfn decode(tag: u64, payload: u64) -> Reply {\n    if tag == 1 { Reply::Data(payload) }\n    else if tag == 2 { Reply::Empty }\n    else { Reply::Unknown(tag, payload) }\n}\nfn inspect(tag: u64, payload: u64) -> Summary {\n    match decode(tag, payload) {\n        Reply::Data(v) => Summary { tag: 1, payload: v, known: true },\n        Reply::Empty => Summary { tag: 2, payload: 0, known: true },\n        Reply::Unknown(raw_tag, raw_payload) => Summary { tag: raw_tag, payload: raw_payload, known: false },\n    }\n}",
+            agent_hint: "Decode raw inputs explicitly into the closed enum, retaining unknown tag/payload when the existing protocol requires it. Match every variant and preserve known representation values and payload interpretation. Here Data carries its value, Empty intentionally ignores the input payload, and Unknown retains both words. Use Option for absence rather than an ambiguous sentinel (L0607); use const/value enum members for named raw values (L0634). Do not cast arbitrary integers into a closed enum or treat a wildcard as proof that unknown input is safe.",
         }),
         _ => Option::None,
     }
@@ -552,9 +1060,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "field-projections",
             fixable: true,
             summary: "inout parameter locks the whole struct even though only a subset of fields is accessed.",
-            before: "fn f(inout s: State) { s.count = s.count +% 1; }",
-            after: "fn f(inout s.{count}: State) { s.count = s.count +% 1; }",
-            agent_hint: "Narrow the signature and callers to the exact accessed FieldTree paths.",
+            before: "copy struct Budget { work: u64, cap: u64, audit: u64 } fn charge(inout b: Budget, delta: u64) { let next = b.work +% delta; b.work = if next > b.cap { b.cap } else { next }; } fn calculate(work: u64, cap: u64, audit: u64, delta: u64) -> Budget { let mut b = Budget { work, cap, audit }; charge(inout b, delta); b }",
+            after: "copy struct Budget { work: u64, cap: u64, audit: u64 } fn charge(b.{inout work, cap}: Budget, delta: u64) { let next = b.work +% delta; b.work = if next > b.cap { b.cap } else { next }; } fn calculate(work: u64, cap: u64, audit: u64, delta: u64) -> Budget { let mut b = Budget { work, cap, audit }; charge(b.{inout work, cap}, delta); b }",
+            agent_hint: "Use the exact FieldTree paths actually accessed, with `inout` only on written fields and shared `in` on read-only fields. Mirror the mixed projection at each call site, and leave untouched siblings outside the loan. Preserve arithmetic, ownership, failure behavior and external interfaces; do not narrow a path still used directly or transitively.",
         }),
         1 => Option::Some(RuleDoc {
             code: rule_code(in UNUSED_EFFECT_RULE),
@@ -562,9 +1070,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "effects-and-handlers",
             fixable: true,
             summary: "Function declares an effect capability in `eff [...]` that its body and callees never perform.",
-            before: "fn f(x: u64) -> u64 eff [Fail] { x +% 1 }",
-            after: "fn f(x: u64) -> u64 { x +% 1 }",
-            agent_hint: "Remove the dead capability from `eff [...]` while preserving any open row tail.",
+            before: "fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    a + b\n}\nfn sum(a: u64, b: u64) -> u64 eff [Alloc, Fail[ArithOverflow]] {\n    checked_add(a, b)\n}",
+            after: "fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    a + b\n}\nfn sum(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    checked_add(a, b)\n}",
+            agent_hint: "Remove only the capability that the checked body, callees and callbacks never perform. Here `Alloc` is unused, but `Fail[ArithOverflow]` is live through the checked-add callee and must stay. Preserve any open row tail, effect labels and public signature requirements; do not replace checked arithmetic with wrapping or saturating arithmetic simply to make a lint disappear. Recheck the dependency closure and caller handling, and review API compatibility before narrowing exported rows.",
         }),
         2 => Option::Some(RuleDoc {
             code: "L0103",
@@ -572,9 +1080,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "pass-modes",
             fixable: true,
             summary: "Parameter demands a stronger pass mode than the function body requires.",
-            before: "fn get(inout p: Point) -> u64 { p.x }",
-            after: "fn get(in p: Point) -> u64 { p.x }",
-            agent_hint: "Weaken an `inout` parameter that is never written, or a `copy` `sink` parameter that is never consumed, to `in`; declare an `inout` parameter that is only written `out`; and accept effectful callbacks with a row variable.",
+            before: "copy struct Pair { first: u64, second: u64 } fn fill(inout p: Pair, n: u64) { p.first = n; p.second = n +% 1; } fn calculate(n: u64) -> Pair { let mut p = Pair { first: 9, second: 99 }; fill(inout p, n); p }",
+            after: "copy struct Pair { first: u64, second: u64 } fn fill(out p: Pair, n: u64) { p.first = n; p.second = n +% 1; } fn calculate(n: u64) -> Pair { let mut p: Pair = uninit; fill(out p, n); p }",
+            agent_hint: "Weaken read-only `inout` or unconsumed `copy` `sink` to `in` only when the ownership contract allows. Use `out` for a write-only destination when every normal return initializes it completely without reading its old value; update callers to pass an uninitialized slot and read only after a successful return. Preserve failure behavior and external ABI, and accept effectful callbacks with a row variable when their contract permits.",
         }),
         3 => Option::Some(RuleDoc {
             code: "L0104",
@@ -582,9 +1090,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "structured-control",
             fixable: true,
             summary: "Struct literal or pattern writes `field: field` instead of shorthand `field`.",
-            before: "Point { x: x, y: y }",
-            after: "Point { x, y }",
-            agent_hint: "Use field shorthand to reduce visual noise in struct literals and patterns.",
+            before: "linear struct Ticket { id: u64 }\nlinear struct Envelope { ticket: Ticket, sequence: u64, audit: u64 }\nfn finish(sink e: Envelope) -> u64 {\n    let Envelope { ticket: ticket, sequence: sequence, audit: recorded } = e;\n    let Ticket { id: id } = ticket;\n    (id *% 3) +% (sequence *% 5) +% (recorded *% 7)\n}\nfn roundtrip(id: u64, sequence: u64, audit: u64) -> u64 {\n    let ticket = Ticket { id: id };\n    let packet = Envelope { ticket: ticket, sequence: sequence, audit: audit };\n    finish(sink packet)\n}",
+            after: "linear struct Ticket { id: u64 }\nlinear struct Envelope { ticket: Ticket, sequence: u64, audit: u64 }\nfn finish(sink e: Envelope) -> u64 {\n    let Envelope { ticket, sequence, audit: recorded } = e;\n    let Ticket { id } = ticket;\n    (id *% 3) +% (sequence *% 5) +% (recorded *% 7)\n}\nfn roundtrip(id: u64, sequence: u64, audit: u64) -> u64 {\n    let ticket = Ticket { id };\n    let packet = Envelope { ticket, sequence, audit };\n    finish(sink packet)\n}",
+            agent_hint: "Use shorthand only when the field and local or pattern binding have the same name. The shorthand preserves a linear field's ownership transfer; consume the resulting owner once and destructure every linear field. Keep explicit `field: renamed` bindings when names differ, including the `audit: recorded` pattern here. Never swap same-typed fields or omit a required sink.",
         }),
         4 => Option::Some(RuleDoc {
             code: "L0105",
@@ -592,9 +1100,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "pass-modes",
             fixable: true,
             summary: "A buffer is copied only to be read.",
-            before: "let mut copy = ChunkSeq::new[u64](); copy.extend(in s.as_slice());",
-            after: "let view = s.as_slice();",
-            agent_hint: "Bind a shared `as_slice()` view of the source and read through it.",
+            before: "fn sum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc +% x; } acc } fn total(in s: ChunkSeq[u64]) -> u64 { let mut snapshot = ChunkSeq::new[u64](); snapshot.extend(in s.as_slice()); sum(in snapshot.as_slice()) }",
+            after: "fn sum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc +% x; } acc } fn total(in s: ChunkSeq[u64]) -> u64 { let view = s.as_slice(); sum(in view) }",
+            agent_hint: "Borrow a shared `as_slice()` view when the copy only serves non-escaping reads, the original remains stable throughout them, and copied elements are copy values. Preserve order and arithmetic; keep an owned snapshot if later mutation, escape, or ownership transfer is part of the contract.",
         }),
         5 => Option::Some(RuleDoc {
             code: "L0204",
@@ -602,9 +1110,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "regions-and-fip",
             fixable: true,
             summary: "Heap allocations stay local to the function and can be scoped in a lexical `region`.",
-            before: "fn one(n: u64) -> u64 eff [Alloc] { let mut xs = ChunkSeq::new[u64](); xs.push(n); xs.len() }",
-            after: "fn one(n: u64) -> u64 { region r { let mut xs = ChunkSeq::new[u64](); xs.push(n); xs.len() } }",
-            agent_hint: "Move non-escaping allocations into a lexical `region` block to eliminate `Alloc`.",
+            before: "fn pair_sum(a: u64, b: u64) -> u64 eff [Alloc] { let Box(x) = Box::new(a); let Box(y) = Box::new(b); x +% y }",
+            after: "fn pair_sum(a: u64, b: u64) -> u64 eff [] { region scratch(64) { let x = scratch.box(a); let y = scratch.box(b); scratch.get(x) +% scratch.get(y) } }",
+            agent_hint: "Use a lexical `region` with an explicit sufficient byte budget (64 bytes for the two u64 scratch values in this example) for bounded, non-escaping scratch storage. Return only values that do not borrow the region; preserve linear resource obligations and all failure behavior. An omitted effect row still permits ambient Alloc; use `eff []` only where the complete function is actually pure and allocation-free, and recheck the transitive calls.",
         }),
         6 => Option::Some(RuleDoc {
             code: "L0205",
@@ -612,18 +1120,18 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "regions-and-fip",
             fixable: false,
             summary: "A reconstruction moves retained fields to other slots of a size-compatible variant, which costs writes under reuse.",
-            before: "match p { P::Pair(a, b) => P::Pair(b, a +% 1) }",
-            after: "match p { P::Pair(a, b) => P::Pair(a +% 1, b) }",
-            agent_hint: "Where the data layout allows it, keep retained fields in their original positions.",
+            before: "struct Pair { left: u64, right: u64 } fn transform(sink cell: Box[Pair]) -> Box[Pair] { let Box(Pair { left, right }) = cell; Box::new(Pair { left: right, right: left +% 1 }) }",
+            after: "struct Pair { left: u64, right: u64 } @fip fn transform(sink cell: Box[Pair]) -> Box[Pair] { let (value, slot) = unbox(sink cell); let Pair { left, right } = value; reuse_hole(sink slot, |sink d| { let (first, second) = fill_ctor(sink d, Pair); fill_leaf(sink first, right); fill_leaf(sink second, left +% 1); }) }",
+            agent_hint: "Preserve the original logical output field order and values, even if a different order might reduce writes. For owned compatible cells, use checked `@fip` reuse and consume each `ReuseSlot` and destination hole exactly once. Keep the sink transfer and arithmetic/effects; never swap fields merely to reuse physical storage, and recheck the complete transform. If lint reports partial typed analysis, do not mistake empty findings for a complete check.",
         }),
         7 => Option::Some(RuleDoc {
             code: "L0301",
             name: "checked_arith_in_loan_hazard",
             feature: "total-arithmetic",
             fixable: false,
-            summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration.",
-            before: "write(inout s, s.n + 1);",
-            after: "let n = s.n + 1; write(inout s, n);",
+            summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration. This example computes a checked increment of an independent copy scalar before the nested record call borrows State; the update function still has its caller loan. Both forms leave state unchanged on overflow here. Preserve typed Fail and move only computations whose evaluation order and effects permit this.",
+            before: "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { record(inout s, input + 1); }",
+            after: "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { let n = input + 1; record(inout s, n); }",
             agent_hint: "Compute fallible values before taking the loan when this preserves evaluation order and effects, or handle Fail with cleanup on every path. Keep checked overflow unless the contract explicitly allows wrapping or saturation.",
         }),
         8 => Option::Some(RuleDoc {
@@ -631,9 +1139,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             name: "algebraic_canonicalization",
             feature: "total-arithmetic",
             fixable: true,
-            summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics.",
-            before: "x +% 0",
-            after: "x",
+            summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics. This example evaluates the effectful producer exactly once, uses the same unchanged copy-valued mask twice, and removes the second mask and wrapping zero add. A zero mask still requires evaluating the producer; do not erase observable calls.",
+            before: "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { ((sample(inout calls, x) & mask) & mask) +% 0 }",
+            after: "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { sample(inout calls, x) & mask }",
             agent_hint: "Simplify a proven algebraic identity, e.g. `x +% 0` or nested identical masks. `x & 0` is zero, not x; preserve evaluation effects when eliminating a value.",
         }),
         9 => Option::Some(RuleDoc {
@@ -662,9 +1170,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "comprehensions-and-tags",
             fixable: true,
             summary: "Expression matches a package/dependency-graph call sugar rule.",
-            before: "// the statements a `pub sugar` of a dependency expands to, written out",
-            after: "// the sugar phrase, with its `use`",
-            agent_hint: "Run `vesper lint --fix` within the package graph to apply verified sugar.",
+            before: "fn probe(flag: bool, inout checks: u64) -> bool { checks = checks +% 1; flag } fn mark(inout visits: u64) { visits = visits +% 1; } fn fold(flag: bool, inout checks: u64, inout visits: u64) { if (probe(flag, inout checks)) { mark(inout visits); } }",
+            after: "use @fixture/lint-sugar-author::unless; fn probe(flag: bool, inout checks: u64) -> bool { checks = checks +% 1; flag } fn mark(inout visits: u64) { visits = visits +% 1; } fn fold(flag: bool, inout checks: u64, inout visits: u64) { unless (probe(flag, inout checks)) { mark(inout visits); } }",
+            agent_hint: "Resolve the dependency and imported sugar in the package graph, then inspect its actual expansion and replay the checked edit. This example uses the repository-only `tests/fixtures/packages/lint_sugar` fixture: its deliberately counterintuitive `pub sugar unless` expands to `if $c $b`, not a negated condition; do not infer semantics from a phrase's name or copy this naming convention. Preserve evaluation order, effects and ownership. Use `vesper lint --fix` in the resolved caller package, checking that any required import and fold are applied together. If a finding is nonfixable or no edit is applied, do not infer success from empty findings; verify the actual source change and recheck a manual rewrite against the resolved expansion.",
         }),
         12 => Option::Some(RuleDoc {
             code: rule_code(in COMPREHENSION_RULE),
@@ -692,9 +1200,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "total-arithmetic",
             fixable: false,
             summary: "Direct equality comparison on floating-point values or constant NaN.",
-            before: "a == b",
-            after: "let d = a - b; d <= eps && d >= -eps",
-            agent_hint: "Compare floating-point values with a tolerance instead of `==` or `!=`.",
+            before: "fn near(a: f64, b: f64, eps: f64) -> bool { let zero: f64 = 0.0; let infinity = 1.0 / zero; if !(eps >= zero && eps < infinity) { return false; } let d = a - b; let magnitude = if d < zero { -d } else { d }; magnitude <= eps }",
+            after: "fn near(a: f64, b: f64, eps: f64) -> bool { let zero: f64 = 0.0; let infinity = 1.0 / zero; if !(eps >= zero && eps < infinity) { return false; } let d = a - b; d <= eps && d >= -eps }",
+            agent_hint: "Use a tolerance only when the intended comparison is approximate. This absolute-tolerance contract accepts a finite nonnegative epsilon, rejects NaN and infinite differences, and treats signed zeros as equal; the two implementations preserve that policy. Exact IEEE comparisons, sentinel checks and protocol invariants may intentionally differ; do not replace them blindly. Test both sides of the boundary, signed zero, NaN, infinities and invalid tolerances.",
         }),
         15 => Option::Some(RuleDoc {
             code: "L0603",
@@ -702,9 +1210,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "checked-indexing",
             fixable: false,
             summary: "Range is always empty, clamp bounds are inverted, or `0..=s.len()` is off by one.",
-            before: "for i in 0..=s.len() { s[i]; }",
-            after: "for i in 0..s.len() { s[i]; }",
-            agent_hint: "Fix inverted bounds or change inclusive `..=` to half-open `..`.",
+            before: "fn sum(in xs: Slice[u64], inout visits: u64) -> u64 { let mut acc: u64 = 0; if xs.is_empty() { return 0; } for i in 0..=(xs.len() -% 1) { visits = visits +% 1; acc = acc +% (xs[? i] ?? 0); } acc }",
+            after: "fn sum(in xs: Slice[u64], inout visits: u64) -> u64 { let mut acc: u64 = 0; for x in xs { visits = visits +% 1; acc = acc +% x; } acc }",
+            agent_hint: "Check the intended endpoint before changing a range. To visit every element once, an empty-guarded inclusive last index `0..=(s.len() -% 1)` can become `0..s.len()` or a direct element loop if the index is unused. `0..=s.len()` is an extra iteration, not an equivalent range; repairing it may change effects or failure behavior. Preserve intentional inclusive endpoints and verify empty/boundary cases.",
         }),
         16 => Option::Some(RuleDoc {
             code: "L0604",
@@ -712,9 +1220,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "structured-control",
             fixable: false,
             summary: "Loop condition does not appear to change within the loop body.",
-            before: "while i < n { sum = sum +% i; }",
-            after: "while i < n { sum = sum +% i; i = i +% 1; }",
-            agent_hint: "Update the loop variant or use a `for i in 0..n` range loop.",
+            before: "const MAX_ITEMS: u64 = 32;\ncopy struct Summary { visits: u64, trace: u64, sum: u64 }\nfn scan(n: u64) -> Option[Summary] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut visits = 0u64;\n    let mut trace = 0u64;\n    let mut sum = 0u64;\n    let mut i = 0u64;\n    while i < n {\n        if visits == n { return Option::None; }\n        let at = i;\n        i = i +% 1;\n        visits = visits +% 1;\n        trace = trace *% 3 +% at +% 1;\n        if (at & 1) == 0 { continue; }\n        sum = sum +% at;\n    }\n    Option::Some(Summary { visits, trace, sum })\n}",
+            after: "const MAX_ITEMS: u64 = 32;\ncopy struct Summary { visits: u64, trace: u64, sum: u64 }\nfn scan(n: u64) -> Option[Summary] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut visits = 0u64;\n    let mut trace = 0u64;\n    let mut sum = 0u64;\n    for at in 0..n {\n        if visits == n { return Option::None; }\n        visits = visits +% 1;\n        trace = trace *% 3 +% at +% 1;\n        if (at & 1) == 0 { continue; }\n        sum = sum +% at;\n    }\n    Option::Some(Summary { visits, trace, sum })\n}",
+            agent_hint: "Check that every continuing path makes progress, including `continue` branches. Fix a real missing update or prove the intended termination condition first; doing so changes the defective program's behavior. Here an already-correct bounded unit-step scan advances before `continue`, and an equivalent `for at in 0..n` makes that progress structural while retaining the visit trace, filter and defensive visit bound. Only use a range loop when the bound is stable and the iteration sequence, early exits and effects are preserved. For dynamic bounds, intentional retries or custom steps, keep or prove an equivalent explicit loop.",
         }),
         17 => Option::Some(RuleDoc {
             code: "L0605",
@@ -722,9 +1230,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "structured-control",
             fixable: false,
             summary: "Unparenthesized mixed shift/addition or bitwise/comparison, or `=-`/`=!` typo.",
-            before: "a & mask == 0",
-            after: "(a & mask) == 0",
-            agent_hint: "Parenthesize mixed bitwise/shift expressions and check spaces around `=`.",
+            before: "fn shifted(value: u64, count: u64, delta: u64) -> u64 eff [] {\n    value <<% count +% delta\n}\nfn mask_clear(value: u64, mask: u64) -> bool eff [] {\n    value & mask == 0\n}",
+            after: "fn shifted(value: u64, count: u64, delta: u64) -> u64 eff [] {\n    value <<% (count +% delta)\n}\nfn mask_clear(value: u64, mask: u64) -> bool eff [] {\n    (value & mask) == 0\n}",
+            agent_hint: "Parenthesize to state the intended grouping, not to silence the warning. Here addition binds tighter than shift: `value <<% (count +% delta)` preserves the parsed expression and modular count/shift semantics, while `(value <<% count) +% delta` is a different computation. The mask test compares the bitwise result with zero. Test discriminating inputs before choosing a grouping, and preserve wrapping, checked or saturating operator choices and required effects. Check spacing around `=` when `=-` or `=!` appears.",
         }),
         18 => Option::Some(RuleDoc {
             code: "L0606",
@@ -742,9 +1250,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "regions-and-fip",
             fixable: true,
             summary: "Sequence grows inside a bounded loop without initial `with_capacity`.",
-            before: "let mut xs = ChunkSeq::new[u64](); for i in 0..n { xs.push(i); }",
-            after: "let mut xs = ChunkSeq::with_capacity[u64](n); for i in 0..n { xs.push(i); }",
-            agent_hint: "Pre-allocate capacity before bounded push loops to avoid repeated reallocs.",
+            before: "const MAX_ITEMS: u64 = 32;\nfn build(n: u64) -> Option[ChunkSeq[u64]] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut xs = ChunkSeq::new[u64]();\n    for i in 0..n {\n        xs.push(i *% 3 +% 1);\n    }\n    Option::Some(xs)\n}",
+            after: "const MAX_ITEMS: u64 = 32;\nfn build(n: u64) -> Option[ChunkSeq[u64]] {\n    if n > MAX_ITEMS { return Option::None; }\n    let mut xs = ChunkSeq::with_capacity[u64](n);\n    for i in 0..n {\n        xs.push(i *% 3 +% 1);\n    }\n    Option::Some(xs)\n}",
+            agent_hint: "Reserve a trustworthy bounded push count before the loop when allocation timing is not part of the contract. Preserve existing size and resource-policy checks (here `MAX_ITEMS`) before allocating. `with_capacity(n)` reserves room but starts empty; it does not resize or initialize `n` elements. Count actual pushes, not just iterations, and preserve conditional pushes, source order, effects and early exits. Do not reserve an unchecked externally supplied size or change failure/error policy. This is not a guarantee of no allocations or faster execution.",
         }),
         20 => Option::Some(RuleDoc {
             code: "L0612",
@@ -762,29 +1270,29 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "pass-modes",
             fixable: true,
             summary: "Parameter accepts `ChunkSeq` or `String` but only performs shared `Slice` or `Str` reads.",
-            before: "fn sum(in xs: ChunkSeq[u64]) -> u64",
-            after: "fn sum(in xs: Slice[u64]) -> u64",
-            agent_hint: "Accept `Slice[T]` or `Str` so callers can pass borrowed views without owning.",
+            before: "fn checksum(in xs: ChunkSeq[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc } fn window(in xs: Slice[u64]) -> u64 { let mut owned = ChunkSeq::new[u64](); owned.extend(in xs); checksum(in owned) }",
+            after: "fn checksum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc } fn window(in xs: Slice[u64]) -> u64 { checksum(in xs) }",
+            agent_hint: "Accept shared `Slice[T]` or `Str` where the function only needs stable, non-escaping reads of the selected view, not owner-specific storage, capacity, mutation or ownership transfer. Update compatible callers to pass the same window rather than the whole owner; preserve ordering and arithmetic. Retain an owned snapshot if it must outlive or differ from the source, and preserve public ABI or supply an explicit adapter when the signature is part of the contract. A checked signature fix may still leave a temporary copy at the caller; remove it only when stable non-escaping reads make that a separate valid rewrite.",
         }),
         22 => Option::Some(RuleDoc {
             code: "L0614",
             name: "large_copy_passed_by_value",
             feature: "pass-modes",
             fixable: false,
-            summary: "Large `copy` aggregate (>2 words) passed by value to `sink`, or stack array exceeds budget.",
-            before: "fn hash(sink hdr: BigHeader) -> u64",
-            after: "fn hash(in hdr: BigHeader) -> u64",
-            agent_hint: "Lend large aggregates with `in` instead of copying by value.",
+            summary: "Large `copy` aggregate (>2 words) passed by value to `sink`, stack array exceeds budget, or sparse field scan of a wide untiled copy record.",
+            before: "copy struct Row { key: u64, tag: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64 } fn checksum(in rows: ChunkSeq[Row]) -> u64 { let mut acc: u64 = 0; for row in rows { acc = acc *% 10 +% row.key; } acc }",
+            after: "tiled(8) copy struct Row { hot key: u64, cold tag: u64, cold a: u64, cold b: u64, cold c: u64, cold d: u64, cold e: u64, cold f: u64 } fn checksum(in rows: TiledSeq[Row]) -> u64 { let mut acc: u64 = 0; for i in 0..rows.len() { acc = acc *% 10 +% rows.col_get[@key](i); } acc }",
+            agent_hint: "Lend large read-only aggregates with `in` when compatible with their callers and ownership contracts. For a sparse scan over wide copy records, consider `tiled(N)` with hot scalar columns and cold metadata, stored in `TiledSeq`. Use the exact logical row count and field selector, preserving row order, every field, arithmetic and ownership. This is an optional representation change, not a blanket ABI or performance guarantee: migrate only compatible storage boundaries and recheck all consumers and partial tiles.",
         }),
         23 => Option::Some(RuleDoc {
             code: rule_code(in CONTAINER_OR_MATH_RULE),
             name: "suboptimal_container_or_math",
             feature: "checked-indexing",
             fixable: true,
-            summary: "Length compared against zero instead of `is_empty()`, or verbose vector/math idiom.",
-            before: "xs.len() == 0",
-            after: "xs.is_empty()",
-            agent_hint: "Use `is_empty()`, vector reductions, or hoist invariant linear scans.",
+            summary: "Length compared against zero instead of `is_empty()`, explicit guarded or total optional lookup, or verbose vector/math idiom.",
+            before: "fn lookup(in s: Slice[u64], i: u64) -> Option[u64] { s.try_get(i) }",
+            after: "fn lookup(in s: Slice[u64], i: u64) -> Option[u64] { s[?i] }",
+            agent_hint: "Use `is_empty()`, vector reductions or hoist invariant linear scans where equivalent. Use `s[?i]` for an equivalent total optional `try_get(i)` read. A bounds-guarded read may only fold when the receiver and index are stable and repeated evaluation has no observable effect; a raw index can still require Fail if the checker cannot prove the bound. Keep `Some(0)` distinct from `None`; use `??` only when the existing contract defines that default, and preserve typed Fail or other bounds-failure policies when required.",
         }),
         24 => Option::Some(RuleDoc {
             code: rule_code(in REDUNDANT_FLOW_RULE),
@@ -812,9 +1320,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "total-arithmetic",
             fixable: true,
             summary: "Calls `wrapping_add`/`sub`/`mul` or `bit_and`/`or`/`xor` instead of the infix operators.",
-            before: "wrapping_add(bit_and(a, 7), b)",
-            after: "(a & 7) +% b",
-            agent_hint: "Use infix `+%`, `-%`, `*%`, `&`, `|`, `^` directly.",
+            before: "const LOW_BITS: u64 = 7; fn combine(a: u64, b: u64) -> u64 eff [] { wrapping_add(bit_and(a, LOW_BITS), b) }",
+            after: "const LOW_BITS: u64 = 7; fn combine(a: u64, b: u64) -> u64 eff [] { (a & LOW_BITS) +% b }",
+            agent_hint: "Use matching infix operators for wrapping helpers (`+%`, `-%`, `*%`) and bitwise helpers (`&`, `|`, `^`), preserving width, grouping, mask and operand evaluation. Wrapping, checked and saturating arithmetic have different overflow results and effects: do not substitute `+` or `+|` for `+%`, or remove a typed failure, merely for shorter spelling.",
         }),
         27 => Option::Some(RuleDoc {
             code: "L0631",
@@ -842,9 +1350,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "total-arithmetic",
             fixable: false,
             summary: "Explicit wrapping arithmetic, IEEE-754 float, or `Alloc` violates a strict policy.",
-            before: "fn f() -> u64 eff [Alloc] { ... }",
-            after: "fn f() -> u64 { ... }",
-            agent_hint: "Satisfy the package's strict numeric or allocation-free profile.",
+            before: "@realtime fn mix(a: u64, b: u64) -> u64 { let mut xs = ChunkSeq::new[u64](); xs.push(a); xs.push(b); let mut acc: u64 = 0; for x in xs { acc = acc *% 10 +% x; } acc }",
+            after: "@realtime fn mix(a: u64, b: u64) -> u64 { a *% 10 +% b }",
+            agent_hint: "Honor the actual package profile and arithmetic contract. The before example attempts heap growth under `@realtime`; replace the storage with a genuinely allocation-free computation, not merely an omitted effect row (ambient Alloc is still allowed without a boundary). Check direct and transitive calls. This example keeps wrapping arithmetic because its chosen profile permits it; a strict numeric profile may require different semantics. Preserve typed failures and resource obligations, and do not infer a real-time latency guarantee from the allocation check.",
         }),
         30 => Option::Some(RuleDoc {
             code: "L0641",
@@ -852,9 +1360,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "effects-and-handlers",
             fixable: false,
             summary: "A cancellable function loops or takes a lock before its first cancellation check, or copies a buffer only to hand it to I/O.",
-            before: "for i in 0..n { work(i); } Cancel::check();",
-            after: "Cancel::check(); for i in 0..n { work(i); }",
-            agent_hint: "Poll `Cancel::check()` before heavy or lock-holding work, and lend buffers to I/O with `escrow` or `reap`.",
+            before: "effect Cancel { fn check(); } fn work(inout done: u64, count: u64) -> u64 eff [Cancel] { for _ in 0..count { done = done +% 1; } Cancel::check(); done }",
+            after: "effect Cancel { fn check(); } fn work(inout done: u64, count: u64) -> u64 eff [Cancel] { if count != 0 { Cancel::check(); } for _ in 0..count { done = done +% 1; } Cancel::check(); done }",
+            agent_hint: "Poll before heavy or lock-holding work only when the cancellation contract permits aborting there. Adding an early checkpoint changes when work can be skipped; it is a policy change, not an equivalent rewrite. Retain required later checkpoints, preserve progress and cancellation postconditions, and ensure live linear resources and exclusive loans are safe at each abort edge. For I/O buffer lending, use `escrow` or `reap` only with the required lifetime and cancellation cleanup.",
         }),
         31 => Option::Some(RuleDoc {
             code: "L0642",
@@ -862,9 +1370,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "effects-and-handlers",
             fixable: false,
             summary: "A value named as a credential or as personal data is passed to a writer or a log without redaction.",
-            before: "write_str(inout out, in user.email);",
-            after: "write_str(inout out, in redact(in user.email));",
-            agent_hint: "Redact the value before it leaves the program, or rename it if it is not sensitive.",
+            before: "fn write_str(inout output: String, in text: Str) {\n    output.push_str(in text);\n}\nfn log_user(in email: Str) -> String {\n    let mut output = String::new();\n    write_str(inout output, in \"user=\");\n    write_str(inout output, in email);\n    output\n}",
+            after: "fn write_str(inout output: String, in text: Str) {\n    output.push_str(in text);\n}\nfn redact_email(in _email: Str) -> Str { \"[redacted]\" }\nfn log_user(in email: Str) -> String {\n    let mut output = String::new();\n    write_str(inout output, in \"user=\");\n    write_str(inout output, in redact_email(in email));\n    output\n}",
+            agent_hint: "Apply the approved data-handling policy before any output boundary. This example deliberately changes the log content to a fixed marker independent of the sensitive value, while preserving the non-sensitive prefix. A function name containing `redact` or a renamed variable is not a privacy guarantee; review the actual emitted bytes, indirect flows and logging paths with synthetic inputs. If a finding is a false positive, establish that the data is non-sensitive before applying a documented narrow exception. Do not rename sensitive inputs just to silence this heuristic.",
         }),
         32 => Option::Some(RuleDoc {
             code: "L0607",
@@ -872,9 +1380,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "closed-enums",
             fixable: false,
             summary: "A reserved integer stands for \"none\" where an `Option` can.",
-            before: "fn find(x: u64) -> u64 { if x == 0 { u64::MAX } else { x } }",
-            after: "fn find(x: u64) -> Option[u64] { if x == 0 { Option::None } else { Option::Some(x) } }",
-            agent_hint: "Return `Option`; for a stored index, pack it with `@sentinel_packed`.",
+            before: "const MISSING_ID: u32 = u32::MAX; fn read_slot(first: u32, second: u32, replacement: u32, i: u64) -> Option[u32] { let mut slots = ChunkSeq::new[u32](); slots.push(first); slots.push(second); let _ = slots.try_set(0, replacement); match slots.try_get(i) { Option::Some(word) => if word != u32::MAX { Option::Some(word) } else { Option::None }, Option::None => Option::None, } } fn legacy(first: u32, second: u32, replacement: u32, i: u64) -> u32 { read_slot(first, second, replacement, i).unwrap_or(MISSING_ID) }",
+            after: "const MISSING_ID: u32 = u32::MAX; @sentinel_packed type Id = { v: u32 | v != u32::MAX }; fn decode(word: u32) -> Option[Id] { if word != u32::MAX { Option::Some(word) } else { Option::None } } fn read_slot(first: u32, second: u32, replacement: u32, i: u64) -> Option[u32] { let mut slots = ChunkSeq::new[Option[Id]](); slots.push(decode(first)); slots.push(decode(second)); let _ = slots.try_set(0, decode(replacement)); match slots.try_get(i) { Option::Some(held) => match held { Option::Some(id) => Option::Some(id), Option::None => Option::None, }, Option::None => Option::None, } } fn legacy(first: u32, second: u32, replacement: u32, i: u64) -> u32 { read_slot(first, second, replacement, i).unwrap_or(MISSING_ID) }",
+            agent_hint: "Use `Option` to represent absence separately from present values. Use `@sentinel_packed` only when a refined payload domain actually excludes the reserved word; preserve every other value, including zero. Guard conversion at the boundary, and keep an explicit adapter where legacy callers or wire formats still require the original sentinel. If lint reports partial analysis, use a complete check and behavioral replay rather than treating empty findings as a pass.",
         }),
         33 => Option::Some(RuleDoc {
             code: "L0634",
@@ -882,9 +1390,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             feature: "closed-enums",
             fixable: false,
             summary: "A number of more than one digit, or with a radix prefix, is used without a name.",
-            before: "if size > 4096 { split(size); }",
-            after: "const PAGE_BYTES: u64 = 4096; if size > PAGE_BYTES { split(size); }",
-            agent_hint: "Name the value with a `const` or a value enum member.",
+            before: "fn classify(raw: u64, bytes: u64) -> u64 {\n    if bytes > 4096 { return 0; }\n    if raw == 17 { 1 }\n    else if raw == 29 { 2 }\n    else { 3 }\n}",
+            after: "const MAX_PAYLOAD_BYTES: u64 = 4096;\nenum WireStatus: _ { Ready = 17, Busy = 29 }\nfn classify(raw: u64, bytes: u64) -> u64 {\n    if bytes > MAX_PAYLOAD_BYTES { return 0; }\n    if raw == WireStatus::Ready { 1 }\n    else if raw == WireStatus::Busy { 2 }\n    else { 3 }\n}",
+            agent_hint: "Use a named `const` with the exact numeric type and units for policy limits, and explicit value enum members for named raw codes when the representation is part of the contract. Preserve the existing value, comparison boundary and unknown-code behavior; do not renumber wire or persisted values into default ordinal values. This example retains scalar ingress and uses literal-valued enum members (`enum WireStatus: _`), not an unchecked conversion of arbitrary input to a closed algebraic enum. Use a checked decoder when a closed enum is needed.",
         }),
         _ => Option::None,
     }
@@ -929,33 +1437,33 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
         0 => Option::Some(DiagDoc {
             code: "E0002",
             feature: "generics-syntax",
-            summary: "Syntax error.",
-            before: "fn f<T>(x: &T) -> T { x as T }",
-            after: "fn f[T](sink x: T) -> T { x }",
-            agent_hint: "Check for foreign syntax: `[T]` generics (not `<T>` or `::<T>`), `in`/`inout`/`sink` (not `&`, `&mut` or `mut x`), `:>`/`as?`/`as%`/`as|` (not `as`).",
+            summary: "Syntax error. Foreign-language reference types, angle-bracket generic arguments and plain `as` casts are not Vesper syntax. The complete byte-slice example uses explicit shared pass mode, square-bracket type arguments, and lossless widening to preserve the ordered checksum.",
+            before: "fn checksum(bytes: &Slice<u8>) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b as u64);\n    }\n    h\n}",
+            after: "fn checksum(in bytes: Slice[u8]) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b :> u64);\n    }\n    h\n}",
+            agent_hint: "Use `[T]` generic arguments and parameters (not `<T>` or `::<T>`), `in`/`inout`/`out`/`sink` instead of Rust reference syntax, and explicit numeric `:>`/`as?`/`as%`/`as|` instead of plain `as`. Choose a mode matching ownership and actual access and a conversion matching the value's intended range. For this read-only slice use `in` and widen each unsigned byte before the modular checksum operation; do not treat casts as a generic error suppression strategy.",
         }),
         1 => Option::Some(DiagDoc {
             code: "E0200",
             feature: "explicit-casts",
-            summary: "Type mismatch between the expected and the actual value.",
-            before: "let y: u64 = x_u32;",
-            after: "let y: u64 = x_u32 :> u64;",
-            agent_hint: "Use explicit widening (`:>`), checked narrowing (`as?`), modular (`as%`), or saturating (`as|`) casts.",
+            summary: "Type mismatch between the expected and actual value. Numeric width changes must use the conversion that matches the intended range and arithmetic contract.",
+            before: "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a;\n    let y: u64 = b;\n    x +% y\n}",
+            after: "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a :> u64;\n    let y: u64 = b :> u64;\n    x +% y\n}",
+            agent_hint: "Here both u32 operands are widened with `:>` before adding, preserving the full sum in u64. The wide modular addition cannot wrap over these input ranges; widening a narrow wrapping result instead loses the carry. For actual narrowing choose checked `as?`, modular `as%` or saturating `as|` according to the contract. Do not insert an arbitrary cast, truncate data, or remove a required typed failure simply to satisfy the expected type.",
         }),
         2 => Option::Some(DiagDoc {
             code: "E0301",
             feature: "field-projections",
-            summary: "Overlapping argument or borrow projections.",
-            before: "fn step(inout s: S, inout c: u64)\n  step(inout s, inout s.counter);",
-            after: "fn step(inout s.{state}: S, inout c: u64)\n  step(inout s, inout s.counter);",
+            summary: "Overlapping argument or borrow projections. The invalid example aliases the same nested field as two exclusive mutable arguments. The corrected call selects the intended distinct sibling fields; both mutate in order while the audit field remains untouched. Identical or ancestor/descendant paths overlap regardless of how they are spelled. If the operation really needs the same place twice, redesign or sequence the access rather than disguising overlap.",
+            before: "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.left);\n    state\n}",
+            after: "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.right);\n    state\n}",
             agent_hint: "Project `inout` parameters only to their actual accessed fields. If the fields overlap, sequence the calls or redesign ownership; a projection cannot make overlapping access disjoint.",
         }),
         3 => Option::Some(DiagDoc {
             code: "E0303",
             feature: "modal-ownership",
-            summary: "Use of a moved value.",
-            before: "send(sink msg); log(in msg);",
-            after: "log(in msg); send(sink msg);",
+            summary: "Use of a moved value. The before example transfers a linear Token and then tries to borrow the moved owner. A pure observation can precede the transfer when reordering respects the contract, as in the after example. If an observation must happen after transfer, return the required snapshot or redesign ownership rather than reordering effects or weakening linearity.",
+            before: "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let moved = consume(sink token);\n    let snapshot = inspect(in token);\n    snapshot +% moved\n}",
+            after: "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let snapshot = inspect(in token);\n    let moved = consume(sink token);\n    snapshot +% moved\n}",
             agent_hint: "Borrow with `in` before transferring ownership with `sink` only if reordering is valid; otherwise redesign the API to return ownership or stop using the moved value. Do not change affine or linear resources to `copy` just to silence the error.",
         }),
         4 => Option::Some(DiagDoc {
@@ -969,24 +1477,47 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
         5 => Option::Some(DiagDoc {
             code: "E0402",
             feature: "effects-and-handlers",
-            summary: "A live linear value, or a non-stationary `inout`, crosses an operation that can abort.",
-            before: "let t = T { id: x }; let n = x + 1; close(sink t);",
-            after: "let n = x + 1; let t = T { id: x }; close(sink t);",
+            summary: "A live linear value, including one already written into a partially initialized out destination, can be abandoned by an abort; a non-stationary `inout` may also be rejected at that boundary. In the invalid example fallible preparation follows installation of a linear field. Moving preparation before installation inside the same fallible out helper is not enough on the pinned checker: the caller's uninitialized linear slot may still be considered live across that call. The corrected private API performs typed fallible preparation in the caller before declaring the linear slot, then uses a non-failing initializer and consumes the fully initialized packet on success. The caller handles the exact failure. Only reorder when effects and evaluation order permit, and update compatible callers rather than changing a public ABI silently.",
+            before: "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, ok: bool, id: u8, tag: u8) eff [Fail[u64]] {\n    dst.token = Token { id };\n    dst.tag = prepare(ok, tag);\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let mut p: Packet = uninit;\n        fill(out p, ok, id, tag);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            after: "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, id: u8, prepared: u8) eff [] {\n    dst.token = Token { id };\n    dst.tag = prepared;\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let prepared = prepare(ok, tag);\n        let mut p: Packet = uninit;\n        fill(out p, id, prepared);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
             agent_hint: "Do the fallible work before acquiring the linear value only when this preserves observable effects and evaluation order. Otherwise handle failure and consume or return the value on every applicable path.",
         }),
         6 => Option::Some(DiagDoc {
             code: "E0410",
             feature: "effects-and-handlers",
-            summary: "Place IR check: a linear temporary or an overlapping loan crosses an abort or call.",
-            before: "w(inout o, w(inout o, 0))",
-            after: "let n = w(inout o, 0); w(inout o, n)",
-            agent_hint: "Bind the inner result to a local so that the earlier call finishes before the next loan starts.",
+            summary: "Place IR check: a linear temporary or an overlapping loan crosses an abort or call. In the example, a later argument renews a String while the earlier as_str() view borrows it. The correction deliberately observes the old byte length before renewal, then performs the renewal exactly once.",
+            before: "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { size(s.as_str(), renew(inout s)) }",
+            after: "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { let old_size = size(s.as_str(), 0); let n = renew(inout s); old_size +% n }",
+            agent_hint: "Choose the intended observation point before sequencing a loan across mutation: if the caller needs the old value, read a copy-valued snapshot before the mutating call; if it needs the new value, complete the mutation before borrowing again. Simply moving the mutating argument first changes the observed length here. This is a repair of invalid code, not a behavior-preserving rewrite of an executable program. For live linear temporaries across an abort, consume or return the resource on the applicable paths; do not drop it or widen its mode.",
+        }),
+        7 => Option::Some(DiagDoc {
+            code: "E0212",
+            feature: "structured-control",
+            summary: "Non-exhaustive match. A guarded arm covers only values for which its guard succeeds, not every value of its constructor.",
+            before: "const HIGH_THRESHOLD: u64 = 10;\ncopy enum Sample { Reading(u64), Missing }\ncopy struct Classification { band: u64, value: u64 }\nfn classify(sample: Sample) -> Classification {\n    match sample {\n        Sample::Reading(v) if v > HIGH_THRESHOLD => Classification { band: 1, value: v },\n        Sample::Missing => Classification { band: 0, value: 0 },\n    }\n}",
+            after: "const HIGH_THRESHOLD: u64 = 10;\ncopy enum Sample { Reading(u64), Missing }\ncopy struct Classification { band: u64, value: u64 }\nfn classify(sample: Sample) -> Classification {\n    match sample {\n        Sample::Reading(v) if v > HIGH_THRESHOLD => Classification { band: 1, value: v },\n        Sample::Reading(v) => Classification { band: 2, value: v },\n        Sample::Missing => Classification { band: 0, value: 0 },\n    }\n}",
+            agent_hint: "Keep the guarded case when it expresses a real branch, then add an unguarded case for the same constructor's remaining values and cover the other constructors. Decide behavior for each uncovered input rather than adding an arbitrary wildcard/default to silence the checker. The before code intentionally omits the low-reading case; the after handles it separately from Missing and preserves the payload, including zero. Recheck branch order and payload handling.",
         }),
         _ => Option::None,
     }
 }
 
 test {
+    fn test_place_ir_guidance_preserves_intended_pre_mutation_snapshot() -> bool {
+        let Option::Some(doc) = diag_entry(6) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0410")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { size(s.as_str(), renew(inout s)) }",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { let old_size = size(s.as_str(), 0); let n = renew(inout s); old_size +% n }",
+            )
+    }
+
     fn test_coalesce_guidance_preserves_lazy_example() -> bool {
         let Option::Some(feature) = feature_entry(6) else {
             return false;
@@ -1001,6 +1532,22 @@ test {
             && ascii_eq(
                 in feature.after.as_bytes(),
                 in "fn fallback(inout calls: u64) -> u64 { calls = calls +% 1; 7 } fn choose(opt: Option[u64], inout calls: u64) -> u64 { opt ?? fallback(inout calls) }",
+            )
+    }
+
+    fn test_precedence_guidance_preserves_grouping_and_wrapping() -> bool {
+        let Option::Some(rule) = rule_entry(17) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0605")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn shifted(value: u64, count: u64, delta: u64) -> u64 eff [] {\n    value <<% count +% delta\n}\nfn mask_clear(value: u64, mask: u64) -> bool eff [] {\n    value & mask == 0\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn shifted(value: u64, count: u64, delta: u64) -> u64 eff [] {\n    value <<% (count +% delta)\n}\nfn mask_clear(value: u64, mask: u64) -> bool eff [] {\n    (value & mask) == 0\n}",
             )
     }
 }
@@ -1029,6 +1576,24 @@ test {
 
 fn put_str(inout o: ChunkSeq[u8], in text: Str) {
     o.extend(in text.as_bytes());
+}
+
+test {
+    fn test_checked_lookup_guidance_preserves_optional_absence() -> bool {
+        let Option::Some(rule) = rule_entry(23) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0615")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn lookup(in s: Slice[u64], i: u64) -> Option[u64] { s.try_get(i) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn lookup(in s: Slice[u64], i: u64) -> Option[u64] { s[?i] }",
+            )
+    }
 }
 
 fn put_json_str(inout o: ChunkSeq[u8], in text: Str) {
@@ -1131,6 +1696,22 @@ test {
             && ascii_eq(
                 in feature.after.as_bytes(),
                 in "use @vesper-std/core::iter::{collect}; fn select(in input: Slice[u64], inout trace: u64) -> ChunkSeq[u64] { collect{ { trace = trace *% 10 +% 9; x *% 2 }: u64 | x in input if { trace = trace *% 10 +% x; x > 2 } } }",
+            )
+    }
+
+    fn test_named_literal_guidance_preserves_raw_codes_and_cap() -> bool {
+        let Option::Some(rule) = rule_entry(33) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0634")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn classify(raw: u64, bytes: u64) -> u64 {\n    if bytes > 4096 { return 0; }\n    if raw == 17 { 1 }\n    else if raw == 29 { 2 }\n    else { 3 }\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "const MAX_PAYLOAD_BYTES: u64 = 4096;\nenum WireStatus: _ { Ready = 17, Busy = 29 }\nfn classify(raw: u64, bytes: u64) -> u64 {\n    if bytes > MAX_PAYLOAD_BYTES { return 0; }\n    if raw == WireStatus::Ready { 1 }\n    else if raw == WireStatus::Busy { 2 }\n    else { 3 }\n}",
             )
     }
 }
@@ -1306,6 +1887,24 @@ pub fn explain_topic(in topic: Slice[u8], json: bool) -> Option[ChunkSeq[u8]] {
     Option::None
 }
 
+test {
+    fn test_redaction_guidance_preserves_public_prefix_not_secret_bytes() -> bool {
+        let Option::Some(rule) = rule_entry(31) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0642")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn write_str(inout output: String, in text: Str) {\n    output.push_str(in text);\n}\nfn log_user(in email: Str) -> String {\n    let mut output = String::new();\n    write_str(inout output, in \"user=\");\n    write_str(inout output, in email);\n    output\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn write_str(inout output: String, in text: Str) {\n    output.push_str(in text);\n}\nfn redact_email(in _email: Str) -> Str { \"[redacted]\" }\nfn log_user(in email: Str) -> String {\n    let mut output = String::new();\n    write_str(inout output, in \"user=\");\n    write_str(inout output, in redact_email(in email));\n    output\n}",
+            )
+    }
+}
+
 // Coaching is deliberately narrower than the full explanatory catalog. A rule
 // may identify a real problem without its illustrative rewrite preserving
 // overflow, ownership, observable effects, or the meaning of a contract.
@@ -1319,9 +1918,11 @@ pub fn coach_rank(in code: Slice[u8]) -> Option[u64] {
         return Option::Some(0);
     }
     if ascii_eq(in code, in CANONICALIZATION_RULE)
+        || ascii_eq(in code, in "L0104")
         || ascii_eq(in code, in CONTAINER_OR_MATH_RULE)
         || ascii_eq(in code, in REDUNDANT_FLOW_RULE)
         || ascii_eq(in code, in MANUAL_COMBINATOR_RULE)
+        || ascii_eq(in code, in "L0623")
     {
         return Option::Some(1);
     }
@@ -1349,6 +1950,11 @@ pub fn coach_hint(in code: Slice[u8], fixable: bool) -> Option[ChunkSeq[u8]] {
             put_str(inout advice, in doc.before.as_str());
             put_str(inout advice, in " -> ");
             put_str(inout advice, in doc.after.as_str());
+            put_str(
+                inout advice,
+                in "\n  Rule guidance (review applicability; not permission to apply edits): ",
+            );
+            put_str(inout advice, in doc.agent_hint.as_str());
             put_str(inout advice, in "\n  ");
             if fixable && doc.fixable {
                 put_str(
@@ -1356,7 +1962,10 @@ pub fn coach_hint(in code: Slice[u8], fixable: bool) -> Option[ChunkSeq[u8]] {
                     in "Lint reports a rewrite candidate; use checked replay before applying it.",
                 );
             } else {
-                put_str(inout advice, in "No checked rewrite candidate reported; review manually.");
+                put_str(
+                    inout advice,
+                    in "No checked rewrite candidate reported; review manually; do not apply an automatic fix for this finding.",
+                );
             }
             put_str(
                 inout advice,
@@ -1481,17 +2090,76 @@ pub fn render_lint_rules(json: bool) -> ChunkSeq[u8] {
     o
 }
 
+test {
+    fn test_graph_sugar_guidance_uses_resolved_expansion() -> bool {
+        let Option::Some(rule) = rule_entry(11) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0502")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn probe(flag: bool, inout checks: u64) -> bool { checks = checks +% 1; flag } fn mark(inout visits: u64) { visits = visits +% 1; } fn fold(flag: bool, inout checks: u64, inout visits: u64) { if (probe(flag, inout checks)) { mark(inout visits); } }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "use @fixture/lint-sugar-author::unless; fn probe(flag: bool, inout checks: u64) -> bool { checks = checks +% 1; flag } fn mark(inout visits: u64) { visits = visits +% 1; } fn fold(flag: bool, inout checks: u64, inout visits: u64) { unless (probe(flag, inout checks)) { mark(inout visits); } }",
+            )
+    }
+}
+
 pub struct CheckGuidance {
     pub ok: bool,
+    pub help: bool,
     pub output: ChunkSeq[u8],
 }
 
+fn check_guidance_help() -> CheckGuidance {
+    CheckGuidance { ok: true, help: true, output: ChunkSeq::new[u8]() }
+}
+
 const MIN_CHECK_GUIDANCE_ARGS: u64 = 2;
+
+test {
+    fn test_unused_effect_guidance_preserves_transitive_fail() -> bool {
+        let Option::Some(rule) = rule_entry(1) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0102")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    a + b\n}\nfn sum(a: u64, b: u64) -> u64 eff [Alloc, Fail[ArithOverflow]] {\n    checked_add(a, b)\n}",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn checked_add(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    a + b\n}\nfn sum(a: u64, b: u64) -> u64 eff [Fail[ArithOverflow]] {\n    checked_add(a, b)\n}",
+            )
+    }
+}
 
 fn bytes_seq(in text: Str) -> ChunkSeq[u8] {
     let mut o = ChunkSeq::new[u8]();
     put_str(inout o, in text);
     o
+}
+
+test {
+    fn test_view_copy_guidance_preserves_snapshot_boundary() -> bool {
+        let Option::Some(rule) = rule_entry(4) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0105")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn sum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc +% x; } acc } fn total(in s: ChunkSeq[u64]) -> u64 { let mut snapshot = ChunkSeq::new[u64](); snapshot.extend(in s.as_slice()); sum(in snapshot.as_slice()) }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn sum(in xs: Slice[u64]) -> u64 { let mut acc: u64 = 0; for x in xs { acc = acc +% x; } acc } fn total(in s: ChunkSeq[u64]) -> u64 { let view = s.as_slice(); sum(in view) }",
+            )
+    }
 }
 
 fn unknown_explain_message(in topic: Slice[u8]) -> ChunkSeq[u8] {
@@ -1506,6 +2174,24 @@ fn unknown_explain_message(in topic: Slice[u8]) -> ChunkSeq[u8] {
 // optional `--json`) without altering `vesper --help`, `record_format()`, or
 // `slot_count()`. Returns `Option::None` for normal `vesper check` runs and
 // when `--help` or `-h` is present.
+test {
+    fn test_out_mode_guidance_initializes_all_fields() -> bool {
+        let Option::Some(rule) = rule_entry(2) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0103")
+            && rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "copy struct Pair { first: u64, second: u64 } fn fill(inout p: Pair, n: u64) { p.first = n; p.second = n +% 1; } fn calculate(n: u64) -> Pair { let mut p = Pair { first: 9, second: 99 }; fill(inout p, n); p }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "copy struct Pair { first: u64, second: u64 } fn fill(out p: Pair, n: u64) { p.first = n; p.second = n +% 1; } fn calculate(n: u64) -> Pair { let mut p: Pair = uninit; fill(out p, n); p }",
+            )
+    }
+}
+
 pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
     let n = super::args_count(in args);
     if n < MIN_CHECK_GUIDANCE_ARGS {
@@ -1527,6 +2213,9 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         let e = super::arg_end(in args, i);
         let a = args.bytes[s..e];
         if super::eq(in a, in "--help") || super::eq(in a, in "-h") {
+            if want_features || want_explain {
+                return Option::Some(check_guidance_help());
+            }
             return Option::None;
         } else if super::eq(in a, in "--json") {
             json = true;
@@ -1539,7 +2228,11 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
                 let next = i +% 1;
                 let next_start = super::arg_start(in args, next);
                 let next_end = super::arg_end(in args, next);
-                if !super::eq(in args.bytes[next_start..next_end], in "--json") {
+                let next_arg = args.bytes[next_start..next_end];
+                if super::eq(in next_arg, in "--help") || super::eq(in next_arg, in "-h") {
+                    return Option::Some(check_guidance_help());
+                }
+                if !super::eq(in next_arg, in "--json") {
                     break;
                 }
                 json = true;
@@ -1559,11 +2252,12 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         return Option::None;
     }
     if want_features {
-        return Option::Some(CheckGuidance { ok: true, output: render_features(json) });
+        return Option::Some(CheckGuidance { ok: true, help: false, output: render_features(json) });
     }
     if !has_topic {
         return Option::Some(CheckGuidance {
             ok: false,
+            help: false,
             output: bytes_seq(
                 in "--explain requires a diagnostic code, lint rule, or feature slug"
             ),
@@ -1571,13 +2265,32 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
     }
     let topic = args.bytes[topic_start..topic_end];
     match explain_topic(in topic, json) {
-        Option::Some(text) => Option::Some(CheckGuidance { ok: true, output: text }),
-        Option::None =>
-            Option::Some(CheckGuidance { ok: false, output: unknown_explain_message(in topic) }),
+        Option::Some(text) => Option::Some(CheckGuidance { ok: true, help: false, output: text }),
+        Option::None => Option::Some(CheckGuidance {
+            ok: false,
+            help: false,
+            output: unknown_explain_message(in topic),
+        }),
     }
 }
 
 test {
+    fn test_cancel_guidance_preserves_required_final_checkpoint() -> bool {
+        let Option::Some(rule) = rule_entry(30) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0641")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "effect Cancel { fn check(); } fn work(inout done: u64, count: u64) -> u64 eff [Cancel] { for _ in 0..count { done = done +% 1; } Cancel::check(); done }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "effect Cancel { fn check(); } fn work(inout done: u64, count: u64) -> u64 eff [Cancel] { if count != 0 { Cancel::check(); } for _ in 0..count { done = done +% 1; } Cancel::check(); done }",
+            )
+    }
+
     fn test_foreign_syntax_detectors() -> bool {
         let g = "fn id<T>(x: T) -> T { x }";
         let t = "let x = parse::<u64>(s);";
@@ -1595,6 +2308,22 @@ test {
             && foreign_syntax_help(in c.as_bytes(), 0, c.len()) == HELP_AS_CAST
             && foreign_syntax_help(in p.as_bytes(), 0, p.len()) == HELP_FN_MUT_PARAM
             && foreign_syntax_help(in ok.as_bytes(), 0, ok.len()) == ""
+    }
+
+    fn test_float_guidance_preserves_approximate_contract() -> bool {
+        let Option::Some(rule) = rule_entry(14) else {
+            return false;
+        };
+        ascii_eq(in rule.code.as_bytes(), in "L0602")
+            && !rule.fixable
+            && ascii_eq(
+                in rule.before.as_bytes(),
+                in "fn near(a: f64, b: f64, eps: f64) -> bool { let zero: f64 = 0.0; let infinity = 1.0 / zero; if !(eps >= zero && eps < infinity) { return false; } let d = a - b; let magnitude = if d < zero { -d } else { d }; magnitude <= eps }",
+            )
+            && ascii_eq(
+                in rule.after.as_bytes(),
+                in "fn near(a: f64, b: f64, eps: f64) -> bool { let zero: f64 = 0.0; let infinity = 1.0 / zero; if !(eps >= zero && eps < infinity) { return false; } let d = a - b; d <= eps && d >= -eps }",
+            )
     }
 
     fn test_explain_and_catalog() -> bool {
@@ -1620,6 +2349,21 @@ test {
             && missing
             && !render_features(false).is_empty()
             && !render_lint_rules(true).is_empty()
+    }
+
+    fn test_generic_guidance_preserves_modal_bounds() -> bool {
+        let Option::Some(feature) = feature_entry(10) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "generics-syntax")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "linear struct Ticket { id: u64 } copy struct Pair[T: mod copy] { first: T, second: T } fn relay<T: mod linear>(sink x: T) -> T { x } fn duplicate[T: mod copy](x: T) -> Pair[T] { Pair { first: x, second: x } } fn swap[T: mod copy](p: Pair[T]) -> Pair[T] { Pair { first: p.second, second: p.first } } fn roundtrip(id: u64) -> u64 { let t = Ticket { id }; let Ticket { id } = relay::<Ticket>(sink t); id }",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "linear struct Ticket { id: u64 } copy struct Pair[T: mod copy] { first: T, second: T } fn relay[T: mod linear](sink x: T) -> T { x } fn duplicate[T: mod copy](x: T) -> Pair[T] { Pair { first: x, second: x } } fn swap[T: mod copy](p: Pair[T]) -> Pair[T] { Pair { first: p.second, second: p.first } } fn roundtrip(id: u64) -> u64 { let t = Ticket { id }; let Ticket { id } = relay[Ticket](sink t); id }",
+            )
     }
 
     fn test_every_feature_code_is_explained() -> bool {
@@ -1664,10 +2408,91 @@ test {
         let checked_loan = match rule_entry(7) {
             Option::Some(doc) =>
                 !doc.fixable
-                    && doc.after.as_bytes().eq(in "let n = s.n + 1; write(inout s, n);".as_bytes()),
+                    && doc.before
+                        .as_bytes()
+                        .eq(
+                            in "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { record(inout s, input + 1); }"
+                                .as_bytes()
+                        )
+                    && doc.after
+                        .as_bytes()
+                        .eq(
+                            in "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { let n = input + 1; record(inout s, n); }"
+                                .as_bytes()
+                        ),
             Option::None => false,
         };
         checked_add && checked_loan
+    }
+
+    fn explain_help_after_flag(in flag: Str, json: bool, topic: bool) -> bool {
+        let mut args = super::args_new();
+        super::args_push(inout args, in "check".as_bytes());
+        super::args_push(inout args, in "--explain".as_bytes());
+        if json {
+            super::args_push(inout args, in "--json".as_bytes());
+        }
+        if topic {
+            super::args_push(inout args, in "E0301".as_bytes());
+        }
+        super::args_push(inout args, in flag.as_bytes());
+        match check_guidance_response(in args) {
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
+        }
+    }
+
+    fn test_check_explain_help_is_not_consumed_as_topic() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--help".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        explain_help_after_flag(in "--help", false, false)
+            && explain_help_after_flag(in "-h", false, false)
+            && explain_help_after_flag(in "--help", true, false)
+            && explain_help_after_flag(in "-h", true, false)
+            && explain_help_after_flag(in "--help", false, true)
+            && match check_guidance_response(in first)
+        {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_check_explain_json_topic_order_and_missing_preserved() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        super::args_push(inout first, in "--json".as_bytes());
+        let missing = match check_guidance_response(in first) {
+            Option::Some(r) =>
+                !r.ok
+                    && !r.help
+                    && r.output.as_slice()
+                        .eq(
+                            in "--explain requires a diagnostic code, lint rule, or feature slug"
+                                .as_bytes()
+                        ),
+            Option::None => false,
+        };
+        super::args_push(inout first, in "E0301".as_bytes());
+        let Option::Some(expected) = explain_topic(in "E0301".as_bytes(), true) else {
+            return false;
+        };
+        let before = match check_guidance_response(in first) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        let mut after = super::args_new();
+        super::args_push(inout after, in "check".as_bytes());
+        super::args_push(inout after, in "--explain".as_bytes());
+        super::args_push(inout after, in "E0301".as_bytes());
+        super::args_push(inout after, in "--json".as_bytes());
+        let last = match check_guidance_response(in after) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        missing && before && last
     }
 
     fn test_check_guidance_response() -> bool {
@@ -1702,8 +2527,8 @@ test {
         super::args_push(inout help_args, in "--features".as_bytes());
         super::args_push(inout help_args, in "--help".as_bytes());
         let help_pass = match check_guidance_response(in help_args) {
-            Option::Some(_) => false,
-            Option::None => true,
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
         };
 
         let mut normal_args = super::args_new();

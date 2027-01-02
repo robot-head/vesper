@@ -46,10 +46,12 @@ test {
 }
 ```
 
-`vesper test` runs each test on the evaluator. `--engines all` runs no other
-engine and says so: no test runs on the JIT, and nothing checks that a file
-builds natively
-([issue 6606](https://github.com/robot-head/vesper/issues/6606)).
+`vesper test` runs each test on the evaluator, with `--engines all` too.
+`tests/cli/native-programs` runs the programs natively: it builds each one
+whose `main` takes no effects and returns an integer, and checks that the
+executable's exit status is the low byte of what `vesper run` prints. Its
+`data/refused.golden` lists the programs that the native build refuses. Give a
+program for a language feature such a `main`, so that both engines run it.
 
 A program the checker rejects:
 

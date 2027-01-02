@@ -133,6 +133,37 @@ fn member(
     }
 }
 
+// A present operation table contains operation objects (including reference
+// objects); a present components table contains named component-group objects.
+// Keep boolean schema leaves and other component values inside those groups
+// unchanged. The release audit does not otherwise validate their contents.
+fn optional_object_table(
+    in doc: Doc,
+    in input: Slice[u8],
+    in name: Slice[u8],
+    budget: JsonBudget,
+) -> bool {
+    guard let Option::Some(table) = member(in doc, in input, ROOT, in name, budget) else {
+        return false;
+    };
+    guard let Option::Some(section) = table else {
+        return true;
+    };
+    let object = tok(in doc.tokens, section);
+    if object.kind != Kind::Object {
+        return false;
+    }
+    let mut key = section +% 1;
+    while key < object.next {
+        let entry = tok(in doc.tokens, key +% 1);
+        if entry.kind != Kind::Object {
+            return false;
+        }
+        key = entry.next;
+    }
+    true
+}
+
 fn preserves_document(
     in old: Doc,
     in baseline: Slice[u8],
@@ -141,6 +172,15 @@ fn preserves_document(
     budget: JsonBudget,
     inout work: u64,
 ) -> bool {
+    // Additions must stay inside the same declaration-table profile even
+    // when a baseline has no entries to compare against them.
+    if !optional_object_table(in old, in baseline, in OPERATIONS_KEY.as_bytes(), budget)
+        || !optional_object_table(in new, in candidate, in OPERATIONS_KEY.as_bytes(), budget)
+        || !optional_object_table(in old, in baseline, in COMPONENTS_KEY.as_bytes(), budget)
+        || !optional_object_table(in new, in candidate, in COMPONENTS_KEY.as_bytes(), budget)
+    {
+        return false;
+    }
     let end = tok(in old.tokens, ROOT).next;
     let mut key = ROOT +% 1;
     while key < end {
@@ -1231,6 +1271,129 @@ test {
             return result => result,
             raise(_, _) => false,
         }
+    }
+
+    fn test_contract_audit_rejects_new_non_object_tables() -> bool {
+        let absent = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let empty = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{},\"components\":{}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_ops = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":7}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_components = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"components\":false}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_ops_array = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":[],\"components\":{}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_components_array = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{},\"components\":[]}"; // json-literal-allow: explicit declaration-table shape fixture
+        preserves_asyncapi_contract(in absent.as_bytes(), in empty.as_bytes(), budget(), 1)
+            && !preserves_asyncapi_contract(
+                in absent.as_bytes(),
+                in bad_ops.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in absent.as_bytes(),
+                in bad_components.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in empty.as_bytes(),
+                in bad_ops_array.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in empty.as_bytes(),
+                in bad_components_array.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in bad_ops.as_bytes(),
+                in bad_ops.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in bad_components.as_bytes(),
+                in bad_components.as_bytes(),
+                budget(),
+                1,
+            )
+    }
+
+    fn test_contract_audit_rejects_new_non_object_entries() -> bool {
+        let absent = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_operation_value = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{\"publish\":7}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_operation_null = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{\"publish\":null}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let bad_component_group = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"components\":{\"schemas\":[]}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let empty_group = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"components\":{\"schemas\":{}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        preserves_asyncapi_contract(in absent.as_bytes(), in empty_group.as_bytes(), budget(), 1)
+            && !preserves_asyncapi_contract(
+                in absent.as_bytes(),
+                in bad_operation_value.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in absent.as_bytes(),
+                in bad_operation_null.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in absent.as_bytes(),
+                in bad_component_group.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in empty_group.as_bytes(),
+                in bad_component_group.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in bad_operation_value.as_bytes(),
+                in bad_operation_value.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in bad_component_group.as_bytes(),
+                in bad_component_group.as_bytes(),
+                budget(),
+                1,
+            )
+    }
+
+    fn test_contract_audit_preserves_boolean_schemas_and_reference_objects() -> bool {
+        let positive_old = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{\"existing\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/events\"},\"summary\":\"old\"}},\"components\":{\"schemas\":{\"Old\":true}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let positive_new = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{\"existing\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/events\"},\"summary\":\"new\"},\"referenced\":{\"$ref\":\"#/components/operations/Run\"}},\"components\":{\"schemas\":{\"Old\":true,\"Extra\":false},\"operations\":{\"Run\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/events\"}}}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let changed_boolean = "{\"asyncapi\":\"3.0.0\",\"channels\":{\"events\":{\"address\":\"events\"}},\"operations\":{\"existing\":{\"action\":\"send\",\"channel\":{\"$ref\":\"#/channels/events\"},\"summary\":\"new\"},\"referenced\":{\"$ref\":\"#/components/operations/Run\"}},\"components\":{\"schemas\":{\"Old\":false,\"Extra\":false},\"operations\":{\"Run\":{\"action\":\"receive\",\"channel\":{\"$ref\":\"#/channels/events\"}}}}}"; // json-literal-allow: explicit declaration-table shape fixture
+        let mut limited = budget();
+        limited.max_tokens = 1;
+        preserves_asyncapi_contract(
+            in positive_old.as_bytes(),
+            in positive_new.as_bytes(),
+            budget(),
+            1,
+        )
+            && preserves_asyncapi_contract(
+                in positive_new.as_bytes(),
+                in positive_new.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in positive_old.as_bytes(),
+                in changed_boolean.as_bytes(),
+                budget(),
+                1,
+            )
+            && !preserves_asyncapi_contract(
+                in positive_old.as_bytes(),
+                in positive_new.as_bytes(),
+                limited,
+                1,
+            )
     }
 
     fn integer_payload() -> Value eff [Fail[Error]] {

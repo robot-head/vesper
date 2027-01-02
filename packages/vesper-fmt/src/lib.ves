@@ -98,6 +98,8 @@ const NODE_SUGAR_CONTINUATION: u64 = 216;
 const NODE_SUGAR_HOLE: u64 = 217;
 const NODE_SUGAR_PAT: u64 = 218;
 const NODE_SUGAR_OPERATOR: u64 = 220;
+// An element or `if` branch of a `@view` body, and the body itself.
+const NODE_VIEW_ELEMENT: u64 = 219;
 const NODE_TAGGED_LITERAL: u64 = 223;
 const NODE_SURFACE_MACRO_DECL: u64 = 224;
 const NODE_SURFACE_MACRO_CALL: u64 = 225;
@@ -2118,8 +2120,9 @@ fn names_a_callee(in at: Atoms, word: u64) -> bool {
 
 // The attributes that mark the declaration after them: a lint level
 // (`@allow(name)`, `@warn(name)`, `@deny(name)`), `@must_inspect`,
-// `@trusted`, `@proof`, `@sentinel_packed` and `@stack_limit`. Each stands on a
-// line of its own.
+// `@trusted`, `@proof`, `@sentinel_packed`, `@stack_limit`, `@isr`,
+// `@svd_pac`, `@xdp_prog`, `@btf_core` and `@lsm_prog`. Each stands on a line
+// of its own.
 const ATTRIBUTE_ALLOW: Str = "allow";
 const ATTRIBUTE_WARN: Str = "warn";
 const ATTRIBUTE_DENY: Str = "deny";
@@ -2129,6 +2132,13 @@ const ATTRIBUTE_TRUSTED: Str = "trusted";
 const ATTRIBUTE_PROOF: Str = "proof";
 const ATTRIBUTE_SENTINEL_PACKED: Str = "sentinel_packed";
 const ATTRIBUTE_STACK_LIMIT: Str = "stack_limit";
+const ATTRIBUTE_XDP: Str = "xdp_prog";
+const ATTRIBUTE_BTF: Str = "btf_core";
+const ATTRIBUTE_WIRE_GRAMMAR: Str = "wire_grammar";
+const ATTRIBUTE_ISR: Str = "isr";
+const ATTRIBUTE_LSM: Str = "lsm_prog";
+const ATTRIBUTE_SVD_PAC: Str = "svd_pac";
+const ATTRIBUTE_VIEW: Str = "view";
 
 fn declaration_attribute(in src: Slice[u8], s: u64, e: u64) -> bool {
     text_is(in src, s, e, in ATTRIBUTE_ALLOW.as_bytes())
@@ -2140,6 +2150,13 @@ fn declaration_attribute(in src: Slice[u8], s: u64, e: u64) -> bool {
         || text_is(in src, s, e, in ATTRIBUTE_PROOF.as_bytes())
         || text_is(in src, s, e, in ATTRIBUTE_SENTINEL_PACKED.as_bytes())
         || text_is(in src, s, e, in ATTRIBUTE_STACK_LIMIT.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_XDP.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_BTF.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_WIRE_GRAMMAR.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_ISR.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_LSM.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_SVD_PAC.as_bytes())
+        || text_is(in src, s, e, in ATTRIBUTE_VIEW.as_bytes())
 }
 
 // `Tagged`: how a tagged sugar call lays out its braces. `TAG_NO`: not a
@@ -2893,6 +2910,7 @@ const TAG_LATER: Str = "Later";
 const TAG_MODEL: Str = "model";
 const TAG_USE: Str = "use";
 const TAG_AS: Str = "as";
+const TAG_SUPPRESS: Str = "_";
 // How far before a bracket the `fn` of `fn f[T]` is.
 const FN_LOOKBEHIND: u64 = 2;
 // The fewest significant tokens before an import group's `{`: the module and `::`.
@@ -4283,8 +4301,7 @@ fn surface_nodes(inout w.{words}: Work, in ev: ChunkSeq[u32], in t: Tokens) -> C
             }
         } else if e >= EV_START_BASE {
             let kind = e -% EV_START_BASE;
-            let tracked = (kind >= NODE_SUGAR_ITEM && kind <= NODE_SUGAR_PAT)
-                || (kind >= NODE_SUGAR_OPERATOR && kind <= NODE_SURFACE_MACRO_ARG);
+            let tracked = kind >= NODE_SUGAR_ITEM && kind <= NODE_SURFACE_MACRO_ARG;
             if tracked {
                 open.push(Option::Some(r#out.len()));
                 r#out.push(kind);
@@ -4566,6 +4583,38 @@ fn node_word(in nodes: Slice[u64], i: u64) -> u64 {
     nodes.try_get(i).unwrap_or(0)
 }
 
+// Each element of a `@view` body starts a line, and each brace that closes
+// elements stands on its own. `start..end` are the atoms of one
+// `NODE_VIEW_ELEMENT`: a body, an element or an `if` branch.
+fn view_element(inout at: Atoms, in src: Slice[u8], start: u64, end: u64) {
+    // The body itself starts with its `{`, and `else if` stays on a line.
+    if akind(in at, start) != K_L_BRACE {
+        let before = previous_code(in at, start);
+        if !atom_is(in at, in src, before, in "else") {
+            set_gap(inout at, start, G_HARD, 0);
+        }
+    }
+    for i in (start +% 1)..end {
+        if akind(in at, i) != K_R_BRACE || akind(in at, i -% 1) == K_L_BRACE {
+            continue;
+        }
+        if i +% 1 == end || atom_is(in at, in src, Option::Some(i +% 1), in "else") {
+            set_gap(inout at, i, G_HARD, 0);
+        }
+    }
+}
+
+fn atom_is(in at: Atoms, in src: Slice[u8], atom: Option[u64], in word: Str) -> bool {
+    match atom {
+        Option::Some(i) => {
+            let s = w32(in at.start.as_slice(), i);
+            let e = w32(in at.end.as_slice(), i);
+            text_is(in src, s, e, in word.as_bytes())
+        },
+        Option::None => false,
+    }
+}
+
 // `sugar_layout::annotate`.
 fn annotate(
     inout w.{flags}: Work,
@@ -4606,6 +4655,8 @@ fn annotate(
             if follows(in at, pc, K_R_BRACE) {
                 set_gap(inout at, start, G_HARD, 0);
             }
+        } else if kind == NODE_VIEW_ELEMENT {
+            view_element(inout at, in src, start, end);
         } else if kind == NODE_SUGAR_HOLE {
             // In a typed hole the sort is the final token: `$name:sort`.
             if akind(in at, end -% 1) == K_LOWER && end >= 2 && akind(in at, end -% 2) == K_COLON {
@@ -5621,14 +5672,13 @@ pub fn format_items(
 
 // ---------------------------------------------------------------- imports
 
-// A module's run of `use` statements is rewritten before it is laid out: the
-// statements that import from one module merge into one, a one-name import
-// drops its braces, and the names and then the modules sort by their bytes,
-// so two branches that add an import only conflict when they add the same
-// one. A run is the statements that follow each other without a blank line
-// or a comment between them; a statement with a comment right above it or on
-// its line, and every statement that is not a plain `use path::{names};`
-// (`pub use`, nested groups, `use model`), is left where it is.
+// A module's run of private ordinary imports is rewritten before layout.
+// Imports sharing a prefix merge. Exact explicit entries sort by name and
+// alias ahead of a trailing rest; an explicit entry (including an exclusion)
+// must never disappear into the rest. A single entry loses its braces.
+// Runs end at blank lines, comments or any non-private-import statement.
+// An attached comment, nested imports, `pub use` and `use model` stay put.
+// Syntax imports are not yet admitted by the compiler parser.
 
 const CMP_EQUAL: u8 = 0;
 const CMP_LESS: u8 = 1;
@@ -5642,9 +5692,9 @@ const AS_AT: u64 = 1;
 const ALIAS_AT: u64 = 2;
 
 // The recorded statements: `first` and `last` are the token indices of
-// `use` and `;`, `module` is where the module path's bytes (the tokens
-// without whitespace) are in `arena`, and the items are rows of `name` and
-// `alias` byte ranges of `arena` (an alias of no bytes is none).
+// `use` and `;`, `module` points to the prefix bytes in `arena`, and each item has a
+// `rest` flag and `name` / `alias` byte ranges of `arena` (no alias bytes
+// means none). The explicit alias `_` is an ordinary nonempty alias span.
 struct Uses {
     arena: ChunkSeq[u8],
     first: ChunkSeq[u32],
@@ -5655,6 +5705,7 @@ struct Uses {
     module_len: ChunkSeq[u32],
     item_first: ChunkSeq[u32],
     item_count: ChunkSeq[u32],
+    rest: ChunkSeq[u8],
     name_off: ChunkSeq[u32],
     name_len: ChunkSeq[u32],
     alias_off: ChunkSeq[u32],
@@ -5672,6 +5723,7 @@ fn uses_new() -> Uses {
         module_len: ChunkSeq::new[u32](),
         item_first: ChunkSeq::new[u32](),
         item_count: ChunkSeq::new[u32](),
+        rest: ChunkSeq::new[u8](),
         name_off: ChunkSeq::new[u32](),
         name_len: ChunkSeq::new[u32](),
         alias_off: ChunkSeq::new[u32](),
@@ -5806,8 +5858,13 @@ fn compare_bytes(in a: Slice[u8], ao: u64, al: u64, bo: u64, bl: u64) -> u8 {
     }
 }
 
-// Items order by name, then alias.
+// Explicit entries order by name, then alias; rest entries sort last.
 fn compare_items(in u: Uses, x: u64, y: u64) -> u8 {
+    let xr = byte_at8(in u.rest.as_slice(), x);
+    let yr = byte_at8(in u.rest.as_slice(), y);
+    if xr != yr {
+        return if xr < yr { CMP_LESS } else { CMP_GREATER };
+    }
     let arena = u.arena.as_slice();
     let names = compare_bytes(
         in arena,
@@ -5895,7 +5952,8 @@ fn record_use(
             || k == K_SLASH
             || k == K_INT
             || k == K_COLON_COLON
-            || k == K_SELF_KW)
+            || k == K_SELF_KW
+            || k == K_DOT_DOT)
         {
             return false;
         }
@@ -5912,8 +5970,7 @@ fn record_use(
             return false;
         }
     }
-    // The module path ends before the `::` that opens the braces or that
-    // precedes the one name.
+    // The module prefix ends at the final `::` before the target.
     let mut found: Option[u64] = Option::None;
     if let Option::Some(open) = brace {
         if close != Option::Some(m -% 1) || open < IMPORT_PREFIX_MIN {
@@ -5934,11 +5991,16 @@ fn record_use(
     };
     // A module path is written without spaces (`@a/b::c`); spaced tokens
     // (`@a/b c::`) are a syntax error that joining them would hide.
-    for j in 1..(separator +% 1) {
-        let before = w32(in sig.as_slice(), j -% 1);
+    for j in 0..(separator +% 1) {
         let here = w32(in sig.as_slice(), j);
-        if tok_end(in t, before) != tok_start(in t, here) {
+        if tok_kind(in t, here) == K_DOT_DOT {
             return false;
+        }
+        if j > 0 {
+            let before = w32(in sig.as_slice(), j -% 1);
+            if tok_end(in t, before) != tok_start(in t, here) {
+                return false;
+            }
         }
     }
     // The item ranges of `sig`.
@@ -5970,7 +6032,21 @@ fn record_use(
         let a = w32(in starts.as_slice(), r);
         let b = w32(in ends.as_slice(), r);
         let width = b -% a;
-        if a >= b || !import_name(in t, w32(in sig.as_slice(), a)) {
+        if a >= b {
+            return false;
+        }
+        let head = w32(in sig.as_slice(), a);
+        if tok_kind(in t, head) == K_DOT_DOT {
+            // The grammar admits one bare rest, only as the last entry.
+            // Do not repair an invalid statement by sorting or deduplicating.
+            if width != 1 || (r +% 1) != starts.len() {
+                return false;
+            }
+            continue;
+        }
+        if !import_name(in t, head)
+            || text_is(in src, tok_start(in t, head), tok_end(in t, head), TAG_SUPPRESS.as_bytes())
+        {
             return false;
         }
         if width != 1 {
@@ -6001,7 +6077,15 @@ fn record_use(
     for r in 0..starts.len() {
         let a = w32(in starts.as_slice(), r);
         let b = w32(in ends.as_slice(), r);
-        let name_at = arena_token(inout u.arena, in src, in t, w32(in sig.as_slice(), a));
+        let head = w32(in sig.as_slice(), a);
+        u.rest.push(
+            if tok_kind(in t, head) == K_DOT_DOT {
+                1
+            } else {
+                0
+            }
+        );
+        let name_at = arena_token(inout u.arena, in src, in t, head);
         u.name_off.push(wrapping_u32(name_at));
         u.name_len.push(wrapping_u32(u.arena.len() -% name_at));
         if (b -% a) == ALIASED_TOKENS {
@@ -7713,6 +7797,71 @@ pub fn recovery_formatted(in r: RecoveryFormat) -> u64 {
 }
 
 test {
+    // The lexical normalizer is also tested independently of layout;
+    // the public format path must pass the parser gate separately.
+    fn normalized_imports_as(in original: Str, in expected: Str) -> bool {
+        handle Fail[FmtFail] in {
+            let input = original.as_bytes();
+            let want = expected.as_bytes();
+            let tokens = lex_hard(in input);
+            let mut w = work_new(1 << 20);
+            let changed = normalize_uses(in input, in tokens, inout w);
+            let same = if changed.is_empty() {
+                input.eq(in want)
+            } else {
+                changed.as_slice().eq(in want)
+            };
+            let canonical = lex_hard(in want);
+            same && normalize_uses(in want, in canonical, inout w).is_empty()
+        } with {
+            return ok => ok,
+            raise(_e, _) => false,
+        }
+    }
+
+    fn test_rest_import_normalization_keeps_explicit_entries() -> bool {
+        normalized_imports_as(
+            in "use @z/b::..;\nuse @a/b::{x as _, y as z, ..};\nuse @a/b::x;\nuse @a/b::{..,};\nuse @z/b::{..};\n",
+            in "use @a/b::{x, x as _, y as z, ..};\nuse @z/b::..;\n",
+        )
+            && normalized_imports_as(
+                in "use super::..;\nuse self::module::{y, ..};\nuse self::module::x;\n",
+                in "use self::module::{x, y, ..};\nuse super::..;\n",
+            )
+            && normalized_imports_as(in "use @a/b::{..,};\n", in "use @a/b::..;\n")
+    }
+
+    fn test_rest_import_normalization_keeps_run_boundaries() -> bool {
+        let source = "use @a/b::..;\n// attached\nuse @a/b::{y, x, ..};\npub use self::m::{z, y};\nuse model @a/b::Order;\ntest { use @a/b::{z, y, ..}; }\nuse @a/b::x;\n\nuse @a/b::..;\n";
+        normalized_imports_as(in source, in source)
+            && normalized_imports_as(
+                in "use @a/b::z;\nuse @a/b::..; // attached\nuse @a/b::x;\n",
+                in "use @a/b::z;\nuse @a/b::..; // attached\nuse @a/b::x;\n",
+            )
+            && normalized_imports_as(
+                in "use @a/b::x;\nuse sugar @a/b::..;\nuse @a/b::..;\n",
+                in "use @a/b::x;\nuse sugar @a/b::..;\nuse @a/b::..;\n",
+            )
+    }
+
+    fn test_rest_import_normalization_does_not_repair_invalid_grammar() -> bool {
+        let bad = "use @a/b::a;\nuse @a/b::{.., x};\nuse @a/b::{x, .., ..};\nuse @a/b::{.. as x};\nuse @a/b::..::x;\nuse @a/b::_;\nuse @a/b::b;\n";
+        normalized_imports_as(in bad, in bad)
+    }
+
+    fn test_view_elements_start_their_own_lines() -> bool {
+        let src = "@view fn page()->View[Msg]{VStack{Text(a) if b{Text(c)}else{}}}\n";
+        let expected = "@view\nfn page() -> View[Msg] {\n    VStack {\n        Text(a)\n        if b {\n            Text(c)\n        } else {}\n    }\n}\n";
+        handle Fail[FmtFail] in {
+            format(in src, 65536, 65536, 4096, 65536, 64, 1000000)
+                .as_slice()
+                .eq(in expected.as_bytes())
+        } with {
+            return same => same,
+            raise(_e, _) => false,
+        }
+    }
+
     fn test_proof_conservation_includes_the_extent_of_an_annotation() -> bool {
         let original = "// @verify requires n > 1\r\n// @verify     && n < 8\r\n";
         let aligned = "\t// @verify requires n > 1\r\n\t// @verify     && n < 8\r\n";

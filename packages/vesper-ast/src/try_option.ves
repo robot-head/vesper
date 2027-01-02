@@ -2059,6 +2059,170 @@ fn rewrite_sequence_swap(inout r: Rewrite, id: u32, node: ExprNode) {
     return_vector[u32](inout r.scratch.ids, sink lets);
 }
 
+// Whether some call of `a` may be rewritten by `distinct_groups` or `seq_swap`.
+pub fn calls_borrow_elements(in a: Ast) -> bool {
+    for i in 0..a.exprs.len() {
+        if let Option::Some(node) = a.exprs.at(i) {
+            if node.kind == EX_CALL && call_borrows_elements(in a, node) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// Whether the call `node` may be what `distinct_groups` or `seq_swap`
+// rewrites: `xs.swap(i, j)`, or at least two element arguments one of which
+// is not `in`, with an index that is no literal and no group's name.
+pub fn call_borrows_elements(in a: Ast, node: ExprNode) -> bool {
+    let callee = expr_at(in a, node.a);
+    let total = list_len(in a, node.c);
+    if callee.kind == EX_FIELD
+        && total == SWAP_OPERANDS
+        && symbol_eq(in a, callee.b, in SWAP_NAME)
+    {
+        return true;
+    }
+    let mut borrows: u64 = 0;
+    let mut writes = false;
+    let mut dynamic = false;
+    let mut grouped = false;
+    for i in 0..total {
+        let arg_id = list_at(in a, node.c, i);
+        if let Option::Some(arg) = a.args.get(idx_from_raw[ArgNode](arg_id)) {
+            let e = expr_at(in a, arg.expr);
+            if arg.explicit && e.kind == EX_INDEX {
+                let index = expr_at(in a, e.b);
+                borrows = borrows +% 1;
+                if arg.pass != IN_PASS {
+                    writes = true;
+                }
+                if index.kind != EX_LITERAL {
+                    dynamic = true;
+                }
+                if index.kind == EX_NAME && is_distinct_name(in a, index.a) {
+                    grouped = true;
+                }
+            }
+        }
+    }
+    borrows >= MIN_GROUP_MEMBERS && writes && dynamic && !grouped
+}
+
+// The index operator of an interval `xs[lo..hi]`.
+const OP_RANGE: Str = "..";
+
+// Whether `e` is written `xs[i]`, an element of a place and no interval.
+fn written_element(in r: Rewrite, e: ExprNode) -> bool {
+    if e.kind != EX_INDEX || place_root(in r.ast, e.a) == none() {
+        return false;
+    }
+    let index = expr_at(in r.ast, e.b);
+    index.kind != EX_RANGE
+        && !(index.kind == EX_BINARY && symbol_eq(in r.ast, index.a, in OP_RANGE))
+}
+
+// `a` in which each call that borrows two elements of one sequence has the
+// indices bound to a distinct group (`distinct_groups`). This reads the program
+// as written, before any typing: an explicit argument `xs[i]` borrows an
+// element whatever the type of `xs`. `after` is past every span the module's
+// checked world uses. None when there is nothing to rewrite. A build lowers
+// `xs.swap(i, j)` itself.
+pub fn desugar_element_groups(in a: Ast, after: u64) -> Option[Ast] {
+    if !calls_borrow_elements(in a) {
+        return Option::None;
+    }
+    let mut ast = ast_clone_in_heap(in a);
+    let some = ast.names.intern(in OPTION_SOME).id();
+    let absent = ast.names.intern(in OPTION_NONE).id();
+    let field = ast.names.intern(in PAYLOAD_FIELD).id();
+    let mut r = Rewrite {
+        scratch: work_vectors(),
+        ast,
+        tries: ChunkSeq::new[u64](),
+        updates: ChunkSeq::new[u64](),
+        views: ChunkSeq::new[u64](),
+        as_slice: 0,
+        elements: ChunkSeq::new[u64](),
+        inouts: ChunkSeq::new[u32](),
+        lent: ChunkSeq::new[u32](),
+        pass: after,
+        next: after,
+        count: 0,
+        some,
+        absent,
+        ok: some,
+        err: absent,
+        field,
+    };
+    let total = r.ast.exprs.len();
+    for id in 0..total {
+        let node = expr_at(in r.ast, n32(id));
+        if node.kind != EX_CALL || !call_borrows_elements(in r.ast, node) {
+            continue;
+        }
+        r.elements.clear();
+        for i in 0..list_len(in r.ast, node.c) {
+            let arg_id = list_at(in r.ast, node.c, i);
+            if let Option::Some(arg) = r.ast.args.get(idx_from_raw[ArgNode](arg_id)) {
+                let e = expr_at(in r.ast, arg.expr);
+                if written_element(in r, e) {
+                    push_element_fact(
+                        inout r.elements,
+                        FACT_ELEMENT,
+                        widen_u64(e.start),
+                        widen_u64(e.end),
+                        0,
+                    );
+                }
+            }
+        }
+        distinct_groups(inout r, n32(id), node);
+    }
+    if r.count == 0 {
+        return Option::None;
+    }
+    Option::Some(sink r.ast)
+}
+
+// The group and the member that the distinct index name `text` spells, or none
+// when it is no such name.
+pub fn distinct_member(in text: Slice[u8]) -> Option[(u64, u64)] {
+    let prefix = DISTINCT_PREFIX.as_bytes();
+    if text.len() <= prefix.len() {
+        return Option::None;
+    }
+    for i in 0..prefix.len() {
+        if text.try_get(i) != prefix.try_get(i) {
+            return Option::None;
+        }
+    }
+    let mut group: u64 = 0;
+    let mut member: u64 = 0;
+    let mut part: u64 = 0;
+    for i in prefix.len()..text.len() {
+        let byte = text.try_get(i).unwrap_or(0);
+        if byte < DIGIT_ZERO || byte > DIGIT_NINE {
+            part = part +% 1;
+            continue;
+        }
+        let digit = widen_u64(byte -% DIGIT_ZERO);
+        if part == GROUP_PART {
+            group = group *% DECIMAL +% digit;
+        } else if part == MEMBER_PART {
+            member = member *% DECIMAL +% digit;
+        }
+    }
+    Option::Some((group, member))
+}
+
+const DIGIT_ZERO: u8 = 48;
+const DIGIT_NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+// The numbers of a member name (`group_member`), after the pass.
+const GROUP_PART: u64 = 1;
+const MEMBER_PART: u64 = 2;
+
 // The names of the methods of `list` (methods of an impl, trait or
 // conformance) that take `inout self`.
 fn note_inout_methods(in a: Ast, list: u32, self_name: u32, inout acc: ChunkSeq[u32]) {

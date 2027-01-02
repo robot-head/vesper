@@ -831,39 +831,39 @@ fn push_zeros(inout bytes: ChunkSeq[u8], count: u64) {
 }
 
 struct OutputSections {
-    text: u64,
-    rodata: u64,
-    relro: u64,
-    data: u64,
-    bss: u64,
+    text: Option[u64],
+    rodata: Option[u64],
+    relro: Option[u64],
+    data: Option[u64],
+    bss: Option[u64],
 }
 
 fn empty_sections() -> OutputSections {
     OutputSections {
-        text: NO_SECTION,
-        rodata: NO_SECTION,
-        relro: NO_SECTION,
-        data: NO_SECTION,
-        bss: NO_SECTION,
+        text: Option::None,
+        rodata: Option::None,
+        relro: Option::None,
+        data: Option::None,
+        bss: Option::None,
     }
 }
 
 impl OutputSections {
     fn set(inout self, section: u64, ordinal: u64) {
         if section == SECTION_TEXT {
-            self.text = ordinal;
+            self.text = Option::Some(ordinal);
         } else if section == SECTION_RODATA {
-            self.rodata = ordinal;
+            self.rodata = Option::Some(ordinal);
         } else if section == SECTION_RELRO {
-            self.relro = ordinal;
+            self.relro = Option::Some(ordinal);
         } else if section == SECTION_DATA {
-            self.data = ordinal;
+            self.data = Option::Some(ordinal);
         } else if section == SECTION_BSS {
-            self.bss = ordinal;
+            self.bss = Option::Some(ordinal);
         }
     }
 
-    fn get(in self, section: u64) -> u64 {
+    fn get(in self, section: u64) -> Option[u64] {
         if section == SECTION_TEXT {
             self.text
         } else if section == SECTION_RODATA {
@@ -875,8 +875,14 @@ impl OutputSections {
         } else if section == SECTION_BSS {
             self.bss
         } else {
-            NO_SECTION
+            Option::None
         }
+    }
+
+    // The number of a section the object keeps: every writer sets the number
+    // of a section before it places a symbol or a relocation in it.
+    fn ordinal(in self, section: u64) -> u64 {
+        self.get(section).unwrap_or(0)
     }
 }
 
@@ -2041,7 +2047,7 @@ impl Module {
         let target = match rel.space {
             T::Function => rel.target < self.funcs.len(),
             T::Data => rel.target < self.datas.len(),
-            T::Libcall => rel.external() != NO_SECTION,
+            T::Libcall => rel.external().is_some(),
             T::KnownSymbol =>
                 (self.format == FORMAT_ELF && rel.target == self::reloc::ELF_GOT)
                     || (self.format == FORMAT_COFF && rel.target == self::reloc::COFF_TLS_INDEX),
@@ -2435,7 +2441,7 @@ impl Module {
     // Lays every defined function and data object out and reserves symbols
     // for the libcalls the code names: the number of libcalls named, or
     // NO_SECTION when a declaration is not defined or a packet is malformed.
-    fn place_all(in self, inout layout: Layout, inout placement: ChunkSeq[u64]) -> u64 {
+    fn place_all(in self, inout layout: Layout, inout placement: ChunkSeq[u64]) -> Option[u64] {
         let nfuncs = self.funcs.len();
         let data_base = 1 +% nfuncs;
         let libcall_base = data_base +% self.datas.len();
@@ -2446,7 +2452,7 @@ impl Module {
         let mut libcalls_used = 0;
         for f in self.funcs.as_slice() {
             if f.linkage != LINKAGE_IMPORT && !f.defined {
-                return NO_SECTION;
+                return Option::None;
             }
             for r in 0..f.relocs {
                 let at = (f.reloc +% r) *% RECORD_WORDS;
@@ -2456,8 +2462,7 @@ impl Module {
                     || kind == PACKET_EXPLICIT
                 {
                     let rel = self.relocation(at);
-                    let slot = rel.external();
-                    if slot != NO_SECTION {
+                    if let Option::Some(slot) = rel.external() {
                         placement[? slot] = 0;
                     }
                 }
@@ -2472,7 +2477,7 @@ impl Module {
         }
         for d in self.datas.as_slice() {
             if d.linkage != LINKAGE_IMPORT && !d.defined {
-                return NO_SECTION;
+                return Option::None;
             }
         }
         // Where each function and data object landed. Functions defined from
@@ -2519,7 +2524,7 @@ impl Module {
             }
             section_at = section_at +% 1;
         }
-        libcalls_used
+        Option::Some(libcalls_used)
     }
 
     // Local function-offset labels are bound to their containing section,
@@ -2707,7 +2712,7 @@ impl Module {
                 section: if imported {
                     NO_SECTION
                 } else {
-                    sections.get(SECTION_TEXT)
+                    sections.ordinal(SECTION_TEXT)
                 },
                 value: if imported {
                     0
@@ -2733,7 +2738,7 @@ impl Module {
                 section: if imported || placed == NO_SECTION {
                     NO_SECTION
                 } else {
-                    sections.get(placed)
+                    sections.ordinal(placed)
                 },
                 value: if imported {
                     0
@@ -2766,7 +2771,7 @@ impl Module {
                 name: texts.len(),
                 name_len: name.len(),
                 kind: MACHO_LOCAL,
-                section: sections.get(SECTION_TEXT),
+                section: sections.ordinal(SECTION_TEXT),
                 value: label.value,
             });
             texts.extend(in name.as_slice());
@@ -2805,14 +2810,17 @@ impl Module {
                 let at = (f.reloc +% r) *% RECORD_WORDS;
                 let rel = self.relocation(at);
                 let wire_type = macho_kind(rel.kind, self.aarch64);
-                let mut symbol = rel.symbol(nfuncs, self.datas.len(), in libcall_index);
+                let mut found = rel.symbol(nfuncs, self.datas.len(), in libcall_index);
                 if rel.space == T::FunctionOffset {
-                    symbol = anchor;
+                    found = Option::Some(anchor);
                     anchor = anchor +% 1;
                 }
                 let wire_type = match wire_type {
                     Option::Some(found) => found,
                     Option::None => return ChunkSeq::new[u8](),
+                };
+                let Option::Some(symbol) = found else {
+                    return ChunkSeq::new[u8]();
                 };
                 if symbol >= syms.len() {
                     return ChunkSeq::new[u8]();
@@ -2838,7 +2846,7 @@ impl Module {
                 } else {
                     MACHO_LENGTH_WORD
                 };
-                words.push(sections.get(SECTION_TEXT));
+                words.push(sections.ordinal(SECTION_TEXT));
                 words.push(place);
                 words.push(request);
                 words.push(
@@ -2875,7 +2883,7 @@ impl Module {
                         }
                         // The in-place addend.
                         layout.set_word(s, place, reloc.addend);
-                        words.push(sections.get(s));
+                        words.push(sections.ordinal(s));
                         words.push(place);
                         words.push(request);
                         words.push(
@@ -2996,7 +3004,10 @@ impl Module {
                 if rel.kind != K::X86GotPcRel4 {
                     continue;
                 }
-                let symbol = rel.symbol(nfuncs, ndatas, in libcall_index);
+                let found = rel.symbol(nfuncs, ndatas, in libcall_index);
+                let Option::Some(symbol) = found else {
+                    return ChunkSeq::new[u8]();
+                };
                 if symbol >= reference_of.len() {
                     return ChunkSeq::new[u8]();
                 }
@@ -3137,7 +3148,7 @@ impl Module {
                 if imported {
                     0
                 } else {
-                    sections.get(SECTION_TEXT)
+                    sections.ordinal(SECTION_TEXT)
                 },
                 COFF_FUNCTION_TYPE,
                 coff_storage(f.linkage),
@@ -3164,7 +3175,7 @@ impl Module {
                 if imported || placed == NO_SECTION {
                     0
                 } else {
-                    sections.get(placed)
+                    sections.ordinal(placed)
                 },
                 COFF_DATA_TYPE,
                 coff_storage(d.linkage),
@@ -3202,7 +3213,7 @@ impl Module {
                 symbol_names_at +% labels.len(),
                 name.len(),
                 label.value,
-                sections.get(SECTION_TEXT),
+                sections.ordinal(SECTION_TEXT),
                 COFF_DATA_TYPE,
                 COFF_STORAGE_STATIC,
             );
@@ -3219,7 +3230,7 @@ impl Module {
                 symbol_names_at +% start,
                 labels.len() -% start,
                 reference.offset,
-                sections.get(SECTION_RODATA),
+                sections.ordinal(SECTION_RODATA),
                 COFF_DATA_TYPE,
                 COFF_STORAGE_STATIC,
             );
@@ -3248,11 +3259,16 @@ impl Module {
                 let at = (f.reloc +% r) *% RECORD_WORDS;
                 let rel = self.relocation(at);
                 let wire = coff_kind(rel.kind);
-                let mut symbol = rel.symbol(nfuncs, ndatas, in libcall_index);
+                let mut found = rel.symbol(nfuncs, ndatas, in libcall_index);
                 if rel.space == T::FunctionOffset {
-                    symbol = anchor;
+                    found = Option::Some(anchor);
                     anchor = anchor +% 1;
-                } else if rel.kind == K::X86GotPcRel4 {
+                }
+                let Option::Some(named) = found else {
+                    return ChunkSeq::new[u8]();
+                };
+                let mut symbol = named;
+                if rel.space != T::FunctionOffset && rel.kind == K::X86GotPcRel4 {
                     let index = reference_of.try_get(symbol).unwrap_or(NO_SECTION);
                     if index >= references.len() {
                         return ChunkSeq::new[u8]();
@@ -3268,14 +3284,14 @@ impl Module {
                 }
                 let place = func_at.try_get(at_function).unwrap_or(0) +% rel.offset;
                 layout.set_field(SECTION_TEXT, place, rel.implicit(), rel.width());
-                words.push(sections.get(SECTION_TEXT) -% 1);
+                words.push(sections.ordinal(SECTION_TEXT) -% 1);
                 words.push(place);
                 words.push(symbol);
                 words.push(wire);
             }
             at_function = at_function +% 1;
         }
-        let pdata_index = (sections.get(SECTION_TEXT) +% 1) -% 1;
+        let pdata_index = (sections.ordinal(SECTION_TEXT) +% 1) -% 1;
         let mut row = 0;
         for frame in rows.as_slice() {
             for cell in 0..COFF_PDATA_ROW_WORDS {
@@ -3320,7 +3336,7 @@ impl Module {
                         return ChunkSeq::new[u8]();
                     }
                     layout.set_word(s, place, reloc.addend);
-                    words.push(sections.get(s) -% 1);
+                    words.push(sections.ordinal(s) -% 1);
                     words.push(place);
                     words.push(symbol);
                     words.push(COFF_ADDR64);
@@ -3328,7 +3344,7 @@ impl Module {
             }
             if s == SECTION_RODATA {
                 for reference in references.as_slice() {
-                    words.push(sections.get(s) -% 1);
+                    words.push(sections.ordinal(s) -% 1);
                     words.push(reference.offset);
                     words.push(reference.symbol);
                     words.push(COFF_ADDR64);
@@ -3438,10 +3454,9 @@ impl Module {
         // sections and data offsets. Each writer borrows the same four runs.
         let mut placement = take_vector[u64](inout work.words);
         let mut layout = new_layout();
-        let named = self.place_all(inout layout, inout placement);
-        if named == NO_SECTION {
+        let Option::Some(named) = self.place_all(inout layout, inout placement) else {
             return ChunkSeq::new[u8]();
-        }
+        };
         let funcs_at = EXTERNAL_COUNT;
         let sections_at = funcs_at +% nfuncs;
         let values_at = sections_at +% ndatas;
@@ -3653,10 +3668,10 @@ impl Module {
                 if rel.space == T::FunctionOffset {
                     anchor = anchor +% 1;
                 } else {
-                    let id = rel.symbol(nfuncs, ndatas, in libcall_index);
-                    if id == NO_SECTION {
+                    let found = rel.symbol(nfuncs, ndatas, in libcall_index);
+                    let Option::Some(id) = found else {
                         return ChunkSeq::new[u8]();
-                    }
+                    };
                     symbol = 1 +% id;
                 }
                 let wire = match wire {

@@ -15,6 +15,7 @@
 // binding. Every function is total: a virtual-clock overflow is a returned
 // outcome, never a raise.
 
+use @vesper-std/sugar::guard;
 use self::failure::{FailureTable, failure_table_clone, failure_table_new, failure_table_next};
 use self::json::canonical_json;
 use self::process::{
@@ -188,11 +189,27 @@ pub fn link_state_clone(in l: LinkState) -> LinkState {
     LinkState { params: l.params, rng: l.rng, bad: l.bad, departures, head: 0 }
 }
 
+fn same_link_params(a: LinkParams, b: LinkParams) -> bool {
+    a.base_delay_ns == b.base_delay_ns
+        && a.has_gilbert_elliott == b.has_gilbert_elliott
+        && a.good_to_bad_ppm == b.good_to_bad_ppm
+        && a.bad_to_good_ppm == b.bad_to_good_ppm
+        && a.loss_good_ppm == b.loss_good_ppm
+        && a.loss_bad_ppm == b.loss_bad_ppm
+        && a.loss_ppm == b.loss_ppm
+        && a.duplicate_ppm == b.duplicate_ppm
+        && a.has_reorder == b.has_reorder
+        && a.reorder_ppm == b.reorder_ppm
+        && a.reorder_extra_delay_ns == b.reorder_extra_delay_ns
+        && a.buffer_packets == b.buffer_packets
+        && a.rate_bytes_per_sec == b.rate_bytes_per_sec
+}
+
 // The same state: configuration, generator, chain state and queue.
 pub fn link_state_same(in a: LinkState, in b: LinkState) -> bool {
     let na = a.departures.len() -% a.head;
     let nb = b.departures.len() -% b.head;
-    if a.rng != b.rng || a.bad != b.bad || na != nb {
+    if !same_link_params(a.params, b.params) || a.rng != b.rng || a.bad != b.bad || na != nb {
         return false;
     }
     for i in 0..na {
@@ -1985,13 +2002,11 @@ pub fn sim_validate_warp_flow(
     if !fit || bursts == 0 || burst_packets == 0 {
         return (FLOW_ERR_FRAME_OR_BURSTS, acc_packets);
     }
-    let count = match mul_u64(bursts, widen_u64(burst_packets)) {
-        Option::Some(c) => c,
-        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    guard let Option::Some(count) = mul_u64(bursts, widen_u64(burst_packets)) else {
+        return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
     };
-    let next_acc = match add(acc_packets, count) {
-        Option::Some(n) => n,
-        Option::None => return (FLOW_ERR_COUNT_OVERFLOW, acc_packets),
+    guard let Option::Some(next_acc) = add(acc_packets, count) else {
+        return (FLOW_ERR_COUNT_OVERFLOW, acc_packets);
     };
     let last_ok = match mul_u64(bursts -% 1, burst_interval_ns) {
         Option::Some(span) => match add(span, start_ns) {
@@ -2286,4 +2301,85 @@ pub fn sim_should_cancel_on_submission(
     submissions: u64,
 ) -> bool {
     has_cancel && cancel_after == submissions
+}
+
+test {
+    // 0 is the original configuration; each other variant changes exactly one field.
+    const LINK_VARIANTS: u64 = 13;
+
+    fn comparison_params(variant: u64) -> LinkParams {
+        LinkParams {
+            base_delay_ns: if variant == 1 { 6 } else { 5 },
+            has_gilbert_elliott: if variant == 2 { false } else { true },
+            good_to_bad_ppm: if variant == 3 { 1 } else { 0 },
+            bad_to_good_ppm: if variant == 4 { 1 } else { 0 },
+            loss_good_ppm: if variant == 5 { 1 } else { 0 },
+            loss_bad_ppm: if variant == 6 { 1 } else { 0 },
+            loss_ppm: if variant == 7 { 1 } else { 0 },
+            duplicate_ppm: if variant == 8 { 1 } else { 0 },
+            has_reorder: if variant == 9 { false } else { true },
+            reorder_ppm: if variant == 10 { 1 } else { 0 },
+            reorder_extra_delay_ns: if variant == 11 { 4 } else { 3 },
+            buffer_packets: if variant == 12 { 5 } else { 4 },
+            rate_bytes_per_sec: if variant == 13 { 500000000 } else { 1000000000 },
+        }
+    }
+
+    fn test_link_comparison_includes_configuration() -> bool {
+        let original = link_state_new(comparison_params(0), 1, in "wan");
+        for variant in 1..(LINK_VARIANTS +% 1) {
+            let changed = link_state_new(comparison_params(variant), 1, in "wan");
+            if link_state_same(in original, in changed)
+                || link_state_same(in changed, in original)
+            {
+                return false;
+            }
+            let cloned = link_state_clone(in changed);
+            if !link_state_same(in changed, in cloned) {
+                return false;
+            }
+        }
+        link_state_same(in original, in link_state_clone(in original))
+    }
+
+    fn test_link_comparison_normalizes_queue_prefix() -> bool {
+        let params = comparison_params(0);
+        let mut link = link_state_new(params, 1, in "wan");
+        for _ in 0..4 {
+            let _ = link_state_transmit(inout link, 0, 0, 10);
+        }
+        let _ = link_state_transmit(inout link, 15, 15, 10);
+        let clone = link_state_clone(in link);
+        link_state_queued_at(in link, 15) == 4
+            && link_state_same(in link, in clone)
+            && link_state_same(in clone, in link)
+    }
+
+    fn test_link_comparison_keeps_dynamic_state() -> bool {
+        let params = comparison_params(0);
+        let mut a = link_state_new(params, 1, in "wan");
+        let mut b = link_state_clone(in a);
+        if !link_state_same(in a, in b) {
+            return false;
+        }
+        let _ = link_state_duplicates(inout a);
+        if link_state_same(in a, in b) {
+            return false;
+        }
+        let _ = link_state_duplicates(inout b);
+        let first = link_state_transmit(inout a, 0, 0, 10);
+        if link_state_same(in a, in b) {
+            return false;
+        }
+        let second = link_state_transmit(inout b, 0, 0, 10);
+        if first != second || !link_state_same(in a, in b) {
+            return false;
+        }
+        let mut slower = link_state_new(comparison_params(1), 1, in "wan");
+        let _ = link_state_duplicates(inout slower);
+        let slower_out = link_state_transmit(inout slower, 0, 0, 10);
+        first == TransmitOutcome::Arrived(false, 10, 0, 15)
+            && slower_out == TransmitOutcome::Arrived(false, 10, 0, 16)
+            && !link_state_same(in a, in slower)
+    }
 }

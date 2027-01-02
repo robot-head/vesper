@@ -1,0 +1,468 @@
+// Module paxos of @vesper/chorus (see lib.ves): one server of a Multi-Paxos
+// log. A server only turns messages and its owner's timeouts into messages, so
+// the owner keeps time, carries the messages and decides what survives a crash:
+// `promised` and the accepted log have to, the rest need not.
+//
+// A leader runs the first phase once for every slot it does not know to be
+// chosen, adopts in each the value accepted under the highest ballot, fills the
+// gaps with `PAXOS_NOOP`, and then runs the second phase for one value a slot.
+
+// The value that fills a slot no one's value reached.
+pub const PAXOS_NOOP: u64 = 0;
+// Ballots are a round times this, plus the server, plus one, so no two servers
+// share a ballot and 0 is no ballot.
+pub const PAXOS_MAX_SERVERS: u64 = 16;
+// The most chosen values one answer to a server that is behind carries.
+const CATCH_UP_SLOTS: u64 = 16;
+
+pub copy enum PaxosRole {
+    PxFollower,
+    PxCandidate,
+    PxLeader,
+}
+
+pub copy enum PaxosKind {
+    // First phase: `slot` is the first one asked about.
+    PxPrepare,
+    // Its grant, with what the server accepted from `slot` on.
+    PxPromise,
+    // Second phase: `value` for `slot`.
+    PxAccept,
+    PxAccepted,
+    // The server promised `ballot`, which is higher than the one refused.
+    PxNack,
+    // A leader is alive and knows the first `slot` slots chosen.
+    PxBeat,
+    // The answer of a server that knows fewer: the first `slot`.
+    PxBehind,
+    // `value` is chosen for `slot`.
+    PxChosen,
+}
+
+// A value a server accepted, and under which ballot.
+pub copy struct PaxosAccepted {
+    pub slot: u64,
+    pub ballot: u64,
+    pub value: u64,
+}
+
+pub struct PaxosMsg {
+    pub kind: PaxosKind,
+    pub from: u64,
+    pub to: u64,
+    pub ballot: u64,
+    pub slot: u64,
+    pub value: u64,
+    // Only a promise carries any.
+    pub accepted: ChunkSeq[PaxosAccepted],
+}
+
+// What a server holds for one slot.
+pub copy struct PaxosSlot {
+    // What it accepted, under ballot `ballot`, or ballot 0.
+    pub ballot: u64,
+    pub value: u64,
+    // What the slot's chosen value is, once it knows.
+    pub chosen: Option[u64],
+    // The highest ballot among the promises of its campaign, and its value.
+    best_ballot: u64,
+    best_value: u64,
+    // Who accepted its proposal, one bit a server.
+    acks: u64,
+}
+
+pub struct PaxosServer {
+    pub id: u64,
+    servers: u64,
+    quorum: u64,
+    pub role: PaxosRole,
+    pub promised: u64,
+    // The ballot it campaigns or leads under.
+    ballot: u64,
+    // The highest ballot it has heard of.
+    seen: u64,
+    promises: u64,
+    pub slots: ChunkSeq[PaxosSlot],
+    // How many of the first slots it knows to be chosen.
+    pub known: u64,
+    // The slot the next proposal takes.
+    next: u64,
+    // Slots it learned the value of since its owner last looked.
+    pub learned: ChunkSeq[u64],
+    // It was told two values for one slot.
+    pub conflict: bool,
+}
+
+// Server `id` of `servers`, where `quorum` of them decide: a majority, unless
+// the owner means to show what a smaller one breaks.
+pub fn paxos_new(id: u64, servers: u64, quorum: u64) -> PaxosServer {
+    PaxosServer {
+        id,
+        servers,
+        quorum,
+        role: PaxosRole::PxFollower,
+        promised: 0,
+        ballot: 0,
+        seen: 0,
+        promises: 0,
+        slots: ChunkSeq::new[PaxosSlot](),
+        known: 0,
+        next: 0,
+        learned: ChunkSeq::new[u64](),
+        conflict: false,
+    }
+}
+
+fn empty_slot() -> PaxosSlot {
+    PaxosSlot {
+        ballot: 0,
+        value: PAXOS_NOOP,
+        chosen: Option::None,
+        best_ballot: 0,
+        best_value: PAXOS_NOOP,
+        acks: 0,
+    }
+}
+
+fn slot_of(in slots: Slice[PaxosSlot], at: u64) -> PaxosSlot {
+    slots.try_get(at).unwrap_or(empty_slot())
+}
+
+fn put_slot(inout server.{slots}: PaxosServer, at: u64, slot: PaxosSlot) {
+    while server.slots.len() <= at {
+        server.slots.push(empty_slot());
+    }
+    let _ = server.slots.try_set(at, slot);
+}
+
+fn bit(server: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(server))
+}
+
+fn members(set: u64) -> u64 {
+    let mut left = set;
+    let mut count: u64 = 0;
+    while left != 0 {
+        left = left & (left -% 1);
+        count = count +% 1;
+    }
+    count
+}
+
+fn message(from: u64, to: u64, kind: PaxosKind, ballot: u64, slot: u64, value: u64) -> PaxosMsg {
+    PaxosMsg { kind, from, to, ballot, slot, value, accepted: ChunkSeq::new[PaxosAccepted]() }
+}
+
+// The message to every other server.
+fn broadcast(
+    in server: PaxosServer,
+    kind: PaxosKind,
+    ballot: u64,
+    slot: u64,
+    value: u64,
+    inout r#out: ChunkSeq[PaxosMsg],
+) {
+    for to in 0..server.servers {
+        if to != server.id {
+            r#out.push(message(server.id, to, kind, ballot, slot, value));
+        }
+    }
+}
+
+fn learn(inout server.{conflict, known, learned, slots}: PaxosServer, at: u64, value: u64) {
+    let mut slot = slot_of(in server.slots.as_slice(), at);
+    match slot.chosen {
+        Option::Some(held) => {
+            if held != value {
+                server.conflict = true;
+            }
+        },
+        Option::None => {
+            slot.chosen = Option::Some(value);
+            put_slot(inout server, at, slot);
+            server.learned.push(at);
+            while slot_of(in server.slots.as_slice(), server.known).chosen.is_some() {
+                server.known = server.known +% 1;
+            }
+        },
+    }
+}
+
+// Choose the slot's proposal once a quorum has accepted it.
+fn tally(inout server: PaxosServer, at: u64, inout r#out: ChunkSeq[PaxosMsg]) {
+    let slot = slot_of(in server.slots.as_slice(), at);
+    if slot.chosen.is_none() && members(slot.acks) >= server.quorum {
+        learn(inout server, at, slot.value);
+        broadcast(in server, PaxosKind::PxChosen, server.ballot, at, slot.value, inout r#out);
+    }
+}
+
+// Accept `value` for the slot as leader and ask the others to.
+fn put_forward(inout server: PaxosServer, at: u64, value: u64, inout r#out: ChunkSeq[PaxosMsg]) {
+    let mut slot = slot_of(in server.slots.as_slice(), at);
+    slot.ballot = server.ballot;
+    slot.value = value;
+    slot.acks = bit(server.id);
+    put_slot(inout server, at, slot);
+    broadcast(in server, PaxosKind::PxAccept, server.ballot, at, value, inout r#out);
+    tally(inout server, at, inout r#out);
+}
+
+// Count a promise's value for a slot: the highest ballot's wins.
+fn weigh(inout server.{slots}: PaxosServer, found: PaxosAccepted) {
+    let mut slot = slot_of(in server.slots.as_slice(), found.slot);
+    if found.ballot > slot.best_ballot {
+        slot.best_ballot = found.ballot;
+        slot.best_value = found.value;
+        put_slot(inout server, found.slot, slot);
+    }
+}
+
+// Lead once a quorum has promised: finish what may have been chosen.
+fn take_lead(inout server: PaxosServer, inout r#out: ChunkSeq[PaxosMsg]) {
+    if server.role != PaxosRole::PxCandidate || members(server.promises) < server.quorum {
+        return;
+    }
+    server.role = PaxosRole::PxLeader;
+    let end = server.slots.len();
+    server.next = if end > server.known {
+        end
+    } else {
+        server.known
+    };
+    for at in server.known..server.next {
+        let slot = slot_of(in server.slots.as_slice(), at);
+        let value = match slot.chosen {
+            Option::Some(chosen) => chosen,
+            Option::None => slot.best_value,
+        };
+        put_forward(inout server, at, value, inout r#out);
+    }
+}
+
+// Ask to lead, under a ballot higher than any heard of. A leader that hears of
+// no other has no reason to.
+pub fn paxos_campaign(inout server: PaxosServer, inout r#out: ChunkSeq[PaxosMsg]) {
+    let highest = if server.seen > server.promised {
+        server.seen
+    } else {
+        server.promised
+    };
+    let round = highest / PAXOS_MAX_SERVERS +% 1;
+    server.ballot = round *% PAXOS_MAX_SERVERS +% server.id +% 1;
+    server.promised = server.ballot;
+    server.role = PaxosRole::PxCandidate;
+    server.promises = bit(server.id);
+    for at in 0..server.slots.len() {
+        let mut slot = slot_of(in server.slots.as_slice(), at);
+        slot.best_ballot = slot.ballot;
+        slot.best_value = slot.value;
+        slot.acks = 0;
+        put_slot(inout server, at, slot);
+    }
+    broadcast(
+        in server,
+        PaxosKind::PxPrepare,
+        server.ballot,
+        server.known,
+        PAXOS_NOOP,
+        inout r#out,
+    );
+    take_lead(inout server, inout r#out);
+}
+
+// Put `value` in the next slot. False unless it leads and the slot is below
+// `limit`.
+pub fn paxos_propose(
+    inout server: PaxosServer,
+    value: u64,
+    limit: u64,
+    inout r#out: ChunkSeq[PaxosMsg],
+) -> bool {
+    if server.role != PaxosRole::PxLeader || server.next >= limit {
+        return false;
+    }
+    let at = server.next;
+    server.next = at +% 1;
+    put_forward(inout server, at, value, inout r#out);
+    true
+}
+
+// A leader's periodic turn: say that it is alive and repeat the proposals that
+// are not chosen yet, whose messages may have been lost.
+pub fn paxos_beat(in server: PaxosServer, inout r#out: ChunkSeq[PaxosMsg]) {
+    if server.role != PaxosRole::PxLeader {
+        return;
+    }
+    broadcast(in server, PaxosKind::PxBeat, server.ballot, server.known, PAXOS_NOOP, inout r#out);
+    for at in server.known..server.next {
+        let slot = slot_of(in server.slots.as_slice(), at);
+        if slot.chosen.is_none() {
+            broadcast(in server, PaxosKind::PxAccept, server.ballot, at, slot.value, inout r#out);
+        }
+    }
+}
+
+// What a crash loses: everything but the promise and the accepted values.
+pub fn paxos_restart(
+    inout server.{ballot, known, learned, next, promises, role, seen, slots}: PaxosServer,
+) {
+    server.role = PaxosRole::PxFollower;
+    server.ballot = 0;
+    server.seen = 0;
+    server.promises = 0;
+    server.known = 0;
+    server.next = 0;
+    server.learned.clear();
+    for at in 0..server.slots.len() {
+        match server.slots.try_get(at) {
+            Option::Some(held) => {
+                let mut slot = empty_slot();
+                slot.ballot = held.ballot;
+                slot.value = held.value;
+                let _ = server.slots.try_set(at, slot);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+fn refuse(in server: PaxosServer, to: u64, inout r#out: ChunkSeq[PaxosMsg]) {
+    r#out.push(message(server.id, to, PaxosKind::PxNack, server.promised, 0, PAXOS_NOOP));
+}
+
+// Handle a message to this server. True if it came from a leader, or a
+// candidate, that this server now follows, which puts off its own campaign.
+pub fn paxos_receive(
+    inout server: PaxosServer,
+    in msg: PaxosMsg,
+    inout r#out: ChunkSeq[PaxosMsg],
+) -> bool {
+    if msg.ballot > server.seen {
+        server.seen = msg.ballot;
+    }
+    // A higher ballot than its own ends a campaign and a term.
+    if msg.ballot > server.ballot && msg.kind != PaxosKind::PxChosen {
+        server.role = PaxosRole::PxFollower;
+    }
+    match msg.kind {
+        PaxosKind::PxPrepare => {
+            if msg.ballot <= server.promised {
+                refuse(in server, msg.from, inout r#out);
+                return false;
+            }
+            server.promised = msg.ballot;
+            let mut promise = message(
+                server.id,
+                msg.from,
+                PaxosKind::PxPromise,
+                msg.ballot,
+                msg.slot,
+                PAXOS_NOOP,
+            );
+            for at in msg.slot..server.slots.len() {
+                let slot = slot_of(in server.slots.as_slice(), at);
+                if slot.ballot != 0 {
+                    promise.accepted.push(
+                        PaxosAccepted { slot: at, ballot: slot.ballot, value: slot.value },
+                    );
+                }
+            }
+            r#out.push(sink promise);
+            true
+        },
+        PaxosKind::PxPromise => {
+            if server.role == PaxosRole::PxCandidate && msg.ballot == server.ballot {
+                for i in 0..msg.accepted.len() {
+                    if let Option::Some(found) = msg.accepted.try_get(i) {
+                        weigh(inout server, found);
+                    }
+                }
+                server.promises = server.promises | bit(msg.from);
+                take_lead(inout server, inout r#out);
+            }
+            false
+        },
+        PaxosKind::PxAccept => {
+            if msg.ballot < server.promised {
+                refuse(in server, msg.from, inout r#out);
+                return false;
+            }
+            server.promised = msg.ballot;
+            let mut slot = slot_of(in server.slots.as_slice(), msg.slot);
+            slot.ballot = msg.ballot;
+            slot.value = msg.value;
+            put_slot(inout server, msg.slot, slot);
+            r#out.push(
+                message(
+                    server.id,
+                    msg.from,
+                    PaxosKind::PxAccepted,
+                    msg.ballot,
+                    msg.slot,
+                    msg.value,
+                ),
+            );
+            true
+        },
+        PaxosKind::PxAccepted => {
+            if server.role == PaxosRole::PxLeader && msg.ballot == server.ballot {
+                let mut slot = slot_of(in server.slots.as_slice(), msg.slot);
+                slot.acks = slot.acks | bit(msg.from);
+                put_slot(inout server, msg.slot, slot);
+                tally(inout server, msg.slot, inout r#out);
+            }
+            false
+        },
+        PaxosKind::PxNack => false,
+        PaxosKind::PxBeat => {
+            if msg.ballot < server.promised {
+                refuse(in server, msg.from, inout r#out);
+                return false;
+            }
+            server.promised = msg.ballot;
+            if server.known < msg.slot {
+                r#out.push(
+                    message(
+                        server.id,
+                        msg.from,
+                        PaxosKind::PxBehind,
+                        msg.ballot,
+                        server.known,
+                        PAXOS_NOOP,
+                    ),
+                );
+            }
+            true
+        },
+        PaxosKind::PxBehind => {
+            if server.role == PaxosRole::PxLeader && msg.ballot == server.ballot {
+                let most = msg.slot +% CATCH_UP_SLOTS;
+                let end = if server.known < most {
+                    server.known
+                } else {
+                    most
+                };
+                for at in msg.slot..end {
+                    if let Option::Some(value) = slot_of(in server.slots.as_slice(), at).chosen {
+                        r#out.push(
+                            message(
+                                server.id,
+                                msg.from,
+                                PaxosKind::PxChosen,
+                                msg.ballot,
+                                at,
+                                value,
+                            ),
+                        );
+                    }
+                }
+            }
+            false
+        },
+        PaxosKind::PxChosen => {
+            learn(inout server, msg.slot, msg.value);
+            false
+        },
+    }
+}

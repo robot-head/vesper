@@ -1,0 +1,463 @@
+// Multi-Paxos servers driven by hand, then seeded clusters of them under
+// faults. The exit status is 0, or the number of the first check that failed.
+use @vesper/chorus::paxos::{
+    PAXOS_NOOP,
+    PaxosAccepted,
+    PaxosKind,
+    PaxosMsg,
+    PaxosRole,
+    PaxosServer,
+    paxos_beat,
+    paxos_campaign,
+    paxos_new,
+    paxos_propose,
+    paxos_receive,
+    paxos_restart,
+};
+use @vesper/chorus-sim::{
+    PaxosCfg,
+    RunFault,
+    default_paxos_cfg,
+    replay_paxos,
+    run_paxos,
+    same_journal,
+};
+
+const FAILED_CHOICE: u64 = 1;
+const FAILED_NEWEST: u64 = 2;
+const FAILED_GAP: u64 = 3;
+const FAILED_STALE: u64 = 4;
+const FAILED_CATCH_UP: u64 = 5;
+const FAILED_RESTART: u64 = 6;
+const FAILED_RUN: u64 = 7;
+const FAILED_SAFETY: u64 = 8;
+const FAILED_CONVERGE: u64 = 9;
+const FAILED_FAULTS: u64 = 10;
+const FAILED_REPLAY: u64 = 11;
+const FAILED_UNDERSIZED: u64 = 12;
+const FAILED_REFUSAL: u64 = 13;
+
+// Sets of servers, one bit each.
+const S0: u64 = 1;
+const S1: u64 = 2;
+const S2: u64 = 4;
+const S3: u64 = 8;
+const S4: u64 = 16;
+const ALL: u64 = 31;
+
+const SERVERS: u64 = 5;
+const MAJORITY: u64 = 3;
+const LIMIT: u64 = 64;
+const ALL_LOST: u64 = 1000;
+
+fn cluster() -> ChunkSeq[PaxosServer] {
+    let mut servers = ChunkSeq::new[PaxosServer]();
+    for id in 0..SERVERS {
+        servers.push(paxos_new(id, SERVERS, MAJORITY));
+    }
+    servers
+}
+
+// Delivers every message, and the answers to it, among the servers in `among`.
+// The rest are lost.
+fn deliver(inout servers: ChunkSeq[PaxosServer], inout net: ChunkSeq[PaxosMsg], among: u64) {
+    loop {
+        let msg = match net.pop() {
+            Option::Some(msg) => msg,
+            Option::None => break,
+        };
+        let ends = (wrapping_shl_u64(1, wrapping_u32(msg.from)))
+            | (wrapping_shl_u64(1, wrapping_u32(msg.to)));
+        if (ends & among) != ends {
+            continue;
+        }
+        if let Option::Some(server) = servers.try_get_mut(msg.to) {
+            let _ = paxos_receive(inout server, in msg, inout net);
+        }
+    }
+}
+
+fn campaign(inout servers: ChunkSeq[PaxosServer], i: u64, among: u64) {
+    let mut net = ChunkSeq::new[PaxosMsg]();
+    if let Option::Some(server) = servers.try_get_mut(i) {
+        paxos_campaign(inout server, inout net);
+    }
+    deliver(inout servers, inout net, among);
+}
+
+fn propose(inout servers: ChunkSeq[PaxosServer], i: u64, value: u64, among: u64) -> bool {
+    let mut net = ChunkSeq::new[PaxosMsg]();
+    let mut taken = false;
+    if let Option::Some(server) = servers.try_get_mut(i) {
+        taken = paxos_propose(inout server, value, LIMIT, inout net);
+    }
+    deliver(inout servers, inout net, among);
+    taken
+}
+
+fn beat(inout servers: ChunkSeq[PaxosServer], i: u64, among: u64) {
+    let mut net = ChunkSeq::new[PaxosMsg]();
+    if let Option::Some(server) = servers.try_get_mut(i) {
+        paxos_beat(in server, inout net);
+    }
+    deliver(inout servers, inout net, among);
+}
+
+fn leads(in servers: Slice[PaxosServer], i: u64) -> bool {
+    match servers.try_get(i) {
+        Option::Some(server) => server.role == PaxosRole::PxLeader,
+        Option::None => false,
+    }
+}
+
+// Server `i` knows `value` to be chosen for slot `at`.
+fn holds(in servers: Slice[PaxosServer], i: u64, at: u64, value: u64) -> bool {
+    match servers.try_get(i) {
+        Option::Some(server) => match server.slots.try_get(at) {
+            Option::Some(slot) => slot.chosen == Option::Some(value) && !server.conflict,
+            Option::None => false,
+        },
+        Option::None => false,
+    }
+}
+
+fn knows(in servers: Slice[PaxosServer], i: u64) -> u64 {
+    match servers.try_get(i) {
+        Option::Some(server) => server.known,
+        Option::None => 0,
+    }
+}
+
+fn everyone_knows_one() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, ALL);
+    if !leads(in servers.as_slice(), 0) || !propose(inout servers, 0, 7, ALL) {
+        return FAILED_CHOICE;
+    }
+    for i in 0..SERVERS {
+        if knows(in servers.as_slice(), i) != 1 || !holds(in servers.as_slice(), i, 0, 7) {
+            return FAILED_CHOICE;
+        }
+    }
+    // A server that does not lead takes no value.
+    if propose(inout servers, 1, 8, ALL) {
+        return FAILED_CHOICE;
+    }
+    // A server told two values for one slot says so.
+    let mut net = ChunkSeq::new[PaxosMsg]();
+    let other = PaxosMsg {
+        kind: PaxosKind::PxChosen,
+        from: 1,
+        to: 2,
+        ballot: 1,
+        slot: 0,
+        value: 8,
+        accepted: ChunkSeq::new[PaxosAccepted](),
+    };
+    if let Option::Some(server) = servers.try_get_mut(2) {
+        let _ = paxos_receive(inout server, in other, inout net);
+        if !server.conflict {
+            return FAILED_CHOICE;
+        }
+    }
+    0
+}
+
+// Two leaders in turn leave different values in one slot, neither chosen. The
+// third must take the one of the higher ballot.
+fn newest_wins() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, ALL);
+    let _ = propose(inout servers, 0, 11, S0);
+    campaign(inout servers, 1, S1 | S2 | S3);
+    if !leads(in servers.as_slice(), 1) {
+        return FAILED_NEWEST;
+    }
+    let _ = propose(inout servers, 1, 22, S1);
+    campaign(inout servers, 4, S0 | S1 | S4);
+    if !leads(in servers.as_slice(), 4)
+        || !holds(in servers.as_slice(), 4, 0, 22)
+        || !holds(in servers.as_slice(), 0, 0, 22)
+    {
+        return FAILED_NEWEST;
+    }
+    0
+}
+
+// A new leader that finds a value for slot 1 and none for slot 0 fills slot 0.
+fn gap_is_filled() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, ALL);
+    let _ = propose(inout servers, 0, 11, S0);
+    let _ = propose(inout servers, 0, 22, S0 | S1);
+    campaign(inout servers, 2, S1 | S2 | S3);
+    if !holds(in servers.as_slice(), 2, 0, PAXOS_NOOP) || !holds(in servers.as_slice(), 2, 1, 22) {
+        return FAILED_GAP;
+    }
+    if !holds(in servers.as_slice(), 3, 0, PAXOS_NOOP) || knows(in servers.as_slice(), 3) != 2 {
+        return FAILED_GAP;
+    }
+    0
+}
+
+// A chosen value outlives its leader, and the old leader cannot choose again.
+fn stale_leader_stops() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, ALL);
+    let _ = propose(inout servers, 0, 11, S0 | S1 | S2);
+    if !holds(in servers.as_slice(), 0, 0, 11) {
+        return FAILED_STALE;
+    }
+    campaign(inout servers, 4, S2 | S3 | S4);
+    if !holds(in servers.as_slice(), 4, 0, 11) || !leads(in servers.as_slice(), 0) {
+        return FAILED_STALE;
+    }
+    let _ = propose(inout servers, 0, 33, S0 | S2 | S3);
+    if leads(in servers.as_slice(), 0) || holds(in servers.as_slice(), 0, 1, 33) {
+        return FAILED_STALE;
+    }
+    // The next campaign is above the ballot that refused it.
+    campaign(inout servers, 0, ALL);
+    if !leads(in servers.as_slice(), 0) || leads(in servers.as_slice(), 4) {
+        return FAILED_STALE;
+    }
+    0
+}
+
+// A server that heard nothing learns the log from the leader's beat, and a lost
+// proposal is repeated by it.
+fn behind_catches_up() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, S0 | S1 | S2 | S3);
+    for value in 1..21 {
+        let _ = propose(inout servers, 0, value, S0 | S1 | S2 | S3);
+    }
+    let _ = propose(inout servers, 0, 99, S0);
+    if knows(in servers.as_slice(), 4) != 0 || knows(in servers.as_slice(), 0) != 20 {
+        return FAILED_CATCH_UP;
+    }
+    // One beat carries a bounded part of the log.
+    beat(inout servers, 0, ALL);
+    if knows(in servers.as_slice(), 4) == 0 || knows(in servers.as_slice(), 0) != 21 {
+        return FAILED_CATCH_UP;
+    }
+    beat(inout servers, 0, ALL);
+    beat(inout servers, 0, ALL);
+    if knows(in servers.as_slice(), 4) != 21 || !holds(in servers.as_slice(), 4, 20, 99) {
+        return FAILED_CATCH_UP;
+    }
+    0
+}
+
+// A crash keeps what was promised and accepted.
+fn restart_remembers() -> u64 {
+    let mut servers = cluster();
+    campaign(inout servers, 0, ALL);
+    campaign(inout servers, 1, ALL);
+    let _ = propose(inout servers, 1, 11, S1 | S2 | S3);
+    let mut promised: u64 = 0;
+    if let Option::Some(server) = servers.try_get_mut(3) {
+        promised = server.promised;
+        paxos_restart(inout server);
+    }
+    if knows(in servers.as_slice(), 3) != 0 || holds(in servers.as_slice(), 3, 0, 11) {
+        return FAILED_RESTART;
+    }
+    // A prepare below its promise is refused.
+    let mut net = ChunkSeq::new[PaxosMsg]();
+    let old = PaxosMsg {
+        kind: PaxosKind::PxPrepare,
+        from: 0,
+        to: 3,
+        ballot: promised -% 1,
+        slot: 0,
+        value: PAXOS_NOOP,
+        accepted: ChunkSeq::new[PaxosAccepted](),
+    };
+    if let Option::Some(server) = servers.try_get_mut(3) {
+        if paxos_receive(inout server, in old, inout net) {
+            return FAILED_RESTART;
+        }
+    }
+    match net.pop() {
+        Option::Some(reply) => {
+            if reply.kind != PaxosKind::PxNack || reply.ballot != promised {
+                return FAILED_RESTART;
+            }
+        },
+        Option::None => return FAILED_RESTART,
+    }
+    // Its accepted value still reaches the next leader.
+    campaign(inout servers, 4, S0 | S3 | S4);
+    if !holds(in servers.as_slice(), 4, 0, 11) {
+        return FAILED_RESTART;
+    }
+    0
+}
+
+struct Seen {
+    dropped: u64,
+    duplicated: u64,
+    partitioned: u64,
+    crashes: u64,
+    partitions: u64,
+    one_way_cuts: u64,
+    reelections: u64,
+}
+
+fn many(inout seen: Seen, servers: u64, seeds: u64) -> u64 {
+    let cfg = default_paxos_cfg(servers);
+    for seed in 1..seeds +% 1 {
+        let report = run_paxos(seed, in cfg);
+        if report.error.fault != RunFault::None {
+            return FAILED_RUN;
+        }
+        if report.violation {
+            return FAILED_SAFETY;
+        }
+        if !report.converged || report.chosen < 8 {
+            return FAILED_CONVERGE;
+        }
+        seen.dropped = seen.dropped +% report.stats.dropped;
+        seen.duplicated = seen.duplicated +% report.stats.duplicated;
+        seen.partitioned = seen.partitioned +% report.stats.partitioned;
+        seen.crashes = seen.crashes +% report.stats.crashes;
+        seen.partitions = seen.partitions +% report.stats.partitions;
+        seen.one_way_cuts = seen.one_way_cuts +% report.stats.one_way_cuts;
+        if report.stats.campaigns > 1 {
+            seen.reelections = seen.reelections +% 1;
+        }
+    }
+    0
+}
+
+fn faulty_clusters() -> u64 {
+    let mut seen = Seen {
+        dropped: 0,
+        duplicated: 0,
+        partitioned: 0,
+        crashes: 0,
+        partitions: 0,
+        one_way_cuts: 0,
+        reelections: 0,
+    };
+    let five = many(inout seen, 5, 40);
+    if five != 0 {
+        return five;
+    }
+    let seven = many(inout seen, 7, 20);
+    if seven != 0 {
+        return seven;
+    }
+    if seen.dropped == 0
+        || seen.duplicated == 0
+        || seen.partitioned == 0
+        || seen.crashes == 0
+        || seen.partitions == 0
+        || seen.one_way_cuts == 0
+        || seen.reelections == 0
+    {
+        return FAILED_FAULTS;
+    }
+    0
+}
+
+// A seed names one run, and its journal replays it.
+fn replays() -> u64 {
+    let cfg = default_paxos_cfg(5);
+    let first = run_paxos(42, in cfg);
+    let again = run_paxos(42, in cfg);
+    let other = run_paxos(43, in cfg);
+    let replayed = replay_paxos(in cfg, in first.journal);
+    if first.error.fault != RunFault::None || replayed.error.fault != RunFault::None {
+        return FAILED_REPLAY;
+    }
+    if again.digest != first.digest || other.digest == first.digest {
+        return FAILED_REPLAY;
+    }
+    if replayed.digest != first.digest
+        || !same_journal(in again.journal, in first.journal)
+        || !same_journal(in replayed.journal, in first.journal)
+    {
+        return FAILED_REPLAY;
+    }
+    // Another cluster does not fit the journal.
+    let seven = default_paxos_cfg(7);
+    let wrong = replay_paxos(in seven, in first.journal);
+    if wrong.error.fault == RunFault::None {
+        return FAILED_REPLAY;
+    }
+    0
+}
+
+// Two of five do not always share a member with another two.
+fn undersized_is_caught() -> u64 {
+    let mut cfg = default_paxos_cfg(5);
+    cfg.quorum = 2;
+    let mut caught = false;
+    for seed in 1..41 {
+        let report = run_paxos(seed, in cfg);
+        if report.error.fault != RunFault::None {
+            return FAILED_RUN;
+        }
+        caught = caught || report.violation;
+    }
+    // Nothing gets through and one server is a quorum, so no server is ever told
+    // two values: only the check across servers sees them disagree.
+    let mut alone = default_paxos_cfg(5);
+    alone.quorum = 1;
+    alone.drop_per_mille = ALL_LOST;
+    alone.settle_ns = 0;
+    if !caught || !run_paxos(1, in alone).violation {
+        return FAILED_UNDERSIZED;
+    }
+    0
+}
+
+fn is_refused(in cfg: PaxosCfg) -> bool {
+    run_paxos(1, in cfg).error.fault == RunFault::Config
+}
+
+fn refusals() -> u64 {
+    let small = default_paxos_cfg(2);
+    let large = default_paxos_cfg(17);
+    let mut greedy = default_paxos_cfg(5);
+    greedy.quorum = 6;
+    let mut still = default_paxos_cfg(5);
+    still.tick_ns = 0;
+    let mut backwards = default_paxos_cfg(5);
+    backwards.min_latency_ns = backwards.max_latency_ns +% 1;
+    let mut short = default_paxos_cfg(5);
+    short.max_steps = 100;
+    if !is_refused(in small)
+        || !is_refused(in large)
+        || !is_refused(in greedy)
+        || !is_refused(in still)
+        || !is_refused(in backwards)
+        || run_paxos(1, in short).error.fault != RunFault::StepBudget
+    {
+        return FAILED_REFUSAL;
+    }
+    0
+}
+
+fn main() -> i32 {
+    let checks: [u64; 10] = [
+        everyone_knows_one(),
+        newest_wins(),
+        gap_is_filled(),
+        stale_leader_stops(),
+        behind_catches_up(),
+        restart_remembers(),
+        faulty_clusters(),
+        replays(),
+        undersized_is_caught(),
+        refusals(),
+    ];
+    for code in checks {
+        if code != 0 {
+            return wrapping_i32(code);
+        }
+    }
+    0
+}

@@ -1,3 +1,4 @@
+use @vesper-codegen/protobuf-contract::valid_guest_path;
 use @vesper-std/sugar::guard;
 use self::build_request::{RequestFiles, prepare_request};
 use self::paths::valid_guest_mount;
@@ -183,7 +184,13 @@ pub fn record_arguments(in plan: Plan, index: u64) -> Option[ChunkSeq[Span]] {
     let entry = text[step.entry.start..step.entry.end];
     let family = compiler(in plugin, in entry)?;
     let source = plan.sources.try_get(step.sources_start)?;
-    if !valid_span(source, text.len()) || !valid_guest_mount(in text[source.start..source.end]) {
+    if !valid_span(source, text.len()) {
+        return Option::None;
+    }
+    let source_path = text[source.start..source.end];
+    // The official JSON and Protobuf guests use the same canonical ASCII
+    // source path profile. Keep the planner's mount-component checks too.
+    if !valid_guest_mount(in source_path) || !valid_guest_path(in source_path) {
         return Option::None;
     }
     let mut options = JsonOptions {
@@ -295,6 +302,86 @@ test {
             && argument_is(in plan, in args, JSON_SOURCE_ARG, in source_path)
             && argument_is(in plan, in args, JSON_POINTER_ARG, in pointer)
             && argument_is(in plan, in args, 2, in name)
+    }
+
+    fn source_manifest(in path: Str, in host: Str, asyncapi: bool) -> String {
+        let mut manifest = String::new();
+        if asyncapi {
+            manifest.push_str(
+                in "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/asyncapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/asyncapi\"\nentry=\"compile-asyncapi30\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\""
+            );
+        } else {
+            manifest.push_str(
+                in "[package]\ncapability_ceiling=[]\n[build-dependencies]\n\"@vesper-codegen/openapi\"={version=\"1\",wasm_step=true}\n[[codegen]]\nname=\"x\"\nplugin=\"@vesper-codegen/openapi\"\nentry=\"compile-oas31\"\nmount_module=\"gen::x\"\nfuel_limit=1\nmax_output_bytes=8192\ninputs=[{host=\""
+            );
+        }
+        manifest.push_str(in host);
+        manifest.push_str(in "\",guest=\"/in/schema\"}]\nsources=[\"");
+        manifest.push_str(in path);
+        manifest.push_str(in "\"]\nemits_effects=[]\n");
+        if asyncapi {
+            manifest.push_str(
+                in "options={emit=\"types,consumer\",operation=\"#/operations/e\",record=\"E\",delivery=\"linear-lease\"}\n"
+            );
+        } else {
+            manifest.push_str(
+                in "options={emit=\"types,prism-server\",operation=\"#/paths/~1items/get\",record=\"Item\",problem_details=\"rfc9457\"}\n"
+            );
+        }
+        manifest
+    }
+
+    // The plan itself admits a lexical child path. Reject it at the
+    // additional boundary where the official guest's arguments are prepared.
+    fn planned_source_refused(in path: Str, asyncapi: bool) -> bool {
+        let manifest = source_manifest(in path, in "schema", asyncapi);
+        guard let Option::Some(plan) = read_plan(
+            in manifest.as_bytes(),
+            manifest.len(),
+            1,
+            8,
+            1024,
+        ) else {
+            return false;
+        };
+        match record_arguments(in plan, 0) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn forbidden_source_refused(in path: Str, asyncapi: bool) -> bool {
+        let manifest = source_manifest(in path, in "schema", asyncapi);
+        match read_plan(in manifest.as_bytes(), manifest.len(), 1, 8, 1024) {
+            Option::Some(plan) => match record_arguments(in plan, 0) {
+                Option::None => true,
+                Option::Some(_) => false,
+            },
+            Option::None => true,
+        }
+    }
+
+    fn test_json_arguments_refuse_noncanonical_guest_source_paths() -> bool {
+        planned_source_refused(in "/in/schema/with space.json", false)
+            && planned_source_refused(in "/in/schema/with space.json", true)
+            && planned_source_refused(in "/in/schema/café.json", false)
+            && planned_source_refused(in "/in/schema/café.json", true)
+            && forbidden_source_refused(in "/in/schema/tab\\tname.json", false)
+            && forbidden_source_refused(in "/in/schema/tab\\tname.json", true)
+            && forbidden_source_refused(in "/in/schema/colon:name.json", false)
+            && forbidden_source_refused(in "/in/schema/a\\\\b.json", true)
+            && forbidden_source_refused(in "/in/schema/../other.json", false)
+            && forbidden_source_refused(in "/in/schema/./item.json", true)
+            && forbidden_source_refused(in "/in/schema//item.json", false)
+            && forbidden_source_refused(in "/in/schema", true)
+    }
+
+    fn test_json_arguments_keep_canonical_source_and_host_spaces() -> bool {
+        let path = "/in/schema/A-z_0.1.json";
+        let openapi = source_manifest(in path, in "schema directory", false);
+        let asyncapi = source_manifest(in path, in "schema directory", true);
+        operation_arguments(in openapi.as_str(), in path, in "#/paths/~1items/get", in "Item")
+            && operation_arguments(in asyncapi.as_str(), in path, in "#/operations/e", in "E")
     }
 
     fn test_openapi_operation_arguments_follow_the_guest_abi() -> bool {

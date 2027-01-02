@@ -3,8 +3,9 @@
 // driver builds the object itself: the @vesper/ebpf verifier, the ELF
 // object with its `.BTF` and `.BTF.ext` sections, and the build summary.
 //
-// Only what the compiler's programs use is written: no kfuncs, CO-RE
-// relocations or attach targets (the backend emits none). The ELF layout
+// Only what the compiler's programs use is written: no kfuncs or attach
+// targets (the backend emits none), and CO-RE field relocations for the
+// reads of `@btf_core` structs. The ELF layout
 // is the `object` crate's (0.37) for a relocatable little-endian BPF
 // file: sections in the order they are added, each with its `.rel`
 // section after it when it has relocations, then `.symtab`, `.strtab`
@@ -18,8 +19,8 @@ use @vesper/ebpf::insn::RawInsn;
 use @vesper/ebpf::program::{MapKind, MapType, ProgramType, map_validate};
 use @vesper/ebpf::verifier::{new_pools, verify_program};
 use self::asm::{LineRow, MapRow, slot_at};
-use self::backend::{G, MK_RINGBUF};
-use self::extra::Extra;
+use self::backend::{ACTION_LSM, G, MK_RINGBUF};
+use self::extra::{Extra, XWire, XWireField, XWireKind};
 
 // BTF and `.BTF.ext` constants.
 const BTF_MAGIC: u64 = 60319;
@@ -44,6 +45,19 @@ const SUBSECTION_HEADER_BYTES: u64 = 12;
 const FUNC_REC_SIZE: u32 = 8;
 const LINE_REC_SIZE: u32 = 16;
 const CORE_REC_SIZE: u32 = 16;
+// The access string of a field starts at the struct itself (index 0).
+const CORE_ROOT_ACCESS: u8 = 48;
+const CORE_ACCESS_SEPARATOR: u8 = 58;
+// What a kernel struct's member holds: one of the integers, in the order
+// their BTF types are written, or struct `MEMBER_STRUCT + k`.
+const MEMBER_U8: u32 = 0;
+const MEMBER_U16: u32 = 1;
+const MEMBER_U32: u32 = 2;
+const MEMBER_U64: u32 = 3;
+const MEMBER_I64: u32 = 4;
+const MEMBER_POINTER: u32 = 5;
+const MEMBER_STRUCT: u32 = 6;
+const BITS_PER_BYTE: u32 = 8;
 const LINE_COL_MASK: u32 = 1023;
 const LINE_LIMIT: u32 = 4194304;
 
@@ -158,6 +172,8 @@ struct Prog {
     file_start: u64,
     file_end: u64,
     xdp: bool,
+    // an LSM program; neither means tc
+    lsm: bool,
     insns: ChunkSeq[RawInsn],
     map_name_start: ChunkSeq[u64],
     map_name_end: ChunkSeq[u64],
@@ -178,6 +194,182 @@ struct Prog {
     line_col: ChunkSeq[u32],
     bind_effect_start: ChunkSeq[u64],
     bind_effect_end: ChunkSeq[u64],
+    kernel: KernelTypes,
+}
+
+// The kernel structs the program views and its field relocations. Struct k
+// has the members kernel_field_start[k]..+kernel_field_count[k].
+struct KernelTypes {
+    name_start: ChunkSeq[u64],
+    name_end: ChunkSeq[u64],
+    size: ChunkSeq[u32],
+    field_start: ChunkSeq[u64],
+    field_count: ChunkSeq[u64],
+    member_start: ChunkSeq[u64],
+    member_end: ChunkSeq[u64],
+    // bytes from the start of the struct
+    member_offset: ChunkSeq[u32],
+    member_type: ChunkSeq[u32],
+    // one relocation per read: its instruction, its struct and its access
+    // string
+    relo_slot: ChunkSeq[u64],
+    relo_struct: ChunkSeq[u32],
+    relo_kind: ChunkSeq[u32],
+    access_start: ChunkSeq[u64],
+    access_end: ChunkSeq[u64],
+}
+
+fn kernel_types_new() -> KernelTypes {
+    KernelTypes {
+        name_start: ChunkSeq::new[u64](),
+        name_end: ChunkSeq::new[u64](),
+        size: ChunkSeq::new[u32](),
+        field_start: ChunkSeq::new[u64](),
+        field_count: ChunkSeq::new[u64](),
+        member_start: ChunkSeq::new[u64](),
+        member_end: ChunkSeq::new[u64](),
+        member_offset: ChunkSeq::new[u32](),
+        member_type: ChunkSeq::new[u32](),
+        relo_slot: ChunkSeq::new[u64](),
+        relo_struct: ChunkSeq::new[u32](),
+        relo_kind: ChunkSeq::new[u32](),
+        access_start: ChunkSeq::new[u64](),
+        access_end: ChunkSeq::new[u64](),
+    }
+}
+
+// The index, among the kernel views, of the struct named `name`, or their
+// number when there is none.
+fn kernel_index(in extra: Extra, name: u32) -> u32 {
+    let mut index: u32 = 0;
+    for i in 0..extra.wires.len() {
+        if let Option::Some(wire) = extra.wires.try_get(i) {
+            if wire.kernel == 0 {
+                continue;
+            }
+            if wire.name == name {
+                return index;
+            }
+            index = index +% 1;
+        }
+    }
+    index
+}
+
+fn member_type(in extra: Extra, field: XWireField) -> u32 {
+    if field.kind == XWireKind::XFieldNested {
+        return MEMBER_STRUCT +% kernel_index(in extra, field.nested);
+    }
+    if field.kind == XWireKind::XFieldSigned {
+        return MEMBER_I64;
+    }
+    if field.kind == XWireKind::XFieldPointer {
+        return MEMBER_POINTER;
+    }
+    match field.width {
+        1 => MEMBER_U8,
+        2 => MEMBER_U16,
+        4 => MEMBER_U32,
+        _ => MEMBER_U64,
+    }
+}
+
+fn kernel_struct_of(
+    inout prog.{
+        kernel.{
+            field_count,
+            field_start,
+            member_end,
+            member_offset,
+            member_start,
+            member_type,
+            name_end,
+            name_start,
+            size,
+        },
+        pool
+    }: Prog,
+    in names: Names,
+    in extra: Extra,
+    wire: XWire,
+) {
+    let (start, end) = pool_sym(inout prog, in names, wire.kernel);
+    prog.kernel.name_start.push(start);
+    prog.kernel.name_end.push(end);
+    prog.kernel.size.push(wrapping_u32(wire.size));
+    let first = prog.kernel.member_type.len();
+    for i in 0..wire.field_count {
+        let Option::Some(field) = extra.wire_fields.try_get(wire.field_start +% i) else {
+            continue;
+        };
+        if field.kind == XWireKind::XFieldBytes {
+            continue;
+        }
+        let (start, end) = pool_sym(inout prog, in names, field.name);
+        prog.kernel.member_start.push(start);
+        prog.kernel.member_end.push(end);
+        prog.kernel.member_offset.push(wrapping_u32(field.offset));
+        prog.kernel.member_type.push(member_type(in extra, field));
+    }
+    prog.kernel.field_start.push(first);
+    prog.kernel.field_count.push(prog.kernel.member_type.len() -% first);
+}
+
+// The kernel structs and relocations of `backend`'s reads. A program that
+// reads no kernel struct describes none.
+fn kernel_types_of(
+    inout prog.{
+        kernel.{
+            access_end,
+            access_start,
+            field_count,
+            field_start,
+            member_end,
+            member_offset,
+            member_start,
+            member_type,
+            name_end,
+            name_start,
+            relo_slot,
+            relo_struct,
+            relo_kind,
+            size,
+        },
+        pool
+    }: Prog,
+    in backend: G,
+    in names: Names,
+    in extra: Extra,
+) {
+    if backend.asm.cores.is_empty() {
+        return;
+    }
+    for i in 0..extra.wires.len() {
+        if let Option::Some(wire) = extra.wires.try_get(i) {
+            if wire.kernel != 0 {
+                kernel_struct_of(inout prog, in names, in extra, wire);
+            }
+        }
+    }
+    for i in 0..backend.asm.cores.len() {
+        let Option::Some(row) = backend.asm.cores.try_get(i) else {
+            continue;
+        };
+        let start = prog.pool.len();
+        prog.pool.push(CORE_ROOT_ACCESS);
+        for k in 0..row.path_len {
+            prog.pool.push(CORE_ACCESS_SEPARATOR);
+            push_decimal(
+                inout prog.pool,
+                w(u32_at(in backend.asm.core_path, row.path_start +% k)),
+            );
+        }
+        prog.kernel.relo_slot.push(row.slot);
+        prog.kernel.relo_struct.push(kernel_index(in extra, row.root));
+        prog.kernel.relo_kind.push(wrapping_u32(row.kind));
+        prog.kernel.access_start.push(start);
+        prog.kernel.access_end.push(prog.pool.len());
+    }
 }
 
 fn pool_sym(inout prog.{pool}: Prog, in names: Names, symbol: u32) -> (u64, u64) {
@@ -202,6 +394,7 @@ fn prog_of(in backend: G, in names: Names, in extra: Extra) -> Prog {
         file_start: 0,
         file_end: 0,
         xdp: backend.action == 0,
+        lsm: backend.action == ACTION_LSM,
         insns: ChunkSeq::new[RawInsn](),
         map_name_start: ChunkSeq::new[u64](),
         map_name_end: ChunkSeq::new[u64](),
@@ -221,12 +414,18 @@ fn prog_of(in backend: G, in names: Names, in extra: Extra) -> Prog {
         line_col: ChunkSeq::new[u32](),
         bind_effect_start: ChunkSeq::new[u64](),
         bind_effect_end: ChunkSeq::new[u64](),
+        kernel: kernel_types_new(),
     };
+    kernel_types_of(inout prog, in backend, in names, in extra);
     let (start, end) = pool_bytes(inout prog, in backend.name.as_slice());
     prog.name_start = start;
     prog.name_end = end;
-    let section = if prog.xdp { "xdp" } else { "classifier" };
-    let (start, end) = pool_bytes(inout prog, in section.as_bytes());
+    let (start, end) = if extra.section != 0 {
+        pool_sym(inout prog, in names, extra.section)
+    } else {
+        let section = if prog.xdp { "xdp" } else { "classifier" };
+        pool_bytes(inout prog, in section.as_bytes())
+    };
     prog.section_start = start;
     prog.section_end = end;
     let (start, end) = pool_sym(inout prog, in names, extra.file);
@@ -428,6 +627,8 @@ fn verify(in prog: Prog, inout diagnostic: ChunkSeq[u8]) -> Option[ChunkSeq[u64]
     let mut pools = new_pools();
     let prog_type = if prog.xdp {
         ProgramType::Xdp
+    } else if prog.lsm {
+        ProgramType::Lsm
     } else {
         ProgramType::SchedCls
     };
@@ -829,7 +1030,65 @@ fn subsection(
     }
 }
 
-// `btf_ext::build` for a program without kfuncs or CO-RE relocations:
+// The BTF of the kernel structs the program views, and the `.BTF.ext`
+// record of each field relocation.
+fn kernel_btf(
+    inout btf.{count, str_lens, str_offsets, strings, types}: Btf,
+    in prog: Prog,
+    inout records: ChunkSeq[u32],
+) {
+    if prog.kernel.relo_slot.is_empty() {
+        return;
+    }
+    let u8_ty = btf_int(inout btf, in "unsigned char", 1, false);
+    let _ = btf_int(inout btf, in "unsigned short", 2, false);
+    let _ = btf_int(inout btf, in "unsigned int", 4, false);
+    let _ = btf_int(inout btf, in "unsigned long long", 8, false);
+    let _ = btf_int(inout btf, in "long long", 8, true);
+    // `MEMBER_POINTER`: a `void *`.
+    let _ = btf_header(inout btf, 0, KIND_PTR, 0, 0);
+    // Struct k has the id `first_struct + k`, which a member of an earlier
+    // struct may name.
+    let first_struct = btf.count +% 1;
+    for k in 0..prog.kernel.size.len() {
+        let name_start = seq64(in prog.kernel.name_start, k);
+        let name_end = seq64(in prog.kernel.name_end, k);
+        let name = btf_str(inout btf, in prog.pool[name_start..name_end]);
+        let first = seq64(in prog.kernel.field_start, k);
+        let count = seq64(in prog.kernel.field_count, k);
+        let _ = btf_header(
+            inout btf,
+            name,
+            KIND_STRUCT,
+            wrapping_u32(count),
+            u32_at(in prog.kernel.size, k),
+        );
+        for i in first..(first +% count) {
+            let start = seq64(in prog.kernel.member_start, i);
+            let end = seq64(in prog.kernel.member_end, i);
+            let member = btf_str(inout btf, in prog.pool[start..end]);
+            let kind = u32_at(in prog.kernel.member_type, i);
+            let type_id = if kind >= MEMBER_STRUCT {
+                first_struct +% (kind -% MEMBER_STRUCT)
+            } else {
+                u8_ty +% kind
+            };
+            btf_word(inout btf, member);
+            btf_word(inout btf, type_id);
+            btf_word(inout btf, u32_at(in prog.kernel.member_offset, i) *% BITS_PER_BYTE);
+        }
+    }
+    for i in 0..prog.kernel.relo_slot.len() {
+        let start = seq64(in prog.kernel.access_start, i);
+        let end = seq64(in prog.kernel.access_end, i);
+        records.push(wrapping_u32(seq64(in prog.kernel.relo_slot, i) *% SLOT_BYTES));
+        records.push(first_struct +% u32_at(in prog.kernel.relo_struct, i));
+        records.push(btf_str(inout btf, in prog.pool[start..end]));
+        records.push(u32_at(in prog.kernel.relo_kind, i));
+    }
+}
+
+// `btf_ext::build` for a program without kfuncs:
 // Append .BTF and .BTF.ext after checking the line information.
 fn object_btf(
     in prog: Prog,
@@ -861,8 +1120,11 @@ fn object_btf(
         infos.push(wrapping_shl_u32(line, 10) | col);
     }
     let sec_name = btf_str(inout builder, in prog.pool[prog.section_start..prog.section_end]);
+    let mut relos = ChunkSeq::new[u32]();
+    kernel_btf(inout builder, in prog, inout relos);
     let func_len = subsection_len(line_start);
     let line_len = subsection_len(infos.len() -% line_start);
+    let core_len = subsection_len(relos.len());
     btf_finish(in builder, inout sections.data);
     finish_section(inout sections, inout shstrtab, in ".BTF".as_bytes(), WORD_BYTES, 0, false);
     put16(inout sections.data, BTF_MAGIC);
@@ -874,7 +1136,7 @@ fn object_btf(
     put32(inout sections.data, func_len);
     put32(inout sections.data, line_len);
     put32(inout sections.data, func_len +% line_len);
-    put32(inout sections.data, WORD_BYTES);
+    put32(inout sections.data, core_len);
     subsection(inout sections.data, FUNC_REC_SIZE, sec_name, starts.len(), in infos[0..line_start]);
     subsection(
         inout sections.data,
@@ -883,8 +1145,13 @@ fn object_btf(
         prog.line_slot.len(),
         in infos[line_start..infos.len()],
     );
-    // No CO-RE records. Only the record size appears in the subsection.
-    put32(inout sections.data, w(CORE_REC_SIZE));
+    subsection(
+        inout sections.data,
+        CORE_REC_SIZE,
+        sec_name,
+        prog.kernel.relo_slot.len(),
+        in relos[0..relos.len()],
+    );
     finish_section(inout sections, inout shstrtab, in ".BTF.ext".as_bytes(), WORD_BYTES, 0, false);
     0
 }

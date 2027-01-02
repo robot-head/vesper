@@ -1,0 +1,219 @@
+// `vesper-tempest-replica-maelstrom`: a node Maelstrom starts, talks to over
+// standard input and output, and stops by closing its input. The node's Chorus
+// log and Quarry store are files under a directory of its own, in
+// `$VESPER_TEMPEST_DIR` or `/tmp`, which it removes when it stops.
+use @vesper-std/env::var_bytes;
+use @vesper-std/fs::{IoError, create_dir_all_path, process_id, remove_dir_all, write_stderr};
+use @vesper-std/process::monotonic_millis;
+use @vesper-test/tempest-replica::boot::{Booted, boot};
+use @vesper-test/tempest-replica::fail::{EXIT_FAILED, WorkerError, fault, fault_with, push_number};
+use @vesper/chorus-durable::open as open_log;
+use @vesper/quarry-device::{device_of_fs, open as open_device};
+use @vesper/quarry-store::limits_default;
+use self::io::{Input, Waited, emit, input, wait};
+use self::names::{count, place};
+use self::server::{NODE_LIMIT, deadline, receive, server, tick};
+use self::wire::{Message, Type, envelope, init_ok, read};
+
+const EXIT_OK: u64 = 0;
+const LINE_FEED: u8 = 10;
+const DIRECTORY_VARIABLE: Str = "VESPER_TEMPEST_DIR";
+const DEFAULT_DIRECTORY: Str = "/tmp";
+const DIRECTORY_PREFIX: Str = "/vesper-tempest-maelstrom-";
+const CHORUS_DIRECTORY: Str = "/chorus";
+const QUARRY_DIRECTORY: Str = "/quarry";
+// How long one wait for `init` lasts before it starts again.
+const IDLE_MS: u64 = 1000;
+// Separates the seeds of nodes that start in the same millisecond.
+const SEED_STRIDE: u64 = 1000003;
+
+fn complain(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "Error: ".as_bytes());
+    line.extend(in message);
+    line.push(LINE_FEED);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn now_ms() -> u64 eff [Ffi[StdProcess]] {
+    monotonic_millis().unwrap_or(0)
+}
+
+fn make_directory(in path: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir_all_path(in path);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn remove_directory(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_dir_all(in path);
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}
+
+fn joined(in directory: Slice[u8], in name: Str) -> ChunkSeq[u8] {
+    let mut path = ChunkSeq::new[u8]();
+    path.extend(in directory);
+    path.extend(in name.as_bytes());
+    path
+}
+
+// The directory of this process's disks.
+fn own_directory() -> ChunkSeq[u8] eff [Ffi[StdEnv], Ffi[StdFs]] {
+    let mut path = match var_bytes(in DIRECTORY_VARIABLE) {
+        Option::Some(set) => set,
+        Option::None => {
+            let mut fallback = ChunkSeq::new[u8]();
+            fallback.extend(in DEFAULT_DIRECTORY.as_bytes());
+            fallback
+        },
+    };
+    path.extend(in DIRECTORY_PREFIX.as_bytes());
+    push_number(inout path, widen_u64(process_id()));
+    path
+}
+
+// The `init` message, or `None` when the input closed before one came.
+fn first_message(inout source: Input) -> Result[Option[Message], WorkerError]
+    eff [Ffi[maelstrom_os]] {
+    let mut line = ChunkSeq::new[u8]();
+    loop {
+        match wait(inout source, IDLE_MS, inout line)? {
+            Waited::Closed => return Result::Ok(Option::None),
+            Waited::TimedOut => {},
+            Waited::Line => {
+                if let Option::Some(message) = read(in line.as_slice()) {
+                    if message.kind == Type::Init {
+                        return Result::Ok(Option::Some(message));
+                    }
+                }
+            },
+        }
+    }
+}
+
+// Serves as the node `init` names, on disks under `directory`, until the input
+// closes.
+fn serve(
+    inout source: Input,
+    sink init: Message,
+    in directory: Slice[u8],
+) -> Result[bool, WorkerError]
+    eff [
+        Ffi[maelstrom_os],
+        Ffi[durable_os],
+        Ffi[QuarryOs],
+        Ffi[StdFs],
+        Ffi[StdProcess],
+    ] {
+    let nodes = count(in init.node_ids);
+    let Option::Some(index) = place(in init.node_ids, in init.node_id.as_slice()) else {
+        return Result::Err(fault(in "init does not list this node"));
+    };
+    if nodes > NODE_LIMIT {
+        return Result::Err(fault(in "too many nodes"));
+    }
+    let chorus_path = joined(in directory, in CHORUS_DIRECTORY);
+    let quarry_path = joined(in directory, in QUARRY_DIRECTORY);
+    if !make_directory(in chorus_path.as_slice()) || !make_directory(in quarry_path.as_slice()) {
+        return Result::Err(fault(in "cannot create the node's directories"));
+    }
+    let opened_log = match open_log(in chorus_path.as_slice()) {
+        Result::Ok(o) => o,
+        Result::Err(e) => return Result::Err(fault_with(in "Chorus open: ", in e.text.as_slice())),
+    };
+    let device = match open_device(in quarry_path.as_slice()) {
+        Result::Ok(d) => d,
+        Result::Err(_) => return Result::Err(fault(in "cannot open the Quarry device")),
+    };
+    let Booted { node, tables, created: _, tail: _ } = boot(
+        sink opened_log.log,
+        sink device_of_fs(sink device),
+        limits_default(),
+        nodes,
+        index,
+    )?;
+    let started = now_ms();
+    let seed = widen_u64(process_id()) *% SEED_STRIDE +% started +% index;
+    let mut reply = ChunkSeq::new[u8]();
+    envelope(
+        inout reply,
+        in init.node_id.as_slice(),
+        in init.src.as_slice(),
+        in init_ok(init.msg_id).as_slice(),
+    );
+    let mut node_server = server(sink node, sink tables, sink init.node_ids, index, seed, started);
+    emit(in reply.as_slice())?;
+    let mut line = ChunkSeq::new[u8]();
+    loop {
+        let due = deadline(in node_server);
+        let before = now_ms();
+        let patience = if due > before { due -% before } else { 0 };
+        let mut r#out = ChunkSeq::new[u8]();
+        match wait(inout source, patience, inout line)? {
+            Waited::Closed => return Result::Ok(true),
+            Waited::TimedOut => {},
+            Waited::Line => {
+                if let Option::Some(message) = read(in line.as_slice()) {
+                    receive(inout node_server, in message, now_ms(), inout r#out)?;
+                }
+            },
+        }
+        let after = now_ms();
+        if after >= deadline(in node_server) {
+            tick(inout node_server, after, inout r#out)?;
+        }
+        emit(in r#out.as_slice())?;
+    }
+}
+
+fn run() -> Result[bool, WorkerError]
+    eff [
+        Ffi[maelstrom_os],
+        Ffi[durable_os],
+        Ffi[QuarryOs],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+    ] {
+    let mut source = input();
+    let Option::Some(init) = first_message(inout source)? else {
+        return Result::Ok(false);
+    };
+    let directory = own_directory();
+    let outcome = serve(inout source, sink init, in directory.as_slice());
+    if let Option::Some(name) = String::from_utf8(in directory.as_slice()) {
+        remove_directory(in name.as_str());
+    }
+    outcome
+}
+
+pub fn main() -> u64
+    eff [
+        Ffi[maelstrom_os],
+        Ffi[durable_os],
+        Ffi[QuarryOs],
+        Ffi[StdFs],
+        Ffi[StdEnv],
+        Ffi[StdProcess],
+    ] {
+    match run() {
+        Result::Ok(_) => EXIT_OK,
+        Result::Err(e) => {
+            complain(in e.text.as_slice());
+            EXIT_FAILED
+        },
+    }
+}

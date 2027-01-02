@@ -15,8 +15,9 @@ GTK under Xvfb, scalable vectors under QEMU, the website and others) run
 alongside them.
 
 Every workflow run that tests or builds anything [waits for a manual
-approval](#manual-approval) before it takes a runner. The website build and
-deployment of a push to `main` are the exception.
+approval](#manual-approval) before it takes a runner. Two kinds of push to
+`main` are the exception: the website build and deployment, and the
+[release of a merge wave](releases.md).
 
 ## Manual approval
 
@@ -33,6 +34,11 @@ A push to `main` builds and deploys the website without an approval. The
 `site-approval`, which a push skips. Its `Manuscript proofs` job waits for
 approval on every event, so the run of a push shows as waiting until someone
 approves the proofs, while the site is already published.
+
+A wave merge pushed to `main` is [released](releases.md) without an approval.
+The `Release` workflow's approval job is skipped on a push, and its build jobs
+run only when the head commit is a wave merge. A release started by hand, and
+the run of a pull request that changes the release, wait for approval.
 
 Matt approves runs. Claude may approve the runs of a pull request that is ready
 to land, and no other run.

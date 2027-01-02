@@ -213,12 +213,14 @@ fn reserved_ranges(
     }
 }
 
-// Accept unescaped identifier names only. Escaped spellings remain rejected
-// until the parser can resolve their exact Protobuf string-literal semantics.
+// Legacy quoted reservations accept unescaped identifier names only. The
+// Editions grammar also admits bare identifiers. A statement uses one
+// spelling consistently; keep the existing quoted extension for old callers.
 fn reserved_names(
     in source: Slice[u8],
     in tokens: ChunkSeq[ProtoToken],
     start: u64,
+    bare: bool,
     inout names: ChunkSeq[ReservedName],
 ) -> Option[u64] {
     let mut pos = start;
@@ -226,23 +228,31 @@ fn reserved_names(
         guard let Option::Some(token) = at(in tokens.as_slice(), pos) else {
             return Option::None;
         };
-        if !is_string(token) || (token.end -% token.start) < STRING_DELIMITER_BYTES {
-            return Option::None;
-        }
-        let name = ReservedName { start: token.start +% 1, end: token.end -% 1 };
-        guard let Option::Some(pieces) = tokenize(in source[name.start..name.end]) else {
-            return Option::None;
+        let name = if bare {
+            if !is_identifier(token) {
+                return Option::None;
+            }
+            ReservedName { start: token.start, end: token.end }
+        } else {
+            if !is_string(token) || (token.end -% token.start) < STRING_DELIMITER_BYTES {
+                return Option::None;
+            }
+            let name = ReservedName { start: token.start +% 1, end: token.end -% 1 };
+            guard let Option::Some(pieces) = tokenize(in source[name.start..name.end]) else {
+                return Option::None;
+            };
+            guard let Option::Some(part) = pieces.try_get(0) else {
+                return Option::None;
+            };
+            if pieces.len() != 1
+                || !is_identifier(part)
+                || part.start != 0
+                || part.end != (name.end -% name.start)
+            {
+                return Option::None;
+            }
+            name
         };
-        guard let Option::Some(part) = pieces.try_get(0) else {
-            return Option::None;
-        };
-        if pieces.len() != 1
-            || !is_identifier(part)
-            || part.start != 0
-            || part.end != (name.end -% name.start)
-        {
-            return Option::None;
-        }
         for prior in names.as_slice() {
             if source[prior.start..prior.end].eq(in source[name.start..name.end]) {
                 return Option::None;
@@ -442,8 +452,10 @@ fn parse_message_fields(in source: Slice[u8], named: bool) -> Option[Message] {
             guard let Option::Some(next_token) = at(in tokens.as_slice(), next) else {
                 return Option::None;
             };
-            let end = if is_string(next_token) {
-                reserved_names(in source, in tokens, next, inout reserved_field_names)
+            let bare = (header.syntax == Syntax::Editions || header.syntax == Syntax::Editions2024)
+                && is_identifier(next_token);
+            let end = if is_string(next_token) || bare {
+                reserved_names(in source, in tokens, next, bare, inout reserved_field_names)
             } else {
                 reserved_ranges(in source, in tokens, next, inout reserved_numbers)
             };
@@ -547,6 +559,51 @@ fn parse_message_fields(in source: Slice[u8], named: bool) -> Option[Message] {
 }
 
 test {
+    fn test_editions_bare_reserved_names_preserve_source_spans() -> bool {
+        let source = "edition = \"2024\"; message M { reserved retired, other; reserved 2; uint64 kept = 1; }";
+        guard let Option::Some(parsed) = parse_message(in source.as_bytes()) else {
+            return false;
+        };
+        guard let Option::Some(first) = parsed.reserved_names.try_get(0) else {
+            return false;
+        };
+        guard let Option::Some(second) = parsed.reserved_names.try_get(1) else {
+            return false;
+        };
+        parsed.reserved_names.len() == 2
+            && source.as_bytes()[first.start..first.end].eq(in "retired".as_bytes())
+            && source.as_bytes()[second.start..second.end].eq(in "other".as_bytes())
+            && parsed.reserved_numbers.len() == 1
+    }
+
+    fn test_editions_bare_names_reject_reuse_and_mixed_statements() -> bool {
+        let duplicate = "edition = \"2023\"; message M { reserved old, old; }";
+        let duplicate_legacy = "edition = \"2023\"; message M { reserved old; reserved \"old\"; }";
+        let field_before = "edition = \"2024\"; message M { bool old = 1; reserved old; }";
+        let field_after = "edition = \"2024\"; message M { reserved old; bool old = 1; }";
+        let numeric = "edition = \"2023\"; message M { reserved old, 2; }";
+        let quoted = "edition = \"2023\"; message M { reserved old, \"other\"; }";
+        parse_message(in duplicate.as_bytes()) == Option::None
+            && parse_message(in duplicate_legacy.as_bytes()) == Option::None
+            && parse_message(in field_before.as_bytes()) == Option::None
+            && parse_message(in field_after.as_bytes()) == Option::None
+            && parse_message(in numeric.as_bytes()) == Option::None
+            && parse_message(in quoted.as_bytes()) == Option::None
+    }
+
+    fn test_reserved_name_dialects_keep_existing_quoted_forms() -> bool {
+        let proto2 = "syntax = \"proto2\"; message M { reserved old; }";
+        let proto3 = "syntax = \"proto3\"; message M { reserved old; }";
+        let fragment = "message M { reserved old; }";
+        let legacy = "syntax = \"proto3\"; message M { reserved \"old\"; }";
+        let editions_legacy = "edition = \"2023\"; message M { reserved \"old\"; }";
+        parse_message(in proto2.as_bytes()) == Option::None
+            && parse_message(in proto3.as_bytes()) == Option::None
+            && parse_message(in fragment.as_bytes()) == Option::None
+            && parse_message(in legacy.as_bytes()) != Option::None
+            && parse_message(in editions_legacy.as_bytes()) != Option::None
+    }
+
     fn test_rpc_named_fields_are_scoped_to_the_rpc_parser() -> bool {
         let source = "syntax=\"proto3\"; package local; message Envelope { Child local_child = 1; .shared /* trivia */ . Child remote_child = 2; }";
         if parse_message(in source.as_bytes()) != Option::None {

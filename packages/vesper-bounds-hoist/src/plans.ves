@@ -4,7 +4,16 @@
 // writes the decision text `Step::decision` holds.
 
 use @vesper/check-data::util::{WorkVectors, return_vector, take_vector, work_vectors};
-use self::facts::{Edge, Facts, TermNode, facts_new};
+use self::facts::{
+    Edge,
+    Facts,
+    TermNode,
+    facts_empty,
+    facts_new,
+    facts_new_with_graph,
+    has_unsigned_cmp_branch,
+    reset_facts_with_graph,
+};
 use self::fun::{
     ACCESS_BITS,
     ACCESS_BLOCK_SHIFT,
@@ -46,13 +55,16 @@ use self::graph::{
     successors,
 };
 use self::rules::{
-    all_blocks,
-    escapes,
+    EscapeCache,
+    build_stable_summary_all,
+    escape_cache_new,
+    escapes_cached,
     invariant_local,
     is_single_binding,
     opaque,
     single_binding,
     single_binding_table,
+    stable_from_summary,
     stable_place,
 };
 use self::text::{Keys, keys_new, put, put_blocks, put_bool, put_i128, put_u128, put_u64};
@@ -146,8 +158,36 @@ fn sep(inout o: ChunkSeq[u8], inout first: bool) {
 // `compared_checks`: (block, instruction, access) packed for each
 // access the dominating comparisons put below its receiver's length.
 pub fn compared_list(in f: Fun) -> ChunkSeq[u64] {
-    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    if !has_unsigned_cmp_branch(in f) {
+        return ChunkSeq::new[u64]();
+    }
     let mut fa = facts_new(in f);
+    compared_list_with_facts(in f, inout fa)
+}
+
+pub fn compared_list_with_graph(in f: Fun, in g: Graph) -> ChunkSeq[u64] {
+    if !has_unsigned_cmp_branch(in f) {
+        return ChunkSeq::new[u64]();
+    }
+    let mut fa = facts_new_with_graph(in f, in g);
+    compared_list_with_facts(in f, inout fa)
+}
+
+pub fn compared_list_with_graph_reuse(
+    inout fa: Facts,
+    inout work.{bytes, ids}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+) -> ChunkSeq[u64] {
+    if !has_unsigned_cmp_branch(in f) {
+        return ChunkSeq::new[u64]();
+    }
+    reset_facts_with_graph(inout fa, inout work, in f, in g);
+    compared_list_with_facts(in f, inout fa)
+}
+
+fn compared_list_with_facts(in f: Fun, inout fa: Facts) -> ChunkSeq[u64] {
+    let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
     if fa.nedges() == 0 {
         return r#out;
     }
@@ -312,6 +352,10 @@ pub fn order_list_with_graph(
             let size = lp.len();
             keys.push(wrapping_shl_u64(size, 32) | h);
         }
+    }
+    if keys.is_empty() {
+        return_vector[u64](inout work.words, sink keys);
+        return r#out;
     }
     sort_u64(inout keys);
     // The natural loop of every loop header, once: each counted loop below
@@ -1341,6 +1385,16 @@ pub fn counted_plan_with_graph(
     in f: Fun,
     in g: Graph,
 ) -> CountedPlan {
+    let mut ec = escape_cache_new();
+    counted_plan_with_graph_ec(inout ec, inout work, in f, in g)
+}
+
+pub fn counted_plan_with_graph_ec(
+    inout ec: EscapeCache,
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+) -> CountedPlan {
     let mut latches = take_vector[u32](inout work.ids);
     let mut locals = take_vector[u32](inout work.ids);
     let mut kplace = take_vector[u32](inout work.ids);
@@ -1352,6 +1406,7 @@ pub fn counted_plan_with_graph(
     let mut ckey = take_vector[u64](inout work.words);
     let mut buf = take_vector[u8](inout work.bytes);
     let result = counted_plan_with_buffers(
+        inout ec,
         inout work,
         in f,
         in g,
@@ -1379,8 +1434,33 @@ pub fn counted_plan_with_graph(
     result
 }
 
+fn recycle_counted(
+    inout work.{ids, words}: WorkVectors,
+    inout c.{bound_locals, defined, defs, induction, passed, reads}: Counted,
+) {
+    let mut defined = ChunkSeq::new[u32]();
+    swap(inout defined, inout c.defined);
+    return_vector[u32](inout work.ids, sink defined);
+    let mut induction = ChunkSeq::new[u32]();
+    swap(inout induction, inout c.induction);
+    return_vector[u32](inout work.ids, sink induction);
+    let mut defs = ChunkSeq::new[u64]();
+    swap(inout defs, inout c.defs);
+    return_vector[u64](inout work.words, sink defs);
+    let mut reads = ChunkSeq::new[u64]();
+    swap(inout reads, inout c.reads);
+    return_vector[u64](inout work.words, sink reads);
+    let mut bound_locals = ChunkSeq::new[u64]();
+    swap(inout bound_locals, inout c.bound_locals);
+    return_vector[u64](inout work.words, sink bound_locals);
+    let mut passed = ChunkSeq::new[u64]();
+    swap(inout passed, inout c.passed);
+    return_vector[u64](inout work.words, sink passed);
+}
+
 fn counted_plan_with_buffers(
-    inout work.{bytes, ids}: WorkVectors,
+    inout ec: EscapeCache,
+    inout work.{bytes, ids, words}: WorkVectors,
     in f: Fun,
     in g: Graph,
     inout latches: ChunkSeq[u32],
@@ -1423,7 +1503,7 @@ fn counted_plan_with_buffers(
             return no_plan(head);
         }
     }
-    if opaque(in f, in blocks) || escapes(inout work, in f, in blocks) {
+    if opaque(in f, in blocks) || escapes_cached(inout ec, in f, in blocks) {
         return no_plan(head);
     }
     // The bound never changes; the index changes only in latch blocks that
@@ -1433,11 +1513,15 @@ fn counted_plan_with_buffers(
     let mut wb: u32 = 0;
     let mut wx: u64 = 0;
     let mut wv: u32 = 0;
+    let mut has_cand = false;
     for bi in 0..blocks.len() {
         let b = u32_at(in blocks, bi);
         let k = f.block(w(b));
         for j in 0..w(k.ic) {
             let i = f.inst(add(w(k.i0), j));
+            if !has_cand && i.op == OP_SEQ && i.gn >= 2 && counted_access(i.sub).is_some() {
+                has_cand = true;
+            }
             if i.op == OP_WRITE && head.down && f.write_root(i) == head.index {
                 if f.depth(i.place) != 1 || i.sub != 0 {
                     return no_plan(head);
@@ -1466,16 +1550,21 @@ fn counted_plan_with_buffers(
             }
         }
     }
+    if !has_cand {
+        return no_plan(head);
+    }
     let mut c = Counted {
         blocks,
-        defined: ChunkSeq::new[u32](),
-        induction: ChunkSeq::new[u32](),
-        defs: ChunkSeq::new[u64](),
-        reads: ChunkSeq::new[u64](),
-        bound_locals: ChunkSeq::new[u64](),
-        passed: ChunkSeq::new[u64](),
+        defined: take_vector[u32](inout work.ids),
+        induction: take_vector[u32](inout work.ids),
+        defs: take_vector[u64](inout work.words),
+        reads: take_vector[u64](inout work.words),
+        bound_locals: take_vector[u64](inout work.words),
+        passed: take_vector[u64](inout work.words),
         offs: ChunkSeq::new[u64](),
     };
+    c.defs.resize(f.vflags.len(), 0);
+    c.reads.resize(f.vflags.len(), 0);
     // Induction values: reads of the index slot after the header test, and
     // reads of a local bound once from one.
     for bi in 0..c.blocks.len() {
@@ -1504,6 +1593,9 @@ fn counted_plan_with_buffers(
         if k.pn != 0 && g.npreds(w(b)) == 1 {
             let pk = f.block(w(g.pred(w(b), 0)));
             if pk.term == T_JUMP && pk.yes == b && pk.tn == k.pn {
+                if c.passed.is_empty() {
+                    c.passed.resize(f.vflags.len(), 0);
+                }
                 for j in 0..w(k.pn) {
                     set_grow(
                         inout c.passed,
@@ -1521,6 +1613,7 @@ fn counted_plan_with_buffers(
         && (nwrites != 1
             || !countdown_step(inout work, in f, in g, in sb, inout c, h, head.index, wb, wx, wv))
     {
+        recycle_counted(inout work, inout c);
         return no_plan(head);
     }
     for bi in 0..c.blocks.len() {
@@ -1550,6 +1643,7 @@ fn counted_plan_with_buffers(
         }
     }
     // Locals bound once in the loop to a `u64` value, read like the value.
+    c.bound_locals.resize(f.nlen.len(), 0);
     for bi in 0..c.blocks.len() {
         let k = f.block(w(u32_at(in c.blocks, bi)));
         for j in 0..w(k.ic) {
@@ -1655,6 +1749,7 @@ fn counted_plan_with_buffers(
         }
     }
     if ncand == 0 {
+        recycle_counted(inout work, inout c);
         return no_plan(head);
     }
     let (known, trips) = trip_count(in f, head);
@@ -1664,9 +1759,11 @@ fn counted_plan_with_buffers(
         // fails it without a product.
         let limit = GUARD_COST *% nrecv;
         if trips < limit && (trips *% ncand) < limit {
+            recycle_counted(inout work, inout c);
             return no_plan(head);
         }
     } else if f.has_enclosing && !bound_invariant(in f, head, in f.enclosing) && ncand <= nrecv {
+        recycle_counted(inout work, inout c);
         return no_plan(head);
     }
     let mut plan = no_plan(head);
@@ -1696,6 +1793,7 @@ fn counted_plan_with_buffers(
     }
     sort_u64(inout plan.accesses);
     plan.keys = keys;
+    recycle_counted(inout work, inout c);
     plan.c = c;
     plan
 }
@@ -1705,7 +1803,7 @@ fn counted_plan_with_buffers(
 // `loop_entry`: the preheader of loop `blocks` when it can be versioned,
 // none otherwise.
 fn loop_entry(
-    inout work.{bytes}: WorkVectors,
+    inout ec: EscapeCache,
     in f: Fun,
     in g: Graph,
     h: u32,
@@ -1728,7 +1826,7 @@ fn loop_entry(
             return Option::None;
         }
     }
-    if opaque(in f, in blocks) || escapes(inout work, in f, in blocks) {
+    if opaque(in f, in blocks) || escapes_cached(inout ec, in f, in blocks) {
         return Option::None;
     }
     Option::Some(pre)
@@ -1771,14 +1869,14 @@ fn no_loop() -> LoopPlan {
 
 // `loop_candidate`: what to guard in loop `blocks` headed by `h`.
 fn loop_candidate(
-    inout work.{bytes}: WorkVectors,
+    inout ec: EscapeCache,
     in f: Fun,
     inout fa: Facts,
     in g: Graph,
     h: u32,
     in blocks: ChunkSeq[u32],
 ) -> LoopPlan {
-    let Option::Some(pre) = loop_entry(inout work, in f, in g, h, in blocks) else {
+    let Option::Some(pre) = loop_entry(inout ec, in f, in g, h, in blocks) else {
         return no_loop();
     };
     let pk = f.block(w(pre));
@@ -1962,13 +2060,46 @@ pub fn next_loop_with_graph(
     in g: Graph,
     inout tried: ChunkSeq[u32],
 ) -> LoopPlan {
+    let mut fa = facts_empty();
+    next_loop_with_graph_reuse(inout fa, inout work, in f, in g, inout tried)
+}
+
+pub fn next_loop_with_graph_reuse(
+    inout fa: Facts,
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+    inout tried: ChunkSeq[u32],
+) -> LoopPlan {
+    let mut ec = escape_cache_new();
+    next_loop_with_graph_reuse_ec(inout ec, inout fa, inout work, in f, in g, inout tried)
+}
+
+pub fn next_loop_with_graph_reuse_ec(
+    inout ec: EscapeCache,
+    inout fa: Facts,
+    inout work.{bytes, ids, words}: WorkVectors,
+    in f: Fun,
+    in g: Graph,
+    inout tried: ChunkSeq[u32],
+) -> LoopPlan {
     let mut keys = take_vector[u64](inout work.words);
-    let result = next_loop_with_buffers(inout work, in f, in g, inout tried, inout keys);
+    let result = next_loop_with_buffers(
+        inout ec,
+        inout fa,
+        inout work,
+        in f,
+        in g,
+        inout tried,
+        inout keys,
+    );
     return_vector[u64](inout work.words, sink keys);
     result
 }
 
 fn next_loop_with_buffers(
+    inout ec: EscapeCache,
+    inout fa: Facts,
     inout work.{bytes, ids}: WorkVectors,
     in f: Fun,
     in g: Graph,
@@ -1992,11 +2123,11 @@ fn next_loop_with_buffers(
         let size = lp.len();
         keys.push(wrapping_shl_u64(size, 32) | w(h));
     }
-    if keys.is_empty() {
+    if keys.is_empty() || !has_unsigned_cmp_branch(in f) {
         return no_loop();
     }
     sort_u64(inout keys);
-    let mut fa = facts_new(in f);
+    reset_facts_with_graph(inout fa, inout work, in f, in g);
     if fa.nedges() == 0 {
         return no_loop();
     }
@@ -2004,7 +2135,7 @@ fn next_loop_with_buffers(
         let h = n32(u64_at(in keys, j) & 4294967295);
         let new = insert(inout tried, h);
         let blocks = natural_loop(inout work, in g, h);
-        let lp = loop_candidate(inout work, in f, inout fa, in g, h, in blocks);
+        let lp = loop_candidate(inout ec, in f, inout fa, in g, h, in blocks);
         if lp.ok {
             return lp;
         }
@@ -2077,23 +2208,58 @@ impl ElementAccess {
 // `dominated_checks`: (block << 32 | instruction) for each element access a
 // checked access of the same stable place dominates at the same index (or,
 // for constant indices, at a larger or equal one).
-pub fn dominated_list(inout work.{words}: WorkVectors, in f: Fun) -> ChunkSeq[u64] {
+pub fn dominated_list(inout work.{bytes, ids, words}: WorkVectors, in f: Fun) -> ChunkSeq[u64] {
     let g = graph(in f, in no_cut());
     dominated_list_with_graph(inout work, in f, in g)
 }
 
 pub fn dominated_list_with_graph(
-    inout work.{words}: WorkVectors,
+    inout work.{bytes, ids, words}: WorkVectors,
     in f: Fun,
     in g: Graph,
 ) -> ChunkSeq[u64] {
     let mut r#out: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let all = all_blocks(in f);
+    let mut access_count: u64 = 0;
+    for b in g.order.as_slice() {
+        let k = f.block(w(b));
+        for kk in 0..w(k.ic) {
+            let i = f.inst(add(w(k.i0), kk));
+            if i.op == OP_SEQ && hoistable(i.sub).is_some() && i.gn >= 2 {
+                access_count = inc(access_count);
+                if access_count >= 2 {
+                    break;
+                }
+            }
+        }
+        if access_count >= 2 {
+            break;
+        }
+    }
+    if access_count < 2 {
+        return r#out;
+    }
+    let mut whole_roots = take_vector[u8](inout work.bytes);
+    let mut sub_roots = take_vector[u8](inout work.bytes);
+    let mut sub_places = take_vector[u32](inout work.ids);
+    let summary_ok = build_stable_summary_all(
+        in f,
+        inout whole_roots,
+        inout sub_roots,
+        inout sub_places,
+    );
+    if !summary_ok {
+        return_vector[u32](inout work.ids, sink sub_places);
+        return_vector[u8](inout work.bytes, sink sub_roots);
+        return_vector[u8](inout work.bytes, sink whole_roots);
+        return r#out;
+    }
     let sb = single_binding_table(in f);
     // value -> 1 + global index of its last definition
-    let mut defs: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut defs = take_vector[u64](inout work.words);
+    defs.resize(f.vflags.len(), 0);
     // name -> 1 + the value its last whole-value binding binds
-    let mut bound: ChunkSeq[u64] = ChunkSeq::new[u64]();
+    let mut bound = take_vector[u64](inout work.words);
+    bound.resize(f.nlen.len(), 0);
     for x in 0..f.insts.len() {
         let i = f.inst(x);
         set_grow(inout defs, w(i.dest), inc(x));
@@ -2135,7 +2301,14 @@ pub fn dominated_list_with_graph(
             let s = u8_at(in stable, w(recv.place));
             let mut is_stable = s == 2;
             if s == 0 {
-                is_stable = stable_place(in f, in all, recv.place);
+                is_stable = stable_from_summary(
+                    in f,
+                    summary_ok,
+                    in whole_roots,
+                    in sub_roots,
+                    in sub_places,
+                    recv.place,
+                );
                 let mark: u8 = if is_stable { 2 } else { 1 };
                 let set = stable.try_set(w(recv.place), mark);
             }
@@ -2224,5 +2397,10 @@ pub fn dominated_list_with_graph(
     }
     let answer = r#out;
     return_vector[u64](inout work.words, sink starts);
+    return_vector[u64](inout work.words, sink bound);
+    return_vector[u64](inout work.words, sink defs);
+    return_vector[u32](inout work.ids, sink sub_places);
+    return_vector[u8](inout work.bytes, sink sub_roots);
+    return_vector[u8](inout work.bytes, sink whole_roots);
     answer
 }

@@ -2,6 +2,14 @@ use @vesper-std/sugar::guard;
 use @vesper/bench-abi::CLIF_COUNTS_PREFIX;
 use @vesper/bounds-hoist::hoists::{HOIST_NONE, view_tail_words};
 use @vesper/check-data::input::{Ctx, Reader as IrReader, read_ctx};
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    copy_slots,
+    empty_slots,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::util::{
     ORIGIN_AT_SEPARATOR,
     heap_profile_text,
@@ -18,13 +26,9 @@ use @vesper/codegen-calls::data::{Calls, calls_input_round_trip, read_calls};
 use @vesper/codegen-scalar::{NESTED_CALLS_ENTRY, codegen_scalar_body_plan_prefix_why};
 use @vesper/codegen-scalar-emit::HANDLED;
 use @vesper/codegen-scalar-emit::body::{
-    DECLINE_BOX_FREESTANDING,
-    DECLINE_EMPTY_HEADER_FREESTANDING,
     DECLINE_EMPTY_HEADER_JIT,
     DECLINE_EMPTY_HEADER_NO_RUNTIME,
-    DECLINE_FREES_FREESTANDING,
     DECLINE_FREES_NO_RUNTIME,
-    DECLINE_GROWS_FREESTANDING,
     DECLINE_GROWS_NO_RUNTIME,
     DECLINE_INLINE_CALL,
     DECLINE_NO_CALLEE,
@@ -41,7 +45,7 @@ use @vesper/codegen-scalar::refusals::{
     why_of,
     why_source_at,
 };
-use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new};
+use @vesper/codegen-scalar::views::{graph_views_cached, view_cache_new, view_cache_symbols};
 use @vesper/codegen-seq-emit::runtime_args;
 use @vesper/cranelift-native::api::{
     Builder,
@@ -312,9 +316,6 @@ const EXPANSION_UNSUPPORTED: Str = "one of its calls cannot be expanded in place
 const LOOP_UNSUPPORTED: Str = "its recursion cannot be turned into a loop";
 const RUNTIME_MISSING: Str = "it needs the sequence runtime, which this build does not provide";
 const OPERATION_UNSUPPORTED: Str = "one of its operations";
-// Precedes the definition the emitter declined for reaching a runtime a
-// freestanding image lacks.
-const NEEDS_HEAP: Str = "a freestanding image has no heap, and a definition needs one: ";
 const DEFINE_FAILED: Str = "defining a function failed";
 const PASS_FAILED: Str = "a CLIF pass failed on a definition: ";
 const STEP_NOT_PORTED: Str = "a native_clif_opt step is not ported";
@@ -324,8 +325,6 @@ const CALLS_REFUSED: u64 = 18446744073709551615;
 // An instance's call words entry: its index and call count, before the
 // words.
 const CALL_HEADER_WORDS: u64 = 2;
-// A program function with no body plan.
-const NO_PLAN: u64 = 18446744073709551615;
 // A body plan entry's function and word count, before its words.
 const PLAN_HEADER_WORDS: u64 = 2;
 const NO_BODY_PLAN: Str = "the native build does not support this definition yet: ";
@@ -337,13 +336,6 @@ const WHY_SEPARATOR: Str = ": ";
 const CALLED_FROM: Str = ", called from ";
 // Names the definition whose Cranelift definition failed.
 const DEFINE_FAILED_IN: Str = " in definition ";
-
-fn needs_heap(why: u64) -> bool {
-    why == DECLINE_EMPTY_HEADER_FREESTANDING
-        || why == DECLINE_BOX_FREESTANDING
-        || why == DECLINE_GROWS_FREESTANDING
-        || why == DECLINE_FREES_FREESTANDING
-}
 
 // What the emitter declined, after the definition's name.
 fn push_declined(inout err: ChunkSeq[u8], why: u64) {
@@ -492,23 +484,16 @@ const NAME_CLOSE: Str = ")";
 // words before any code is made; empty when it can.
 fn unplanned(index: u64, in d: Declared, in plans: Plans, in calls: CallWords) -> ChunkSeq[u8] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    let at = match plans.at.try_get(index) {
-        Option::Some(v) => v,
-        Option::None => NO_PLAN,
-    };
+    let at = slot_row(in plans.at, index);
     // A definition with no plan reports why it has none, which the plain
     // gate would hide.
-    if at != NO_PLAN && (at64(in d.plain, index) != SET || !plans.graph_plain(index)) {
+    if at.is_some() && (at64(in d.plain, index) != SET || !plans.graph_plain(index)) {
         err.extend(in NOT_PLAIN.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
         return err;
     }
-    let call_at = match calls.at.try_get(index) {
-        Option::Some(v) => v,
-        Option::None => NO_PLAN,
-    };
-    if call_at == NO_PLAN {
+    if slot_row(in calls.at, index).is_none() {
         err.extend(in NO_CALL_WORDS.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
@@ -518,7 +503,7 @@ fn unplanned(index: u64, in d: Declared, in plans: Plans, in calls: CallWords) -
         err.extend(in UNKNOWN_FUNCTION.as_bytes());
         return err;
     }
-    if at == NO_PLAN {
+    if at.is_none() {
         err.extend(in NO_BODY_PLAN.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
@@ -526,8 +511,7 @@ fn unplanned(index: u64, in d: Declared, in plans: Plans, in calls: CallWords) -
         push_why(at64(in plans.why, index), inout err);
         // Name a direct caller: a definition planned on its own is often
         // one a caller reached by a call no inlining or instance covered.
-        let caller = first_caller(in calls, index);
-        if caller != NO_PLAN {
+        if let Option::Some(caller) = first_caller(in calls, index) {
             err.extend(in CALLED_FROM.as_bytes());
             push_dec(inout err, caller);
             push_instance_name(inout err, in d, caller);
@@ -566,7 +550,11 @@ fn define_one(
         return err;
     }
     let optimize = if d.optimize { SET } else { 0 };
-    let call_at = at64(in calls.at, index);
+    // `unplanned` answers for a definition with no call words or no plan.
+    let Option::Some(call_at) = slot_row(in calls.at, index) else {
+        err.extend(in NO_CALL_WORDS.as_bytes());
+        return err;
+    };
     // The count word: the body's own calls, then its handlers' nested
     // calls above `NESTED_CALLS_SHIFT`.
     let nc = at64(in calls.words, call_at);
@@ -576,7 +564,10 @@ fn define_one(
     // The body plan of the instance's function (codegen-scalar's
     // `[function, n, n words]` entry); a function without one is the
     // walk's.
-    let at = at64(in plans.at, index);
+    let Option::Some(at) = slot_row(in plans.at, index) else {
+        err.extend(in NO_BODY_PLAN.as_bytes());
+        return err;
+    };
     let parked = (at & PARKED_PLAN) != 0;
     let at = at & ~PARKED_PLAN;
     let plan_words = plan_word(in plans.words, in main, parked, (at -% 1));
@@ -617,11 +608,12 @@ fn define_one(
     if optimize != SET {
         home_status = HOMES_LISTED;
     } else {
-        let hat = at64(in plans.home_at, index);
-        if hat != NO_PLAN && (hat +% HOME_HEADER_WORDS) <= plans.homes.len() {
-            home_status = at64(in plans.homes, hat);
-            home_start = hat +% 1;
-            home_end = (hat +% HOME_HEADER_WORDS) +% at64(in plans.homes, hat +% 1);
+        if let Option::Some(hat) = slot_row(in plans.home_at, index) {
+            if (hat +% HOME_HEADER_WORDS) <= plans.homes.len() {
+                home_status = at64(in plans.homes, hat);
+                home_start = hat +% 1;
+                home_end = (hat +% HOME_HEADER_WORDS) +% at64(in plans.homes, hat +% 1);
+            }
         }
     }
     let has_pointer = kind == RESULT_SRET || kind == RESULT_BUFFER;
@@ -724,10 +716,7 @@ fn define_one(
     return_vector(inout m.raw.work.words, sink pointers);
     // The slice parameters read once at entry, on the optimize
     // path.
-    let view = at64(in plans.view_at, index);
-    if view == NO_PLAN {
-        args.push(0);
-    } else {
+    if let Option::Some(view) = slot_row(in plans.view_at, index) {
         let mut k = view;
         let nviews = at64(in plans.views, k);
         args.push(nviews);
@@ -743,6 +732,8 @@ fn define_one(
             }
             k = end;
         }
+    } else {
+        args.push(0);
     }
     // The sequence runtime's words: a body that grows a sequence
     // or frees a drop slot defines the runtime at its first use, as the
@@ -761,17 +752,10 @@ fn define_one(
 
     if answer != HANDLED {
         builder_free(sink b);
-        let heap = needs_heap(why);
-        if heap {
-            err.extend(in NEEDS_HEAP.as_bytes());
-        } else {
-            err.extend(in DECLINED_BODY.as_bytes());
-        }
+        err.extend(in DECLINED_BODY.as_bytes());
         push_dec(inout err, index);
         push_instance_name(inout err, in d, index);
-        if !heap {
-            push_declined(inout err, why);
-        }
+        push_declined(inout err, why);
         return err;
     }
     // On a native heap the lane that optimizes a definition seals and
@@ -1359,11 +1343,12 @@ const GROUP_GARBAGE_BYTES: u64 = 1073741824;
 // starting one as well, so their tables are not live during SSA sealing.
 // A large body's SSA construction and pass tables need a fresh group.
 // The big-body flag alone is set only *after* the lowering step.
-fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: u64) -> bool {
+fn starts_large_plan(in words: ChunkSeq[u64], in main: Slice[u8], entry: Option[u64]) -> bool {
+    let Option::Some(entry) = entry else {
+        return false;
+    };
     let at = entry & ~PARKED_PLAN;
-    entry != NO_PLAN
-        && at != 0
-        && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
+    at != 0 && plan_word(in words, in main, (entry & PARKED_PLAN) != 0, at -% 1) > WORKER_PLAN_WORDS
 }
 
 // Only flat edit words escape a pass. The finalized builder precedes the
@@ -1630,8 +1615,8 @@ fn flush_batch(
 
 // The body plans of the program the walk emits from: the words of
 // @vesper/codegen-scalar's `[function, n, n words]`
-// entries, and for each instance the start of its function's plan words
-// (`NO_PLAN` when it has none).
+// entries, and for each instance the start of its function's plan words, if
+// it has a plan.
 const PARKED_PLAN: u64 = 9223372036854775808;
 
 fn plan_word(in words: ChunkSeq[u64], in main: Slice[u8], parked: bool, i: u64) -> u64 {
@@ -1665,19 +1650,19 @@ pub struct Plans {
     // `[function, n, n instructions]`
     nested: ChunkSeq[u64],
     words: ChunkSeq[u64],
-    at: ChunkSeq[u64],
+    at: RowSlots,
     // per instance: the graph half of the plain gate (`graph_plain` of its
     // function's graph; 0 when the program has no graph for it)
     graph: ChunkSeq[u64],
     // on the optimize path, per instance: the start of its result homes
     // entry in `homes` (`status, n, n indexes`, @vesper/codegen-aggregates
-    // `result_home_words`), `NO_PLAN` when it has none
-    home_at: ChunkSeq[u64],
+    // `result_home_words`), for an instance that has one
+    home_at: RowSlots,
     homes: ChunkSeq[u64],
-    // per instance: where its entry views start in `views` (NO_PLAN for
-    // none), each as `[count, then per view its parameter index, read
+    // per instance: where its entry views start in `views`, if it has any,
+    // each as `[count, then per view its parameter index, read
     // count and reads' value indexes]`
-    view_at: ChunkSeq[u64],
+    view_at: RowSlots,
     views: ChunkSeq[u64],
     // per instance: why it has no plan (codegen-scalar refusals.ves)
     why: ChunkSeq[u64],
@@ -1697,8 +1682,10 @@ impl Plans {
             r#out.push(0);
             return r#out;
         }
-        let at = at64(in self.home_at, index);
-        if at == NO_PLAN || ((at +% HOME_HEADER_WORDS)) > self.homes.len() {
+        let Option::Some(at) = slot_row(in self.home_at, index) else {
+            return r#out;
+        };
+        if ((at +% HOME_HEADER_WORDS)) > self.homes.len() {
             return r#out;
         }
         let end = ((at +% HOME_HEADER_WORDS) +% (at64(in self.homes, at +% 1)));
@@ -1710,10 +1697,10 @@ impl Plans {
 // The direct callee words of each instance (@vesper/native-walk's
 // `native_walk_call_words_bytes` over the walk's calls input, the first
 // task's block): `words[at[i]]` is instance `i`'s call count, its words
-// follow; `NO_PLAN` when the block names no entry for it.
+// follow; none when the block names no entry for it.
 pub struct CallWords {
     words: ChunkSeq[u64],
-    at: ChunkSeq[u64],
+    at: RowSlots,
 }
 
 // Direct and nested callees are followed by the instance's vtable words.
@@ -1730,11 +1717,11 @@ test {
         words.push(WORKER_PLAN_WORDS);
         words.push(WORKER_PLAN_WORDS +% 1);
         let empty = ChunkSeq::new[u8]();
-        !starts_large_plan(in words, in empty.as_slice(), NO_PLAN)
-            && !starts_large_plan(in words, in empty.as_slice(), 0)
-            && !starts_large_plan(in words, in empty.as_slice(), 1)
-            && starts_large_plan(in words, in empty.as_slice(), 2)
-            && !starts_large_plan(in words, in empty.as_slice(), PARKED_PLAN | 2)
+        !starts_large_plan(in words, in empty.as_slice(), Option::None)
+            && !starts_large_plan(in words, in empty.as_slice(), Option::Some(0))
+            && !starts_large_plan(in words, in empty.as_slice(), Option::Some(1))
+            && starts_large_plan(in words, in empty.as_slice(), Option::Some(2))
+            && !starts_large_plan(in words, in empty.as_slice(), Option::Some(PARKED_PLAN | 2))
     }
 
     fn test_call_count_decodes_each_field_before_adding() -> bool {
@@ -1744,30 +1731,28 @@ test {
 }
 
 // The first definition whose own call words call definition `index`
-// directly, or NO_PLAN.
-fn first_caller(in calls: CallWords, index: u64) -> u64 {
-    for caller in 0..calls.at.len() {
-        let call_at = at64(in calls.at, caller);
-        if call_at == NO_PLAN {
-            continue;
-        }
-        let nc = at64(in calls.words, call_at);
-        for j in 0..call_count(nc) {
-            let c = at64(in calls.words, ((call_at +% 1) +% j));
-            if c != NO_CALLEE
-                && (c & (VTABLE_SITE | DYN_CALL | VALUE_NAME)) == 0
-                && (c & CALLEE_INDEX_MASK) == index
-            {
-                return caller;
+// directly.
+fn first_caller(in calls: CallWords, index: u64) -> Option[u64] {
+    for caller in 0..slot_count(in calls.at) {
+        if let Option::Some(call_at) = slot_row(in calls.at, caller) {
+            let nc = at64(in calls.words, call_at);
+            for j in 0..call_count(nc) {
+                let c = at64(in calls.words, ((call_at +% 1) +% j));
+                if c != NO_CALLEE
+                    && (c & (VTABLE_SITE | DYN_CALL | VALUE_NAME)) == 0
+                    && (c & CALLEE_INDEX_MASK) == index
+                {
+                    return Option::Some(caller);
+                }
             }
         }
     }
-    NO_PLAN
+    Option::None
 }
 
+@allow(adhoc_sentinel_protocol, reason = "the call words' value for a task the walk refuses")
 fn call_words_from_raw(sink words: ChunkSeq[u64], count: u64) -> CallWords {
-    let mut at: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    at.resize(count, NO_PLAN);
+    let mut at = empty_slots(count);
     let n = at64(in words, 0);
     if words.is_empty() || n == CALLS_REFUSED {
         return CallWords { words, at };
@@ -1779,7 +1764,7 @@ fn call_words_from_raw(sink words: ChunkSeq[u64], count: u64) -> CallWords {
         }
         let index = at64(in words, k);
         let calls = call_count(at64(in words, (k +% 1)));
-        let ok = at.try_set(index, (k +% 1));
+        set_slot(inout at, index, (k +% 1));
         k = ((k +% CALL_HEADER_WORDS) +% calls);
     }
     CallWords { words, at }
@@ -1806,7 +1791,7 @@ fn call_words_of_parsed(
 // The body plans of the walk's `program`, with the foreign-call facts
 // `foreign` (empty for none).
 copy struct PlanOffsets {
-    plan: u64,
+    plan: Option[u64],
     home: u64,
 }
 
@@ -1851,7 +1836,7 @@ fn plans_from_prepared(
     // per program function: the start of its plan words
     let rows_by_name = graph_rows_by_name(in p, c.names.len());
     let mut by_row = ChunkSeq::new[PlanOffsets]();
-    by_row.resize(p.fn_count(), PlanOffsets { plan: NO_PLAN, home: 0 });
+    by_row.resize(p.fn_count(), PlanOffsets { plan: Option::None, home: 0 });
     let mut nested: ChunkSeq[u64] = ChunkSeq::new[u64]();
     // The optimize path's result homes of the program's graphs.
     let mut main_homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
@@ -1899,7 +1884,7 @@ fn plans_from_prepared(
         } else {
             start
         };
-        let ok = by_row.try_set(row, PlanOffsets { plan: at, home: 0 });
+        let ok = by_row.try_set(row, PlanOffsets { plan: Option::Some(at), home: 0 });
         k = end;
     }
     // The nested calls of the functions planned from a program of their own
@@ -1911,7 +1896,7 @@ fn plans_from_prepared(
         let value = PlanOffsets {
             plan: match by_row.try_get(row) {
                 Option::Some(v) => v.plan,
-                Option::None => NO_PLAN
+                Option::None => Option::None
             },
             home: home_pos,
         };
@@ -1919,11 +1904,11 @@ fn plans_from_prepared(
         home_pos = ((home_pos +% HOME_HEADER_WORDS) +% (at64(in main_homes, home_pos +% 1)));
     }
     let count = d.name_at.len();
-    let mut at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut at = empty_slots(count);
     let mut graph: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
-    let mut home_at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut home_at = empty_slots(count);
     let mut homes: ChunkSeq[u64] = ChunkSeq::new[u64]();
-    let mut view_at: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
+    let mut view_at = empty_slots(count);
     let mut views: ChunkSeq[u64] = ChunkSeq::new[u64]();
     let mut why: ChunkSeq[u64] = ChunkSeq::with_capacity[u64](count);
     let mut vcache = view_cache_new(in c);
@@ -1938,24 +1923,24 @@ fn plans_from_prepared(
             d.names.len()
         };
         let sym = c.names.lookup(in d.names[start..end]);
-        let mut plan = NO_PLAN;
+        let mut plan: Option[u64] = Option::None;
         let mut plain: u64 = 0;
         // the start of the instance's result homes entry, in
         // `generic.words` (after its plan words) for a generic instance,
         // else in `main_homes`
-        let mut home = NO_PLAN;
+        let mut home: Option[u64] = Option::None;
         let mut from_instance = false;
-        let mut view = NO_PLAN;
+        let mut view: Option[u64] = Option::None;
         let mut reason = why_of(WHY_NO_GRAPH, 0);
         let j = graph_index(in rows_by_name, sym);
         if j != NO_INSTANCE_PLAN {
             reason = at64(in row_whys, j);
             if let Option::Some(offsets) = by_row.try_get(j) {
                 plan = offsets.plan;
-                home = offsets.home;
+                home = Option::Some(offsets.home);
             }
 
-            plain = if graph_plain(in p, j) || (plan != NO_PLAN && has_box_schedule(in p, j)) {
+            plain = if graph_plain(in p, j) || (plan.is_some() && has_box_schedule(in p, j)) {
                 SET
             } else {
                 0
@@ -1966,27 +1951,35 @@ fn plans_from_prepared(
             // graph to the walk. A generic instance has views of its own.
             let own_views = at64(in generic, i) == SET
                 && at64(in instance_view_at, i) != NO_INSTANCE_PLAN;
-            if d.optimize && plan != NO_PLAN && !own_views {
-                view = views.len();
-                let hoist = graph_views_cached(inout c, in p, inout vcache, j, inout views);
+            if d.optimize && plan.is_some() && !own_views {
+                view = Option::Some(views.len());
+                let vsymbols = view_cache_symbols(in vcache);
+                let hoist = graph_views_cached(
+                    inout c,
+                    in p,
+                    inout vcache,
+                    vsymbols,
+                    j,
+                    inout views,
+                );
                 if hoist != HOIST_NONE {
-                    plan = NO_PLAN;
-                    view = NO_PLAN;
+                    plan = Option::None;
+                    view = Option::None;
                     reason = why_of(WHY_HEADER_HOIST, hoist);
                 }
             }
         }
         if at64(in generic, i) == SET {
             let own = at64(in instance_at, i);
-            plan = if own == NO_INSTANCE_PLAN {
-                NO_PLAN
+            plan = if own != NO_INSTANCE_PLAN {
+                Option::Some(words.len() +% own)
             } else {
-                (words.len() +% own)
+                Option::None
             };
-            home = if own == NO_INSTANCE_PLAN || !d.optimize {
-                NO_PLAN
+            home = if own != NO_INSTANCE_PLAN && d.optimize {
+                Option::Some(own +% (at64(in instance_words, own -% 1)))
             } else {
-                (own +% (at64(in instance_words, own -% 1)))
+                Option::None
             };
             from_instance = true;
             reason = at64(in instance_why, i);
@@ -1999,23 +1992,28 @@ fn plans_from_prepared(
             // The instance's entry views (generic.ves), copied after the
             // main graphs' own.
             let row = at64(in instance_view_at, i);
-            if d.optimize && plan != NO_PLAN && row != NO_INSTANCE_PLAN {
-                view = views.len();
+            if d.optimize && plan.is_some() && row != NO_INSTANCE_PLAN {
+                view = Option::Some(views.len());
                 for x in 0..at64(in instance_views, row) {
                     views.push(at64(in instance_views, ((row +% 1) +% x)));
                 }
             }
         }
-        at.push(plan);
+        if let Option::Some(start) = plan {
+            set_slot(inout at, i, start);
+        }
         graph.push(plain);
-        home_at.push(
-            if from_instance {
-                copy_homes(in instance_words, home, inout homes)
-            } else {
-                copy_homes(in main_homes, home, inout homes)
-            }
-        );
-        view_at.push(view);
+        let copied = if from_instance {
+            copy_homes(in instance_words, home, inout homes)
+        } else {
+            copy_homes(in main_homes, home, inout homes)
+        };
+        if let Option::Some(start) = copied {
+            set_slot(inout home_at, i, start);
+        }
+        if let Option::Some(start) = view {
+            set_slot(inout view_at, i, start);
+        }
         why.push(reason);
     }
     words.extend(in instance_words.as_slice());
@@ -2158,19 +2156,22 @@ fn plans_and_callees_native(
 }
 
 // Copies the result homes entry at `at` of `from` (`status, n, n
-// indexes`) to `out` and answers its start there, or `NO_PLAN` when `from`
-// has no entry at `at`.
-fn copy_homes(in from: ChunkSeq[u64], at: u64, inout r#out: ChunkSeq[u64]) -> u64 {
-    if at == NO_PLAN || ((at +% HOME_HEADER_WORDS)) > from.len() {
-        return NO_PLAN;
+// indexes`) to `out` and answers its start there; none when `from` has no
+// entry at `at`.
+fn copy_homes(in from: ChunkSeq[u64], at: Option[u64], inout r#out: ChunkSeq[u64]) -> Option[u64] {
+    let Option::Some(at) = at else {
+        return Option::None;
+    };
+    if ((at +% HOME_HEADER_WORDS)) > from.len() {
+        return Option::None;
     }
     let end = ((at +% HOME_HEADER_WORDS) +% (at64(in from, at +% 1)));
     if end > from.len() {
-        return NO_PLAN;
+        return Option::None;
     }
     let start = r#out.len();
     r#out.extend(in from[at..end]);
-    start
+    Option::Some(start)
 }
 
 fn push_dec(inout r#out: ChunkSeq[u8], value: u64) {
@@ -3060,11 +3061,11 @@ fn copy_plans(in g: Plans) -> Plans {
     Plans {
         nested: dup_words(in g.nested),
         words: dup_words(in g.words),
-        at: dup_words(in g.at),
+        at: copy_slots(in g.at),
         graph: dup_words(in g.graph),
-        home_at: dup_words(in g.home_at),
+        home_at: copy_slots(in g.home_at),
         homes: dup_words(in g.homes),
-        view_at: dup_words(in g.view_at),
+        view_at: copy_slots(in g.view_at),
         views: dup_words(in g.views),
         why: dup_words(in g.why),
     }
@@ -3076,13 +3077,13 @@ fn keep_call_words(sink g: CallWords, from: u64) -> CallWords {
         return g;
     }
     let top = stage2_heap_mark();
-    let high = CallWords { words: dup_words(in g.words), at: dup_words(in g.at) };
+    let high = CallWords { words: dup_words(in g.words), at: copy_slots(in g.at) };
     let need = (stage2_heap_mark() -% top);
     if top < from || need > ((top -% from)) {
         return high;
     }
     stage2_heap_reset(from);
-    CallWords { words: dup_words(in high.words), at: dup_words(in high.at) }
+    CallWords { words: dup_words(in high.words), at: copy_slots(in high.at) }
 }
 
 fn copy_instance_plans(in g: InstancePlans) -> InstancePlans {
@@ -4021,11 +4022,7 @@ pub fn define_into(
                 && !native
                 && !main.is_empty()
                 && next < count
-                && starts_large_plan(
-                    in plans.words,
-                    in main,
-                    plans.at.try_get(next).unwrap_or(NO_PLAN),
-                ));
+                && starts_large_plan(in plans.words, in main, slot_row(in plans.at, next)));
         if failures == 0 && refused == 0 && close_group {
             failures = flush_batch(
                 inout m,

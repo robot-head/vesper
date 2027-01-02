@@ -239,3 +239,95 @@ pub fn decode(in payload: Slice[u8]) -> Result[LogRecord, DbError] {
     }
     Result::Ok(end(txn, prev))
 }
+
+test {
+    const PAGE_BYTES: u64 = 16384;
+
+    @derive(Arbitrary)
+    struct Fields {
+        kind: u8,
+        txn: u64,
+        prev: u64,
+        page: u64,
+        slot: u16,
+        undo_next: u64,
+        first: ChunkSeq[u8],
+        second: ChunkSeq[u8],
+    }
+
+    fn copied(in bytes: ChunkSeq[u8]) -> ChunkSeq[u8] {
+        let mut same = ChunkSeq::new[u8]();
+        same.extend(in bytes);
+        same
+    }
+
+    fn built(in f: Fields) -> LogRecord {
+        let slot = widen_u64(widen_u32(f.slot));
+        match f.kind % 16 {
+            0 => {
+                let mut image = copied(in f.first);
+                image.resize(PAGE_BYTES, f.kind);
+                page_image(f.page, sink image)
+            },
+            1 | 2 | 3 => end(f.txn, f.prev),
+            4 | 5 | 6 => commit(f.txn, f.prev),
+            7 | 8 | 9 => insert(f.txn, f.prev, f.page, slot, copied(in f.first)),
+            10 | 11 | 12 =>
+                compensation(f.txn, f.prev, f.page, slot, copied(in f.first), f.undo_next),
+            _ => update(f.txn, f.prev, f.page, slot, copied(in f.first), copied(in f.second)),
+        }
+    }
+
+    fn same_record(in a: LogRecord, in b: LogRecord) -> bool {
+        tag_of(a.kind) == tag_of(b.kind)
+            && a.txn == b.txn
+            && a.prev == b.prev
+            && a.page == b.page
+            && a.slot == b.slot
+            && a.undo_next == b.undo_next
+            && a.first == b.first
+            && a.second == b.second
+    }
+
+    fn refused(in payload: Slice[u8]) -> bool {
+        match decode(in payload) {
+            Result::Ok(_) => false,
+            Result::Err(_) => true,
+        }
+    }
+
+    // A record returns from its bytes, and neither a part of them nor one
+    // byte more is a record.
+    @fuzz_prop(cases = 100)
+    fn prop_a_record_returns_from_its_whole_bytes_only(in fields: Fields, cut: u16) -> bool {
+        let sent = built(in fields);
+        let payload = encode(in sent);
+        let returned = match decode(in payload.as_slice()) {
+            Result::Ok(read) => same_record(in read, in sent),
+            Result::Err(_) => false,
+        };
+        let size = payload.len();
+        let short = if widen_u64(cut) < size {
+            widen_u64(cut)
+        } else {
+            size -% 1
+        };
+        let mut long = copied(in payload);
+        long.push(wrapping_u8(widen_u64(cut)));
+        returned && refused(in payload[0..short]) && refused(in long.as_slice())
+    }
+
+    // Any other bytes are refused, or are what their record encodes to.
+    @fuzz_prop(cases = 200)
+    fn prop_accepted_bytes_are_an_encoding(in fields: Fields, in hits: ChunkSeq[(u8, u8)]) -> bool {
+        let sent = built(in fields);
+        let mut payload = encode(in sent);
+        for (at, byte) in hits {
+            let _ = payload.try_set(widen_u64(at & 63), byte);
+        }
+        match decode(in payload.as_slice()) {
+            Result::Ok(read) => encode(in read) == payload,
+            Result::Err(_) => true,
+        }
+    }
+}

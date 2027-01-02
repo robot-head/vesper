@@ -769,6 +769,11 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
     const ALLOC_LARGE: u8 = 1;
     const ALLOC_SMALL: u8 = 2;
     const SAVE_NONVOL: u8 = 4;
+    const SAVE_XMM128: u8 = 8;
+    const XMM_SLOT_BYTES: usize = size_of::<u128>();
+    const REX: u8 = 0x40;
+    const TWO_BYTE_OPCODE: u8 = 0x0f;
+    const MOVUPS_STORE: u8 = 0x11;
     const OP_MASK: u8 = 0xf;
     const INFO_SHIFT: u8 = 4;
     const REX_W: u8 = 0x48;
@@ -843,6 +848,7 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
         let mut slots =
             unwind[4..].as_chunks::<{ size_of::<u16>() }>().0[..usize::from(nodes)].iter();
         let mut saved = Vec::new();
+        let mut saved_vectors = Vec::new();
         let mut allocation = None;
         while let Some(record) = slots.next() {
             let [end, encoded] = *record;
@@ -852,6 +858,14 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
                 SAVE_NONVOL => {
                     let offset = u16::from_le_bytes(*slots.next().unwrap());
                     saved.push((usize::from(end), info, usize::from(offset) * SLOT_BYTES));
+                }
+                SAVE_XMM128 => {
+                    let offset = u16::from_le_bytes(*slots.next().unwrap());
+                    saved_vectors.push((
+                        usize::from(end),
+                        info,
+                        usize::from(offset) * XMM_SLOT_BYTES,
+                    ));
                 }
                 ALLOC_SMALL | ALLOC_LARGE => {
                     assert_eq!(op, expected_alloc);
@@ -886,19 +900,31 @@ fn win64_framed_leaves_match_cranelift_and_describe_the_prologue() {
         adjustment.extend(&immediate[..imm_bytes]);
         assert_eq!(&code[..end], adjustment);
         assert_eq!(saved.is_empty(), loads == 1);
-        for (next, reg, offset) in saved.into_iter().rev() {
-            assert!(offset + SLOT_BYTES <= frame_size);
+        // The prologue stores the general registers, then the vector ones, and
+        // the unwind codes list both backwards.
+        let stores = saved
+            .into_iter()
+            .rev()
+            .map(|record| (record, false))
+            .chain(saved_vectors.into_iter().rev().map(|record| (record, true)));
+        for ((next, reg, offset), vector) in stores {
+            let bytes = if vector { XMM_SLOT_BYTES } else { SLOT_BYTES };
+            assert!(offset + bytes <= frame_size);
             let (mode, disp_bytes) = match offset {
                 0 => (0, 0),
                 val if val <= i8::MAX as usize => (DISP8, size_of::<u8>()),
                 _ => (DISP32, size_of::<u32>()),
             };
-            let mut store = vec![
-                REX_W | if reg > REGISTER_MASK { REX_R } else { 0 },
-                MOV_STORE,
+            let extension = if reg > REGISTER_MASK { REX_R } else { 0 };
+            let mut store = match vector {
+                false => vec![REX_W | extension, MOV_STORE],
+                true if extension != 0 => vec![REX | extension, TWO_BYTE_OPCODE, MOVUPS_STORE],
+                true => vec![TWO_BYTE_OPCODE, MOVUPS_STORE],
+            };
+            store.extend([
                 mode | ((reg & REGISTER_MASK) << REGISTER_MASK.count_ones()) | MODRM_SIB,
                 SIB_RSP,
-            ];
+            ]);
             store.extend(&(offset as u32).to_le_bytes()[..disp_bytes]);
             assert_eq!(&code[end..next], store);
             end = next;
