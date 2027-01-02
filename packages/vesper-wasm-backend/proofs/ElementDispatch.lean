@@ -2,7 +2,6 @@ namespace Vesper.ElementCorrespondence
 open ArenaCorrespondence TableEquations
 
 abbrev Names := Array NameSlot
-def missing : UInt64 := UInt64.ofNat (UInt64.size - 1)
 
 inductive SlotPoint where
   | entry (rows : Names) (name : UInt32)
@@ -18,7 +17,7 @@ inductive SlotPoint where
   | miss (i n : UInt64) (name : UInt32) (rows : Names)
   | inc (i n : UInt64) (name : UInt32) (rows : Names)
 
-def slotBlock (s : SlotPoint) (k : SlotPoint → UInt64) : UInt64 :=
+def slotBlock (s : SlotPoint) (k : SlotPoint → Option UInt64) : Option UInt64 :=
   match s with
   | .entry r x => open_slot_of (fun y t => k (.start y t)) r x
   | .start x r => «open_$block_slot_of_0» (fun a b y t => k (.test a b y t)) x r
@@ -35,7 +34,7 @@ def slotBlock (s : SlotPoint) (k : SlotPoint → UInt64) : UInt64 :=
   | .miss i n x r => «open_$block_slot_of_9» (fun a b y t => k (.join a b y t)) i n x r
   | .inc i n x r => «open_$block_slot_of_11» (fun a b y t => k (.test a b y t)) i n x r
 
-noncomputable def slotFuel (f : Nat) (s : SlotPoint) : Option UInt64 :=
+noncomputable def slotFuel (f : Nat) (s : SlotPoint) : Option (Option UInt64) :=
   match s with
   | .entry r x => «slot_of$fuel» f r x
   | .start x r => «$block_slot_of_0$fuel» f x r
@@ -73,7 +72,7 @@ theorem slot_step_fuel : FuelStep slotBlock slotFuel := by
       refine Or.inr ⟨.check i n i row x r, ?_, ?_⟩
       · simp [slotBlock, «open_$block_slot_of_2», h, Id.run, pure]
       · simp [slotFuel, «$block_slot_of_2$fuel», h]
-  | empty r => exact .inl ⟨missing, fun _ => rfl, rfl⟩
+  | empty r => exact .inl ⟨none, fun _ => rfl, rfl⟩
   | join i n x r => exact .inr ⟨.inc i n x r, fun _ => rfl, rfl⟩
   | check i n j row x r =>
     by_cases h : row.name = x
@@ -84,20 +83,24 @@ theorem slot_step_fuel : FuelStep slotBlock slotFuel := by
       · simp [slotBlock, «open_$block_slot_of_5», h, Id.run, pure]
       · simp [slotFuel, «$block_slot_of_5$fuel», h]
   | skip i n x r => exact .inr ⟨.join i n x r, fun _ => rfl, rfl⟩
-  | hit j r => exact .inl ⟨j, fun _ => rfl, rfl⟩
+  | hit j r => exact .inl ⟨some j, fun _ => rfl, rfl⟩
   | next i n x r => exact .inr ⟨.miss i n x r, fun _ => rfl, rfl⟩
   | miss i n x r => exact .inr ⟨.join i n x r, fun _ => rfl, rfl⟩
   | inc i n x r => exact .inr ⟨.test (i+1) n x r, fun _ => rfl, rfl⟩
 
-theorem slot_run_iff (f : Nat) (s : SlotPoint) (v : UInt64) :
+-- Every slot answer differs from some other answer, as `block_run_iff` needs.
+private theorem slot_alternative (v : Option UInt64) : ∃ w, v ≠ w :=
+  ⟨if v = none then some 0 else none, by cases v <;> simp⟩
+
+theorem slot_run_iff (f : Nat) (s : SlotPoint) (v : Option UInt64) :
     slotFuel f s = some v ↔ ∃ cost, cost ≤ f ∧ BlockRun slotBlock s cost v := by
-  refine block_run_iff (fun x => ⟨x+1, by simp⟩) ?_ slot_step_fuel f s v
+  refine block_run_iff slot_alternative ?_ slot_step_fuel f s v
   intro s
   cases s <;> rfl
 
 def first (rows : Names) (x : UInt32) : Nat := rows.findIdx (fun row => row.name == x)
-def resolved (rows : Names) (x : UInt32) : UInt64 :=
-  if first rows x < rows.size then (first rows x).toUInt64 else missing
+def resolved (rows : Names) (x : UInt32) : Option UInt64 :=
+  if first rows x < rows.size then some (first rows x).toUInt64 else none
 
 -- Every nonmatching record takes seven blocks before the next test.
 -- A hit takes four blocks and reaching the end takes two.
@@ -119,7 +122,7 @@ theorem slot_loop (r : Names) (x : UInt32) (fits : r.size < UInt64.size)
         have ok : (r[first r x].name == x) = true :=
           Array.findIdx_getElem (xs := r) (p := fun row : NameSlot => row.name == x) (w := hit)
         simpa [← stop] using ok
-      have addr : resolved r x = i := by simp [resolved, inRange, ← stop]
+      have addr : resolved r x = some i := by simp [resolved, inRange, ← stop]
       rw [addr, searchCost, ite_eq_left hit]
       refine BlockRun.jump (t := .read i r.size.toUInt64 x r) ?_
         (.jump (t := .check i r.size.toUInt64 i r[i.toNat] x r) ?_
@@ -162,14 +165,15 @@ theorem slot_executable (r : Names) (x : UInt32) (fits : r.size < UInt64.size) :
     (.jump (t := .test 0 r.size.toUInt64 x r) (fun _ => rfl)
       (slot_loop r x fits 0 (first r x) (by simp)))
 
-theorem slot_correct (r : Names) (x : UInt32) (fits : r.size < UInt64.size) (n : Nat) (v : UInt64) :
+theorem slot_correct (r : Names) (x : UInt32) (fits : r.size < UInt64.size) (n : Nat)
+    (v : Option UInt64) :
     «slot_of$fuel» n r x = some v ↔ slotCost r x ≤ n ∧ v = resolved r x := by
   change slotFuel n (.entry r x) = some v ↔ _
   rw [slot_run_iff]
   have ok := slot_executable r x fits
   constructor
   · rintro ⟨c, le, run⟩
-    obtain ⟨rfl, eq⟩ := block_run_unique (fun x => ⟨x+1, by simp⟩) run ok
+    obtain ⟨rfl, eq⟩ := block_run_unique slot_alternative run ok
     exact ⟨le, eq⟩
   · rintro ⟨le, rfl⟩
     exact ⟨_, le, ok⟩
@@ -236,9 +240,9 @@ def writeResult (table : Entries) (key : UInt32) (entry : UInt64) : WriteResult 
 
 def bindResult (table : Entries) (rows : Names) (entries ops : Entries) (offset : UInt64) :=
   let done := «open_$block_bind_read_1»
-  let finish := «open_$block_bind_read_6» done
-  let put := «open_$block_bind_read_4» writeResult finish
-  let miss := «open_$block_bind_read_5» finish
+  let finish := «open_$block_bind_read_4» done
+  let put := «open_$block_bind_read_5» writeResult finish
+  let miss := «open_$block_bind_read_6» finish
   let find := «open_$block_bind_read_2» resolved put miss
   let skip := «open_$block_bind_read_3» done
   open_bind_read («open_$block_bind_read_0» find skip) table rows entries ops offset
@@ -246,8 +250,9 @@ def bindResult (table : Entries) (rows : Names) (entries ops : Entries) (offset 
 def boundResult (t : Entries) (r : Names) (entries ops : Entries) (offset : UInt64) :=
   match patternResult ops offset entries with
   | some (name, entry) =>
-    let i := resolved r name
-    if i = missing then t else updated t (UInt32.ofInt i.toNat) entry
+    match resolved r name with
+    | some i => updated t (UInt32.ofInt i.toNat) entry
+    | none => t
   | none => t
 
 theorem bind_executable (t : Entries) (r : Names) (entries ops : Entries) (offset : UInt64) :
@@ -255,13 +260,12 @@ theorem bind_executable (t : Entries) (r : Names) (entries ops : Entries) (offse
   simp [bindResult, boundResult, open_bind_read, «open_$block_bind_read_0»,
     «open_$block_bind_read_1», «open_$block_bind_read_2», «open_$block_bind_read_3»,
     «open_$block_bind_read_4», «open_$block_bind_read_5», «open_$block_bind_read_6»,
-    writeResult, pattern_decoded, Id.run, pure, missing]
+    writeResult, pattern_decoded, Id.run, pure]
   cases h : patternResult ops offset entries with
   | none => rfl
   | some p =>
     obtain ⟨x, e⟩ := p
-    by_cases eq : resolved r x = missing <;>
-      simp [← show missing = 18446744073709551615 from rfl, eq]
+    cases eq : resolved r x <;> simp [eq]
 
 -- Each visited row consumes at most seven blocks plus the entry
 -- and exit. A new key requires at most one padding step per row.
@@ -269,7 +273,7 @@ def bindBudget (rows : Names) := 7 * rows.size + 6
 
 private theorem resolution_ready {r : Names} (x : UInt32) (fits : r.size < UInt64.size)
     {n : Nat} (enough : bindBudget r ≤ n) :
-    «slot_of$fuel» (n+3) r x = some (resolved r x) := by
+    «slot_of$fuel» (n+5) r x = some (resolved r x) := by
   rw [slot_correct r x fits]
   have bound : first r x ≤ r.size := Array.findIdx_le_size
   simp only [slotCost, searchCost, and_true]
@@ -278,17 +282,19 @@ private theorem resolution_ready {r : Names} (x : UInt32) (fits : r.size < UInt6
 
 private theorem install_ready {r : Names} {t : Entries} (x : UInt32) (entry : UInt64)
     (fits : t.size < UInt64.size) {n : Nat} (enough : bindBudget r ≤ n)
-    (live : resolved r x ≠ missing) :
-    let key := UInt32.ofInt (resolved r x).toNat
-    «set64$fuel» (n+2) t key entry = some (writeResult t key entry) := by
+    {i : UInt64} (live : resolved r x = some i) :
+    let key := UInt32.ofInt i.toNat
+    «set64$fuel» (n+5) t key entry = some (writeResult t key entry) := by
   have valid : first r x < r.size := by
     by_cases absent : first r x < r.size
     · exact absent
-    exact False.elim (live (by simp [resolved, absent]))
+    simp [resolved, absent] at live
+  have same : i = (first r x).toUInt64 := by
+    simpa [resolved, valid] using live.symm
   simp only [writeResult, write_exact _ _ _ _ _ fits, and_true]
   unfold writeCost
   unfold bindBudget at enough
-  simp [resolved, valid, UInt32.ofInt]
+  simp [same, UInt32.ofInt]
   omega
 
 theorem bind_fuel (t : Entries) (r : Names) (entries ops : Entries) (offset : UInt64)
@@ -296,18 +302,16 @@ theorem bind_fuel (t : Entries) (r : Names) (entries ops : Entries) (offset : UI
     (n : Nat) (enough : bindBudget r ≤ n) :
     «bind_read$fuel» (n+6) t r entries ops offset = some (bindResult t r entries ops offset) := by
   rw [bind_executable]
-  simp [«bind_read$fuel», «$block_bind_read_0$fuel», pattern_decoded, boundResult]
+  simp only [«bind_read$fuel», pattern_decoded, boundResult]
   cases h : patternResult ops offset entries with
   | none => rfl
   | some p =>
     obtain ⟨x, e⟩ := p
-    simp only [«$block_bind_read_2$fuel», resolution_ready x namesFit enough]
-    by_cases live : resolved r x = missing
-    · simp [live, missing, «$block_bind_read_5$fuel», «$block_bind_read_6$fuel»,
-        «$block_bind_read_1$fuel»]
-    · simp [show (18446744073709551615:UInt64) = missing from rfl, live,
-        «$block_bind_read_4$fuel», install_ready x e tableFits enough live,
-        «$block_bind_read_6$fuel», «$block_bind_read_1$fuel», writeResult]
+    simp only [resolution_ready x namesFit enough]
+    cases live : resolved r x with
+    | none => rfl
+    | some i =>
+      simp [install_ready x e tableFits enough live, writeResult]
 
 noncomputable def recordResult (c : Code) (t : Entries) (id base index target : UInt32)
     (byte : Bool) :=
@@ -357,10 +361,11 @@ structure UnaryPattern (ops : Entries) (offset : UInt64) (id name : UInt32) : Pr
 
 theorem resolve_present {r : Names} {name : UInt32}
     (fits : r.size ≤ UInt32.size) (found : first r name < r.size) :
-    resolved r name ≠ missing ∧
-    (UInt32.ofInt (resolved r name).toNat).toUInt64 = resolved r name := by
+    resolved r name = some (first r name).toUInt64 ∧
+    (UInt32.ofInt (first r name).toUInt64.toNat).toUInt64 = (first r name).toUInt64 := by
   have h := Nat.lt_of_lt_of_le found fits
-  simp [resolved, found, missing, ← UInt64.toNat_inj, UInt32.ofInt, UInt32.size] at *
+  refine ⟨by simp [resolved, found], ?_⟩
+  simp [← UInt64.toNat_inj, UInt32.ofInt, UInt32.size] at *
   omega
 
 theorem unary_recorded {ops : Entries} {offset : UInt64} {id name : UInt32}
@@ -391,11 +396,11 @@ theorem save_bind_access {ops : Entries} {offset : UInt64} {id name : UInt32}
       (∀ tail, executeSave c.wide locals (bytes ++ tail) = some (after, tail)) ∧
       (∀ i, i ≠ target → after i = locals i) ∧
       ∀ store value lane,
-        bindingRequest bound (resolved r name) after c.wide store value lane =
+        bindingRequest bound (first r name).toUInt64 after c.wide store value lane =
           request c.wide byte (locals base) (locals index) store value lane := by
   have names : r.size < UInt64.size := Nat.lt_of_le_of_lt namesFit (by decide)
   obtain ⟨live, key⟩ := resolve_present namesFit found
-  let slot := UInt32.ofInt (resolved r name).toNat
+  let slot := UInt32.ofInt (first r name).toUInt64.toNat
   let entry := encode_element target (element_stride byte)
   let recorded := updated values id entry
   have record := (write_exact values id entry (n+2) ((), recorded) fits).mpr ⟨write, rfl⟩
@@ -410,6 +415,6 @@ theorem save_bind_access {ops : Entries} {offset : UInt64} {id name : UInt32}
     after, ?_, ?_, emitted, run, frame, access⟩
   · rw [record_fuel _ _ _ _ _ _ _ fits n budget write, record_executable]
   · rw [bind_fuel _ _ _ _ _ slotFits names m bind, bind_executable]
-    simp only [boundResult, recorded, entry, unary_recorded pat, live, ↓reduceIte, slot]
+    simp only [boundResult, recorded, entry, unary_recorded pat, live, slot]
 
 end Vesper.ElementCorrespondence

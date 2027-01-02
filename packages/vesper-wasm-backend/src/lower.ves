@@ -117,6 +117,7 @@ use self::plan::{
 };
 use self::region_ops::REGION_STATE_BYTES;
 use self::seq_runtime::check_sequence_capacity;
+use self::simd::ALL_BITS;
 use self::tables::{
     alloc_code,
     alloc_code_profiled,
@@ -492,18 +493,18 @@ fn element_pattern(
     None
 }
 
-fn slot_of(in names: Slice[NameSlot], name: u32) -> u64 {
+fn slot_of(in names: Slice[NameSlot], name: u32) -> Option[u64] {
     for i in 0..names.len() {
         match names.try_get(i) {
             Option::Some(s) => {
                 if s.name == name {
-                    return i;
+                    return Option::Some(i);
                 }
             },
             Option::None => {},
         }
     }
-    NONE64
+    Option::None
 }
 
 fn bind_read(
@@ -514,8 +515,7 @@ fn bind_read(
     operands: u64,
 ) {
     if let Some((name, entry)) = element_pattern(in ops, operands, in entries) {
-        let slot = slot_of(in names.as_slice(), name);
-        if slot != NONE64 {
+        if let Option::Some(slot) = slot_of(in names.as_slice(), name) {
             set64(inout table, wrapping_u32(slot), entry);
         }
     }
@@ -1123,7 +1123,7 @@ pub fn ik_mask(scalar: u8) -> u64 {
     } else if scalar == SC_U32 {
         4294967295
     } else {
-        NONE64
+        ALL_BITS
     }
 }
 
@@ -3160,7 +3160,7 @@ impl L {
         self.set_site(inst.key);
         for i in 0..info.local_count {
             let name = self.ctx.ir.local(add(info.local_start, i)).name;
-            if self.slot_index(name) == NONE64 && name != self.cur_fn.resume {
+            if self.slot_index(name).is_none() && name != self.cur_fn.resume {
                 let slot = self.local();
                 self.cur_fn.names.push(NameSlot { name, local: slot, cell: false });
             }
@@ -3191,15 +3191,14 @@ impl L {
         ((self.cur_fn.param_count +% wrapping_u32(self.cur_fn.locals.len())) -% 1)
     }
 
-    fn slot_index(in self, name: u32) -> u64 {
+    fn slot_index(in self, name: u32) -> Option[u64] {
         slot_of(in self.cur_fn.names.as_slice(), name)
     }
 
     fn name_slot(in self, name: u32) -> NameSlot eff [Fail[WErr]] {
-        let i = self.slot_index(name);
-        if i == NONE64 {
+        let Option::Some(i) = self.slot_index(name) else {
             Fail::raise(werr(K_INVALID, 0, 141));
-        }
+        };
         match self.cur_fn.names.try_get(i) {
             Option::Some(s) => s,
             Option::None => NameSlot { name: 0, local: 0, cell: false },
@@ -3402,8 +3401,10 @@ impl L {
     }
 
     fn element_binding(in self, name: u32) -> Option[ElementBinding] {
-        let slot = self.slot_index(name);
-        bound_element(in self.cur_fn.elem_names, slot)
+        match self.slot_index(name) {
+            Option::Some(slot) => bound_element(in self.cur_fn.elem_names, slot),
+            Option::None => Option::None,
+        }
     }
 
     fn write_element(
@@ -3625,10 +3626,9 @@ impl L {
                 continue;
             }
             let name = n32(root -% 1);
-            let index = self.slot_index(name);
-            if index == NONE64 {
+            let Option::Some(index) = self.slot_index(name) else {
                 continue;
-            }
+            };
             self.reserve_cell(name, index);
         }
     }
@@ -3675,8 +3675,7 @@ impl L {
             ) else {
                 continue;
             };
-            let index = self.slot_index(alias);
-            if index != NONE64 {
+            if let Option::Some(index) = self.slot_index(alias) {
                 self.reserve_cell(alias, index);
             }
         }
@@ -5272,8 +5271,7 @@ impl L {
         let kind = self.ctx.ir.word(at);
         if kind == Pat::Bind {
             let bind_name = n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM)));
-            let slot_pos = self.slot_index(bind_name);
-            if slot_pos != NONE64 {
+            if let Option::Some(slot_pos) = self.slot_index(bind_name) {
                 set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), 0);
             }
             self.write_name(bind_name, val);
@@ -5447,10 +5445,9 @@ impl L {
         let kind = self.ctx.ir.word(at);
         if kind == Pat::Bind {
             let bind_name = n32(self.ctx.ir.word(add(at, PATTERN_BIND_SYM)));
-            let slot_pos = self.slot_index(bind_name);
-            if slot_pos == NONE64 {
+            let Option::Some(slot_pos) = self.slot_index(bind_name) else {
                 Fail::raise(werr(K_INVALID, 0, WRITABLE_MATCH_SITE));
-            }
+            };
             set64(inout self.cur_fn.elem_names, wrapping_u32(slot_pos), 0);
             let address = if offset == 0 {
                 val
@@ -5635,7 +5632,7 @@ impl L {
                 self.cur_fn.resume_reads.push(dest_val);
                 return;
             }
-            if self.slot_index(root) == NONE64 {
+            if self.slot_index(root).is_none() {
                 if path == 0 && self.has_func(root) {
                     let slot = if self.emission == Emission::Direct {
                         self.trampoline(root, 0)
@@ -5758,7 +5755,7 @@ impl L {
                 self.cur_fn.code.get(operand);
                 self.cur_fn.code.u64_const(
                     if ik_signed(scalar) {
-                        NONE64
+                        ALL_BITS
                     } else {
                         ik_mask(scalar)
                     }
@@ -7015,14 +7012,11 @@ impl L {
                 continue;
             }
             let root_sym = n32(root -% 1);
-            if self.whole_operation_argument(path) {
-                let slot_idx = self.slot_index(root_sym);
-                if slot_idx != NONE64 {
-                    let slot = self.name_slot(root_sym);
-                    if slot.cell {
-                        r#out.push(slot.local);
-                        continue;
-                    }
+            if self.whole_operation_argument(path) && self.slot_index(root_sym).is_some() {
+                let slot = self.name_slot(root_sym);
+                if slot.cell {
+                    r#out.push(slot.local);
+                    continue;
                 }
             }
             let segs = self.path_names(path);
@@ -7568,14 +7562,11 @@ impl L {
                 continue;
             }
             let root_sym = n32(root -% 1);
-            if path == 0 {
-                let slot_idx = self.slot_index(root_sym);
-                if slot_idx != NONE64 {
-                    let slot = self.name_slot(root_sym);
-                    if slot.cell {
-                        r#out.push(slot.local);
-                        continue;
-                    }
+            if path == 0 && self.slot_index(root_sym).is_some() {
+                let slot = self.name_slot(root_sym);
+                if slot.cell {
+                    r#out.push(slot.local);
+                    continue;
                 }
             }
             let segs = self.path_names(path);
@@ -8125,8 +8116,7 @@ impl L {
                 Fail::raise(werr(K_INVALID, 0, 254));
                 return Option::None;
             };
-            let slot_idx = self.slot_index(slot);
-            if slot_idx != NONE64 {
+            if self.slot_index(slot).is_some() {
                 let cell_slot = self.name_slot(slot);
                 if cell_slot.cell {
                     body_args.push(cell_slot.local);
