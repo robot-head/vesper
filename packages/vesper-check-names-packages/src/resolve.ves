@@ -663,6 +663,150 @@ fn use_module_with_buffers(
     module
 }
 
+// Resolve the explicit sugar domain without ever feeding the synthetic
+// marker to ordinary path lookup. Ordinary resolution keeps its refusal.
+pub fn sugar_use_module(
+    inout loader: St,
+    cur_module: u32,
+    use_row: u32,
+    inout shown: String,
+) -> u32 {
+    let start = at32(in loader.use_start, w(use_row));
+    let end = at32(in loader.use_end, w(use_row));
+    if !sugar_use(in loader, w(use_row)) {
+        err(inout loader, invalid_rest(), start, end);
+        loader.err_msg.push_str(in "expected a sugar import");
+        return none();
+    }
+    let mut path = take_vector[u32](inout loader.work.ids);
+    let pkg = root_of(
+        inout loader,
+        cur_module,
+        at32(in loader.use_package, w(use_row)),
+        at32(in loader.use_supers, w(use_row)),
+        start,
+        end,
+        inout path,
+        inout shown,
+    );
+    let first = w(at32(in loader.use_path_first, w(use_row)));
+    let count = w(at32(in loader.use_path_len, w(use_row)));
+    for i in 1..count {
+        let seg = at32(in loader.segments, first +% i);
+        path.push(seg);
+        shown.push_str(in "::");
+        push_sym(in loader, seg, inout shown);
+    }
+    let sys = !path.is_empty() && at32(in path, 0) == loader.sys_sym;
+    let module = if pkg == none() {
+        none()
+    } else if sys {
+        err(inout loader, invalid_rest(), start, end);
+        loader.err_msg.push_str(in "sugar imports cannot target a sys module");
+        none()
+    } else {
+        let target = find_module(in loader, pkg, in path);
+        if target == none() {
+            err(inout loader, unknown_import(), start, end);
+            loader.err_msg.push_str(in "no module ");
+            loader.err_msg.push_str(in shown);
+            none()
+        } else if hidden_module(in loader, target, cur_module) {
+            refuse_hidden_module(inout loader, in shown, start, end);
+            none()
+        } else {
+            target
+        }
+    };
+    return_vector[u32](inout loader.work.ids, sink path);
+    module
+}
+
+// Direct sugar declarations use a separate authored catalog: a same-named
+// value or type must not overwrite that catalog's visibility.
+pub fn visible_sugar_keys(in loader: St, module: u32, name: u32) -> ChunkSeq[u64] {
+    let mut keys = ChunkSeq::new[u64]();
+    for i in 0..loader.sugar_mod.len() {
+        if at32(in loader.sugar_mod, i) == module
+            && at32(in loader.sugar_name, i) == name
+            && at8(in loader.sugar_public, i) != 0
+        {
+            keys.push(pair(module, name));
+            break;
+        }
+    }
+    let candidates = public_candidates(in loader, module, name);
+    for i in 0..candidates.len() {
+        if let Option::Some(item) = candidates.try_get(i) {
+            if item.kind != kind_sugar() {
+                continue;
+            }
+            // Public ordinary items can share a written spelling, but
+            // only the authored sugar declaration controls its visibility.
+            let mut authored_public = false;
+            for row in 0..loader.sugar_mod.len() {
+                if at32(in loader.sugar_mod, row) == hi(item.key)
+                    && at32(in loader.sugar_name, row) == lo(item.key)
+                    && at8(in loader.sugar_public, row) != 0
+                {
+                    authored_public = true;
+                }
+            }
+            if !authored_public {
+                continue;
+            }
+            let mut seen = false;
+            for key in keys.as_slice() {
+                if key == item.key {
+                    seen = true;
+                }
+            }
+            if !seen {
+                keys.push(item.key);
+            }
+        }
+    }
+    keys
+}
+
+pub fn sugar_export_names(in loader: St, module: u32) -> ChunkSeq[u32] {
+    let mut names = ChunkSeq::new[u32]();
+    for i in 0..loader.sugar_mod.len() {
+        if at32(in loader.sugar_mod, i) == module && at8(in loader.sugar_public, i) != 0 {
+            names.push(at32(in loader.sugar_name, i));
+        }
+    }
+    for i in 0..loader.reexport_key.len() {
+        if let Option::Some((exposed, _)) = loader.reexport_key.entry_at(i) {
+            if hi(exposed) == module
+                && loader.reexport_kind.get(exposed) == Option::Some(kind_sugar())
+            {
+                names.push(lo(exposed));
+            }
+        }
+    }
+    for i in 0..loader.public_claims.len() {
+        if let Option::Some(claim) = loader.public_claims.try_get(i) {
+            if claim.module == module && claim.kind == kind_sugar() {
+                names.push(claim.local);
+            }
+        }
+    }
+    names
+}
+
+pub fn private_sugar_declared(in loader: St, module: u32, name: u32) -> bool {
+    for row in 0..loader.sugar_mod.len() {
+        if at32(in loader.sugar_mod, row) == module
+            && at32(in loader.sugar_name, row) == name
+            && at8(in loader.sugar_public, row) == 0
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn module_alias_candidate(in loader: St, use_row: u64, name_row: u64) -> bool {
     if sugar_use(in loader, use_row) || at32(in loader.use_enum_owner, use_row) != none() {
         return false;
