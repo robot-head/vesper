@@ -386,6 +386,10 @@ const LINK_REGISTER: u32 = 30;
 const STACK_ALIGNMENT: u64 = 16;
 const HOME_WORD_BYTES: u64 = QWORD_BITS / BYTE_BITS;
 const HOME_REGISTERS: u64 = 8;
+// A frame home is indexed by a word cell, not by a physical register. Scan
+// a larger window than either scalar register bank can hold; choose only
+// the cells that fit and assign their registers densely.
+const HOME_CELLS: u64 = 32;
 const CALL_SAVE_REGISTERS: u64 = 16;
 pub const ARM64_CALL: u64 = 4;
 const ARM64_LIBCALL: u64 = 5;
@@ -1076,11 +1080,24 @@ fn stack_displacement(in frame: FrameLayout, in r: Record) -> Option[u64] {
 }
 
 fn home_register(first: u32, cell: u32, mask: u32) -> u32 {
-    if cell < wrapping_u32(HOME_REGISTERS) && (mask & sh(1, cell)) != 0 {
-        first +% cell
+    if cell < wrapping_u32(HOME_CELLS) && (mask & sh(1, cell)) != 0 {
+        let earlier = mask & (sh(1, cell) -% 1);
+        first +% count_ones_u64(widen_u64(earlier))
     } else {
         UNASSIGNED
     }
+}
+
+// Select eligible cells in frame order, up to the register-bank capacity.
+fn first_home_cells(candidates: u32, limit: u64) -> u32 {
+    let mut remaining = candidates;
+    for index in 0..limit {
+        if remaining == 0 {
+            break;
+        }
+        remaining = remaining & (remaining -% 1);
+    }
+    candidates ^ remaining
 }
 
 fn home_cell(in r: Record, home_slot: u64) -> u32 {
@@ -1211,7 +1228,7 @@ fn worth_spilling_with_homes(
     for index in 0..aliases.len() {
         let reload = read_record(in words, aliases.try_get(index).unwrap_or(0));
         let cell = wrapping_u32(reload.right / HOME_WORD_BYTES);
-        if (homes & sh(1, cell)) != 0 {
+        if cell < wrapping_u32(HOME_CELLS) && (homes & sh(1, cell)) != 0 {
             savings = savings +% 1;
             if savings > cost {
                 return true;
@@ -3255,7 +3272,7 @@ fn float_register(location: u32) -> u32 {
 // The register of cell `cell` among the float homes `cells`, which take the
 // registers of `available` in order, or UNASSIGNED.
 fn float_home(cell: u32, cells: u32, available: u32) -> u32 {
-    if cell >= wrapping_u32(HOME_REGISTERS) || (cells & sh(1, cell)) == 0 {
+    if cell >= wrapping_u32(HOME_CELLS) || (cells & sh(1, cell)) == 0 {
         return UNASSIGNED;
     }
     let mut free = available;
@@ -4355,7 +4372,7 @@ fn encode_pass(
     work.vector_homes.clear();
     let mut normal_returns: u64 = 0;
     if register_home {
-        for index in 0..HOME_REGISTERS {
+        for index in 0..HOME_CELLS {
             home_cells.push(HomeCell { width: 0, next_store: values });
         }
     }
@@ -4752,7 +4769,13 @@ fn encode_pass(
     } else {
         (wrapping_u32(ARGUMENT_REGISTERS), HOME_REGISTERS)
     };
-    let home_range = sh(1, wrapping_u32(home_limit)) -% 1;
+    // Vector homes keep the original scalar scan window. This avoids
+    // changing which overlapping mixed-width frame accesses can be promoted.
+    if !work.vector_homes.is_empty() {
+        let low_cells = sh(1, wrapping_u32(HOME_REGISTERS)) -% 1;
+        frame_used = frame_used || (home_candidates & ~low_cells) != 0;
+        home_candidates = home_candidates & low_cells;
+    }
     let vector_home_mask = if unpromotable_homes == ~0 {
         0
     } else {
@@ -4769,7 +4792,7 @@ fn encode_pass(
     let float_candidates = home_candidates & ~unpromotable_homes & ~integer_cells;
     let mut float_cells: u32 = 0;
     let mut float_home_mask: u32 = 0;
-    for cell in 0..HOME_REGISTERS {
+    for cell in 0..HOME_CELLS {
         let k = wrapping_u32(cell);
         let register = float_home(k, float_candidates, float_available);
         if register != UNASSIGNED {
@@ -4779,8 +4802,9 @@ fn encode_pass(
     }
     // A float home takes neither a general register nor a frame slot.
     home_candidates = home_candidates & ~float_cells;
-    let homes = home_candidates & ~unpromotable_homes & home_range;
-    let home_mask = sh(homes, home_first);
+    let homes = first_home_cells(home_candidates & ~unpromotable_homes, home_limit);
+    let home_count = count_ones_u64(widen_u64(homes));
+    let home_mask = sh(sh(1, home_count) -% 1, home_first);
     let mut vector_homes_in_memory = false;
     for k in 0..work.vector_homes.len() {
         vector_homes_in_memory = vector_homes_in_memory
@@ -5955,4 +5979,183 @@ fn encode_pass(
         }
     }
     r#out
+}
+
+test {
+    const MEMORY_CLASS_MASK: u32 = 0x3b000000;
+
+    fn append_record(inout words: ChunkSeq[u64], op: u64, left: u64, right: u64, extra: u64) {
+        words.push(op);
+        words.push(left);
+        words.push(right);
+        words.push(extra);
+    }
+
+    // Count actual emitted scalar/vector single-register loads and stores
+    // through SP, rather than reading the allocator's own candidate mask.
+    fn stack_memory_count(in code: Slice[u8]) -> u64 {
+        let mut count: u64 = 0;
+        for index in 0..(code.len() / INSTRUCTION_BYTES) {
+            let mut instruction: u32 = 0;
+            for part in 0..INSTRUCTION_BYTES {
+                let offset = (index *% INSTRUCTION_BYTES) +% part;
+                let byte = code.try_get(offset).unwrap_or(0);
+                instruction = instruction | sh(widen_u32(byte), wrapping_u32(part *% BYTE_BITS));
+            }
+            let class = instruction & MEMORY_CLASS_MASK;
+            let base = wrapping_shr_u32(instruction, RN_SHIFT) & (REGISTER_NUMBERS -% 1);
+            if base == SP && (class == MEMORY_SCALED || class == MEMORY_UNSCALED) {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    // An actual labeled machine-tape loop, equivalent to summing the
+    // positive argument down to one. The two live loop-carried homes are
+    // deliberately late in the frame.
+    fn sum_tape(acc: u64, counter: u64, size: u64) -> ChunkSeq[u64] {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(1);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, size, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, 1);
+        append_record(inout words, CONSTANT, 0, 0, 0);
+        append_record(inout words, STACK_STORE_QWORD, 3, 0, acc);
+        append_record(inout words, STACK_STORE_QWORD, 0, 0, counter);
+        append_record(inout words, JUMP_LABEL, 1, 0, 0);
+        append_record(inout words, BLOCK_LABEL, 1, 0, 1);
+        append_record(inout words, STACK_LOAD, 0, acc, QWORD_BITS);
+        append_record(inout words, STACK_LOAD, 0, counter, QWORD_BITS);
+        append_record(inout words, ADD, 8, 9, QWORD_BITS);
+        append_record(inout words, SUB_IMMEDIATE, 9, 1, QWORD_BITS);
+        append_record(inout words, STACK_STORE_QWORD, 10, 0, acc);
+        append_record(inout words, STACK_STORE_QWORD, 11, 0, counter);
+        append_record(inout words, BRANCH_BLOCK, 11, 2, 0);
+        append_record(inout words, JUMP_LABEL, 1, 0, 0);
+        append_record(inout words, BLOCK_LABEL, 2, 0, 1);
+        append_record(inout words, STACK_LOAD, 0, acc, QWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 17, 0, 0);
+        words
+    }
+
+    @test
+    fn test_dense_scalar_home_rank() -> bool {
+        let mask = sh(1, 0) | sh(1, 5) | sh(1, 9) | sh(1, 31);
+        first_home_cells(mask, 0) == 0
+            && first_home_cells(mask, 2) == (sh(1, 0) | sh(1, 5))
+            && first_home_cells(mask, HOME_CELLS) == mask
+            && home_register(8, 0, mask) == 8
+            && home_register(8, 5, mask) == 9
+            && home_register(8, 31, mask) == 11
+            && home_register(8, 6, mask) == UNASSIGNED
+            && home_register(8, 32, mask) == UNASSIGNED
+            && float_home(31, mask, SCALAR_FLOAT_MASK) == 22
+    }
+
+    @test
+    fn test_late_integer_loop_homes_stay_in_registers() -> bool {
+        let words = sum_tape(96, 248, 256);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) == 0
+    }
+
+    @test
+    fn test_homes_outside_scan_stay_in_frame() -> bool {
+        let words = sum_tape(248, 256, 264);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) != 0
+    }
+
+    @test
+    fn test_late_float_homes_stay_in_registers() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, 256, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, FLOAT_RETURN_LAYOUT);
+        append_record(inout words, FLOAT_CONSTANT, 0x3ff8000000000000, 0, QWORD_BITS);
+        append_record(inout words, FLOAT_STACK_STORE64, 2, 0, 96);
+        append_record(inout words, FLOAT_CONSTANT, 0x4002000000000000, 0, QWORD_BITS);
+        append_record(inout words, FLOAT_STACK_STORE64, 4, 0, 248);
+        append_record(inout words, FLOAT_STACK_LOAD, 0, 96, QWORD_BITS);
+        append_record(inout words, FLOAT_STACK_LOAD, 0, 248, QWORD_BITS);
+        append_record(inout words, FLOAT_ADD, 6, 7, QWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 8, 0, 0);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) == 0
+    }
+
+    @test
+    fn test_incompatible_widths_keep_late_home_in_memory() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, 128, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, 1);
+        append_record(inout words, CONSTANT, 42, 0, 0);
+        append_record(inout words, STACK_STORE_QWORD, 2, 0, 96);
+        append_record(inout words, STACK_LOAD, 0, 96, DWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 4, 0, 0);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) != 0
+    }
+
+    @test
+    fn test_escaped_late_home_address_keeps_frame() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, 128, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, 1);
+        append_record(inout words, CONSTANT, 42, 0, 0);
+        append_record(inout words, STACK_STORE_QWORD, 2, 0, 96);
+        append_record(inout words, STACK_ADDRESS, 0, 96, 0);
+        append_record(inout words, LOAD, 4, 0, QWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 5, 0, 0);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) != 0
+    }
+
+    @test
+    fn test_overlapping_unaligned_home_keeps_memory() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, 128, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, 1);
+        append_record(inout words, CONSTANT, 42, 0, 0);
+        append_record(inout words, STACK_STORE_QWORD, 2, 0, 96);
+        append_record(inout words, STACK_LOAD, 0, 98, DWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 4, 0, 0);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) != 0
+    }
+
+    @test
+    fn test_mixed_vector_and_late_scalar_home_keeps_scalar_in_memory() -> bool {
+        let mut words = ChunkSeq::new[u64]();
+        words.push(0);
+        words.push(NO_VALUE);
+        append_record(inout words, STACK_SLOT, 128, HOME_WORD_BYTES, 0);
+        append_record(inout words, BLOCK_LABEL, 0, 1, 1);
+        append_record(inout words, VECTOR_CONSTANT, 10, 20, 0);
+        append_record(inout words, VECTOR_STACK_STORE, 2, 0, 0);
+        append_record(inout words, CONSTANT, 32, 0, 0);
+        append_record(inout words, STACK_STORE_QWORD, 4, 0, 96);
+        append_record(inout words, VECTOR_STACK_LOAD, 0, 0, VECTOR_BITS);
+        append_record(inout words, VECTOR_EXTRACT, 6, 0, QWORD_BITS);
+        append_record(inout words, STACK_LOAD, 0, 96, QWORD_BITS);
+        append_record(inout words, ADD, 7, 8, QWORD_BITS);
+        append_record(inout words, BLOCK_RETURN, 9, 0, 0);
+        let code = encode_leaf(in words.as_slice());
+        ends_with_instruction(in code.as_slice(), RETURN)
+            && stack_memory_count(in code.as_slice()) != 0
+    }
 }
