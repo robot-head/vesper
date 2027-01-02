@@ -14,7 +14,7 @@ use self::lock_words::solution_words;
 use self::manifest_toml::{json_str, put_dec};
 use self::semver_text::{SCmp, requirement_result};
 use self::solve::solve;
-use self::util::{Code, dep, diag, gnode, man, none, req, root, sedge, slen, soff, ssel, sw, ver};
+use self::util::{Code, dep, diag, gnode, man, req, root, sedge, slen, slot, soff, ssel, sw, ver};
 
 // `GraphRun::status`.
 pub const GRAPH_OK: u64 = 0;
@@ -34,7 +34,7 @@ struct G {
     nodes: ChunkSeq[u64],
     roots: ChunkSeq[u64],
     root: ChunkSeq[bool],
-    sysver: ChunkSeq[u64],
+    sysver: ChunkSeq[Option[u64]],
     // Visible dependency edges: (node, dependency index) pairs; native
     // edges: (node, gs index) pairs.
     edges: ChunkSeq[u64],
@@ -84,6 +84,13 @@ pub fn put_ver(inout r#out: ChunkSeq[u8], in l: L, vi: u64) {
     if slen(in l, v.build) > 0 {
         put(inout r#out, "+");
         put_id(inout r#out, in l, v.build);
+    }
+}
+
+// The selected version of a native package, if it has one.
+fn put_selected(inout r#out: ChunkSeq[u8], in l: L, vi: Option[u64]) {
+    if let Option::Some(v) = vi {
+        put_ver(inout r#out, in l, v);
     }
 }
 
@@ -262,10 +269,9 @@ fn semantic(
             key(inout run.r#out, 4, "message", false);
             json_str(inout run.r#out, in l.pool.as_slice(), d.mo, d.mo +% d.ml);
             key(inout run.r#out, 4, "package", false);
-            if d.pkg == none() {
-                put(inout run.r#out, "null");
-            } else {
-                json_id(inout run.r#out, in l, d.pkg);
+            match d.pkg {
+                Option::Some(p) => json_id(inout run.r#out, in l, p),
+                Option::None => put(inout run.r#out, "null"),
             }
             key(inout run.r#out, 4, "subject", false);
             json_str(inout run.r#out, in l.pool.as_slice(), d.so, d.so +% d.sl);
@@ -509,7 +515,7 @@ fn render_text(inout r#out: ChunkSeq[u8], in l: L, in g: G) {
         put(inout r#out, " -> native ");
         put_id(inout r#out, in l, e.name);
         put(inout r#out, " ");
-        put_ver(inout r#out, in l, sw(in g.sysver, e.name));
+        put_selected(inout r#out, in l, slot(in g.sysver, e.name));
         put(inout r#out, ": ");
         put_id(inout r#out, in l, e.text);
         put(inout r#out, "\n");
@@ -603,7 +609,7 @@ fn render_dot(inout r#out: ChunkSeq[u8], in l: L, in g: G) {
         put(inout label, "native ");
         put_id(inout label, in l, id);
         put(inout label, " ");
-        put_ver(inout label, in l, sw(in g.sysver, id));
+        put_selected(inout label, in l, slot(in g.sysver, id));
         put(inout r#out, "  ");
         dot_id(inout r#out, in l, "sys:", id);
         put(inout r#out, " [shape=ellipse, label=");
@@ -707,7 +713,7 @@ fn render_json(inout o: ChunkSeq[u8], in l: L, in g: G) {
             json_id(inout o, in l, id);
             put(inout o, ": ");
             let mut v: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            put_ver(inout v, in l, sw(in g.sysver, id));
+            put_selected(inout v, in l, slot(in g.sysver, id));
             json_text(inout o, in v);
         }
         close(inout o, 1, "}");
@@ -859,10 +865,16 @@ test {
         for i in 0..s.diag_n {
             let d = diag(in l.diags, wrapping_add(s.diag_at, i));
             if d.code == Code::CapabilityEscalation {
-                root = root || same_bytes(in l, d.pkg, in "@org/a".as_bytes());
-                middle = middle || same_bytes(in l, d.pkg, in "@org/b".as_bytes());
+                let Option::Some(p) = d.pkg else {
+                    return false;
+                };
+                root = root || same_bytes(in l, p, in "@org/a".as_bytes());
+                middle = middle || same_bytes(in l, p, in "@org/b".as_bytes());
             } else if d.code == Code::EdgeCapabilityEscalation {
-                edge = edge || same_bytes(in l, d.pkg, in "@org/a".as_bytes());
+                let Option::Some(p) = d.pkg else {
+                    return false;
+                };
+                edge = edge || same_bytes(in l, p, in "@org/a".as_bytes());
             } else {
                 return false;
             }
@@ -962,7 +974,7 @@ pub fn graph_run(
         nodes: ChunkSeq::new[u64](),
         roots: sorted(in l.gl, s.root_at, s.root_n),
         root: ChunkSeq::new[bool](),
-        sysver: ChunkSeq::new[u64](),
+        sysver: ChunkSeq::new[Option[u64]](),
         edges: ChunkSeq::new[u64](),
         natives: ChunkSeq::new[u64](),
         systems: ChunkSeq::new[u64](),
@@ -977,10 +989,10 @@ pub fn graph_run(
     for i in 0..g.roots.len() {
         let _ = g.root.try_set(sw(in g.roots, i), true);
     }
-    g.sysver.resize(k, none());
+    g.sysver.resize(k, Option::None);
     for i in 0..s.sys_n {
         let b = s.sys_at +% (i *% 2);
-        let _ = g.sysver.try_set(sw(in l.gl, b), sw(in l.gl, b +% 1));
+        let _ = g.sysver.try_set(sw(in l.gl, b), Option::Some(sw(in l.gl, b +% 1)));
     }
     if has_focus {
         let mut found = false;
@@ -1003,7 +1015,7 @@ pub fn graph_run(
     // Native selections that the graph does not use.
     for i in 0..l.ss_n {
         let id = ssel(in l, l.ss_at +% i).name;
-        if sw(in g.sysver, id) == none() {
+        if slot(in g.sysver, id).is_none() {
             g.unused_sys.push(id);
         }
     }
