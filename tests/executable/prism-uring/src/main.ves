@@ -1,0 +1,507 @@
+// The server's sockets are read, written and accepted through io_uring. The
+// clients are plain sockets on the same thread, served by a turn of the server
+// between their sends and receives.
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism-uring::{Uring, uring_close, uring_new, uring_step};
+use @vesper/prism::server::{Server, server_config, server_connections, server_listen, server_port};
+use @vesper/tcp::{
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_now_ms,
+    socket_receive,
+    socket_shutdown_send,
+    socket_transmit,
+};
+
+const ANY_PORT: u16 = 0;
+const CONNECT_MS: i32 = 5000;
+const STEP_MS: i32 = 1;
+// How long a client waits for what it expects.
+const PATIENCE_MS: u64 = 10000;
+// How long it waits to see that nothing comes.
+const QUIET_MS: u64 = 200;
+const IDLE_MS: u64 = 300;
+const READ_BYTES: u64 = 65536;
+// More than one read of the server's takes, and less than a request's limit.
+const ECHO_BYTES: u64 = 200000;
+// Large responses, more of them than the socket's buffers hold.
+const BIG_BYTES: u64 = 1000000;
+const BIG_RESPONSES: u64 = 12;
+// A slow client takes this much between turns.
+const SLOW_BYTES: u64 = 32768;
+const CROWD: u64 = 32;
+const FEW: u64 = 2;
+const PATTERN: u64 = 23;
+const LETTER_A: u8 = 97;
+// The first byte of a target, after its slash.
+const BIG: u8 = 98;
+const ECHO: u8 = 101;
+const CARRIAGE_RETURN: u8 = 13;
+const LINE_FEED: u8 = 10;
+// HTTP/2: the type byte of a frame head and the type of a SETTINGS frame.
+const FRAME_TYPE_AT: u64 = 3;
+const SETTINGS: u8 = 4;
+const FRAME_HEAD_BYTES: u64 = 9;
+
+const NO_SERVER: u64 = 1;
+const NO_HELLO: u64 = 2;
+const NOT_FORGOTTEN: u64 = 3;
+const NOT_CLOSED: u64 = 4;
+const BIG_BROKEN: u64 = 5;
+const ECHO_BROKEN: u64 = 6;
+const CROWD_UNSERVED: u64 = 7;
+const PAST_THE_LIMIT: u64 = 8;
+const NEVER_ADMITTED: u64 = 9;
+const NO_SETTINGS: u64 = 10;
+const HALF_CLOSE_UNANSWERED: u64 = 11;
+const IDLE_KEPT: u64 = 12;
+const LEFT_OPEN: u64 = 13;
+
+struct App {
+    requests: u64,
+}
+
+// The server under test.
+struct Rig {
+    ring: Uring,
+    server: Server,
+    app: App,
+}
+
+struct Peer {
+    fd: i32,
+    got: ChunkSeq[u8],
+    sent: u64,
+    ended: bool,
+}
+
+fn patterned(count: u64) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    for i in 0..count {
+        bytes.push(LETTER_A +% wrapping_u8(i % PATTERN));
+    }
+    bytes
+}
+
+fn answer(
+    inout app: App,
+    in request: ParsedRequest,
+    sink response: Responder[HeadersPending],
+) -> ResponseSent {
+    app.requests = app.requests +% 1;
+    let kind = request.target.bytes.try_get(0).unwrap_or(0);
+    if kind == BIG {
+        let body = patterned(BIG_BYTES);
+        response.send(200, in "", in body.as_slice())
+    } else if kind == ECHO {
+        response.send(200, in "", in request.request.body.as_slice())
+    } else {
+        response.send(200, in "", in "hello".as_bytes())
+    }
+}
+
+fn turn(inout rig: Rig) -> bool eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    match uring_step(inout rig.ring, inout rig.server, inout rig.app, answer, STEP_MS) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn dial(in rig: Rig) -> Option[Peer] eff [Ffi[TcpNet]] {
+    match socket_connect(in loopback(server_port(in rig.server)), CONNECT_MS) {
+        Result::Ok(fd) => Option::Some(
+            Peer { fd, got: ChunkSeq::new[u8](), sent: 0, ended: false },
+        ),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Send what the socket takes of `request`, take a turn of the server and read
+// up to `limit` of what came back.
+fn step(inout rig: Rig, inout peer: Peer, in request: Slice[u8], limit: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    if peer.sent < request.len() {
+        match socket_transmit(peer.fd, in request, inout peer.sent) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                peer.ended = true;
+            },
+        }
+    }
+    if !turn(inout rig) {
+        return false;
+    }
+    if !peer.ended {
+        match socket_receive(peer.fd, inout peer.got, limit) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                peer.ended = true;
+            },
+        }
+    }
+    true
+}
+
+fn count(in bytes: Slice[u8], in word: Slice[u8]) -> u64 {
+    let mut found: u64 = 0;
+    let mut at: u64 = 0;
+    while at +% word.len() <= bytes.len() {
+        let mut same = true;
+        for i in 0..word.len() {
+            if bytes.try_get(at +% i).unwrap_or(0) != word.try_get(i).unwrap_or(0) {
+                same = false;
+                break;
+            }
+        }
+        if same {
+            found = found +% 1;
+            at = at +% word.len();
+        } else {
+            at = at +% 1;
+        }
+    }
+    found
+}
+
+// Step until `peer` has `hellos` of them, or `ms` have passed.
+fn hear(inout rig: Rig, inout peer: Peer, in request: Slice[u8], hellos: u64, ms: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while socket_now_ms() -% start <= ms {
+        if !step(inout rig, inout peer, in request, READ_BYTES) {
+            return false;
+        }
+        if count(in peer.got.as_slice(), in "hello".as_bytes()) >= hellos {
+            return true;
+        }
+    }
+    false
+}
+
+// Step until the server has ended the connection.
+fn finish(inout rig: Rig, inout peer: Peer, in request: Slice[u8], limit: u64) -> bool
+    eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while !peer.ended && socket_now_ms() -% start <= PATIENCE_MS {
+        if !step(inout rig, inout peer, in request, limit) {
+            return false;
+        }
+    }
+    peer.ended
+}
+
+fn forgotten(inout rig: Rig) -> bool eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let start = socket_now_ms();
+    while server_connections(in rig.server) != 0 {
+        if socket_now_ms() -% start > PATIENCE_MS || !turn(inout rig) {
+            return false;
+        }
+    }
+    true
+}
+
+// Where the body of the response that starts at `from` begins, or 0.
+fn body_at(in bytes: Slice[u8], from: u64) -> u64 {
+    let mut ends: u64 = 0;
+    for i in from..bytes.len() {
+        let byte = bytes.try_get(i).unwrap_or(0);
+        if byte == LINE_FEED {
+            ends = ends +% 1;
+            if ends == 2 {
+                return i +% 1;
+            }
+        } else if byte != CARRIAGE_RETURN {
+            ends = 0;
+        }
+    }
+    0
+}
+
+// Whether `bytes` holds `responses` whose bodies are each `length` of the
+// pattern, and nothing else.
+fn bodies_whole(in bytes: Slice[u8], responses: u64, length: u64) -> bool {
+    let mut at: u64 = 0;
+    for _ in 0..responses {
+        let from = body_at(in bytes, at);
+        if from == 0 || from +% length > bytes.len() {
+            return false;
+        }
+        for i in 0..length {
+            if bytes.try_get(from +% i).unwrap_or(0) != LETTER_A +% wrapping_u8(i % PATTERN) {
+                return false;
+            }
+        }
+        at = from +% length;
+    }
+    at == bytes.len()
+}
+
+fn hello_twice(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let request = "GET / HTTP/1.1\r\nHost: ring\r\n\r\nGET / HTTP/1.1\r\nHost: ring\r\n\r\n"
+        .as_bytes();
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_HELLO,
+    };
+    if !hear(inout rig, inout peer, in request, 2, PATIENCE_MS) || peer.ended {
+        return NO_HELLO;
+    }
+    socket_close_fd(peer.fd);
+    if forgotten(inout rig) {
+        0
+    } else {
+        NOT_FORGOTTEN
+    }
+}
+
+fn close_asked(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let request = "GET / HTTP/1.1\r\nHost: ring\r\nConnection: close\r\n\r\n".as_bytes();
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NOT_CLOSED,
+    };
+    let closed = finish(inout rig, inout peer, in request, READ_BYTES);
+    socket_close_fd(peer.fd);
+    if closed && count(in peer.got.as_slice(), in "hello".as_bytes()) == 1 {
+        0
+    } else {
+        NOT_CLOSED
+    }
+}
+
+fn big_responses(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut request = ChunkSeq::new[u8]();
+    for _ in 0..BIG_RESPONSES -% 1 {
+        request.extend(in "GET /b HTTP/1.1\r\nHost: ring\r\n\r\n".as_bytes());
+    }
+    request.extend(in "GET /b HTTP/1.1\r\nHost: ring\r\nConnection: close\r\n\r\n".as_bytes());
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return BIG_BROKEN,
+    };
+    let closed = finish(inout rig, inout peer, in request.as_slice(), SLOW_BYTES);
+    socket_close_fd(peer.fd);
+    if closed && bodies_whole(in peer.got.as_slice(), BIG_RESPONSES, BIG_BYTES) {
+        0
+    } else {
+        BIG_BROKEN
+    }
+}
+
+fn large_request(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(
+        in "POST /e HTTP/1.1\r\nHost: ring\r\nConnection: close\r\nContent-Length: 200000\r\n\r\n"
+            .as_bytes(),
+    );
+    let body = patterned(ECHO_BYTES);
+    request.extend(in body.as_slice());
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return ECHO_BROKEN,
+    };
+    let closed = finish(inout rig, inout peer, in request.as_slice(), READ_BYTES);
+    socket_close_fd(peer.fd);
+    if closed && bodies_whole(in peer.got.as_slice(), 1, ECHO_BYTES) {
+        0
+    } else {
+        ECHO_BROKEN
+    }
+}
+
+// Connections that are all open at once are each answered.
+fn crowd(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let request = "GET / HTTP/1.1\r\nHost: ring\r\n\r\n".as_bytes();
+    let mut peers = ChunkSeq::new[Peer]();
+    for _ in 0..CROWD {
+        match dial(in rig) {
+            Option::Some(peer) => peers.push(sink peer),
+            Option::None => return CROWD_UNSERVED,
+        }
+    }
+    let mut outcome: u64 = 0;
+    loop {
+        match peers.pop() {
+            Option::Some(popped) => {
+                let mut peer = popped;
+                if !hear(inout rig, inout peer, in request, 1, PATIENCE_MS) {
+                    outcome = CROWD_UNSERVED;
+                }
+                socket_close_fd(peer.fd);
+            },
+            Option::None => break,
+        }
+    }
+    if outcome == 0 && !forgotten(inout rig) {
+        return NOT_FORGOTTEN;
+    }
+    outcome
+}
+
+// An HTTP/2 client's opening is answered with the server's settings.
+fn second_protocol(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut request = ChunkSeq::new[u8]();
+    request.extend(in "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".as_bytes());
+    // An empty SETTINGS frame: its length, type, flags and stream.
+    for i in 0..FRAME_HEAD_BYTES {
+        request.push(if i == FRAME_TYPE_AT { SETTINGS } else { 0 });
+    }
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SETTINGS,
+    };
+    let start = socket_now_ms();
+    while peer.got.len() < FRAME_HEAD_BYTES && socket_now_ms() -% start <= PATIENCE_MS {
+        if !step(inout rig, inout peer, in request.as_slice(), READ_BYTES) {
+            break;
+        }
+    }
+    let kind = peer.got.try_get(FRAME_TYPE_AT).unwrap_or(0);
+    socket_close_fd(peer.fd);
+    if kind == SETTINGS && forgotten(inout rig) {
+        0
+    } else {
+        NO_SETTINGS
+    }
+}
+
+// A client that ends its side after its request still gets the response.
+fn half_closed(inout rig: Rig) -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let request = "GET / HTTP/1.1\r\nHost: ring\r\n\r\n".as_bytes();
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return HALF_CLOSE_UNANSWERED,
+    };
+    match socket_transmit(peer.fd, in request, inout peer.sent) {
+        Result::Ok(_) => {},
+        Result::Err(_) => return HALF_CLOSE_UNANSWERED,
+    }
+    socket_shutdown_send(peer.fd);
+    let closed = finish(inout rig, inout peer, in request, READ_BYTES);
+    socket_close_fd(peer.fd);
+    if closed && count(in peer.got.as_slice(), in "hello".as_bytes()) == 1 {
+        0
+    } else {
+        HALF_CLOSE_UNANSWERED
+    }
+}
+
+fn open(max_connections: u64, idle_ms: u64) -> Option[Rig] eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut config = server_config();
+    config.max_connections = max_connections;
+    config.idle_ms = idle_ms;
+    let server = match server_listen(in loopback(ANY_PORT), config) {
+        Result::Ok(server) => server,
+        Result::Err(_) => return Option::None,
+    };
+    match uring_new() {
+        Result::Ok(ring) => Option::Some(Rig { ring, server, app: App { requests: 0 } }),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// A server that is full takes another connection only when one has gone, and
+// closing it ends the connections that are left.
+fn full() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut rig = match open(FEW, server_config().idle_ms) {
+        Option::Some(rig) => rig,
+        Option::None => return NO_SERVER,
+    };
+    let request = "GET / HTTP/1.1\r\nHost: ring\r\n\r\n".as_bytes();
+    let mut first = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    let mut second = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    let mut third = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    if !hear(inout rig, inout first, in request, 1, PATIENCE_MS)
+        || !hear(inout rig, inout second, in request, 1, PATIENCE_MS)
+    {
+        return NO_HELLO;
+    }
+    if hear(inout rig, inout third, in request, 1, QUIET_MS) {
+        return PAST_THE_LIMIT;
+    }
+    socket_close_fd(first.fd);
+    if !hear(inout rig, inout third, in request, 1, PATIENCE_MS) {
+        return NEVER_ADMITTED;
+    }
+    uring_close(inout rig.ring, inout rig.server);
+    let start = socket_now_ms();
+    while !second.ended && socket_now_ms() -% start <= PATIENCE_MS {
+        match socket_receive(second.fd, inout second.got, READ_BYTES) {
+            Result::Ok(_) => {},
+            Result::Err(_) => {
+                second.ended = true;
+            },
+        }
+    }
+    socket_close_fd(second.fd);
+    socket_close_fd(third.fd);
+    if second.ended { 0 } else { LEFT_OPEN }
+}
+
+// A connection that says nothing is closed, though the kernel holds a read of
+// it.
+fn idle() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut rig = match open(server_config().max_connections, IDLE_MS) {
+        Option::Some(rig) => rig,
+        Option::None => return NO_SERVER,
+    };
+    let mut peer = match dial(in rig) {
+        Option::Some(peer) => peer,
+        Option::None => return NO_SERVER,
+    };
+    let none = ChunkSeq::new[u8]();
+    let closed = finish(inout rig, inout peer, in none.as_slice(), READ_BYTES);
+    socket_close_fd(peer.fd);
+    uring_close(inout rig.ring, inout rig.server);
+    if closed { 0 } else { IDLE_KEPT }
+}
+
+fn exchanges() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut rig = match open(server_config().max_connections, server_config().idle_ms) {
+        Option::Some(rig) => rig,
+        Option::None => return NO_SERVER,
+    };
+    let mut outcome = hello_twice(inout rig);
+    if outcome == 0 {
+        outcome = close_asked(inout rig);
+    }
+    if outcome == 0 {
+        outcome = big_responses(inout rig);
+    }
+    if outcome == 0 {
+        outcome = large_request(inout rig);
+    }
+    if outcome == 0 {
+        outcome = crowd(inout rig);
+    }
+    if outcome == 0 {
+        outcome = second_protocol(inout rig);
+    }
+    if outcome == 0 {
+        outcome = half_closed(inout rig);
+    }
+    uring_close(inout rig.ring, inout rig.server);
+    outcome
+}
+
+fn main() -> u64 eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut outcome = exchanges();
+    if outcome == 0 {
+        outcome = full();
+    }
+    if outcome == 0 {
+        outcome = idle();
+    }
+    outcome
+}

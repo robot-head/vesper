@@ -1,0 +1,199 @@
+// The two files of a store on the Nightmare fault model. Writes reach the page
+// cache, a sync makes them durable, and the harness arms the failed sync or
+// power cut that the next one meets.
+use @vesper/nightmare::{NightmareFs, PowerCut, StorageError};
+use self::types::{DeviceError, FileId, crashed, io_text, short_read};
+
+// The names of the two files in the model's one directory.
+const DATA_NAME: u64 = 1;
+const WAL_NAME: u64 = 2;
+
+pub struct NightmareDevice {
+    pub fs: NightmareFs,
+    data_fd: u64,
+    wal_fd: u64,
+    fail_sync: Option[FileId],
+    cut_write: Option[(FileId, PowerCut)],
+    crashed: bool,
+}
+
+// A device with no files, for a `Device` that uses another backend.
+pub fn unused_nightmare(sink fs: NightmareFs) -> NightmareDevice {
+    NightmareDevice {
+        fs,
+        data_fd: 0,
+        wal_fd: 0,
+        fail_sync: Option::None,
+        cut_write: Option::None,
+        crashed: false,
+    }
+}
+
+fn refused(failure: StorageError) -> DeviceError {
+    match failure {
+        StorageError::Eio => io_text(in "input/output error"),
+        StorageError::Enospc => io_text(in "no space left on device"),
+        StorageError::Enoent => io_text(in "no such file or directory"),
+        StorageError::Eexist => io_text(in "file exists"),
+        StorageError::InvalidPage => io_text(in "invalid page"),
+        StorageError::PowerLost => crashed(),
+    }
+}
+
+// Creates the two files where they are missing and makes their names durable.
+// `name_sync_fails` injects a failed directory sync, which fails the open.
+pub fn nightmare_open(
+    sink fs: NightmareFs,
+    name_sync_fails: bool,
+) -> (NightmareDevice, Result[bool, DeviceError]) {
+    let mut device = unused_nightmare(sink fs);
+    let outcome = match device.fs.create_or_open(DATA_NAME) {
+        Result::Err(e) => Result::Err(refused(e)),
+        Result::Ok(data_fd) => {
+            device.data_fd = data_fd;
+            match device.fs.create_or_open(WAL_NAME) {
+                Result::Err(e) => Result::Err(refused(e)),
+                Result::Ok(wal_fd) => {
+                    device.wal_fd = wal_fd;
+                    match device.fs.fsync_dir(name_sync_fails) {
+                        Result::Ok(_) => Result::Ok(true),
+                        Result::Err(e) => Result::Err(refused(e)),
+                    }
+                },
+            }
+        },
+    };
+    (device, outcome)
+}
+
+// Opens the files a restart finds, without creating any. False when either
+// name did not survive.
+pub fn nightmare_reopen(inout device: NightmareDevice) -> bool {
+    device.fail_sync = Option::None;
+    device.cut_write = Option::None;
+    let Result::Ok(data_fd) = device.fs.open(DATA_NAME) else {
+        return false;
+    };
+    let Result::Ok(wal_fd) = device.fs.open(WAL_NAME) else {
+        return false;
+    };
+    device.data_fd = data_fd;
+    device.wal_fd = wal_fd;
+    device.crashed = false;
+    true
+}
+
+// Memory pressure and then a power cut. The device is down until
+// `nightmare_reopen`.
+pub fn nightmare_power_cut(inout device.{crashed, fs}: NightmareDevice) {
+    device.fs.evict_clean_pages();
+    device.fs.power_cut();
+    device.crashed = true;
+}
+
+// The next sync of `file` that has something to write fails.
+pub fn nightmare_fail_sync(inout device.{fail_sync}: NightmareDevice, file: FileId) {
+    device.fail_sync = Option::Some(file);
+}
+
+// The next write of `file` meets `cut`.
+pub fn nightmare_cut_write(inout device.{cut_write}: NightmareDevice, file: FileId, cut: PowerCut) {
+    device.cut_write = Option::Some((file, cut));
+}
+
+fn descriptor(in device: NightmareDevice, file: FileId) -> u64 {
+    match file {
+        FileId::Data => device.data_fd,
+        FileId::Wal => device.wal_fd,
+    }
+}
+
+fn size_of(in device: NightmareDevice, file: FileId) -> Result[u64, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    match device.fs.len(descriptor(in device, file)) {
+        Option::Some(length) => Result::Ok(length),
+        Option::None => Result::Err(refused(StorageError::Enoent)),
+    }
+}
+
+pub fn nightmare_len(in device: NightmareDevice, file: FileId) -> Result[u64, DeviceError] {
+    size_of(in device, file)
+}
+
+// Fills `buf` exactly or fails with `ShortRead`.
+pub fn nightmare_read_at(
+    in device: NightmareDevice,
+    file: FileId,
+    offset: u64,
+    inout buf: ChunkSeq[u8],
+) -> Result[bool, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    if !device.fs.read_at(descriptor(in device, file), offset, inout buf) {
+        return Result::Err(short_read());
+    }
+    Result::Ok(true)
+}
+
+pub fn nightmare_write_at(
+    inout device: NightmareDevice,
+    file: FileId,
+    offset: u64,
+    in data: Slice[u8],
+) -> Result[bool, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    let mut cut = PowerCut::NoCut;
+    if let Option::Some((armed, at)) = device.cut_write {
+        if armed == file {
+            cut = at;
+            device.cut_write = Option::None;
+        }
+    }
+    let fd = descriptor(in device, file);
+    match device.fs.pwrite(fd, offset, in data, cut) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            if e == StorageError::PowerLost {
+                device.crashed = true;
+            }
+            Result::Err(refused(e))
+        },
+    }
+}
+
+pub fn nightmare_set_len(
+    inout device: NightmareDevice,
+    file: FileId,
+    length: u64,
+) -> Result[bool, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    let fd = descriptor(in device, file);
+    match device.fs.set_len(fd, length) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => Result::Err(refused(e)),
+    }
+}
+
+pub fn nightmare_sync(inout device: NightmareDevice, file: FileId) -> Result[bool, DeviceError] {
+    if device.crashed {
+        return Result::Err(crashed());
+    }
+    let inject = device.fail_sync == Option::Some(file);
+    let fd = descriptor(in device, file);
+    match device.fs.fsync(fd, inject) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(e) => {
+            if inject {
+                device.fail_sync = Option::None;
+            }
+            Result::Err(refused(e))
+        },
+    }
+}

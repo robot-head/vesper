@@ -705,3 +705,187 @@ pub fn refine_jmp(
 pub fn sext_imm(imm: i32, width: u32) -> u64 {
     sext_const(widen_u64(wrapping_u32(imm)), widen_u64(width))
 }
+
+test {
+    use self::concrete::alu_concrete;
+
+    const WORD: u32 = 32;
+
+    // A value near an edge of the ranges the domain keeps, or any.
+    fn value(pick: u8, v: u64) -> u64 {
+        let near = v & 7;
+        match pick % 8 {
+            0 => near,
+            1 => 0 -% near,
+            2 => 9223372036854775808 -% near,
+            3 => 9223372036854775807 +% near,
+            4 => 4294967296 -% near,
+            5 => 2147483648 +% near -% 4,
+            6 => v & 65535,
+            _ => v,
+        }
+    }
+
+    // How far a bound lies from the value: none, a little, or any distance.
+    fn slack(pick: u64, v: u64) -> u64 {
+        match pick & 3 {
+            0 => 0,
+            1 => v & 15,
+            2 => v >> 32,
+            _ => umax(),
+        }
+    }
+
+    // A state that holds `v`: bounds on either side of it, some of its bits
+    // unknown, and what each says of the others.
+    fn around(v: u64, shape: u64, spread: u64) -> Option[Scalar] {
+        let below = slack(shape, spread);
+        let above = slack(shape >> 2, spread >> 7);
+        let s_below = slack(shape >> 4, spread >> 13);
+        let s_above = slack(shape >> 6, spread >> 19);
+        let room_below = bits(signed(v)) ^ 9223372036854775808;
+        let mask = match (shape >> 8) & 3 {
+            0 => 0,
+            1 => spread & 255,
+            2 => spread,
+            _ => umax(),
+        };
+        scalar_normalize(parts(
+            v -% min_u64(v, below),
+            v +% min_u64(umax() -% v, above),
+            signed(v -% min_u64(room_below, s_below)),
+            signed(v +% min_u64(umax() -% room_below, s_above)),
+            tn(v & ~mask, mask),
+        ))
+    }
+
+    fn holds(s: Option[Scalar], v: u64) -> bool {
+        match s {
+            Option::Some(s) => scalar_contains(s, v) && (s.var.value & s.var.mask) == 0,
+            Option::None => false,
+        }
+    }
+
+    fn alu_of(n: u8) -> AluOp {
+        match n % 12 {
+            0 => AluOp::Add,
+            1 => AluOp::Sub,
+            2 => AluOp::Mul,
+            3 => AluOp::Div,
+            4 => AluOp::SDiv,
+            5 => AluOp::Or,
+            6 => AluOp::And,
+            7 => AluOp::Lsh,
+            8 => AluOp::Rsh,
+            9 => AluOp::Xor,
+            10 => AluOp::Mod,
+            _ => AluOp::Arsh,
+        }
+    }
+
+    fn jump_of(n: u8) -> JmpOp {
+        match n % 11 {
+            0 => JmpOp::Eq,
+            1 => JmpOp::Gt,
+            2 => JmpOp::Ge,
+            3 => JmpOp::Set,
+            4 => JmpOp::Ne,
+            5 => JmpOp::SGt,
+            6 => JmpOp::SGe,
+            7 => JmpOp::Lt,
+            8 => JmpOp::Le,
+            9 => JmpOp::SLt,
+            _ => JmpOp::SLe,
+        }
+    }
+
+    // Two registers' values with states that hold them; the second value
+    // below the shift widths half of the time and next to the first a quarter.
+    fn operands(
+        picks: (u8, u8),
+        values: (u64, u64),
+        shapes: (u64, u64),
+        spreads: (u64, u64),
+    ) -> Option[(u64, u64, Scalar, Scalar)] {
+        let (p, q) = picks;
+        let (v, w) = values;
+        let (s, t) = shapes;
+        let (d, e) = spreads;
+        let x = value(p, v);
+        let y = if q >= 128 {
+            w & 63
+        } else if q >= 64 {
+            x +% (w & 3) -% 1
+        } else {
+            value(q, w)
+        };
+        match around(x, s, d) {
+            Option::Some(a) => match around(y, t, e) {
+                Option::Some(b) => Option::Some((x, y, a, b)),
+                Option::None => Option::None,
+            },
+            Option::None => Option::None,
+        }
+    }
+
+    // What an operation gives is in the state the verifier gives its result.
+    @fuzz_prop(cases = 200)
+    fn prop_a_result_is_in_its_state(
+        op: u8,
+        picks: (u8, u8),
+        values: (u64, u64),
+        shapes: (u64, u64),
+        spreads: (u64, u64),
+    ) -> bool {
+        let Option::Some((x, y, a, b)) = operands(picks, values, shapes, spreads) else {
+            return false;
+        };
+        let o = alu_of(op);
+        let x32 = x & 4294967295;
+        let y32 = y & 4294967295;
+        let a32 = scalar_truncate(a, WORD);
+        let b32 = scalar_truncate(b, WORD);
+        let narrow = scalar_truncate(scalar_alu(o, false, a32, b32), WORD);
+        scalar_contains(a, x)
+            && scalar_contains(b, y)
+            && scalar_contains(a32, x32)
+            && scalar_contains(scalar_zext32(a), x32)
+            && scalar_contains(scalar_truncate(a, 8), x & 255)
+            && scalar_contains(scalar_sext(a, 8), sext_const(x, 8))
+            && scalar_contains(scalar_sext(a, 16), sext_const(x, 16))
+            && scalar_contains(scalar_sext(a, WORD), sext_const(x, 32))
+            && scalar_contains(scalar_alu(o, true, a, b), alu_concrete(o, true, x, y))
+            && scalar_contains(narrow, alu_concrete(o, false, x, y))
+            && scalar_contains(scalar_hull(a, b), x)
+            && scalar_contains(scalar_hull(a, b), y)
+            && scalar_includes(scalar_hull(a, b), a)
+    }
+
+    // Whether the side that `x o y` takes leaves `x` in `a` and `y` in `b`.
+    fn kept(o: JmpOp, wide: bool, left: (u64, Scalar), right: (u64, Scalar)) -> bool {
+        let (x, a) = left;
+        let (y, b) = right;
+        match refine_jmp(o, wide, a, b, cmp_concrete(o, wide, x, y)) {
+            Option::Some((na, nb)) => scalar_contains(na, x) && scalar_contains(nb, y),
+            Option::None => false,
+        }
+    }
+
+    // The side of a branch that two values take keeps both.
+    @fuzz_prop(cases = 200)
+    fn prop_a_branch_keeps_the_values_that_take_it(
+        op: u8,
+        picks: (u8, u8),
+        values: (u64, u64),
+        shapes: (u64, u64),
+        spreads: (u64, u64),
+    ) -> bool {
+        let Option::Some((x, y, a, b)) = operands(picks, values, shapes, spreads) else {
+            return false;
+        };
+        let o = jump_of(op);
+        kept(o, true, (x, a), (y, b))
+            && kept(o, false, (x, a), (y, b))
+            && (x != y || holds(scalar_meet(a, b), x))
+    }
+}

@@ -1,30 +1,57 @@
-// One device for the store code: the file device or the simulated one, as a
-// struct that holds both and a flag for the one in use (a match cannot lend a
-// payload `inout`).
+// One device for the store code: the file device, the simulated one or the
+// Nightmare one, as a struct that holds all three and names the one in use (a
+// match cannot lend a payload `inout`).
+use @vesper/nightmare::{FsyncEioPolicy, NightmareFs, new as new_nightmare};
+use self::faulty::{
+    NightmareDevice,
+    nightmare_len,
+    nightmare_read_at,
+    nightmare_set_len,
+    nightmare_sync,
+    nightmare_write_at,
+    unused_nightmare,
+};
 use self::fs::{DirectIo, FsDevice, close, len, read_at, set_len, sync, write_at};
 use self::sim::{SimDevice, sim_len, sim_new, sim_read_at, sim_set_len, sim_sync, sim_write_at};
 use self::types::{DeviceError, FileId};
 
+pub copy enum Backend {
+    Files,
+    Sim,
+    Nightmare,
+}
+
 pub affine struct Device {
-    pub simulated: bool,
+    pub backend: Backend,
     pub fs: FsDevice,
     pub sim: SimDevice,
+    pub nightmare: NightmareDevice,
 }
 
-// A device over files; the simulated half is unused.
+// A device over files; the other two are unused.
 pub fn device_of_fs(sink fs: FsDevice) -> Device {
-    Device { simulated: false, fs, sim: sim_new() }
+    Device { backend: Backend::Files, fs, sim: sim_new(), nightmare: idle_nightmare() }
 }
 
-// A simulated device; the file half is unused.
+// A simulated device; the other two are unused.
 pub fn device_of_sim(sink sim: SimDevice) -> Device {
-    Device { simulated: true, fs: unused_fs(), sim }
+    Device { backend: Backend::Sim, fs: unused_fs(), sim, nightmare: idle_nightmare() }
+}
+
+// A device on the Nightmare model; the other two are unused.
+pub fn device_of_nightmare(sink nightmare: NightmareDevice) -> Device {
+    Device { backend: Backend::Nightmare, fs: unused_fs(), sim: sim_new(), nightmare }
+}
+
+fn idle_nightmare() -> NightmareDevice {
+    let fs = new_nightmare(0, 0, FsyncEioPolicy::KeepClean);
+    unused_nightmare(sink fs)
 }
 
 // Releases a file device's descriptors and lock. A simulated device has none.
 pub fn device_close(sink device: Device) eff [Ffi[QuarryOs]] {
-    let Device { simulated, fs, sim: _ } = device;
-    if !simulated {
+    let Device { backend, fs, sim: _, nightmare: _ } = device;
+    if backend == Backend::Files {
         close(sink fs);
     }
 }
@@ -40,8 +67,11 @@ fn unused_fs() -> FsDevice {
 }
 
 pub fn device_len(in device: Device, file: FileId) -> Result[u64, DeviceError] eff [Ffi[QuarryOs]] {
-    if device.simulated {
+    if device.backend == Backend::Sim {
         return sim_len(in device.sim, file);
+    }
+    if device.backend == Backend::Nightmare {
+        return nightmare_len(in device.nightmare, file);
     }
     len(in device.fs, file)
 }
@@ -52,8 +82,11 @@ pub fn device_read_at(
     offset: u64,
     inout buf: ChunkSeq[u8],
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    if device.simulated {
+    if device.backend == Backend::Sim {
         return sim_read_at(in device.sim, file, offset, inout buf);
+    }
+    if device.backend == Backend::Nightmare {
+        return nightmare_read_at(in device.nightmare, file, offset, inout buf);
     }
     read_at(in device.fs, file, offset, inout buf)
 }
@@ -78,14 +111,18 @@ pub fn device_write_at(
         sim.wal.start,
         sim.wal.visible,
         fs,
-        simulated
+        nightmare,
+        backend
     }: Device,
     file: FileId,
     offset: u64,
     in data: Slice[u8],
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    if device.simulated {
+    if device.backend == Backend::Sim {
         return sim_write_at(inout device.sim, file, offset, in data);
+    }
+    if device.backend == Backend::Nightmare {
+        return nightmare_write_at(inout device.nightmare, file, offset, in data);
     }
     write_at(in device.fs, file, offset, in data)
 }
@@ -109,13 +146,17 @@ pub fn device_set_len(
         sim.wal.start,
         sim.wal.visible,
         fs,
-        simulated
+        nightmare,
+        backend
     }: Device,
     file: FileId,
     length: u64,
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    if device.simulated {
+    if device.backend == Backend::Sim {
         return sim_set_len(inout device.sim, file, length);
+    }
+    if device.backend == Backend::Nightmare {
+        return nightmare_set_len(inout device.nightmare, file, length);
     }
     set_len(in device.fs, file, length)
 }
@@ -142,12 +183,16 @@ pub fn device_sync(
         sim.wal.start,
         sim.wal.visible,
         fs,
-        simulated
+        nightmare,
+        backend
     }: Device,
     file: FileId,
 ) -> Result[bool, DeviceError] eff [Ffi[QuarryOs]] {
-    if device.simulated {
+    if device.backend == Backend::Sim {
         return sim_sync(inout device.sim, file);
+    }
+    if device.backend == Backend::Nightmare {
+        return nightmare_sync(inout device.nightmare, file);
     }
     sync(in device.fs, file)
 }

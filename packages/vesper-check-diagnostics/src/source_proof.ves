@@ -23,6 +23,7 @@ use @vesper/ast::{
     FieldNode,
     GenericNode,
     ItemNode,
+    PatNode,
     EX_BLOCK,
     EX_CALL,
     EX_IF,
@@ -95,7 +96,7 @@ use @vesper/check-data::names::{
     SEQUENCE_IS_EMPTY,
 };
 use @vesper/check-data::types::TyPass;
-use @vesper/check-data::util::PACKED_OPTION_ARGS;
+use @vesper/check-data::util::{PACKED_OPTION_ARGS, n32};
 use @vesper/sundance::refine::{DEFAULT_PROOF_BUDGET, PRODUCT_PROOF_BUDGET};
 use @vesper/sundance::terms::{
     Context,
@@ -2900,6 +2901,38 @@ fn arm_item(in a: Ast, in p: Prover, scrutinee: Val, arm: Arm) -> Val {
     kid(in p, scrutinee, arm.slot)
 }
 
+// The bodies for `true` and for `false` of a match on a `bool`.
+fn bool_arms(in a: Ast, arms: u32) -> Option[(u32, u32)] {
+    if list_len(in a, arms) != MATCH_ARMS *% MATCH_ARM_WORDS {
+        return Option::None;
+    }
+    let first = pat_at(in a, list_at(in a, arms, 0));
+    let second = pat_at(in a, list_at(in a, arms, MATCH_ARM_WORDS));
+    let tested = bool_pattern(in a, first)?;
+    match bool_pattern(in a, second) {
+        Option::Some(other) => if other == tested {
+            return Option::None;
+        },
+        Option::None => if second.kind != PAT_WILD {
+            return Option::None;
+        },
+    }
+    let (one, two) = (list_at(in a, arms, 1), list_at(in a, arms, MATCH_ARM_WORDS +% 1));
+    Option::Some(if tested { (one, two) } else { (two, one) })
+}
+
+fn bool_pattern(in a: Ast, pat: PatNode) -> Option[bool] {
+    if pat.kind != PAT_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in a, pat.a);
+    if lit.kind == LIT_BOOL {
+        Option::Some(lit.bits != 0)
+    } else {
+        Option::None
+    }
+}
+
 // `match` over an option or a result with one arm for each variant, in either order (or one
 // variant's arm then `_` or a name), or over a modelled enum. The arm that binds a payload
 // runs where the value holds that variant.
@@ -2915,6 +2948,12 @@ fn match_value(
     // `match inout e { .. }` binds names that write through the scrutinee: not modelled.
     if e.c == MATCH_INOUT {
         return unknown();
+    }
+    if let Option::Some((yes, no)) = bool_arms(in a, e.b) {
+        let mut choice = e;
+        choice.b = yes;
+        choice.c = no;
+        return if_value(in a, inout p, inout fr, in entry, choice, want, depth);
     }
     if list_len(in a, e.b) != 0 && pat_at(in a, list_at(in a, e.b, 0)).kind == PAT_LITERAL {
         let value = evaluate(in a, inout p, inout fr, in entry, e.a, unknown_shape(), depth);
@@ -9367,6 +9406,57 @@ fn mark_read(in a: Ast, inout placed: ChunkSeq[bool], node: u32) {
     if box_type(in a, base(in a, node)) {
         mark_placed(inout placed, list_at(in a, plain.b, 0));
     }
+}
+
+// Whether every predicate of the module is on a parameter or a result of a
+// function, where the verifier proves it from the body and at every call. A
+// predicate on a field or a local is owed where the value is built.
+pub fn refines_only_signatures(in a: Ast) -> bool {
+    let mut signature = ChunkSeq::new[bool]();
+    signature.resize(a.types.len(), false);
+    for i in 0..a.fns.len() {
+        if let Option::Some(f) = a.fns.at(i) {
+            for j in 0..list_len(in a, f.params) {
+                if let Option::Some(pm) = a.params.get(
+                    idx_from_raw[ParamNode](list_at(in a, f.params, j))
+                ) {
+                    mark_placed(inout signature, resolve(in a, pm.ty));
+                    mark_placed(inout signature, resolve(in a, before(in a, pm.ty)));
+                    mark_placed(inout signature, resolve(in a, after(in a, pm.ty)));
+                }
+            }
+            mark_placed(inout signature, resolve(in a, f.result));
+        }
+    }
+    for i in 0..a.types.len() {
+        if base(in a, n32(i)) != n32(i) && signature.try_get(i) != Option::Some(true) {
+            return false;
+        }
+    }
+    // A field or a local can also name a signature's predicate through an alias.
+    for i in 0..a.adts.len() {
+        if let Option::Some(adt) = a.adts.at(i) {
+            for j in 0..list_len(in a, adt.variants) {
+                let Option::Some(variant) = a.variants
+                    .get(idx_from_raw[VariantNode](list_at(in a, adt.variants, j))) else {
+                    continue;
+                };
+                for k in 0..list_len(in a, variant.fields) {
+                    if refined_type(in a, field_at(in a, variant, k).ty) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..a.stmts.len() {
+        if let Option::Some(stmt) = a.stmts.get(idx_from_raw[StmtNode](n32(i))) {
+            if stmt.kind == STMT_LET && refined_type(in a, stmt.ty) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 // Whether every refined type of the module sits where a proof reads it: a

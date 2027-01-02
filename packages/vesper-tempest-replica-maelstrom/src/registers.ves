@@ -1,0 +1,149 @@
+// The `lin-kv` state machine. A command is one log word, so that it goes
+// through the replica as the live swarm's values do, and the registers are
+// what the applied words add up to.
+
+// The word's fields, from the top: the kind, whether a `cas` may create the
+// register, the key, the value a `cas` expects and the value to store.
+const KIND_SHIFT: u32 = 62;
+const CREATE_SHIFT: u32 = 61;
+const KEY_SHIFT: u32 = 32;
+const FROM_SHIFT: u32 = 16;
+const KEY_MASK: u64 = 536870911;
+const VALUE_MASK: u64 = 65535;
+const FLAG_MASK: u64 = 1;
+
+// The largest key and value a command can carry.
+pub const KEY_LIMIT: u64 = 536870911;
+pub const VALUE_LIMIT: u64 = 65535;
+
+pub copy enum Kind {
+    // What a new leader appends to commit the entries of earlier terms.
+    Noop,
+    Read,
+    Write,
+    Cas,
+}
+
+pub copy struct Command {
+    pub kind: Kind,
+    pub key: u64,
+    pub from: u64,
+    pub to: u64,
+    pub create: bool,
+}
+
+// What applying a command answered.
+pub copy enum Outcome {
+    Done,
+    Value(u64),
+    Missing,
+    Mismatch,
+}
+
+pub struct Registers {
+    keys: ChunkSeq[u64],
+    values: ChunkSeq[u64],
+}
+
+pub fn registers() -> Registers {
+    Registers { keys: ChunkSeq::new[u64](), values: ChunkSeq::new[u64]() }
+}
+
+pub fn noop() -> Command {
+    Command { kind: Kind::Noop, key: 0, from: 0, to: 0, create: false }
+}
+
+fn kind_code(kind: Kind) -> u64 {
+    match kind {
+        Kind::Noop => 0,
+        Kind::Read => 1,
+        Kind::Write => 2,
+        Kind::Cas => 3,
+    }
+}
+
+pub fn encode(command: Command) -> u64 {
+    let create: u64 = if command.create { 1 } else { 0 };
+    wrapping_shl_u64(kind_code(command.kind), KIND_SHIFT)
+        | wrapping_shl_u64(create, CREATE_SHIFT)
+        | wrapping_shl_u64(command.key & KEY_MASK, KEY_SHIFT)
+        | wrapping_shl_u64(command.from & VALUE_MASK, FROM_SHIFT)
+        | (command.to & VALUE_MASK)
+}
+
+pub fn decode(word: u64) -> Command {
+    let code = wrapping_shr_u64(word, KIND_SHIFT);
+    let kind = if code == kind_code(Kind::Read) {
+        Kind::Read
+    } else if code == kind_code(Kind::Write) {
+        Kind::Write
+    } else if code == kind_code(Kind::Cas) {
+        Kind::Cas
+    } else {
+        Kind::Noop
+    };
+    Command {
+        kind,
+        key: wrapping_shr_u64(word, KEY_SHIFT) & KEY_MASK,
+        from: wrapping_shr_u64(word, FROM_SHIFT) & VALUE_MASK,
+        to: word & VALUE_MASK,
+        create: (wrapping_shr_u64(word, CREATE_SHIFT) & FLAG_MASK) == 1,
+    }
+}
+
+fn find(in keys: Slice[u64], key: u64) -> Option[u64] {
+    for i in 0..keys.len() {
+        if keys.try_get(i) == Option::Some(key) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
+
+fn store(inout r.{keys, values}: Registers, key: u64, value: u64) {
+    match find(in r.keys.as_slice(), key) {
+        Option::Some(at) => {
+            let _ = r.values.try_set(at, value);
+        },
+        Option::None => {
+            r.keys.push(key);
+            r.values.push(value);
+        },
+    }
+}
+
+fn load(in r: Registers, key: u64) -> Option[u64] {
+    let Option::Some(at) = find(in r.keys.as_slice(), key) else {
+        return Option::None;
+    };
+    r.values.try_get(at)
+}
+
+pub fn apply(inout r: Registers, command: Command) -> Outcome {
+    match command.kind {
+        Kind::Noop => Outcome::Done,
+        Kind::Read => match load(in r, command.key) {
+            Option::Some(value) => Outcome::Value(value),
+            Option::None => Outcome::Missing,
+        },
+        Kind::Write => {
+            store(inout r, command.key, command.to);
+            Outcome::Done
+        },
+        Kind::Cas => {
+            let held = load(in r, command.key);
+            let Option::Some(value) = held else {
+                if !command.create {
+                    return Outcome::Missing;
+                }
+                store(inout r, command.key, command.to);
+                return Outcome::Done;
+            };
+            if value != command.from {
+                return Outcome::Mismatch;
+            }
+            store(inout r, command.key, command.to);
+            Outcome::Done
+        },
+    }
+}

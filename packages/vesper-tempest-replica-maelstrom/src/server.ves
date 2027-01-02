@@ -1,0 +1,558 @@
+// A Raft node that drives the replica's own code. The replica's node code
+// takes one request at a time and never acts by itself, so this is what a
+// deployment adds: election and heartbeat timers, the messages between peers,
+// and the clients' requests. Every change to the node goes through `step` with
+// the same requests the live swarm's coordinator sends.
+use @vesper/chorus::replica::replica_term;
+use @vesper-test/tempest-coordinator::json::{
+    acknowledge,
+    append,
+    apply as apply_request,
+    campaign,
+    cursor,
+    elect,
+    prepare,
+    propose,
+    read_bool,
+    read_bytes,
+    read_prepared,
+    read_u64,
+    read_vote,
+    vote as vote_request,
+};
+use @vesper-test/tempest-replica::fail::{WorkerError, fault};
+use @vesper-test/tempest-replica::memory::serve_bytes;
+use @vesper-test/tempest-replica::node::Node;
+use @vesper-test/tempest-replica::tables::Tables;
+use @vesper-test/tempest::history::{
+    ERR_KEY_DOES_NOT_EXIST,
+    ERR_NOT_SUPPORTED,
+    ERR_PRECONDITION_FAILED,
+    ERR_TEMPORARILY_UNAVAILABLE,
+};
+use @vesper/chorus::wire::{WireErr, ack_decode};
+use self::names::{Names, add, count, name, names, place};
+use self::registers::{Command, Kind, Outcome, Registers, apply, decode, encode, noop, registers};
+use self::wire::{
+    Answer,
+    Message,
+    Type,
+    append_entries,
+    append_reply,
+    client_reply,
+    envelope,
+    forward,
+    forwarded,
+    request_vote,
+    vote,
+};
+
+const HEARTBEAT_MS: u64 = 50;
+// An election starts after this long without a leader, plus a random part.
+const ELECTION_MS: u64 = 500;
+const ELECTION_SPREAD_MS: u64 = 500;
+// The election counts voters in the bits of one word.
+pub const NODE_LIMIT: u64 = 64;
+// xorshift64.
+const SHIFT_A: u32 = 13;
+const SHIFT_B: u32 = 7;
+const SHIFT_C: u32 = 17;
+
+copy enum Role {
+    Follower,
+    Candidate,
+    Leader,
+}
+
+// A proposed command whose client still waits.
+copy struct Waiting {
+    // The 1-based log index it was proposed at, or zero once answered.
+    index: u64,
+    term: u64,
+    // The node the client asked.
+    origin: u64,
+    client: u64,
+    msg_id: u64,
+}
+
+pub affine struct Server {
+    node: Node,
+    tables: Tables,
+    peers: Names,
+    // This node's place in `peers`.
+    index: u64,
+    role: Role,
+    // The term of the campaign or the leadership `role` speaks of.
+    term: u64,
+    // The highest term heard of, which the next campaign passes.
+    seen: u64,
+    votes: u64,
+    leader: Option[u64],
+    election_at: u64,
+    heartbeat_at: u64,
+    random: u64,
+    // How many log entries are in `registers`.
+    folded: u64,
+    registers: Registers,
+    waiting: ChunkSeq[Waiting],
+    clients: Names,
+}
+
+fn next_random(inout random: u64) -> u64 {
+    let mut x = random;
+    x = x ^ wrapping_shl_u64(x, SHIFT_A);
+    x = x ^ wrapping_shr_u64(x, SHIFT_B);
+    x = x ^ wrapping_shl_u64(x, SHIFT_C);
+    random = x;
+    x
+}
+
+fn wait_for_leader(inout s.{election_at, random}: Server, now: u64) {
+    let spread = next_random(inout s.random) % ELECTION_SPREAD_MS;
+    s.election_at = now +% ELECTION_MS +% spread;
+}
+
+// Node `index` of `peers`, recovered from its disks.
+pub fn server(
+    sink node: Node,
+    sink tables: Tables,
+    sink peers: Names,
+    index: u64,
+    seed: u64,
+    now: u64,
+) -> Server {
+    let mut s = Server {
+        node,
+        tables,
+        peers,
+        index,
+        role: Role::Follower,
+        term: 0,
+        seen: 0,
+        votes: 0,
+        leader: Option::None,
+        election_at: 0,
+        heartbeat_at: 0,
+        random: seed | 1,
+        folded: 0,
+        registers: registers(),
+        waiting: ChunkSeq::new[Waiting](),
+        clients: names(),
+    };
+    wait_for_leader(inout s, now);
+    s
+}
+
+// When `tick` next has something to do.
+pub fn deadline(in s: Server) -> u64 {
+    if s.role == Role::Leader {
+        s.heartbeat_at
+    } else {
+        s.election_at
+    }
+}
+
+fn nodes(in s: Server) -> u64 {
+    count(in s.peers)
+}
+
+fn send(in s: Server, inout r#out: ChunkSeq[u8], to: u64, in body: Slice[u8]) {
+    let src = name(in s.peers, s.index);
+    let dest = name(in s.peers, to);
+    envelope(inout r#out, in src.as_slice(), in dest.as_slice(), in body);
+}
+
+// The node code's reply to one request.
+fn call(inout s.{node, tables}: Server, in request: Slice[u8]) -> Result[ChunkSeq[u8], WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    serve_bytes(inout s.node, inout s.tables, in request)
+}
+
+fn unreadable() -> WorkerError {
+    fault(in "the node's reply does not parse")
+}
+
+fn current_term(in s: Server) -> u64 {
+    replica_term(in s.node.core)
+}
+
+// Leaves the candidacy or the leadership once the node is in a later term.
+fn follow_newer_term(inout s: Server) {
+    let term = current_term(in s);
+    if term > s.seen {
+        s.seen = term;
+    }
+    if s.role != Role::Follower && term != s.term {
+        s.role = Role::Follower;
+        s.leader = Option::None;
+    }
+}
+
+// Sends `peer` the entries it does not have yet, or a heartbeat.
+fn replicate(inout s: Server, to: u64, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let reply = call(inout s, in prepare(wrapping_u32(to)).as_slice())?;
+    let mut c = cursor(sink reply);
+    let Result::Ok(prepared) = read_prepared(inout c) else {
+        return Result::Err(unreadable());
+    };
+    let body = append_entries(s.term, prepared.last, in prepared.batch.as_slice());
+    send(in s, inout r#out, to, in body.as_slice());
+    Result::Ok(true)
+}
+
+fn replicate_all(inout s: Server, now: u64, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    for i in 0..nodes(in s) {
+        if i != s.index {
+            replicate(inout s, i, inout r#out)?;
+        }
+    }
+    s.heartbeat_at = now +% HEARTBEAT_MS;
+    Result::Ok(true)
+}
+
+// Answers the client of a command: directly, or through the node it asked.
+fn answer(
+    in s: Server,
+    inout r#out: ChunkSeq[u8],
+    origin: u64,
+    in client: Slice[u8],
+    msg_id: u64,
+    told: Answer,
+) {
+    if origin == s.index {
+        let src = name(in s.peers, s.index);
+        let body = client_reply(msg_id, told);
+        envelope(inout r#out, in src.as_slice(), in client, in body.as_slice());
+    } else {
+        let body = forwarded(in client, msg_id, told);
+        send(in s, inout r#out, origin, in body.as_slice());
+    }
+}
+
+// What the client of an applied command is told.
+fn told_of(outcome: Outcome, kind: Kind) -> Answer {
+    match outcome {
+        Outcome::Value(value) => Answer::ReadOk(value),
+        Outcome::Missing => Answer::Error(ERR_KEY_DOES_NOT_EXIST),
+        Outcome::Mismatch => Answer::Error(ERR_PRECONDITION_FAILED),
+        Outcome::Done => if kind == Kind::Cas {
+            Answer::CasOk
+        } else {
+            Answer::WriteOk
+        },
+    }
+}
+
+// Answers the client that waits for the entry at `index`, which `term` wrote.
+// An entry of another term there means the client's command was never
+// committed.
+fn resolve(inout s: Server, index: u64, term: u64, told: Answer, inout r#out: ChunkSeq[u8]) {
+    for i in 0..s.waiting.len() {
+        let Option::Some(entry) = s.waiting.try_get(i) else {
+            continue;
+        };
+        if entry.index != index {
+            continue;
+        }
+        let client = name(in s.clients, entry.client);
+        let reply = if entry.term == term {
+            told
+        } else {
+            Answer::Error(ERR_TEMPORARILY_UNAVAILABLE)
+        };
+        answer(in s, inout r#out, entry.origin, in client.as_slice(), entry.msg_id, reply);
+        let mut done = entry;
+        done.index = 0;
+        let _ = s.waiting.try_set(i, done);
+    }
+}
+
+// Applies what has been committed and answers the clients that waited for it.
+fn apply_committed(inout s: Server, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let reply = call(inout s, in apply_request().as_slice())?;
+    let mut c = cursor(sink reply);
+    let Result::Ok(applied) = read_u64(inout c) else {
+        return Result::Err(unreadable());
+    };
+    while s.folded < applied {
+        let Option::Some(entry) = s.node.raft.persisted.log.try_get(s.folded) else {
+            return Result::Err(fault(in "an applied entry is not in the log"));
+        };
+        let command = decode(entry.cmd);
+        let outcome = apply(inout s.registers, command);
+        s.folded = s.folded +% 1;
+        resolve(inout s, s.folded, entry.term, told_of(outcome, command.kind), inout r#out);
+    }
+    Result::Ok(true)
+}
+
+// Whether this node leads the term it is in.
+fn leads(in s: Server) -> bool {
+    s.role == Role::Leader && current_term(in s) == s.term
+}
+
+// Appends `command` to the leader's log and returns its 1-based index.
+fn append_command(inout s.{node, tables}: Server, command: Command) -> Result[u64, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let reply = call(inout s, in propose(encode(command)).as_slice())?;
+    let mut c = cursor(sink reply);
+    let Result::Ok(index) = read_u64(inout c) else {
+        return Result::Err(unreadable());
+    };
+    Result::Ok(index)
+}
+
+// Proposes a client's command and remembers who waits for it.
+fn submit(
+    inout s: Server,
+    origin: u64,
+    in client: Slice[u8],
+    msg_id: u64,
+    command: Command,
+    now: u64,
+    inout r#out: ChunkSeq[u8],
+) -> Result[bool, WorkerError] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let index = append_command(inout s, command)?;
+    let held = add(inout s.clients, in client);
+    s.waiting.push(Waiting { index, term: s.term, origin, client: held, msg_id });
+    replicate_all(inout s, now, inout r#out)
+}
+
+fn count_votes(votes: u64) -> u64 {
+    let mut left = votes;
+    let mut count: u64 = 0;
+    while left != 0 {
+        left = left & (left -% 1);
+        count = count +% 1;
+    }
+    count
+}
+
+// Takes the leadership once a majority has granted the campaign. A new leader
+// appends a command of its own term, which commits what earlier terms left.
+fn try_elect(inout s: Server, now: u64, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let count = count_votes(s.votes);
+    if count *% 2 <= nodes(in s) {
+        return Result::Ok(false);
+    }
+    let reply = call(inout s, in elect(count, now).as_slice())?;
+    let mut c = cursor(sink reply);
+    let Result::Ok(won) = read_bool(inout c) else {
+        return Result::Err(unreadable());
+    };
+    if !won {
+        s.role = Role::Follower;
+        return Result::Ok(false);
+    }
+    s.role = Role::Leader;
+    s.leader = Option::Some(s.index);
+    let _ = append_command(inout s, noop())?;
+    replicate_all(inout s, now, inout r#out)
+}
+
+// Campaigns for the term after the highest one heard of.
+fn stand(inout s: Server, now: u64, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let current = current_term(in s);
+    let term = 1 +% if current > s.seen { current } else { s.seen };
+    let reply = call(inout s, in campaign(term).as_slice())?;
+    let mut c = cursor(sink reply);
+    let Result::Ok(frame) = read_bytes(inout c) else {
+        return Result::Err(unreadable());
+    };
+    s.role = Role::Candidate;
+    s.term = term;
+    s.seen = term;
+    s.votes = wrapping_shl_u64(1, wrapping_u32(s.index));
+    s.leader = Option::None;
+    wait_for_leader(inout s, now);
+    let body = request_vote(term, in frame.as_slice());
+    for i in 0..nodes(in s) {
+        if i != s.index {
+            send(in s, inout r#out, i, in body.as_slice());
+        }
+    }
+    try_elect(inout s, now, inout r#out)
+}
+
+// Runs the timers that are due.
+pub fn tick(inout s: Server, now: u64, inout r#out: ChunkSeq[u8]) -> Result[bool, WorkerError]
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    follow_newer_term(inout s);
+    if s.role == Role::Leader {
+        if now >= s.heartbeat_at {
+            return replicate_all(inout s, now, inout r#out);
+        }
+    } else if now >= s.election_at {
+        return stand(inout s, now, inout r#out);
+    }
+    Result::Ok(false)
+}
+
+fn on_request(
+    inout s: Server,
+    in message: Message,
+    now: u64,
+    inout r#out: ChunkSeq[u8],
+) -> Result[bool, WorkerError] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let client = message.src.as_slice();
+    if !message.fits {
+        let told = Answer::Error(ERR_NOT_SUPPORTED);
+        answer(in s, inout r#out, s.index, in client, message.msg_id, told);
+        return Result::Ok(true);
+    }
+    if leads(in s) {
+        return submit(
+            inout s,
+            s.index,
+            in client,
+            message.msg_id,
+            message.command,
+            now,
+            inout r#out,
+        );
+    }
+    match s.leader {
+        Option::Some(leader) if leader != s.index => {
+            let body = forward(in client, message.msg_id, message.command);
+            send(in s, inout r#out, leader, in body.as_slice());
+        },
+        _ => {
+            let told = Answer::Error(ERR_TEMPORARILY_UNAVAILABLE);
+            answer(in s, inout r#out, s.index, in client, message.msg_id, told);
+        },
+    }
+    Result::Ok(true)
+}
+
+fn on_peer(
+    inout s: Server,
+    from: u64,
+    in message: Message,
+    now: u64,
+    inout r#out: ChunkSeq[u8],
+) -> Result[bool, WorkerError] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    match message.kind {
+        Type::RequestVote => {
+            let reply = call(inout s, in vote_request(in message.frame.as_slice()).as_slice())?;
+            let mut c = cursor(sink reply);
+            let Result::Ok(decided) = read_vote(inout c) else {
+                return Result::Err(unreadable());
+            };
+            let body = vote(message.term, decided.term, decided.granted);
+            send(in s, inout r#out, from, in body.as_slice());
+            follow_newer_term(inout s);
+            if decided.granted {
+                wait_for_leader(inout s, now);
+            }
+        },
+        Type::Vote => {
+            if message.voter_term > s.seen {
+                s.seen = message.voter_term;
+            }
+            if s.role == Role::Candidate && message.term == s.term && message.granted {
+                s.votes = s.votes | wrapping_shl_u64(1, wrapping_u32(from));
+                try_elect(inout s, now, inout r#out)?;
+            }
+        },
+        Type::Append => {
+            let reply = call(inout s, in append(in message.frame.as_slice()).as_slice())?;
+            let mut c = cursor(sink reply);
+            let Result::Ok(frame) = read_bytes(inout c) else {
+                return Result::Err(unreadable());
+            };
+            follow_newer_term(inout s);
+            if message.term == current_term(in s) {
+                s.role = Role::Follower;
+                s.leader = Option::Some(from);
+                wait_for_leader(inout s, now);
+            }
+            let body = append_reply(message.term, message.last, in frame.as_slice());
+            send(in s, inout r#out, from, in body.as_slice());
+            apply_committed(inout s, inout r#out)?;
+        },
+        Type::Ack => {
+            if leads(in s) && message.term == s.term {
+                let request = acknowledge(
+                    wrapping_u32(from),
+                    message.last,
+                    now,
+                    in message.frame.as_slice(),
+                );
+                let _ = call(inout s, in request.as_slice())?;
+                follow_newer_term(inout s);
+                // A follower that is behind is sent the entry before at once.
+                if leads(in s) && rejected(in message.frame.as_slice()) {
+                    replicate(inout s, from, inout r#out)?;
+                }
+                apply_committed(inout s, inout r#out)?;
+            }
+        },
+        Type::Forward => {
+            if leads(in s) {
+                submit(
+                    inout s,
+                    from,
+                    in message.client.as_slice(),
+                    message.msg_id,
+                    message.command,
+                    now,
+                    inout r#out,
+                )?;
+            } else {
+                let told = Answer::Error(ERR_TEMPORARILY_UNAVAILABLE);
+                answer(
+                    in s,
+                    inout r#out,
+                    from,
+                    in message.client.as_slice(),
+                    message.msg_id,
+                    told,
+                );
+            }
+        },
+        Type::Forwarded => {
+            answer(
+                in s,
+                inout r#out,
+                s.index,
+                in message.client.as_slice(),
+                message.msg_id,
+                message.answer,
+            );
+        },
+        Type::Init | Type::Request => {},
+    }
+    Result::Ok(true)
+}
+
+// Whether an append reply refuses its batch.
+fn rejected(in frame: Slice[u8]) -> bool {
+    handle Fail[WireErr] in {
+        !ack_decode(in frame).accepted
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Handles one message.
+pub fn receive(
+    inout s: Server,
+    in message: Message,
+    now: u64,
+    inout r#out: ChunkSeq[u8],
+) -> Result[bool, WorkerError] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    match place(in s.peers, in message.src.as_slice()) {
+        Option::Some(from) => on_peer(inout s, from, in message, now, inout r#out),
+        Option::None => if message.kind == Type::Request {
+            on_request(inout s, in message, now, inout r#out)
+        } else {
+            Result::Ok(false)
+        },
+    }
+}

@@ -1,0 +1,468 @@
+// The Prism server over io_uring (Chapter 36). The server is the one
+// `@vesper/prism` listens with. This package reads and writes its connections
+// with requests that the kernel completes, so that a turn waits for the
+// completions and the listener instead of polling each socket. Connections are
+// accepted with `accept`. Natively on Linux.
+//
+// A turn is `uring_receive`, then one of the server's `server_answer` calls,
+// then `uring_send`, with `uring_plain` before and after the answer for plain
+// HTTP. `uring_step` is such a turn, and `uring_serve` repeats it. A layer of
+// its own goes where `uring_plain` does: `@vesper/prism-tls` has `secure_pump`.
+//
+// One ring serves one server, and a server that a ring serves is never given to
+// `server_receive`. With `@vesper/prism-shards`, each shard makes its own.
+
+use @vesper/prism-http1::routing::ParsedRequest;
+use @vesper/prism::pipe::{Pipe, pipe_drained, pipe_left, pipe_sent};
+use @vesper/prism::responder::{HeadersPending, Responder, ResponseSent};
+use @vesper/prism::server::{
+    Server,
+    ServerError,
+    server_adopt,
+    server_answer,
+    server_close,
+    server_has_room,
+    server_listener,
+    server_pump,
+    server_stirs,
+};
+use @vesper/pulse::{
+    Operation,
+    RequestId,
+    UringDriver,
+    uring_driver_cancel,
+    uring_driver_close,
+    uring_driver_eventfd,
+    uring_driver_new,
+    uring_driver_poll,
+    uring_driver_submit,
+};
+use @vesper/tcp::{
+    NetError,
+    WaitSet,
+    socket_accept,
+    socket_close_fd,
+    socket_now_ms,
+    wait_add,
+    wait_clear,
+    wait_poll,
+    wait_readable,
+    wait_set,
+};
+
+const RING_ENTRIES: u32 = 256;
+// The most one read of a connection takes.
+const READ_BYTES: u64 = 16384;
+// The most one write of a connection sends.
+const WRITE_BYTES: u64 = 65536;
+// How long the ring stops accepting after `accept` fails, as it does when the
+// process is out of descriptors.
+const ACCEPT_BACKOFF_MS: u64 = 100;
+// The longest one turn of `uring_serve` waits, so that timeouts are noticed.
+const SERVE_WAIT_MS: i32 = 100;
+// A request's token is its connection's number and what it does.
+const TOKEN_KINDS: u64 = 2;
+const READ_KIND: u64 = 0;
+const WRITE_KIND: u64 = 1;
+// Sockets have no file position.
+const NO_OFFSET: u64 = 0;
+
+// What the ring knows of a connection.
+struct Link {
+    id: u64,
+    fd: i32,
+    // The requests the kernel holds for it, or 0.
+    reading: u64,
+    writing: u64,
+    // What completed and the connection's pipe has not been given.
+    inbox: ChunkSeq[u8],
+    written: u64,
+    closed: bool,
+    broken: bool,
+    // The server still has the connection.
+    kept: bool,
+}
+
+pub struct Uring {
+    driver: UringDriver,
+    // Signalled for every completion.
+    ready: i32,
+    set: WaitSet,
+    // In the order of their numbers.
+    links: ChunkSeq[Link],
+    accept_after_ms: u64,
+    // Something completed that the server has not seen.
+    news: bool,
+}
+
+fn ring_error(errno: u32) -> ServerError {
+    ServerError::ServerNet(NetError::NetIo { errno })
+}
+
+pub fn uring_new() -> Result[Uring, ServerError] eff [Ffi[PulseSys]] {
+    let mut driver = match uring_driver_new(RING_ENTRIES) {
+        Result::Ok(driver) => driver,
+        Result::Err(errno) => return Result::Err(ring_error(errno)),
+    };
+    let ready = match uring_driver_eventfd(inout driver) {
+        Result::Ok(fd) => fd,
+        Result::Err(errno) => {
+            let _ = uring_driver_close(inout driver);
+            return Result::Err(ring_error(errno));
+        },
+    };
+    Result::Ok(
+        Uring {
+            driver,
+            ready,
+            set: wait_set(),
+            links: ChunkSeq::new[Link](),
+            accept_after_ms: 0,
+            news: false,
+        },
+    )
+}
+
+// Where the connection numbered `id` is, or would be.
+fn link_at(in links: Slice[Link], id: u64) -> u64 {
+    let mut low: u64 = 0;
+    let mut high = links.len();
+    while low < high {
+        let middle = low +% (high -% low) / 2;
+        let below = match links.try_get(middle) {
+            Option::Some(link) => link.id < id,
+            Option::None => false,
+        };
+        if below {
+            low = middle +% 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+// Accept one connection that is waiting.
+fn uring_accept(
+    inout ring.{accept_after_ms, links}: Uring,
+    inout server.{clients, config, listener.fd, next_id}: Server,
+) eff [Ffi[TcpNet]] {
+    let fd = match socket_accept(server.listener.fd) {
+        Result::Ok(fd) => fd,
+        Result::Err(_) => {
+            ring.accept_after_ms = socket_now_ms() +% ACCEPT_BACKOFF_MS;
+            return;
+        },
+    };
+    match server_adopt(inout server, fd) {
+        Option::Some(id) => ring.links.push(
+            Link {
+                id,
+                fd,
+                reading: 0,
+                writing: 0,
+                inbox: ChunkSeq::new[u8](),
+                written: 0,
+                closed: false,
+                broken: false,
+                kept: true,
+            },
+        ),
+        Option::None => socket_close_fd(fd),
+    }
+}
+
+// Note what has completed, and hand the kernel what is queued.
+fn uring_collect(inout ring.{driver, links, news}: Uring) -> Result[(), ServerError]
+    eff [Ffi[PulseSys]] {
+    let polled = uring_driver_poll(inout ring.driver, false);
+    for i in 0..polled.completions.len() {
+        let done = match polled.completions.try_get(i) {
+            Option::Some(done) => done,
+            Option::None => break,
+        };
+        ring.news = true;
+        let id = done.token / TOKEN_KINDS;
+        let at = link_at(in ring.links.as_slice(), id);
+        if let Option::Some(link) = ring.links.try_get_mut(at) {
+            if done.token % TOKEN_KINDS == WRITE_KIND {
+                link.writing = 0;
+                if done.ok {
+                    link.written = link.written +% done.bytes;
+                } else {
+                    link.broken = true;
+                }
+            } else {
+                link.reading = 0;
+                if !done.ok {
+                    link.broken = true;
+                } else if done.bytes == 0 {
+                    link.closed = true;
+                } else {
+                    let end = done.start +% done.bytes;
+                    link.inbox.extend(in polled.data[done.start..end]);
+                }
+            }
+        }
+    }
+    if polled.error != 0 {
+        return Result::Err(ring_error(polled.error));
+    }
+    Result::Ok(())
+}
+
+// Give a connection's pipe what completed for it.
+fn uring_fill(
+    inout ring.{links}: Uring,
+    id: u64,
+    inout pipe.{
+        arrived,
+        broken,
+        closed,
+        departed,
+        ending,
+        queued,
+        received,
+        sent,
+        shut,
+        wire
+    }: Pipe,
+) eff [Ffi[TcpNet]] {
+    let at = link_at(in ring.links.as_slice(), id);
+    if let Option::Some(link) = ring.links.try_get_mut(at) {
+        if link.id != id {
+            return;
+        }
+        if !link.inbox.is_empty() {
+            pipe.received.extend(in link.inbox.as_slice());
+            link.inbox.clear();
+            pipe.arrived = true;
+        }
+        pipe.closed = link.closed;
+        pipe.broken = link.broken;
+        if link.written != 0 {
+            pipe.departed = true;
+            pipe_left(inout pipe, link.fd, link.written);
+            link.written = 0;
+        }
+    }
+}
+
+// Ask the kernel for what a connection's pipe now calls for.
+fn uring_drain(inout ring.{driver, links}: Uring, id: u64, inout pipe: Pipe)
+    eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let at = link_at(in ring.links.as_slice(), id);
+    if let Option::Some(link) = ring.links.try_get_mut(at) {
+        if link.id != id {
+            return;
+        }
+        link.kept = true;
+        // Shuts an ending connection that has nothing to send.
+        pipe_left(inout pipe, link.fd, 0);
+        let from = pipe_sent(in pipe);
+        let left = pipe.wire.len() -% from;
+        if link.writing == 0 && !link.broken && left != 0 {
+            let take = if left < WRITE_BYTES {
+                left
+            } else {
+                WRITE_BYTES
+            };
+            let end = from +% take;
+            if let Result::Ok(request) = uring_driver_submit(
+                inout ring.driver,
+                link.fd,
+                Operation::Write,
+                in pipe.wire[from..end],
+                NO_OFFSET,
+                id *% TOKEN_KINDS +% WRITE_KIND,
+            ) {
+                link.writing = request.bits;
+            }
+        }
+        // What has arrived is handed on before more is asked for.
+        if pipe.wants
+            && link.reading == 0
+            && link.inbox.is_empty()
+            && !link.closed
+            && !link.broken
+        {
+            // A read is as long as the buffer it is given.
+            link.inbox.resize(READ_BYTES, 0);
+            if let Result::Ok(request) = uring_driver_submit(
+                inout ring.driver,
+                link.fd,
+                Operation::Read,
+                in link.inbox.as_slice(),
+                NO_OFFSET,
+                id *% TOKEN_KINDS +% READ_KIND,
+            ) {
+                link.reading = request.bits;
+            }
+            link.inbox.clear();
+        }
+    }
+}
+
+// Cancel the requests of the connections the server has let go, and close each
+// once the kernel holds none for it.
+fn uring_reap(inout ring.{driver, links}: Uring) eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let mut passed = ChunkSeq::new[Link]();
+    loop {
+        match ring.links.pop() {
+            Option::Some(link) => passed.push(sink link),
+            Option::None => break,
+        }
+    }
+    loop {
+        match passed.pop() {
+            Option::Some(link) => {
+                if link.kept {
+                    ring.links.push(sink link);
+                    continue;
+                }
+                if link.reading != 0 {
+                    let _ = uring_driver_cancel(
+                        inout ring.driver,
+                        RequestId { bits: link.reading },
+                    );
+                }
+                if link.writing != 0 {
+                    let _ = uring_driver_cancel(
+                        inout ring.driver,
+                        RequestId { bits: link.writing },
+                    );
+                }
+                if link.reading == 0 && link.writing == 0 {
+                    socket_close_fd(link.fd);
+                } else {
+                    ring.links.push(sink link);
+                }
+            },
+            Option::None => break,
+        }
+    }
+}
+
+// Wait up to `timeout_ms` for something to complete or someone to connect,
+// accept who has and give each connection's pipe what arrived.
+pub fn uring_receive(
+    inout ring: Uring,
+    inout server: Server,
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    let wait = if ring.news || server_stirs(in server) {
+        0
+    } else {
+        timeout_ms
+    };
+    let accepting = server_has_room(in server) && socket_now_ms() >= ring.accept_after_ms;
+    wait_clear(inout ring.set);
+    let _ = wait_add(inout ring.set, ring.ready, true, false);
+    let listening = wait_add(inout ring.set, server_listener(in server), accepting, false);
+    match wait_poll(inout ring.set, wait) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(ServerError::ServerNet(error)),
+    }
+    let collected = uring_collect(inout ring);
+    ring.news = false;
+    if accepting && wait_readable(in ring.set, listening) {
+        uring_accept(inout ring, inout server);
+    }
+    server_pump(inout server, inout ring, uring_fill);
+    collected
+}
+
+// Ask for the reads and writes the connections now call for, and let go of the
+// connections the server has closed.
+pub fn uring_send(
+    inout ring: Uring,
+    inout server.{clients, config, served}: Server,
+) -> Result[(), ServerError] eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    for i in 0..ring.links.len() {
+        if let Option::Some(link) = ring.links.try_get_mut(i) {
+            link.kept = false;
+        }
+    }
+    server_pump(inout server, inout ring, uring_drain);
+    uring_reap(inout ring);
+    uring_collect(inout ring)
+}
+
+// The plain layer keeps nothing from turn to turn.
+struct Plain {
+    turns: u64,
+}
+
+fn plain(inout layer: Plain, id: u64, inout pipe: Pipe) {
+    pipe.decoded.extend(in pipe.received.as_slice());
+    pipe.received.clear();
+    // The pipe holds back a peer that does not read, so no more is taken from
+    // the server until what there is has left.
+    if pipe_drained(in pipe) {
+        pipe.wire.clear();
+        pipe.wire.extend(in pipe.queued.as_slice());
+        pipe.queued.clear();
+    }
+    pipe.ready = true;
+    layer.turns = layer.turns +% 1;
+}
+
+// The layer for plain HTTP: what arrives is what the server reads, and what
+// the server queues is what leaves.
+pub fn uring_plain(inout server.{clients, config, served}: Server) eff [Ffi[TcpNet]] {
+    let mut layer = Plain { turns: 0 };
+    server_pump(inout server, inout layer, plain);
+}
+
+// One turn of a server of plain HTTP.
+pub fn uring_step[S, e: eff](
+    inout ring: Uring,
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+    timeout_ms: i32,
+) -> Result[(), ServerError] eff [Ffi[PulseSys], Ffi[TcpNet], e] {
+    match uring_receive(inout ring, inout server, timeout_ms) {
+        Result::Ok(_) => {},
+        Result::Err(error) => return Result::Err(error),
+    }
+    uring_plain(inout server);
+    server_answer(inout server, inout state, handler);
+    uring_plain(inout server);
+    uring_send(inout ring, inout server)
+}
+
+// Serve until the ring or waiting on it fails.
+pub fn uring_serve[S, e: eff](
+    inout ring: Uring,
+    inout server: Server,
+    inout state: S,
+    in handler: fn(inout S, in ParsedRequest, sink Responder[HeadersPending]) -> ResponseSent eff [
+        e
+    ],
+) -> Result[(), ServerError] eff [Ffi[PulseSys], Ffi[TcpNet], e] {
+    loop {
+        match uring_step(inout ring, inout server, inout state, handler, SERVE_WAIT_MS) {
+            Result::Ok(_) => {},
+            Result::Err(error) => return Result::Err(error),
+        }
+    }
+}
+
+// Cancel what the kernel holds, close every connection and the server, and
+// release the ring.
+pub fn uring_close(inout ring.{driver, links}: Uring, inout server.{clients, listener}: Server)
+    eff [Ffi[PulseSys], Ffi[TcpNet]] {
+    // It cancels and waits out every request, and does not wait on one whose
+    // cancellation the kernel would not take.
+    let _ = uring_driver_close(inout ring.driver);
+    loop {
+        match ring.links.pop() {
+            Option::Some(link) => socket_close_fd(link.fd),
+            Option::None => break,
+        }
+    }
+    server_close(inout server);
+}

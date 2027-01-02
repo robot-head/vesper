@@ -36,6 +36,8 @@ const MIN_RADIX: u64 = 2;
 const MAX_RADIX: u64 = 36;
 
 const U64_MAX: u64 = 18446744073709551615;
+// 10^19 - 1 fits u64; 10^20 - 1 does not.
+const U64_SAFE_DECIMAL_DIGITS: u64 = 19;
 const I64_MIN_MAGNITUDE: u64 = 9223372036854775808;
 const I64_MAX_MAGNITUDE: u64 = 9223372036854775807;
 
@@ -245,7 +247,20 @@ pub fn parse_u64(in s: Slice[u8]) -> Result[u64, ParseIntError] {
         return Result::Err(ParseIntError::EmptyInput);
     }
     let mut value: u64 = 0;
-    for b in s {
+    // Every prefix of at most 19 decimal digits fits u64, regardless of leading zeros.
+    let prefix = if s.len() < U64_SAFE_DECIMAL_DIGITS {
+        s.len()
+    } else {
+        U64_SAFE_DECIMAL_DIGITS
+    };
+    for b in s[0..prefix] {
+        let d = b -% ASCII_ZERO;
+        if d > 9 {
+            return Result::Err(ParseIntError::InvalidDigit);
+        }
+        value = (value *% 10) +% widen_u64(d);
+    }
+    for b in s[prefix..s.len()] {
         let d = b -% ASCII_ZERO;
         if d > 9 {
             return Result::Err(ParseIntError::InvalidDigit);
@@ -609,6 +624,9 @@ test {
 test {
     // @case invalid_before_overflow(in "1844674407370955162x")
     // @case overflow_before_invalid(in "18446744073709551616x")
+    // @case safe_prefix_max(in "9999999999999999999")
+    // @case invalid_at_prefix_end(in "999999999999999999x1")
+    // @case overflow_on_twentieth(in "99999999999999999999x")
     // @case zero_prefixed_max(in "00018446744073709551615")
     // @case zero_prefixed_overflow(in "00018446744073709551616")
     // @case multibyte_digit(in "1844674407370955161４")
@@ -649,5 +667,31 @@ test {
             }
         }
         true
+    }
+}
+
+test {
+    fn check_decimal_mutations(in base: Str) -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in base.as_bytes());
+        for at in 0..bytes.len() {
+            let old = bytes.try_get(at).unwrap_or(0);
+            for byte in 0..256 {
+                bytes.try_set(at, wrapping_u8(byte));
+                if parse_u64(in bytes.as_slice()) != parse_u64_radix(in bytes.as_slice(), 10) {
+                    return false;
+                }
+            }
+            bytes.try_set(at, old);
+        }
+        true
+    }
+
+    fn test_decimal_prefix_boundary_and_error_priority() -> bool {
+        check_decimal_mutations(in "9999999999999999999")
+            && check_decimal_mutations(in "18446744073709551615")
+            && check_decimal_mutations(in "18446744073709551616x")
+            && check_decimal_mutations(in "0000000000000000000000000000000018446744073709551615")
+            && check_decimal_mutations(in "0000000000000000000000000000000018446744073709551616")
     }
 }
