@@ -1823,7 +1823,7 @@ fn lookup(
 
 // `author(state, node)`: the import of the innermost region whose text
 // (outside its holes) holds the head `hs..he`.
-fn author(in state: St, head_start: u64, head_end: u64) -> Option[u64] {
+fn author_region(in state: St, head_start: u64, head_end: u64) -> Option[u64] {
     let mut best: Option[u64] = Option::None;
     let mut best_len: u64 = 0;
     let mut region = nregs(in state);
@@ -1856,7 +1856,11 @@ fn author(in state: St, head_start: u64, head_end: u64) -> Option[u64] {
             best_len = len;
         }
     }
-    match best {
+    best
+}
+
+fn author(in state: St, head_start: u64, head_end: u64) -> Option[u64] {
+    match author_region(in state, head_start, head_end) {
         Option::Some(best) => word_import(rg(in state, best, 11)),
         Option::None => Option::None,
     }
@@ -6725,6 +6729,88 @@ fn imported_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] 
     Option::Some(free)
 }
 
+// Only scoped tiered plans can use this fallback. Select each token's
+// unique author with the same innermost, outside-hole rule as expansion
+// and the package name renamer. Parent-authored nested arguments remain
+// in the parent's scope; a caller hole remains outside both regions.
+// Non-shared upper names and unmodeled place captures remain conservative
+// refusals: the name renamer's type spans and place metadata need a
+// separate correspondence before widening this boundary.
+fn imported_scoped_free_names(in state: St, in registry: Reg) -> Option[ChunkSeq[u64]] {
+    let mut diagnostics = diags_new();
+    let lexed = lex_sugar_raw_with_limits(
+        in state.src.as_slice(),
+        inout diagnostics,
+        MAX_BYTES,
+        HARD_TOKENS,
+        max_diagnostics(),
+    );
+    if lexed.rejected {
+        return Option::None;
+    }
+    let mut free = ChunkSeq::new[u64]();
+    let mut prior: u8 = 0;
+    let mut clauses = ChunkSeq::new[bool]();
+    clauses.resize(lexed.kind.len(), false);
+    let mut depth: u64 = 0;
+    for i in 0..lexed.kind.len() {
+        let kind = b8(in lexed.kind, i);
+        if trivia_kind(kind) {
+            continue;
+        }
+        let token_start = w32(in lexed.start, i);
+        let token_stop = token_end(in lexed, i);
+        let after = prior;
+        prior = kind;
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            let _ = clauses.try_set(depth, after == k_with() && kind == k_l_brace());
+            depth = inc(depth);
+        } else if (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+            && depth != 0
+        {
+            depth = sub(depth, 1);
+        }
+        if (kind != k_lower() && kind != k_upper())
+            || after == k_dot()
+            || after == k_colon_colon()
+            || (kind == k_lower()
+                && (after == k_l_brace() || after == k_comma())
+                && depth != 0
+                && clauses.try_get(sub(depth, 1)).unwrap_or(false)
+                && operation_selector(in lexed, i))
+            || range_starts_with(in state.src, token_start, token_stop, in state.mark.as_slice())
+            || scope_generated_name(in state.src, token_start, token_stop, in state.mark.as_slice())
+            || range_starts_with(
+                in state.src,
+                token_start,
+                token_stop,
+                in SHARED_INTRINSIC_PREFIX.as_bytes(),
+            )
+            || bootstrap_word_in(in state.src, token_start, token_stop, in SHARED_FREE_NAMES)
+        {
+            continue;
+        }
+        let Option::Some(region) = author_region(in state, token_start, token_stop) else {
+            continue;
+        };
+        let definition = rg(in state, region, REGION_DEFINITION);
+        let Option::Some(import) = def_at(in registry, definition).import else {
+            continue;
+        };
+        if word_import(rg(in state, region, 11)) != Option::Some(import)
+            || registry.canonical.try_get(import).is_none()
+            || in_hole(in state, region, token_start, token_stop)
+            || kind == k_upper()
+        {
+            return Option::None;
+        }
+        free.push(import);
+        free.push(token_start);
+        free.push(token_stop);
+    }
+    Option::Some(free)
+}
+
 const NAME_LOWER_A: u8 = 97;
 const NAME_LOWER_Z: u8 = 122;
 const NAME_UPPER_A: u8 = 65;
@@ -6831,12 +6917,24 @@ pub fn expand_module_bounded(
     }
     let free = match imported_free_names(in expanded.state, in expanded.registry) {
         Option::Some(free) => free,
-        Option::None =>
-            return Result::Err(diag(
-                in "an imported sugar template calls sugar in its defining module's scope",
-                0,
-                source.len(),
-            )),
+        Option::None => {
+            if !imports.tiered || imports.scope_of.is_empty() {
+                return Result::Err(diag(
+                    in "an imported sugar template calls sugar in its defining module's scope",
+                    0,
+                    source.len(),
+                ));
+            }
+            match imported_scoped_free_names(in expanded.state, in expanded.registry) {
+                Option::Some(free) => free,
+                Option::None =>
+                    return Result::Err(diag(
+                        in "an imported sugar template calls sugar in its defining module's scope",
+                        0,
+                        source.len(),
+                    )),
+            }
+        },
     };
     let mut policy_words = ChunkSeq::new[u64]();
     write_policy_regions(inout policy_words, in expanded.state, in expanded.registry);
@@ -7923,6 +8021,93 @@ test {
             }
         }
         occupied == 2
+    }
+
+    fn scoped_free_fixture(in inner_rule: Str) -> Option[Imports] {
+        let mut defs = ChunkSeq::new[PackageSugarDefinition]();
+        tier_definition(
+            inout defs,
+            1,
+            in "outer",
+            in "pub sugar outer: tag { rule (outer{ $x:expr }) => { helper{outer_value($x)} } }",
+        );
+        tier_definition(inout defs, 2, in "helper", in inner_rule);
+        tier_definition(
+            inout defs,
+            3,
+            in "helper",
+            in "pub sugar helper: tag { rule (helper{ $x:expr }) => { caller_value($x) } }",
+        );
+        let mut explicit = ChunkSeq::new[PackageSugarBinding]();
+        scoped_binding(inout explicit, 0, 0, in "entry");
+        scoped_binding(inout explicit, 0, 2, in "helper");
+        scoped_binding(inout explicit, 1, 1, in "helper");
+        let rest = ChunkSeq::new[PackageSugarBinding]();
+        plan_tiered_scoped_sugars(0, 4, in defs, in explicit, in rest)
+    }
+
+    fn test_scoped_module_free_names_follow_nested_authors_and_holes() -> bool {
+        let Option::Some(plan) = scoped_free_fixture(
+            in "pub sugar helper: tag { rule (helper{ $x:expr }) => { inner_value($x) } }"
+        ) else {
+            return false;
+        };
+        let source = tier_bytes(in "fn run() -> u64 { entry{helper{tick()}} }");
+        let authors = tiered_import_definitions(in plan);
+        let Result::Ok(output) = expand_module(in source, in plan) else {
+            return false;
+        };
+        let mut seen_outer = false;
+        let mut seen_inner = false;
+        let mut seen_caller = false;
+        if output.free.len() % FREE_NAME_WORDS != 0 {
+            return false;
+        }
+        for row in 0..(output.free.len() / FREE_NAME_WORDS) {
+            let at = row *% FREE_NAME_WORDS;
+            let import = w64(in output.free, at);
+            let first = w64(in output.free, inc(at));
+            let last = w64(in output.free, add(at, 2));
+            if first >= last || last > output.source.len() {
+                return false;
+            }
+            match authors.try_get(import) {
+                Option::Some(0) => {
+                    if !range_is(in output.source, first, last, in "outer_value".as_bytes()) {
+                        return false;
+                    }
+                    seen_outer = true;
+                },
+                Option::Some(1) => {
+                    if !range_is(in output.source, first, last, in "inner_value".as_bytes()) {
+                        return false;
+                    }
+                    seen_inner = true;
+                },
+                Option::Some(2) => {
+                    if !range_is(in output.source, first, last, in "caller_value".as_bytes()) {
+                        return false;
+                    }
+                    seen_caller = true;
+                },
+                _ => return false,
+            }
+        }
+        // Caller tick is in the original hole; no emitted free row may own it.
+        seen_outer && seen_inner && seen_caller
+    }
+
+    fn test_scoped_module_nested_type_stays_conservative() -> bool {
+        let Option::Some(plan) = scoped_free_fixture(
+            in "pub sugar helper: tag { rule (helper{ $x:expr }) => { ForeignType::make($x) } }"
+        ) else {
+            return false;
+        };
+        let source = tier_bytes(in "fn run() -> u64 { entry{40u64} }");
+        match expand_module(in source, in plan) {
+            Result::Ok(_) => false,
+            Result::Err(issue) => issue.code.as_slice().eq(in "E0141".as_bytes()),
+        }
     }
 
     fn scan_target(in source: ChunkSeq[u8], in span: SugarImportSpan, in expected: Str) -> bool {

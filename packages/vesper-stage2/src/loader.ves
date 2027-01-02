@@ -6010,6 +6010,40 @@ fn helper_alias(
 // visibility and ambiguous imports. Never change an existing caller name.
 const LOCAL_IMPORT_ROOT: Str = "self";
 
+// Generated ordinary imports must not invent a dependency edge when
+// a canonical sugar definition is reached through a facade or another
+// author's syntax import. Private helpers still resolve in their actual
+// author's region without a generated import.
+fn helper_import_reachable(
+    in pkgs: Slice[PkgNode],
+    in mods: Slice[ModEntry],
+    caller: u64,
+    author: u64,
+) -> bool {
+    let caller_pkg = match mods.try_get(caller) {
+        Option::Some(source) => source.pkg,
+        Option::None => return false,
+    };
+    let author_pkg = match mods.try_get(author) {
+        Option::Some(owner) => owner.pkg,
+        Option::None => return false,
+    };
+    if caller_pkg == author_pkg {
+        return true;
+    }
+    match pkgs.try_get(caller_pkg) {
+        Option::Some(pkg) => {
+            for dependency in pkg.dep_indices.as_slice() {
+                if dependency == author_pkg {
+                    return true;
+                }
+            }
+        },
+        Option::None => {},
+    }
+    false
+}
+
 fn import_helper(
     in pkgs: Slice[PkgNode],
     in mods: Slice[ModEntry],
@@ -6107,9 +6141,9 @@ fn expand_caller(
             )?;
             let authors = tiered_import_definitions(in planned);
             let plan = with_linear_effects(sink planned, sink linear);
-            // Keep the existing full expander's conservative free-name
-            // boundary. Cross-author nested templates still need the
-            // Stage 2 helper/region metadata bridge.
+            // The full expander retains canonical nested author ownership
+            // for scoped plans, with conservative unsupported type/place
+            // refusals. Ordinary helper imports still require a real edge.
             let expanded = if bounded {
                 expand_module_bounded(in source.text, in plan, EXPANSION_WORK)
             } else {
@@ -6260,6 +6294,25 @@ fn expand_graph_module(
             // the sugar's own module.
             if !visible {
                 continue;
+            }
+            if tiered
+                && !helper_import_reachable(in pkgs.as_slice(), in mods.as_slice(), module, author)
+            {
+                let caller_file = match mods.try_get(module) {
+                    Option::Some(caller) => caller.file,
+                    Option::None => return Option::None,
+                };
+                stage2_sugar_detail(
+                    inout failure,
+                    in files,
+                    caller_file,
+                    0,
+                    0,
+                    in "E0141".as_bytes(),
+                    in "Stage 2 cannot import a sugar helper without a direct dependency"
+                        .as_bytes(),
+                );
+                return Option::None;
             }
             let local = if collision {
                 helper_alias(in word.as_slice(), in expanded.source, in extra)?
@@ -8163,7 +8216,7 @@ test {
         assembly_root_source,
         resolve_sugar_effect_row,
     };
-    use @vesper/ast::{EffectNode, EffectsNode, FnNode, list_at, lit_at};
+    use @vesper/ast::{Ast, EX_NAME, EffectNode, EffectsNode, FnNode, expr_at, list_at, lit_at};
     use @vesper/ast::lower::{lower_source};
     use @vesper-std/arena::{idx_from_raw};
     use @vesper-std/intern::{symbol_from_id};
@@ -8427,19 +8480,194 @@ test {
         }
     }
 
-    fn test_stage2_tiered_cross_author_nested_still_refuses_conservatively() -> bool {
+    fn test_stage2_tiered_nested_author_local_sugar() -> bool {
         let mut detail = ChunkSeq::new[u8]();
-        match fixture_tiered_graph(
+        let Option::Some(bytes) = fixture_tiered_graph(
             in "use sugar @fixture/dep::outer; pub fn main() -> u64 {outer{40u64}}",
             in "sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 2u64 } } pub sugar outer: tag { rule (outer{ $x:expr }) => { helper{ $x } } }",
             in "",
             inout detail,
-        ) {
+        ) else {
+            return false;
+        };
+        let mut assembly = assembly_begin_bytes(in bytes.as_slice());
+        if !detail.is_empty() || assembly_parse_errors(in assembly) != 0 {
+            return false;
+        }
+        let assembled = assemble_all_bytes(inout assembly, in bytes.as_slice());
+        let expanded = assembly_root_source(in bytes.as_slice());
+        assembled.len() == 2
+            && !assembly_has_diagnostics(in assembly)
+            && detail_has(in expanded, in "40u64")
+            && detail_has(in expanded, in "2u64")
+    }
+
+    const NESTED_ROOT: Str = "use sugar @fixture/dep::outer; fn adjust(n:u64)->u64 {n +% 1000u64} fn tick(inout n:u64)->u64 {n = n +% 1; 10u64} sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 1u64 } } pub fn main()->u64 {let mut count:u64 = 0; let v = outer{helper{tick(inout count)}}; if v == 42 && count == 1 && adjust(0) == 1000 {42} else {0}}";
+    const NESTED_OUTER: Str = "use sugar @fixture/inner::helper; pub fn adjust(n:u64)->u64 {n +% 20u64} pub sugar outer: tag { rule (outer{ $x:expr }) => { helper{adjust($x)} } }";
+    const NESTED_PUBLIC: Str = "pub fn adjust(n:u64)->u64 {n +% 11u64} pub sugar helper: tag { rule (helper{ $x:expr }) => { adjust($x) } }";
+    const NESTED_PRIVATE: Str = "fn adjust(n:u64)->u64 {n +% 11u64} pub sugar helper: tag { rule (helper{ $x:expr }) => { adjust($x) } }";
+    const NESTED_UNKNOWN: Str = "pub sugar helper: tag { rule (helper{ $x:expr }) => { adjust($x) } }";
+
+    fn fixture_nested_graph(
+        in inner: Str,
+        direct: bool,
+        inout detail: ChunkSeq[u8],
+    ) -> Option[ChunkSeq[u8]] {
+        let (fixture_pkgs, fixture_files, fixture_mods) = fixture_stage2_inputs(
+            in NESTED_ROOT,
+            in NESTED_OUTER,
+            in "",
+        );
+        let mut pkgs = fixture_pkgs;
+        let mut files = fixture_files;
+        let mut mods = fixture_mods;
+        if direct {
+            match pkgs.try_get_mut(0) {
+                Option::Some(root) => {
+                    root.dep_names.push(sink fixture_bytes(in "@fixture/inner"));
+                    root.dep_indices.push(2);
+                },
+                Option::None => return Option::None,
+            }
+        }
+        match pkgs.try_get_mut(1) {
+            Option::Some(outer) => {
+                outer.dep_names.push(sink fixture_bytes(in "@fixture/inner"));
+                outer.dep_indices.push(2);
+            },
+            Option::None => return Option::None,
+        }
+        pkgs.push(sink fixture_package(in "@fixture/inner"));
+        files.push(sink FileEntry { display: fixture_bytes(in "inner.ves"), base: 256 });
+        mods.push(sink module_entry(2, ChunkSeq::new[ChunkSeq[u8]](), 2, fixture_bytes(in inner)));
+        prepare_sugar_graph_with_detail(in pkgs, inout files, inout mods, false, inout detail)
+    }
+
+    fn only_function_name(in ast: Ast) -> Option[String] {
+        if ast.fns.len() != 1 {
+            return Option::None;
+        }
+        let Option::Some(f) = ast.fns.get(idx_from_raw[FnNode](0)) else {
+            return Option::None;
+        };
+        let mut name = String::new();
+        if ast.names.resolve_into(symbol_from_id(f.name), inout name) {
+            Option::Some(name)
+        } else {
+            Option::None
+        }
+    }
+
+    fn reference_count(in ast: Ast, in word: Str) -> u64 {
+        let Option::Some(symbol) = ast.names.lookup(in word) else {
+            return 0;
+        };
+        let mut count: u64 = 0;
+        for i in 0..ast.exprs.len() {
+            let node = expr_at(in ast, wrapping_u32(i));
+            if node.kind == EX_NAME && node.a == symbol.id() {
+                count = count +% 1;
+            }
+        }
+        count
+    }
+
+    fn nested_helper_identity(in inner: Str, public_inner: bool) -> bool {
+        let mut detail = ChunkSeq::new[u8]();
+        let Option::Some(bytes) = fixture_nested_graph(in inner, true, inout detail) else {
+            return false;
+        };
+        if !detail.is_empty() {
+            return false;
+        }
+        let source = assembly_root_source(in bytes.as_slice());
+        if !detail_has(in source, in "use @fixture/dep::adjust as ")
+            || detail_has(in source, in "use @fixture/inner::adjust as ") != public_inner
+        {
+            return false;
+        }
+        let mut assembly = assembly_begin_bytes(in bytes.as_slice());
+        if assembly_parse_errors(in assembly) != 0 {
+            return false;
+        }
+        let assembled = assemble_all_bytes(inout assembly, in bytes.as_slice());
+        if assembled.len() != 3 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let identities = match assembled.try_get(0) {
+            Option::Some(root) => match assembled.try_get(1) {
+                Option::Some(outer) => match assembled.try_get(2) {
+                    Option::Some(leaf) => {
+                        let Option::Some(outer_name) = only_function_name(in outer.ast) else {
+                            return false;
+                        };
+                        let Option::Some(inner_name) = only_function_name(in leaf.ast) else {
+                            return false;
+                        };
+                        outer_name.as_str() != inner_name.as_str()
+                            && outer_name.as_str() != "adjust"
+                            && inner_name.as_str() != "adjust"
+                            && reference_count(in root.ast, in outer_name.as_str()) != 0
+                            && reference_count(in root.ast, in inner_name.as_str()) != 0
+                            && reference_count(in root.ast, in "adjust") != 0
+                            && reference_count(in root.ast, in "tick") != 0
+                    },
+                    Option::None => false,
+                },
+                Option::None => false,
+            },
+            Option::None => false,
+        };
+        if !identities {
+            return false;
+        }
+        let meta = assembly_metadata(sink assembly);
+        if meta.sugar_policy_truncated {
+            return false;
+        }
+        let Option::Some(policies) = decode(
+            in meta.sugar_policy_words.as_slice(),
+            meta.file_base.len(),
+            3,
+        ) else {
+            return false;
+        };
+        let mut own = false;
+        let mut author = false;
+        let mut nested = false;
+        for region in policies.regions.as_slice() {
+            if region.caller_module == 0 {
+                own = own || region.author_module == 0;
+                author = author || region.author_module == 1;
+                nested = nested || region.author_module == 2;
+            }
+        }
+        own && author && nested
+    }
+
+    fn test_stage2_tiered_nested_public_helpers_keep_distinct_identities() -> bool {
+        nested_helper_identity(in NESTED_PUBLIC, true)
+    }
+
+    fn test_stage2_tiered_nested_private_helper_uses_author_scope() -> bool {
+        nested_helper_identity(in NESTED_PRIVATE, false)
+    }
+
+    fn test_stage2_tiered_nested_missing_helper_does_not_capture_other_author() -> bool {
+        let mut detail = ChunkSeq::new[u8]();
+        match fixture_nested_graph(in NESTED_UNKNOWN, true, inout detail) {
             Option::Some(_) => false,
-            Option::None => detail_has(
-                in detail,
-                in "an imported sugar template calls sugar in its defining module's scope",
-            ),
+            Option::None => true,
+        }
+    }
+
+    fn test_stage2_tiered_nested_transitive_public_helper_keeps_dependency_boundary() -> bool {
+        let mut detail = ChunkSeq::new[u8]();
+        match fixture_nested_graph(in NESTED_PUBLIC, false, inout detail) {
+            Option::Some(_) => false,
+            Option::None =>
+                starts_with(in detail.as_slice(), in "E0141".as_bytes())
+                    && detail_has(in detail, in "without a direct dependency"),
         }
     }
 
