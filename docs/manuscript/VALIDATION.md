@@ -215,7 +215,7 @@ The branch proof `branch_uses_exact` uses the extracted `use_whole`, `join_state
 
 Run `aspect acceptance test-wasm-probes -- --stage2 STAGE2.wasm --only ghost-interleaved`. The positive case encodes the retained values 4, 2 and 4 as the digits of 424. It changes both proof arguments, repeats the call and returns 42 if both answers agree with 424. Substituting a ghost binding for the last runtime value must fail with E1597.
 
-In `GhostCorrespondence`, `retained_arguments` preserves the order and multiplicity of keys. For `same_traces` and `same_streams`, both call graphs must pass their totality walks, the scheduled sites must be checked roots and each pair of arguments must agree on erasure. The runtime step relation and retained inputs must match across programs. The budget in `bounded_schedule` applies separately at each call, including repeated calls in a loop.
+In `GhostCorrespondence`, `retained_arguments` preserves the order and multiplicity of keys. The module links to `GhostExtracted`, connecting `check_proof_calls_sound`, `source_call_relevance`, `source_checked_traces` and `source_checked_streams` to the AST checker and runtime projections. For `same_traces` and `same_streams`, both call graphs pass their totality walks, the scheduled sites are checked roots and each pair of arguments agrees on erasure. The runtime step relation and retained inputs match across programs. The budget in `bounded_schedule` applies separately at each call, including repeated calls in a loop. `OperationalGhostBridge` instantiates `BackendSimulation` for both `WasmBackend` and `NativeBackend` over finite descriptor tables and 64-bit checked arithmetic.
 
 ### Bounded inference
 

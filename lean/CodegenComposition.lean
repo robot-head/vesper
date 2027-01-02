@@ -158,6 +158,70 @@ theorem compiled_addition_example (s : Store) (m : Mach) (related : Rel s m) :
     have rel := (show Rel _ result from by simpa [hm, Sim] using sim) (.slot 2)
     simpa [upd, enc, W] using rel
 
+/-- A slot-IR sequence annotated with proof-only ghost obligations that emit no
+machine instructions and perform no store updates. -/
+inductive AnnotatedLir where
+  | runtime (row : Lir)
+  | ghost (obligation : Prop) (discharged : obligation)
+
+/-- Erase all proof-only ghost annotations, preserving runtime slot-IR rows in order. -/
+def eraseGhostRows : List AnnotatedLir → List Lir
+  | [] => []
+  | .runtime row :: rest => row :: eraseGhostRows rest
+  | .ghost _ _ :: rest => eraseGhostRows rest
+
+/-- Execute an annotated slot-IR program; ghost annotations are silent identities. -/
+def executeAnnotated : List AnnotatedLir → Store → Res Store
+  | [], s => .ok s
+  | .runtime row :: rest, s => (lirStep row s).bind (executeAnnotated rest)
+  | .ghost _ _ :: rest, s => executeAnnotated rest s
+
+/-- Admissibility for an annotated slot-IR program checks every reachable runtime row. -/
+noncomputable def AdmissibleAnnotated : List AnnotatedLir → Store → Prop
+  | [], _ => True
+  | .runtime row :: rest, s =>
+    DataRow row ∧ row ≠ .trap .fault ∧ Typed row s ∧
+      ∀ next, lirStep row s = .ok next → AdmissibleAnnotated rest next
+  | .ghost _ _ :: rest, s => AdmissibleAnnotated rest s
+
+theorem admissible_erase_iff (prog : List AnnotatedLir) (s : Store) :
+    AdmissibleAnnotated prog s ↔ Admissible (eraseGhostRows prog) s := by
+  induction prog generalizing s with
+  | nil => simp [AdmissibleAnnotated, eraseGhostRows, Admissible]
+  | cons item rest ih =>
+    cases item with
+    | ghost _ _ => exact ih s
+    | runtime row =>
+      simp only [AdmissibleAnnotated, eraseGhostRows, Admissible]
+      exact and_congr_right fun _ => and_congr_right fun _ => and_congr_right fun _ =>
+        forall_congr' fun next => imp_congr_right fun _ => ih next
+
+theorem execute_annotated_erases (prog : List AnnotatedLir) (s : Store) :
+    executeAnnotated prog s = execute (eraseGhostRows prog) s := by
+  induction prog generalizing s with
+  | nil => rfl
+  | cons item rest ih =>
+    cases item with
+    | ghost _ _ => exact ih s
+    | runtime row =>
+      simp only [executeAnnotated, eraseGhostRows, execute_cons]
+      cases lirStep row s <;> simp [Res.bind, ih]
+
+/-- Forward simulation from ghost-annotated slot IR to the erased compiled target machine code. -/
+theorem annotated_lir_machine_simulates (prog : List AnnotatedLir) (s : Store) (m : Mach)
+    (typed : AdmissibleAnnotated prog s) (related : Rel s m) :
+    Sim (executeAnnotated prog s) (run (compile (eraseGhostRows prog)) m) := by
+  rw [execute_annotated_erases]
+  exact compiled_program_simulates (eraseGhostRows prog) s m
+    ((admissible_erase_iff prog s).mp typed) related
+
+/-- Erasing checked ghost rows preserves absence of hardware faults on target execution. -/
+theorem annotated_lir_has_no_fault (prog : List AnnotatedLir) (s : Store) (m : Mach)
+    (typed : AdmissibleAnnotated prog s) (related : Rel s m) :
+    run (compile (eraseGhostRows prog)) m ≠ .abort .fault :=
+  compiled_program_has_no_fault (eraseGhostRows prog) s m
+    ((admissible_erase_iff prog s).mp typed) related
+
 end Vesper.CodegenComposition
 
 #print axioms Vesper.CodegenComposition.execute_cons
@@ -175,3 +239,7 @@ end Vesper.CodegenComposition
 #print axioms Vesper.CodegenComposition.compiled_overflow_example
 #print axioms Vesper.CodegenComposition.addition_example
 #print axioms Vesper.CodegenComposition.compiled_addition_example
+#print axioms Vesper.CodegenComposition.admissible_erase_iff
+#print axioms Vesper.CodegenComposition.execute_annotated_erases
+#print axioms Vesper.CodegenComposition.annotated_lir_machine_simulates
+#print axioms Vesper.CodegenComposition.annotated_lir_has_no_fault
