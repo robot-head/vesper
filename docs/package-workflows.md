@@ -374,6 +374,35 @@ loom-local publish /tmp/registry path/to/package
 
 It needs Linux and [`runsc`](https://gvisor.dev/docs/user_guide/install/), found through `VESPER_RUNSC` or in `/usr/local/bin` or `/usr/bin`. It runs `runsc` rootless with the `systrap` platform, so it needs no virtualisation; an unprivileged user needs user namespaces and `XDG_RUNTIME_DIR`. `loom-local` uses it for the compiler when `VESPER_CONFINE` names it.
 
+## Checking SQL against migrations
+
+Declare the inputs to `@sql` in the package that owns the query. The
+[orders example](../examples/quarry-sql/Loom.toml) depends on `@vesper/sql`
+and checks its root module against one migration.
+
+```toml
+[sql]
+migrations = ["migrations/001_orders.sql"]
+macro_emits_effects = []
+```
+
+List paths explicitly. For calls in other modules, add a `sources` array
+such as `sources = ["src/read.ves", "src/reports.ves"]` in the same table.
+The compiler snapshots the declared inputs and runs the Quarry component
+in Loom's fuel-metered sandbox. Each package has its own catalog, including
+when a library supplies a query to a program.
+
+```console
+vesper check examples/quarry-sql
+vesper forge sql examples/quarry-sql
+vesper run examples/quarry-sql
+```
+
+`forge sql` writes expanded Vesper to standard output. With several query
+modules, pass a package-relative source path as the last argument. The
+[SQL guide](../packages/vesper-sql/README.md) covers bind types, nullable
+join results, tiled output, and querying a Quarry store snapshot.
+
 ## Generating protocol modules
 
 `vesper check DIR`, a native `vesper build DIR -o PROGRAM`, `vesper run DIR`,

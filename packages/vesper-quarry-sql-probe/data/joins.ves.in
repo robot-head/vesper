@@ -1,0 +1,138 @@
+use @vesper/sql::{InlineStr, sql_text};
+
+struct Orders {
+    order_id: ChunkSeq[u64],
+    org_id: ChunkSeq[u64],
+}
+
+struct Orgs {
+    id: ChunkSeq[u64],
+    label: ChunkSeq[Option[InlineStr]],
+}
+
+tiled(16) copy struct FullMatch {
+    hot missing_order: bool,
+    cold order_id: Option[u64],
+    cold tenant: Option[u64],
+    cold label: Option[InlineStr],
+}
+
+tiled(16) copy struct LeftMatch {
+    hot order_id: u64,
+    cold tenant: Option[u64],
+}
+
+tiled(16) copy struct RightMatch {
+    cold order_id: Option[u64],
+    hot tenant: u64,
+}
+
+tiled(16) copy struct Pair {
+    hot first_id: u64,
+    hot second_id: u64,
+}
+
+fn full(in orders: Orders, in orgs: Orgs, expected: u64) -> bool {
+    region scratch(65536) {
+        let mut rows = TiledSeq::with_region[FullMatch](in scratch, 16);
+        let result = @sql(r#"SELECT a.order_id IS NULL AS missing_order,
+            a.order_id, b.id AS tenant, b.label
+            FROM orders AS a FULL OUTER JOIN orgs AS b ON a.org_id = b.id"#)
+            .fetch_into_tiles[Baseline128](in scratch, inout rows);
+        match result {
+            Result::Err(_) => false,
+            Result::Ok(count) => {
+                let mut missing = 0u64;
+                let mut orphans = 0u64;
+                let mut labelled = 0u64;
+                for i in 0..rows.len() {
+                    let row = rows.get(i);
+                    if row.missing_order && row.order_id.is_none() {
+                        missing = missing +% 1;
+                    }
+                    if row.tenant.is_none() && row.order_id.is_some() {
+                        orphans = orphans +% 1;
+                    }
+                    if row.label.is_some() {
+                        labelled = labelled +% 1;
+                    }
+                }
+                rows.len() == expected && count == wrapping_i64(expected)
+                    && (orders.order_id.is_empty() || orphans == 1)
+                    && (if orders.order_id.is_empty() { missing == 4 } else { missing == 1 })
+                    && (if orders.order_id.is_empty() { labelled == 3 } else { labelled == 5 })
+            },
+        }
+    }
+}
+
+fn other_joins[P: IsaProfile](in orders: Orders, in orgs: Orgs, start: u64) -> bool eff [Isa[P]] {
+    region r(65536) {
+        let mut left_rows = TiledSeq::with_region[LeftMatch](in r, 16);
+        let mut right_rows = TiledSeq::with_region[RightMatch](in r, 16);
+        let mut pairs = TiledSeq::with_region[Pair](in r, 16);
+        let a = @sql("SELECT a.order_id, b.id AS tenant FROM orders a LEFT JOIN orgs b ON a.org_id = b.id WHERE b.id IS NULL")
+            .fetch_into_tiles[P](in r, inout left_rows);
+        let b = @sql("SELECT a.order_id, b.id AS tenant FROM orders a RIGHT JOIN orgs b ON a.org_id = b.id WHERE b.id >= :start")
+            .fetch_into_tiles[P](in r, inout right_rows);
+        let c = @sql("SELECT a.order_id AS first_id, b.order_id AS second_id FROM orders a JOIN orders b ON a.org_id = b.org_id AND a.order_id < b.order_id")
+            .fetch_into_tiles[P](in r, inout pairs);
+        a == Result::Ok(1) && left_rows.len() == 1
+            && left_rows.get(0).order_id == 4 && left_rows.get(0).tenant.is_none()
+            && b == Result::Ok(2) && right_rows.len() == 2
+            && right_rows.get(0).order_id == Option::Some(3)
+            && right_rows.get(1).order_id.is_none() && right_rows.get(1).tenant == 10
+            && c == Result::Ok(1) && pairs.len() == 1
+            && pairs.get(0).first_id == 1 && pairs.get(0).second_id == 2
+    }
+}
+
+// In source order the first product has 10,201 rows and exceeds
+// Quarry's intermediate row limit. The filtered join is independent.
+fn selective[P: IsaProfile](in orgs: Orgs, start: u64) -> bool eff [Isa[P]] {
+    let mut orders = Orders { order_id: ChunkSeq::new[u64](), org_id: ChunkSeq::new[u64]() };
+    for id in 1..=101 {
+        orders.order_id.push(id);
+        orders.org_id.push(id +% 1);
+    }
+    region r(65536) {
+        let mut pairs = TiledSeq::with_region[Pair](in r, 128);
+        let result = @sql(r#"SELECT a.order_id AS first_id, b.order_id AS second_id
+            FROM orders a JOIN orders b ON TRUE JOIN orgs c ON a.org_id = c.id
+            WHERE c.id = :start"#).fetch_into_tiles[P](in r, inout pairs);
+        let mut correct = result == Result::Ok(101) && pairs.len() == 101;
+        for i in 0..pairs.len() {
+            let row = pairs.get(i);
+            if row.first_id != 7 || row.second_id != i +% 1 {
+                correct = false;
+            }
+        }
+        correct
+    }
+}
+
+fn main() -> u64 {
+    let mut orders = Orders { order_id: ChunkSeq::new[u64](), org_id: ChunkSeq::new[u64]() };
+    let mut orgs = Orgs { id: ChunkSeq::new[u64](), label: ChunkSeq::new[Option[InlineStr]]() };
+    for tenant in [7u64, 7, 8, 10] {
+        orgs.id.push(tenant);
+        orgs.label.push(if tenant == 8 { Option::None } else { sql_text(in "known") });
+    }
+    if !full(in orders, in orgs, 4) {
+        return 1;
+    }
+    for tenant in [7u64, 7, 8, 9] {
+        let next = orders.order_id.len() +% 1;
+        orders.org_id.push(tenant);
+        orders.order_id.push(next);
+    }
+    if !full(in orders, in orgs, 7) {
+        return 2;
+    }
+    if Isa::supported[Baseline128]() {
+        if !other_joins[Baseline128](in orders, in orgs, 8) { return 3; }
+        if selective[Baseline128](in orgs, 8) { 0 } else { 5 }
+    } else {
+        4
+    }
+}

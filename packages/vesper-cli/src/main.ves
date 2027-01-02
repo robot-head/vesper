@@ -38,7 +38,12 @@ use @vesper/cli-commands::tool::{
 use @vesper/cli-commands::verify::run_verify;
 use @vesper/cli-engine-commands::doc::run_doc;
 use @vesper/cli-engine-commands::forge::run_forge;
-use @vesper/cli-engine-commands::lint::{codegen_lint_package, refuse_codegen_lint, run_lint};
+use @vesper/cli-engine-commands::lint::{
+    codegen_lint_package,
+    refuse_codegen_lint,
+    run_lint,
+    run_lint_mapped,
+};
 use @vesper/cli-engine-commands::test::{
     check_test_options,
     codegen_test_package,
@@ -46,7 +51,7 @@ use @vesper/cli-engine-commands::test::{
     run_test_with,
 };
 use @vesper/cli-platform::native_effect;
-use @vesper/driver-front::{BuildCheck, check_package_build, check_package_run};
+use @vesper/driver-front::{BuildCheck, check_package_build_overlays, check_package_run_overlays};
 use @vesper/driver::cli::{cli_help, version_banner};
 use @vesper/lsp-server::{lsp_declined, serve_stdio_native};
 use @vesper/sim-driver::sim_command;
@@ -60,6 +65,7 @@ use self::migrate::{CallFile, migrate_call_file, migrate_usage_file};
 use self::schema_build::{generated_lint_overlays, generated_test_options};
 use self::script::{Launched, launch};
 use self::sim_host::{SimRun, run_sim_host};
+use self::sql_build::{forge_sql, prepare_sql};
 use self::tool_facts::run_tool_facts;
 use self::verify_extract::run_extract;
 use self::vsys::run_vsys;
@@ -227,8 +233,7 @@ fn not_yet(in command: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
 // `vesper lsp`: serve the client on stdin and stdout. A session the Vesper
 // session cannot answer ends with its decline, and a failure prints as
 // `vesper` prints it.
-fn lsp_command() -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[IoError]] {
+fn lsp_command() -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[IoError]] {
     let mut err: ChunkSeq[u8] = ChunkSeq::new[u8]();
     let options = arguments_after_command();
     let mut unknown = false;
@@ -294,7 +299,6 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
         Ffi[StdFs],
         Ffi[StdEnv],
         Ffi[StdProcess],
-        Ffi[HybridCommands],
         Ffi[CodegenProgress],
         NativeCasSys,
         Fail[PrintFailed]
@@ -303,10 +307,12 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
         return run_doc(in args);
     }
     if eq(in name, in FORGE) {
+        if let Option::Some(code) = forge_sql(in args) {
+            return code;
+        }
         return run_forge(in args);
     }
-    // A package with `[[codegen]]` steps is checked and its modules generated
-    // before its tests run.
+    // Generate schema modules or expand SQL before running package tests.
     match codegen_test_package(in args) {
         Option::Some(root) => {
             // A command line `test` refuses runs no generator.
@@ -315,7 +321,8 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
                 return refused;
             }
             match generated_test_options(in root.as_slice()) {
-                Result::Ok(options) => run_test_with(in args, in options.as_slice()),
+                Result::Ok((options, expanded)) =>
+                    run_test_with(in args, in options.as_slice(), in expanded),
                 Result::Err(code) => code,
             }
         },
@@ -326,14 +333,7 @@ fn run_engine(in name: Slice[u8], in args: Args) -> i64
 // The exit status of the engine command `name`: a failed print is an error
 // (@vesper/cli-commands::print_failed).
 fn engine_command(in name: Slice[u8]) -> u64
-    eff [
-        Ffi[StdFs],
-        Ffi[StdEnv],
-        Ffi[StdProcess],
-        Ffi[HybridCommands],
-        Ffi[CodegenProgress],
-        NativeCasSys
-    ] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[CodegenProgress], NativeCasSys] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         run_engine(in name, in args)
@@ -344,15 +344,19 @@ fn engine_command(in name: Slice[u8]) -> u64
     wrapping_u64(code)
 }
 
-// `vesper lint` over `args`. A package with `[[codegen]]` steps is checked and
-// its modules generated before it is linted.
+// Generate schema modules or expand SQL before checking the lint graph.
 fn lint_package(in args: Args, types_unchecked: bool) -> i64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands], Fail[PrintFailed]] {
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Fail[PrintFailed]] {
     match codegen_lint_package(in args) {
         Option::Some(request) =>
             match generated_lint_overlays(in request.root.as_slice(), in request.target.as_slice())
         {
-            Result::Ok(records) => run_lint(in args, types_unchecked, in records.as_slice()),
+            Result::Ok(files) => run_lint_mapped(
+                in args,
+                types_unchecked,
+                in files.records.as_slice(),
+                in files.origins.as_slice(),
+            ),
             Result::Err(code) => if request.json {
                 refuse_codegen_lint()
             } else {
@@ -365,8 +369,7 @@ fn lint_package(in args: Args, types_unchecked: bool) -> i64
 
 // The exit status of `lint`. `types_unchecked` is set when the check of its
 // target could not answer (`lint_target_gate`).
-fn lint_command(types_unchecked: bool) -> u64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[HybridCommands]] {
+fn lint_command(types_unchecked: bool) -> u64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
     let args = command_args();
     let code = handle Fail[PrintFailed] in {
         lint_package(in args, types_unchecked)
@@ -463,7 +466,6 @@ fn route() -> u64
         NativeCasSys,
         Ffi[RunHost],
         Ffi[CodegenProgress],
-        Ffi[HybridCommands],
         Fail[IoError]
     ] {
     if arg_count() <= ARG_COMMAND {
@@ -495,31 +497,43 @@ fn route() -> u64
             return code;
         }
     }
-    if eq(in name, in BUILD) {
+    if eq(in name, in BUILD)
+        || eq(in name, in RUN)
+        || eq(in name, in JIT)
+        || eq(in name, in EMIT)
+        || eq(in name, in CHECK)
+    {
         let args = command_args();
+        let sources = match prepare_sql(in args) {
+            Result::Ok(found) => found,
+            Result::Err(status) => return status,
+        };
         // Keep the checked session for single files and verified packages.
-        if is_front_build(in args) {
-            return front_command();
+        if eq(in name, in BUILD) && !is_front_build(in args) {
+            let found = check_package_build_overlays(in args, in sources.overlays);
+            let schema = has_schema_steps(in found);
+            if let Option::Some(code) = refused_package(
+                in args,
+                sink found,
+                in sources.edits.as_slice(),
+            ) {
+                return code;
+            }
+            return run_build(in args, schema, in sources.edits.as_slice());
         }
-        // A package is checked before it is built.
-        let found = check_package_build(in args);
-        let schema = has_schema_steps(in found);
-        if let Option::Some(code) = refused_package(in args, sink found) {
-            return code;
-        }
-        return run_build(in args, schema);
-    }
-    if eq(in name, in RUN) || eq(in name, in JIT) || eq(in name, in EMIT) {
         // A package with system libraries is checked before it runs or is
         // emitted too.
-        let args = command_args();
-        if let Option::Some(code) = refused_package(in args, check_package_run(in args)) {
-            return code;
+        if eq(in name, in RUN) || eq(in name, in JIT) || eq(in name, in EMIT) {
+            let found = check_package_run_overlays(in args, in sources.overlays);
+            if let Option::Some(code) = refused_package(
+                in args,
+                sink found,
+                in sources.edits.as_slice(),
+            ) {
+                return code;
+            }
         }
-        return front_command();
-    }
-    if eq(in name, in CHECK) {
-        return front_command();
+        return front_command(sink sources);
     }
     if eq(in name, in MIGRATE) {
         if let Option::Some(code) = migration_options() {
@@ -597,7 +611,11 @@ fn has_schema_steps(in found: BuildCheck) -> bool {
 // The exit status when the check before a command on a package (`found`)
 // refuses it, running the Stage 2 typer where the check asks for it; None when
 // the command goes on.
-fn refused_package(in args: Args, sink found: BuildCheck) -> Option[u64] eff [Ffi[StdFs]] {
+fn refused_package(
+    in args: Args,
+    sink found: BuildCheck,
+    in edits: Slice[@vesper/stage2::loader::SourceReplacement],
+) -> Option[u64] eff [Ffi[StdFs]] {
     match found {
         // Schema steps run as part of the build, not in this check.
         BuildCheck::BuildProceeds | BuildCheck::BuildWithSchema => Option::None,
@@ -609,6 +627,7 @@ fn refused_package(in args: Args, sink found: BuildCheck) -> Option[u64] eff [Ff
                 libraries,
                 may_go_unchecked,
                 accepts,
+                in edits,
             )
         {
             Option::Some(code) => Option::Some(wrapping_u64(code)),
@@ -644,8 +663,7 @@ pub fn main() -> u64
         NativeEbpfSys,
         NativeCasSys,
         Ffi[RunHost],
-        Ffi[CodegenProgress],
-        Ffi[HybridCommands]
+        Ffi[CodegenProgress]
     ] {
     let status = handle Fail[IoError] in {
         route()

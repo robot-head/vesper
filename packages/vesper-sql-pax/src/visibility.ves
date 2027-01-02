@@ -1,0 +1,48 @@
+//! A leaf can split inside a run of versions for one row. Carry both the
+//! last physical key and the last visible row across page boundaries.
+use @vesper/quarry-tree::Key;
+use @vesper/quarry-tree::page_format::{KEY_BYTES, U64_BYTES};
+use @vesper/quarry-tree::pages::{Layout, count, key_less};
+use @vesper/sql::DbError;
+
+const SLOT_BYTES: u64 = 2;
+
+pub copy struct Cursor {
+    previous: Option[Key],
+    visible: Option[u64],
+}
+
+pub fn initial() -> Cursor {
+    Cursor { previous: Option::None, visible: Option::None }
+}
+
+pub fn at_snapshot(
+    in bytes: Slice[u8],
+    in layout: Layout,
+    timestamp: u64,
+    inout cursor: Cursor,
+) -> Result[ChunkSeq[u64], DbError] {
+    let mut slots = ChunkSeq::new[u64]();
+    for i in 0..count(in bytes) {
+        let at = layout.dir +% i *% SLOT_BYTES;
+        let slot = widen_u64(bytes.try_read_u16_le(at).unwrap_or(0));
+        let offset = layout.keys +% slot *% KEY_BYTES;
+        let key = Key {
+            rowid: bytes.try_read_u64_le(offset).unwrap_or(0),
+            inv_ts: bytes.try_read_u64_le(offset +% U64_BYTES).unwrap_or(0),
+        };
+        if let Option::Some(previous) = cursor.previous {
+            if !key_less(previous, key) {
+                return Result::Err(DbError::SqlCorruptPage);
+            }
+        }
+        cursor.previous = Option::Some(key);
+        if ~key.inv_ts <= timestamp && cursor.visible != Option::Some(key.rowid) {
+            cursor.visible = Option::Some(key.rowid);
+            if bytes.try_get(layout.tomb +% slot) == Option::Some(0) {
+                slots.push(slot);
+            }
+        }
+    }
+    Result::Ok(slots)
+}

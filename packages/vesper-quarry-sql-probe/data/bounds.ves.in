@@ -1,0 +1,108 @@
+use @vesper/sql::DbError;
+
+struct Orders {
+    order_id: ChunkSeq[u64],
+    total_cents: ChunkSeq[i64],
+}
+
+tiled(16) copy struct Id {
+    hot order_id: u64,
+}
+
+tiled(16) copy struct Amount {
+    hot total_cents: i64,
+}
+
+const SENTINEL: u64 = 12345;
+const LIMIT: u64 = 10000;
+const MAX_AMOUNT: i64 = 9223372036854775807;
+const MIN_AMOUNT: u64 = 9223372036854775808;
+
+fn append[P: IsaProfile](in orders: Orders, floor: u64) -> bool eff [Isa[P]] {
+    region r(2048) {
+        let mut rows = TiledSeq::with_region[Id](in r, 16);
+        rows.push(Id { order_id: SENTINEL });
+        let too_many = @sql("SELECT order_id FROM orders").fetch_into_tiles[P](in r, inout rows);
+        let exact = @sql("SELECT order_id FROM orders WHERE order_id >= :floor")
+            .fetch_into_tiles[P](in r, inout rows);
+        let empty = @sql("SELECT order_id FROM orders WHERE order_id < order_id")
+            .fetch_into_tiles[P](in r, inout rows);
+        too_many == Result::Err(DbError::SqlOutputFull)
+            && exact == Result::Ok(15) && empty == Result::Ok(0)
+            && rows.len() == 16 && rows.get(0).order_id == SENTINEL
+            && rows.get(1).order_id == 1 && rows.get(15).order_id == 15
+    }
+}
+
+// A successful first query becomes a typed bind in the continuation.
+// If the second fetch overflows, the error is the region's result.
+fn partitioned[P: IsaProfile](
+    in orders: Orders,
+    cut: u64,
+    floor: u64,
+) -> Result[(i64, u64), DbError] eff [Isa[P]] {
+    region r(4096) {
+        let mut rows = TiledSeq::with_region[Id](in r, 16);
+        let first = @sql("SELECT order_id FROM orders WHERE order_id < :cut")
+            .fetch_into_tiles[P](in r, inout rows)?;
+        let rest: i64 = @sql("SELECT order_id FROM orders WHERE order_id >= :floor AND :first > 0")
+            .fetch_into_tiles[P](in r, inout rows)?;
+        Result::Ok((first +% rest, rows.len()))
+    }
+}
+
+fn wrap[P: IsaProfile](in orders: Orders) -> bool eff [Isa[P]] {
+    region r(2048) {
+        let mut rows = TiledSeq::with_region[Amount](in r, 16);
+        let answer = @sql("SELECT total_cents FROM orders WHERE total_cents <= :MAX_AMOUNT")
+            .fetch_into_tiles[P](in r, inout rows);
+        answer == Result::Ok(wrapping_i64(MIN_AMOUNT)) && rows.len() == 2
+    }
+}
+
+fn no_scratch(in orders: Orders) -> bool {
+    region tiny(128) {
+        let mut rows = TiledSeq::with_region[Id](in tiny, 16);
+        let answer = @sql("SELECT order_id FROM orders").fetch_into_tiles[Baseline128](in tiny, inout rows);
+        answer == Result::Err(DbError::SqlScratchFull) && rows.len() == 0
+    }
+}
+
+fn bounded(in orders: Orders) -> bool {
+    region r(2048) {
+        let mut rows = TiledSeq::with_region[Id](in r, 16);
+        let answer = @sql("SELECT order_id FROM orders").fetch_into_tiles[Baseline128](in r, inout rows);
+        answer == Result::Err(DbError::SqlWorkLimit) && rows.len() == 0
+    }
+}
+
+fn main() -> u64 {
+    let mut orders = Orders { order_id: ChunkSeq::new[u64](), total_cents: ChunkSeq::new[i64]() };
+    for i in 0..16 {
+        orders.order_id.push(i);
+    }
+    orders.total_cents.push(MAX_AMOUNT);
+    orders.total_cents.push(1);
+    if !no_scratch(in orders) {
+        return 2;
+    }
+    if Isa::supported[Baseline128]() {
+        if partitioned[Baseline128](in orders, 8, 8) != Result::Ok((16, 16))
+            || partitioned[Baseline128](in orders, 0, 0) != Result::Ok((0, 0))
+            || partitioned[Baseline128](in orders, 8, 7) != Result::Err(DbError::SqlOutputFull) {
+            return 6;
+        }
+        if !wrap[Baseline128](in orders) {
+            return 1;
+        }
+        if !append[Baseline128](in orders, 1) {
+            return 3;
+        }
+    } else {
+        return 4;
+    }
+    for i in 16..=LIMIT {
+        orders.order_id.push(i);
+    }
+    if bounded(in orders) { 0 } else { 5 }
+}

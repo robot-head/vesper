@@ -1,0 +1,169 @@
+//! One expansion per package command. Feed identical bytes to the driver
+//! and native lowering, leaving the user's source tree untouched.
+use @vesper/driver::{
+    Args,
+    Options,
+    arg_end,
+    arg_start,
+    args_count,
+    cmd_build,
+    has,
+    package_diagnostics_json,
+    parse,
+    parsed_ok,
+    slot_codegen,
+    slot_input,
+    slot_target,
+};
+use @vesper/driver-front::{error, print, stdout_stream, value};
+use @vesper/driver-front::load::located_package_error;
+use @vesper/driver-front::overlays::{Overlays, add_expansion};
+use @vesper/driver::triple::is_freestanding;
+use @vesper/sql-build::{Expansion, Problem, graph, package, problem};
+use @vesper/stage2::loader::{SourceReplacement, sql_dependency_roots};
+use self::single::scratch_directory;
+
+const FAILED: u64 = 1;
+const SQL: Str = "sql";
+const SQL_ARGS: u64 = 3;
+const SQL_USAGE: Str = "usage: vesper forge sql PACKAGE [SOURCE]";
+const SQL_MANIFEST: Str = "/Loom.toml";
+const MANIFEST_ERROR: Str = "E0115";
+const SQL_CONTEXT: Str = "requires a saved package";
+const HELP: Str = "--help";
+const SHORT_HELP: Str = "-h";
+const SQL_TARGET: Str = "builds require the native or WASI package backend";
+const ONE_SOURCE: Str = "forge sql needs a package-relative SOURCE for multiple [sql] sources";
+const NO_SOURCE: Str = "forge sql expects a source declared by [sql] in Loom.toml";
+
+pub struct SqlSources {
+    pub overlays: Overlays,
+    pub edits: ChunkSeq[SourceReplacement],
+}
+
+fn empty() -> SqlSources {
+    SqlSources {
+        overlays: @vesper/driver-front::overlays::empty(),
+        edits: ChunkSeq::new[SourceReplacement](),
+    }
+}
+
+fn refuse(in o: Options, in issue: Problem) -> u64 eff [Ffi[StdFs]] {
+    if !o.json {
+        return wrapping_u64(error(in issue.message.as_slice()));
+    }
+    let mut path = value(in o, slot_input());
+    if issue.file.is_empty() {
+        path.extend(in SQL_MANIFEST.as_bytes());
+    } else {
+        path.clear();
+        path.extend(in issue.file.as_bytes());
+    }
+    let stream = located_package_error(
+        in path.as_slice(),
+        in MANIFEST_ERROR.as_bytes(),
+        in issue.message.as_slice(),
+        issue.start,
+        issue.end,
+    );
+    let mut report = package_diagnostics_json(in stream.as_slice());
+    report.extend(in "\n".as_bytes());
+    print(stdout_stream(), in report.as_slice());
+    FAILED
+}
+
+pub fn expanded_sql(
+    in root: Slice[u8],
+    in scratch: Slice[u8],
+) -> Result[ChunkSeq[Expansion], Problem] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if !@vesper-std/fs::is_dir_path(in root) {
+        return Result::Ok(ChunkSeq::new[Expansion]());
+    }
+    let dependencies = sql_dependency_roots(in root);
+    if !dependencies.is_empty() && @vesper/cli-engine-commands::test::codegen_package(in root) {
+        return Result::Err(problem(in "[[codegen]] cannot combine with an [sql] dependency"));
+    }
+    graph(in root, in dependencies.as_slice(), in scratch)
+}
+
+pub fn prepare_sql(in args: Args) -> Result[SqlSources, u64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let parsed = parse(in args);
+    if parsed.status != parsed_ok() {
+        return Result::Ok(empty());
+    }
+    let o = parsed.options;
+    let root = value(in o, slot_input());
+    let scratch = scratch_directory();
+    let mut files = match expanded_sql(in root.as_slice(), in scratch.as_slice()) {
+        Result::Ok(files) => files,
+        Result::Err(issue) => return Result::Err(refuse(in o, in issue)),
+    };
+    if files.is_empty() {
+        return Result::Ok(empty());
+    }
+    if o.overlay_stdin {
+        return Result::Err(refuse(in o, in problem(in SQL_CONTEXT)));
+    }
+    let target = value(in o, slot_target());
+    if o.command == cmd_build()
+        && (has(in o, slot_codegen()) || is_freestanding(in target.as_slice()))
+    {
+        return Result::Err(refuse(in o, in problem(in SQL_TARGET)));
+    }
+    let mut sources = empty();
+    while let Option::Some(file) = files.pop() {
+        add_expansion(
+            inout sources.overlays,
+            in file.file.as_bytes(),
+            in file.original.as_slice(),
+            in file.replacement.as_slice(),
+            sink file.spans,
+        );
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in file.file.as_bytes());
+        sources.edits.push(sink SourceReplacement {
+            path,
+            original: file.original,
+            replacement: file.replacement,
+        });
+    }
+    Result::Ok(sources)
+}
+
+pub fn forge_sql(in args: Args) -> Option[i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if args_count(in args) < 2
+        || !args.bytes[arg_start(in args, 1)..arg_end(in args, 1)].eq(in SQL.as_bytes())
+    {
+        return Option::None;
+    }
+    let select = args_count(in args) == SQL_ARGS +% 1;
+    if !select && args_count(in args) != SQL_ARGS {
+        return Option::Some(error(in SQL_USAGE.as_bytes()));
+    }
+    let root = args.bytes[arg_start(in args, 2)..arg_end(in args, 2)];
+    if root.eq(in HELP.as_bytes()) || root.eq(in SHORT_HELP.as_bytes()) {
+        print(stdout_stream(), in @vesper/cli-engine-commands::forge::SQL_HELP.as_bytes());
+        return Option::Some(0);
+    }
+    let scratch = scratch_directory();
+    match package(in root, in scratch.as_slice()) {
+        Result::Err(why) => Option::Some(error(in why.message.as_slice())),
+        Result::Ok(files) => {
+            if !select && files.len() > 1 {
+                return Option::Some(error(in ONE_SOURCE.as_bytes()));
+            }
+            for file in files {
+                if !select
+                    || file.name
+                        .as_bytes()
+                        .eq(in args.bytes[arg_start(in args, SQL_ARGS)..arg_end(in args, SQL_ARGS)])
+                {
+                    print(stdout_stream(), in file.replacement.as_slice());
+                    return Option::Some(0);
+                }
+            }
+            Option::Some(error(in NO_SOURCE.as_bytes()))
+        },
+    }
+}

@@ -30,6 +30,8 @@ use self::util::{
     same,
 };
 
+pub const UNUSED_PARAMETER: Str = "unused parameter declaration";
+
 // Plan streams. A plan is written in prefix order as
 //   Scan:   [0, table off, table len, binding, nslots, slots..,
 //            npredicates, predicates..]
@@ -300,8 +302,15 @@ pub fn optimize_q(in plan: Slice[u64]) -> Q {
 //   nout, (name off, name len, ty, nullable)*, nparams,
 //   (name off, name len, ty, nullable)*
 // with ranges into pool.
-const PROJECTION_WORDS: u64 = 3;
-const PROJECTION_EXPR: u64 = 2;
+pub const PROJECTION_WORDS: u64 = 3;
+pub const PROJECTION_EXPR: u64 = 2;
+
+// A star already identifies each column. An explicit expression still
+// needs binding and type checking after output-name validation.
+copy enum Selection {
+    ExpandedColumn(self::BCol),
+    WrittenExpression(u64),
+}
 
 pub fn prepare_q(
     in tabs: Slice[CTab],
@@ -416,28 +425,22 @@ pub fn prepare_q(
             },
         }
         for k in 0..count {
-            let mut noff: u64 = 0;
-            let mut nlen: u64 = 0;
-            match sel.expr {
+            let (noff, nlen, source) = match sel.expr {
                 Option::None => {
                     let c = bcol(in q, k);
-                    noff = c.coff;
-                    nlen = c.clen;
+                    (c.coff, c.clen, Selection::ExpandedColumn(c))
                 },
                 Option::Some(expr) => {
-                    match sel.aoff {
+                    let (offset, length) = match sel.aoff {
                         Option::None => {
                             let r = raw(in q, expr);
-                            noff = r.c;
-                            nlen = r.d;
+                            (r.c, r.d)
                         },
-                        Option::Some(aoff) => {
-                            noff = aoff;
-                            nlen = sel.alen;
-                        },
-                    }
+                        Option::Some(aoff) => (aoff, sel.alen),
+                    };
+                    (offset, length, Selection::WrittenExpression(expr))
                 },
-            }
+            };
             let bn = nproj +% 1;
             if !bound(inout q, bn, 2, "expanded projection limit") {
                 return q;
@@ -460,12 +463,9 @@ pub fn prepare_q(
             }
             q.rows.push(noff);
             q.rows.push(nlen);
-            let p = match sel.expr {
-                Option::None => {
-                    let c = bcol(in q, k);
-                    emit_column(inout q, c)
-                },
-                Option::Some(expr) => check_expr(inout q, expr, 0),
+            let p = match source {
+                Selection::ExpandedColumn(c) => emit_column(inout q, c),
+                Selection::WrittenExpression(expr) => check_expr(inout q, expr, 0),
             };
             if q.err != 0 {
                 return q;
@@ -485,7 +485,7 @@ pub fn prepare_q(
         }
     }
     if used != q.params.len() {
-        fail(inout q, 2, "unused parameter declaration");
+        fail(inout q, 2, UNUSED_PARAMETER);
         return q;
     }
     // Output.

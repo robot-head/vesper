@@ -126,6 +126,7 @@ use @vesper/sugar::driver::{
     imports_none,
     inspect_module_sugars,
     may_declare_sugar,
+    original_span_words,
 };
 use @vesper/sugar::reverse::{
     DEFAULT_REVERSE_WORK,
@@ -878,19 +879,33 @@ pub fn lint_document(in config: Str) -> LintDocument {
     }
 }
 
+// A read-only source expansion still refers to the author's file when
+// presenting findings. Analysis and policy checks use the checked bytes.
+pub struct ReportSource {
+    pub text: ChunkSeq[u8],
+    pub spans: ChunkSeq[u64],
+}
+
 // The CLI retains the selected path and the digest of the exact bytes
 // that were parsed. An empty path represents an in-memory policy.
 pub struct PolicyOrigin {
     pub path: ChunkSeq[u8],
     pub explicit: bool,
     pub digest: String,
+    pub locations: Option[ReportSource],
     // File-level policy and source checks share one diagnostic stream.
     // The driver fills this only when linting a whole package.
     file_findings: ChunkSeq[IdiomFinding],
 }
 
 pub fn policy_origin(sink path: ChunkSeq[u8], explicit: bool, sink digest: String) -> PolicyOrigin {
-    PolicyOrigin { path, explicit, digest, file_findings: ChunkSeq::new[IdiomFinding]() }
+    PolicyOrigin {
+        path,
+        explicit,
+        digest,
+        locations: Option::None,
+        file_findings: ChunkSeq::new[IdiomFinding](),
+    }
 }
 
 pub fn anonymous_policy() -> PolicyOrigin {
@@ -2847,6 +2862,7 @@ pub fn lint_compiler_plan_with_sugars(
                 let stdout = render_report(
                     inout layout,
                     in bytes,
+                    in origin.locations,
                     in pass,
                     in outcome,
                     in levels.as_slice(),
@@ -4066,6 +4082,7 @@ pub fn lint_prepare_package_report_with_decline(
     let stdout = render_report(
         inout layout,
         in bytes,
+        in origin.locations,
         in pass,
         in pass,
         in levels.as_slice(),
@@ -4313,6 +4330,7 @@ fn attach_package_sugars(
             let stdout = render_report(
                 inout layout,
                 in bytes,
+                in origin.locations,
                 in pass,
                 in outcome,
                 in levels.as_slice(),
@@ -6798,6 +6816,21 @@ fn bytes_equal(in a: Slice[u8], in b: Slice[u8]) -> bool {
 // Diagnostic and scope offsets refer to the original source. Keep authored
 // rationale text in that coordinate system even after a successful rewrite.
 fn scoped_policy_json(in scopes: Scopes, in bytes: Slice[u8]) -> ChunkSeq[u8] {
+    scoped_policy_at(in scopes, in bytes, in Option::None)
+}
+
+fn report_span(in locations: Option[ReportSource], start: u64, end: u64) -> (u64, u64) {
+    match locations {
+        Option::Some(source) => original_span_words(in source.spans, start, end),
+        Option::None => (start, end),
+    }
+}
+
+fn scoped_policy_at(
+    in scopes: Scopes,
+    in bytes: Slice[u8],
+    in locations: Option[ReportSource],
+) -> ChunkSeq[u8] {
     let mut result = ChunkSeq::new[u8]();
     for scope in scopes.entries.as_slice() {
         if !result.is_empty() {
@@ -6808,9 +6841,10 @@ fn scoped_policy_json(in scopes: Scopes, in bytes: Slice[u8]) -> ChunkSeq[u8] {
         put(inout result, in ", \"severity\": ");
         put_json_string(inout result, in severity_name(scope.level).as_bytes());
         put(inout result, in ", \"start\": ");
-        put_number(inout result, scope.start);
+        let (start, end) = report_span(in locations, scope.start, scope.end);
+        put_number(inout result, start);
         put(inout result, in ", \"end\": ");
-        put_number(inout result, scope.end);
+        put_number(inout result, end);
         if scope.reason_end > scope.reason_start && scope.reason_end <= bytes.len() {
             put(inout result, in ", \"reason\": ");
             put_json_range(inout result, in bytes, scope.reason_start, scope.reason_end);
@@ -6841,6 +6875,7 @@ fn pending_outcome(in before: PassResult) -> PassResult {
 fn render_report(
     inout layout.{findings, diagnostics, edits, edits_at, edits_end, outcome}: ReportLayout,
     in source: Slice[u8],
+    in locations: Option[ReportSource],
     in before: PassResult,
     in outcome_from: PassResult,
     in levels: Slice[u64],
@@ -6860,6 +6895,10 @@ fn render_report(
     let remaining_warnings = outcome_from.items.len() -% denied;
     let has_unavailable_deny = !outcome_from.unavailable_denied.is_empty();
     if json {
+        let mapped = match locations {
+            Option::Some(_) => true,
+            Option::None => false,
+        };
         put(inout o, in "{\n  \"schema_version\": 1,\n  \"status\": ");
         put_json_string(
             inout o,
@@ -6891,9 +6930,10 @@ fn render_report(
                     s.function_at +% s.function_len,
                 );
                 put(inout o, in ",\n      \"span\": {\n        \"start\": ");
-                put_number(inout o, s.start);
+                let (start, end) = report_span(in locations, s.start, s.end);
+                put_number(inout o, start);
                 put(inout o, in ",\n        \"end\": ");
-                put_number(inout o, s.end);
+                put_number(inout o, end);
                 put(inout o, in "\n      },\n      \"message\": ");
                 put_json_range(
                     inout o,
@@ -6911,7 +6951,7 @@ fn render_report(
                 put(
                     inout o,
                     in (
-                        if s.fixable {
+                        if s.fixable && !mapped {
                             ",\n      \"fixable\": true"
                         } else {
                             ",\n      \"fixable\": false"
@@ -7000,14 +7040,21 @@ fn render_report(
                     put(inout o, in ", ");
                 }
                 put(inout o, in "{\"start\": ");
-                put_number(inout o, span.start);
+                let (start, end) = report_span(in locations, span.start, span.end);
+                put_number(inout o, start);
                 put(inout o, in ", \"end\": ");
-                put_number(inout o, span.end);
+                put_number(inout o, end);
                 put(inout o, in "}");
             }
         }
         put(inout o, in "],\n    \"scoped_policy\": [");
-        o.extend(in before.scoped_policy.as_slice());
+        if mapped && !before.scoped_policy.is_empty() {
+            let scopes = read_scopes(in source, in levels);
+            let scoped = scoped_policy_at(in scopes, in source, in locations);
+            o.extend(in scoped.as_slice());
+        } else {
+            o.extend(in before.scoped_policy.as_slice());
+        }
         put(inout o, in "]");
         put(inout o, in ",\n    \"unavailable_denied_rules\": [");
         for i in 0..outcome_from.unavailable_denied.len() {
@@ -7019,13 +7066,18 @@ fn render_report(
         }
         put(inout o, in "]\n  }\n}\n");
     } else {
-        let lines = lines_of(in source);
+        let displayed = match locations {
+            Option::Some(file) => file.text.as_slice(),
+            Option::None => source[0..source.len()],
+        };
+        let lines = lines_of(in displayed);
         for x in 0..count {
             let s = before.items.try_get(x).unwrap_or(no_found());
             put(inout o, in (if s.denied { "Deny " } else { "Warn " }));
             put(inout o, in code_text(s.code));
             o.push(32);
-            put_position(inout o, in lines, in source, s.start);
+            let (start, _) = report_span(in locations, s.start, s.end);
+            put_position(inout o, in lines, in displayed, start);
             if s.function_len != 0 {
                 put(inout o, in " in ");
                 extend_range(
@@ -7090,6 +7142,7 @@ pub fn analyze_source(
     let stdout = render_report(
         inout layout,
         in bytes,
+        in Option::None,
         in pass,
         in pass,
         in levels,
@@ -8014,6 +8067,7 @@ fn prepare_lint_pass(
         let out_bytes = render_report(
             inout layout,
             in bytes,
+            in origin.locations,
             in before,
             in before,
             in levels.as_slice(),
@@ -8157,6 +8211,7 @@ fn prepare_lint_pass(
         let out_bytes = render_report(
             inout layout,
             in bytes,
+            in origin.locations,
             in before,
             in before,
             in levels.as_slice(),
@@ -8207,6 +8262,7 @@ fn prepare_lint_pass(
         let stdout = render_report(
             inout layout,
             in bytes,
+            in origin.locations,
             in before,
             in outcome,
             in levels.as_slice(),
@@ -8465,6 +8521,7 @@ fn prepare_lint_pass(
     let mut out_bytes = render_report(
         inout layout,
         in bytes,
+        in origin.locations,
         in before,
         in after,
         in levels.as_slice(),

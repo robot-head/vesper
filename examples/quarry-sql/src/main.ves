@@ -1,0 +1,82 @@
+//! Run with `vesper run examples/quarry-sql`. Inspect the generated scan
+//! with `vesper forge sql examples/quarry-sql`.
+use @vesper/sql::{DbError, InlineStr, empty_text, sql_text};
+
+struct Orders {
+    order_id: ChunkSeq[u64],
+    org_id: ChunkSeq[u64],
+    total_cents: ChunkSeq[i64],
+    created_epoch_s: ChunkSeq[u64],
+    customer_ref: ChunkSeq[InlineStr],
+}
+
+copy struct OrgReadCap {
+    org_id: u64,
+}
+
+tiled(16) copy struct TenantOrderSummary {
+    hot order_id: u64,
+    hot org_id: u64,
+    hot total_cents: i64,
+    hot created_epoch_s: u64,
+    cold customer_ref: InlineStr[32],
+}
+
+const RESERVATION: u64 = 1024;
+const EPOCH: u64 = 1700000000;
+const TENANT: u64 = 7;
+const OTHER: u64 = 12;
+const MINIMUM: i64 = 1000;
+
+fn revenue(
+    in orders: Orders,
+    org_grant: OrgReadCap,
+    min_cents: i64,
+) -> Result[(i64, u64), DbError] {
+    if Isa::supported[Baseline128]() {
+        Region::scoped(128 .kib(), |cap arena| {
+            let mut rows = TiledSeq::with_region[TenantOrderSummary](in arena, RESERVATION);
+            let sum = @sql(
+                r#"SELECT order_id, org_id, total_cents, created_epoch_s, customer_ref
+                   FROM orders
+                   WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents"#
+            ).fetch_into_tiles[Baseline128](in arena, inout rows)?;
+            Ok((sum, rows.len()))
+        })
+    } else {
+        Result::Err(DbError::SqlUnsupportedIsa)
+    }
+}
+
+fn add(inout orders: Orders, id: u64, tenant: u64, cents: i64, in buyer: Str) {
+    orders.order_id.push(id);
+    orders.org_id.push(tenant);
+    orders.total_cents.push(cents);
+    orders.created_epoch_s.push(EPOCH +% id);
+    orders.customer_ref.push(sql_text(in buyer).unwrap_or(empty_text()));
+}
+
+pub fn main() -> u64 {
+    let mut orders = Orders {
+        order_id: ChunkSeq::new[u64](),
+        org_id: ChunkSeq::new[u64](),
+        total_cents: ChunkSeq::new[i64](),
+        created_epoch_s: ChunkSeq::new[u64](),
+        customer_ref: ChunkSeq::new[InlineStr](),
+    };
+    add(inout orders, 1, TENANT, 1250, in "Ada");
+    add(inout orders, 2, OTHER, 6800, in "Mina");
+    add(inout orders, 3, TENANT, 999, in "Ali");
+    add(inout orders, 4, TENANT, 1000, in "Rey");
+    let grant = OrgReadCap { org_id: TENANT };
+    let answer = revenue(in orders, grant, MINIMUM);
+    if answer == Result::Ok((2250, 2)) {
+        0
+    } else {
+        1
+    }
+}
+
+test {
+    fn test_tenant_revenue() -> bool { main() == 0 }
+}

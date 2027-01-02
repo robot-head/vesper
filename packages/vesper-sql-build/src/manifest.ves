@@ -1,0 +1,150 @@
+//! Strict [sql] inputs. The package cannot supply a runner, a component,
+//! extra mounts, a fuel override or a nonempty macro effect row.
+use @vesper-std/toml::{Doc, parse};
+use @vesper/sql-contract::{MAX_MIGRATIONS, before, migration_path, source_path};
+use self::{Problem, problem};
+
+const SQL: Str = "sql";
+const CODEGEN: Str = "codegen";
+const MIGRATIONS_KEY: Str = "migrations";
+const SOURCES_KEY: Str = "sources";
+const EFFECTS_KEY: Str = "macro_emits_effects";
+const MAX_SOURCES: u64 = 32;
+const INVALID_TABLE: Str = "invalid [sql] declaration in Loom.toml";
+const INVALID_EFFECTS: Str = "[sql] requires macro_emits_effects = []";
+const INVALID_SOURCE: Str = "expected distinct .ves sources under src/";
+const INVALID_MIGRATION: Str = "expected distinct migrations/*.sql files";
+
+pub copy struct Path {
+    pub start: u64,
+    pub end: u64,
+}
+
+pub struct Plan {
+    pub text: ChunkSeq[u8],
+    pub migrations: ChunkSeq[Path],
+    pub sources: ChunkSeq[Path],
+}
+
+fn path_list(
+    in doc: Doc,
+    id: u32,
+    inout text: ChunkSeq[u8],
+    migrations: bool,
+) -> Option[ChunkSeq[Path]] {
+    let items = doc.array_values(id)?;
+    let max = if migrations {
+        MAX_MIGRATIONS
+    } else {
+        MAX_SOURCES
+    };
+    if items.is_empty() || items.len() > max {
+        return Option::None;
+    }
+    let mut paths = ChunkSeq::new[Path]();
+    for value in items.as_slice() {
+        let name = doc.string_bytes(value)?;
+        let valid = if migrations {
+            migration_path(in name.as_slice())
+        } else {
+            source_path(in name.as_slice())
+        };
+        if !valid {
+            return Option::None;
+        }
+        let start = text.len();
+        text.extend(in name.as_slice());
+        let entry = Path { start, end: text.len() };
+        let mut i = paths.len();
+        paths.push(entry);
+        while i > 0 {
+            let other = paths.try_get(i -% 1)?;
+            let key = text[other.start..other.end];
+            if key.eq(in name.as_slice()) {
+                return Option::None;
+            }
+            if before(in key, in name.as_slice()) {
+                break;
+            }
+            paths.try_set(i, other);
+            i = i -% 1;
+        }
+        paths.try_set(i, entry);
+    }
+    Option::Some(paths)
+}
+
+pub fn plan(in bytes: Slice[u8]) -> Result[Option[Plan], Problem] {
+    let doc = parse(in bytes);
+    let Option::Some(root) = doc.root_id() else {
+        // Ordinary manifest diagnostics belong to the package loader.
+        return Result::Ok(Option::None);
+    };
+    let Option::Some(table) = doc.field(root, in SQL) else {
+        return Result::Ok(Option::None);
+    };
+    if doc.field(root, in CODEGEN).is_some() {
+        return Result::Err(problem(in "[sql] cannot combine with [[codegen]]"));
+    }
+    let Option::Some(fields) = doc.table_fields(table) else {
+        return Result::Err(problem(in INVALID_TABLE));
+    };
+    for field in fields {
+        let key = field.name.as_slice();
+        if key.eq(in EFFECTS_KEY.as_bytes()) {
+            let Option::Some(effects) = doc.array_values(field.value) else {
+                return Result::Err(problem(in INVALID_EFFECTS));
+            };
+            if !effects.is_empty() {
+                return Result::Err(problem(in INVALID_EFFECTS));
+            }
+        } else if !key.eq(in MIGRATIONS_KEY.as_bytes()) && !key.eq(in SOURCES_KEY.as_bytes()) {
+            return Result::Err(problem(in INVALID_TABLE));
+        }
+    }
+    let mut text = ChunkSeq::new[u8]();
+    let Option::Some(id) = doc.field(table, in MIGRATIONS_KEY) else {
+        return Result::Err(problem(in INVALID_MIGRATION));
+    };
+    let Option::Some(migrations) = path_list(in doc, id, inout text, true) else {
+        return Result::Err(problem(in INVALID_MIGRATION));
+    };
+    let sources = match doc.field(table, in SOURCES_KEY) {
+        Option::Some(nodes) => match path_list(in doc, nodes, inout text, false) {
+            Option::Some(paths) => paths,
+            Option::None => return Result::Err(problem(in INVALID_SOURCE)),
+        },
+        Option::None => ChunkSeq::new[Path](),
+    };
+    Result::Ok(Option::Some(Plan { text, migrations, sources }))
+}
+
+test {
+    // @case duplicate("migrations = ['migrations/a.sql', 'migrations/a.sql']")
+    // @case no_migrations("migrations = []")
+    // @case undeclared("sources = ['src/main.ves']")
+    // @case traversal("migrations = ['../other.sql']")
+    // @case source_path("migrations = ['migrations/a.sql']\nsources = ['src/../main.ves']")
+    // @case effect("migrations = ['migrations/a.sql']\nmacro_emits_effects = ['Alloc']")
+    // @case guest("migrations = ['migrations/a.sql']\ncomponent = 'guest.wasm'")
+    fn test_refusal(in body: Str) -> bool {
+        let mut manifest = String::new();
+        manifest.push_str(in "[sql]\n");
+        manifest.push_str(in body);
+        match plan(in manifest.as_bytes()) {
+            Result::Err(_) => true,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_lexical_order() -> bool {
+        let raw = "[sql]\nmigrations = ['migrations/b.sql', 'migrations/a.sql']\nmacro_emits_effects = []\nsources = ['src/lib.ves', 'src/app/read.ves']";
+        let Result::Ok(Option::Some(p)) = plan(in raw.as_bytes()) else {
+            return false;
+        };
+        let Option::Some(first) = p.migrations.try_get(0) else {
+            return false;
+        };
+        p.sources.len() == 2 && p.text[first.start..first.end].eq(in "migrations/a.sql".as_bytes())
+    }
+}

@@ -1,0 +1,175 @@
+//! Shared boundary for the SQL Forge guest and its trusted launcher.
+pub const ENTRY: Str = "sql";
+pub const MOUNT: Str = "/in";
+pub const SOURCE: Str = "source.ves";
+pub const LIST: Str = "migrations.txt";
+pub const OUTPUT: Str = "expanded.ves";
+pub const ORIGINS: Str = "origins.bin";
+pub const SOURCE_ARG: Str = "/in/source.ves";
+pub const LIST_ARG: Str = "/in/migrations.txt";
+pub const OUTPUT_PATH: Str = "/out/expanded.ves";
+pub const ORIGINS_PATH: Str = "/out/origins.bin";
+pub const CALL_SITE: Str = "@sql at byte ";
+pub const MIGRATION_SITE: Str = "@sql migration #";
+pub const INVOCATION: Str = "@sql";
+pub const MAX_SOURCE: u64 = 262144;
+pub const MAX_OUTPUT: u64 = 1048576;
+pub const MAX_ORIGINS: u64 = 262144;
+pub const MAX_PUBLISHED: u64 = MAX_OUTPUT + MAX_ORIGINS;
+pub const MAX_MIGRATIONS: u64 = 128;
+pub const MAX_MIGRATION: u64 = 65536;
+pub const MAX_DDL: u64 = 1048576;
+pub const MAX_NAME: u64 = 128;
+pub const MAX_LIST: u64 = MAX_MIGRATIONS * (MAX_NAME + 1);
+pub const LF: u8 = 10;
+pub const MIGRATIONS: Str = "migrations";
+const PREFIX: Str = "migrations/";
+const EXTENSION: Str = ".sql";
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const ZERO: u8 = 48;
+const NINE: u8 = 57;
+const DECIMAL: u64 = 10;
+const DASH: u8 = 45;
+const UNDERSCORE: u8 = 95;
+pub const SLASH: u8 = 47;
+const SOURCES: Str = "src/";
+const VESPER: Str = ".ves";
+
+// The step host prefixes the guest's diagnostic with the kind of failure.
+// Accept a location only within the staged source. The path is supplied by
+// the launcher, never the component.
+pub fn call_offset(in report: Slice[u8], length: u64) -> Option[u64] {
+    location(in report, in CALL_SITE, length)
+}
+
+// The guest reports a one-based ordinal in the sorted list. A diagnostic
+// can point only at a file the launcher has already staged.
+pub fn migration_index(in report: Slice[u8], count: u64) -> Option[u64] {
+    if count > MAX_MIGRATIONS {
+        return Option::None;
+    }
+    let n = location(in report, in MIGRATION_SITE, count +% 1)?;
+    if n == 0 {
+        Option::None
+    } else {
+        Option::Some(n -% 1)
+    }
+}
+
+fn location(in report: Slice[u8], in prefix: Str, length: u64) -> Option[u64] {
+    if report.len() <= prefix.len() {
+        return Option::None;
+    }
+    for i in 0..(report.len() -% prefix.len()) {
+        let start = i +% prefix.len();
+        if !report[i..start].eq(in prefix.as_bytes()) {
+            continue;
+        }
+        let mut offset: u64 = 0;
+        for j in start..report.len() {
+            let byte = report.try_get(j)?;
+            if byte < ZERO || byte > NINE {
+                if j == start {
+                    return Option::None;
+                }
+                return Option::Some(offset);
+            }
+            offset = offset *% DECIMAL +% widen_u64(byte -% ZERO);
+            if offset >= length || offset >= MAX_SOURCE {
+                return Option::None;
+            }
+        }
+    }
+    Option::None
+}
+
+// Exactly one regular .sql file below migrations/. The trusted side
+// also rejects links before making the read-only snapshot.
+pub fn migration_path(in path: Slice[u8]) -> bool {
+    input_path(in path, in PREFIX, in EXTENSION, false)
+}
+
+pub fn source_path(in path: Slice[u8]) -> bool {
+    input_path(in path, in SOURCES, in VESPER, true)
+}
+
+fn input_path(in path: Slice[u8], in prefix: Str, in suffix: Str, nested: bool) -> bool {
+    if path.len() > MAX_NAME || path.len() <= prefix.len() +% suffix.len() {
+        return false;
+    }
+    let end = path.len() -% suffix.len();
+    if !path[0..prefix.len()].eq(in prefix.as_bytes())
+        || !path[end..path.len()].eq(in suffix.as_bytes())
+    {
+        return false;
+    }
+    let mut empty = true;
+    for i in prefix.len()..end {
+        let c = path.try_get(i).unwrap_or(0);
+        if !empty && nested && c == SLASH {
+            empty = true;
+            continue;
+        }
+        if !(c >= ZERO && c <= NINE)
+            && !(c >= LOWER_A && c <= LOWER_Z)
+            && !(c >= UPPER_A && c <= UPPER_Z)
+            && c != DASH
+            && c != UNDERSCORE
+        {
+            return false;
+        }
+        empty = false;
+    }
+    !empty
+}
+
+pub fn before(in a: Slice[u8], in b: Slice[u8]) -> bool {
+    for i in 0..a.len() {
+        let Option::Some(y) = b.try_get(i) else {
+            return false;
+        };
+        let x = a.try_get(i).unwrap_or(0);
+        if x != y {
+            return x < y;
+        }
+    }
+    a.len() < b.len()
+}
+
+test {
+    fn test_migration_index() -> bool {
+        migration_index(in "GuestFailed: @sql migration #2 migrations/b.sql: table t".as_bytes(), 3)
+            == Option::Some(1)
+            && migration_index(in "@sql migration #1 x".as_bytes(), 1) == Option::Some(0)
+            && migration_index(in "@sql migration #0 x".as_bytes(), 1) == Option::None
+            && migration_index(in "@sql migration #2 x".as_bytes(), 1) == Option::None
+            && migration_index(in "@sql migration #-1 x".as_bytes(), 1) == Option::None
+            && migration_index(in "@sql at byte 2 ".as_bytes(), 2) == Option::None
+    }
+
+    fn test_location() -> bool {
+        call_offset(in "GuestFailed: @sql at byte 37 (line 2, column 1)".as_bytes(), 38)
+            == Option::Some(37)
+            && call_offset(in "@sql at byte 0 (line 1, column 1)".as_bytes(), 1) == Option::Some(0)
+            && call_offset(in "@sql at byte ?".as_bytes(), 1) == Option::None
+            && call_offset(in "@sql at byte 99999999999999999999 ".as_bytes(), 7) == Option::None
+            && call_offset(in "@sql at byte 7 ".as_bytes(), 7) == Option::None
+            && call_offset(in "FuelExhausted".as_bytes(), 9) == Option::None
+    }
+
+    // @case simple("migrations/001_orders.sql", true)
+    // @case wrong_directory("fixtures/001.sql", false)
+    // @case traversal("migrations/../private.sql", false)
+    // @case hidden("migrations/.hidden.sql", false)
+    // @case nested("migrations/a/b.sql", false)
+    // @case extension("migrations/001.sql.bak", false)
+    // @case empty("migrations/.sql", false)
+    // @case absolute("/migrations/data.sql", false)
+    // @case windows("migrations/..\\file.sql", false)
+    fn test_path(in name: Str, valid: bool) -> bool {
+        migration_path(in name.as_bytes()) == valid
+    }
+}

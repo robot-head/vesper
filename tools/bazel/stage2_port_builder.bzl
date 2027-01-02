@@ -94,12 +94,14 @@ Stage2CompilerInfo = provider(fields = {
     "precompiled": "The Stage 2 compiler precompiled for the execution platform.",
 })
 
-def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None, threads = 0):
+def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled = False, heap_pages = 0, resource_set = None, threads = 0, sandbox_wit = None):
     files = [
         f
         for f in package.files.to_list()
         if "/data/" in f.short_path or any([f.short_path.endswith(e) for e in _READ])
     ]
+    if sandbox_wit:
+        files.append(sandbox_wit)
     manifest = ctx.actions.declare_file(output.basename + ".sources")
     ctx.actions.write(
         manifest,
@@ -114,6 +116,8 @@ def _stage2_run(ctx, compiler, package, output, mnemonic, message, precompiled =
     args.add(manifest)
     if heap_pages:
         args.add(str(heap_pages))
+    if sandbox_wit:
+        args.add("--sandbox-wit=" + sandbox_wit.short_path)
     if threads:
         # The driver reads it after the heap pages, which it leaves out of
         # a build with the default heap.
@@ -217,6 +221,8 @@ def _stage2_threaded_builder(ctx):
 
 def _stage2_port_builder_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
+    if ctx.file.sandbox_wit and (ctx.attr.threads or ctx.file.receipt_checker or ctx.file.foreign_stub):
+        fail("A Loom sandbox guest must be a standalone component")
     if ctx.attr.threads:
         return _stage2_threaded_builder(ctx)
     # The builders are already complete raw components. The CLI still needs
@@ -234,6 +240,7 @@ def _stage2_port_builder_impl(ctx):
         "Building %s with Stage 2" % path,
         precompiled = True,
         heap_pages = ctx.attr.heap_pages,
+        sandbox_wit = ctx.file.sandbox_wit,
         resource_set = _wide_program_resources if ctx.attr.heap_pages > STAGE2_DEFAULT_HEAP_PAGES else _narrow_program_resources,
     )
     out = ctx.outputs.out
@@ -268,6 +275,7 @@ stage2_port_builder = rule(
     doc = "Build the selected builder or CLI with Stage 2 and compose its required imports.",
     attrs = {
         "compiler": attr.label(providers = [Stage2CompilerInfo], mandatory = True),
+        "sandbox_wit": attr.label(allow_single_file = [".wit"], doc = "Stage the Loom world and export loom_step in place of main."),
         "receipt_checker": attr.label(allow_single_file = [".wasm"], doc = "Checked receipt kernel for the standalone CLI."),
         "foreign_stub": attr.label(
             allow_single_file = [".wasm"],

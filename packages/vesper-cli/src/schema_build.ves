@@ -11,6 +11,7 @@ use @vesper-std/sugar::guard;
 use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver::{
     Options,
+    SourceExpansion,
     args_new,
     args_push,
     has,
@@ -32,6 +33,7 @@ use @vesper/driver-front::{
 };
 use @vesper/driver-front::host::{HostSession, dh_report_checked_package};
 use @vesper/driver-front::load::{package_error_stream, source_os};
+use @vesper/driver-front::overlays::{Overlays, add_expansion, empty, unmapped};
 use @vesper/exe-builder::object::{park_front_error, park_lowered_request_optimized};
 use @vesper/export-build::{foreign_sources, target_os};
 use self::single::scratch_directory;
@@ -320,6 +322,9 @@ pub fn generated_overlays(in o: Options) -> Result[ChunkSeq[u8], i64]
 // reads its own options. `target` is its `--target` value, empty for the host.
 fn generated_in(in root: Slice[u8], in target: Slice[u8]) -> Result[ChunkSeq[Generated], i64]
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    if !@vesper/cli-engine-commands::test::codegen_package(in root) {
+        return Result::Ok(ChunkSeq::new[Generated]());
+    }
     let mut args = args_new();
     args_push(inout args, in CHECK_COMMAND.as_bytes());
     args_push(inout args, in root);
@@ -336,20 +341,57 @@ fn generated_in(in root: Slice[u8], in target: Slice[u8]) -> Result[ChunkSeq[Gen
 
 // The records that mount the generated modules `vesper lint` reads in the
 // package directory `root` for `target`, empty for the host.
-pub fn generated_lint_overlays(
-    in root: Slice[u8],
-    in target: Slice[u8],
-) -> Result[ChunkSeq[u8], i64] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+pub fn generated_lint_overlays(in root: Slice[u8], in target: Slice[u8]) -> Result[Overlays, i64]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let scratch = scratch_directory();
+    let mut sql = match self::sql_build::expanded_sql(in root, in scratch.as_slice()) {
+        Result::Ok(files) => files,
+        Result::Err(issue) => return Result::Err(error(in issue.message.as_slice())),
+    };
+    if !sql.is_empty() {
+        let mut files = empty();
+        while let Option::Some(file) = sql.pop() {
+            add_expansion(
+                inout files,
+                in file.file.as_bytes(),
+                in file.original.as_slice(),
+                in file.replacement.as_slice(),
+                sink file.spans,
+            );
+        }
+        return Result::Ok(files);
+    }
     let found = generated_in(in root, in target)?;
-    Result::Ok(overlay_records(in found.as_slice()))
+    Result::Ok(unmapped(overlay_records(in found.as_slice())))
 }
 
 // The `vesper test` options that mount the generated modules of the package
 // directory `root`.
-pub fn generated_test_options(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
+pub fn generated_test_options(
+    in root: Slice[u8]
+) -> Result[(ChunkSeq[u8], ChunkSeq[SourceExpansion]), i64]
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
-    let found = generated_in(in root, in "".as_bytes())?;
+    let scratch = scratch_directory();
+    let mut sql = match self::sql_build::expanded_sql(in root, in scratch.as_slice()) {
+        Result::Ok(files) => files,
+        Result::Err(issue) => return Result::Err(error(in issue.message.as_slice())),
+    };
     let mut packed = ChunkSeq::new[u8]();
+    let mut expanded = ChunkSeq::with_capacity[SourceExpansion](sql.len());
+    if !sql.is_empty() {
+        while let Option::Some(file) = sql.pop() {
+            let mut path = ChunkSeq::new[u8]();
+            path.extend(in file.file.as_bytes());
+            expanded.push(sink SourceExpansion {
+                path,
+                original: file.original,
+                expanded: file.replacement,
+                spans: file.spans,
+            });
+        }
+        return Result::Ok((packed, expanded));
+    }
+    let found = generated_in(in root, in "".as_bytes())?;
     for one in found {
         packed.extend(in GENERATED_MODULE_OPTION.as_bytes());
         packed.push(OPTION_END);
@@ -358,7 +400,7 @@ pub fn generated_test_options(in root: Slice[u8]) -> Result[ChunkSeq[u8], i64]
         packed.extend(in one.source.as_slice());
         packed.push(OPTION_END);
     }
-    Result::Ok(packed)
+    Result::Ok((packed, expanded))
 }
 
 pub fn park_schema_request(

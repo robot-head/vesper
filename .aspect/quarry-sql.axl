@@ -1,0 +1,680 @@
+"""Exercise the shipped @sql guest, the CLI overlays and the resulting program."""
+
+load("./lib/bazel_exec.axl", "VESPER", "executable")
+load("./lib/process.axl", "capture", "check", "command", "root_path", "scratch_dir")
+
+_DATA = "/packages/vesper-quarry-sql-probe/data/"
+_SQL = "/packages/vesper-sql/"
+_MANIFEST = """[package]
+name = "@example/shop"
+version = "0.1.0"
+edition = "2026"
+capability_ceiling = ["Alloc", "Isa", "Fail"]
+
+[dependencies]
+"@vesper/sql" = { version = "^0.1", path = "../runtime" }
+
+[sql]
+macro_emits_effects = []
+migrations = ["migrations/003_samples.sql", "migrations/002_orgs.sql", "migrations/001_orders.sql"]
+"""
+_MIGRATIONS = ["001_orders.sql", "002_orgs.sql", "003_samples.sql"]
+_TEST = """
+test {
+    fn test_orders() -> bool {
+        main() == 0
+    }
+}
+"""
+_TEST_CASES = """
+linear struct TestTicket { id: u64 }
+
+test {
+    // @case expected(0)
+    // @case repeat(0)
+    fn test_order_code(code: u64) -> bool { main() == code }
+
+    @test(expect_error = E0302)
+    fn abandoned_ticket() { let t = TestTicket { id: 3 }; }
+}
+"""
+_LOCAL_SUGAR = """sugar twice: expr {
+    rule (twice $n:ident $b:block) => { { $b; wrapping_add($n, $n) } }
+}
+
+fn sql_code() -> u64 {
+    let v = main();
+    twice v {}
+}
+
+"""
+_GUEST = "/vesper-quarry-sql.wasm"
+_RUNNER = "/vesper-loom-step"
+_OUTPUT_LIMIT = "1048576"
+_TINY_FUEL = "1"
+_PAGE_FUEL = "500000000"
+_PINNED = ["pages", "paxjoins"]
+_UNPIN = "@vesper/sql-pax::BufferPool::unpin_clean(sink "
+_MASKS = "masks"
+_ORACLE = "oracle"
+SQL_EXAMPLE = "examples/quarry-sql"
+_EXAMPLE_MAIN = "/src/main.ves"
+_EXAMPLE_DDL = "migrations/001_orders.sql"
+_EXAMPLE_TABLE = '[sql]\nmigrations = ["' + _EXAMPLE_DDL + '"]\nmacro_emits_effects = []'
+_SQL_WASM = "//:quarry_sql_bootstrap"
+_SQL_FUEL = "250000000"
+_QUERY_FUEL = "20000000000"
+_WASI_TARGET = "wasm32-wasip2"
+_WASI_PREVIEW3 = "wasm32-wasip3"
+_PREVIEW3_OPTIONS = ["-W", "stack-switching=y", "-W", "component-model-async=y", "-S", "p3"]
+_PROTOCOL_VERSION = "1"
+_SQL_STEP = 'run({protocol-version: %s, step: proc-macro, entry: "sql", args: ["/in/source.ves", "/in/migrations.txt"], tokens: []})' % _PROTOCOL_VERSION
+_TOKEN = '{kind: ident, text: "sql", span: {file: 0, start: 0, end: 3}, scopes: [], pre-resolved: none}'
+_WASMTIME = "@wasmtime//:wasmtime"
+_LINUX_TARGET = "x86_64-unknown-linux-gnu"
+_AARCH64_TARGET = "aarch64-unknown-linux-gnu"
+_AARCH64_SYSROOT = "VESPER_SQL_AARCH64_SYSROOT"
+_AARCH64_LOADER = "ld-linux-aarch64.so.1"
+
+def _require(ctx, success, message):
+    if not success:
+        ctx.std.process.exit(1, message)
+
+def _aarch64(ctx, compiler, cwd, name, args = []):
+    """Run the same saved package under QEMU with the target's C runtime."""
+    root = ctx.std.env.var(_AARCH64_SYSROOT)
+    if not root:
+        return False
+    lib = root + "/lib/"
+    linker = ctx.std.env.var("AARCH64_LD") or "aarch64-linux-gnu-ld"
+    emulator = ctx.std.env.var("QEMU_AARCH64") or "qemu-aarch64"
+    output = cwd + "/" + name + "-aarch64"
+    obj = output + ".o"
+    check(ctx, compiler, ["emit", "shop", "--emit", "object", "--target", _AARCH64_TARGET, "-o", obj], cwd)
+    check(ctx, linker, [
+        "--dynamic-linker", "/lib/" + _AARCH64_LOADER, "-z", "noexecstack",
+        lib + "crt1.o", lib + "crti.o", obj, lib + "libc.so.6",
+        lib + "libc_nonshared.a", lib + _AARCH64_LOADER, lib + "crtn.o", "-o", output,
+    ], cwd)
+    check(ctx, emulator, ["-L", root, output] + args, cwd)
+    ctx.std.io.stdout.write("checked " + name + " on AArch64 under QEMU\n")
+    return True
+
+def stage_sql_example(ctx, root, wasmtime):
+    """Give the WASI linter the same module that the native CLI checks.
+
+    A WASI command cannot start a child process. Invoke the exact Loom
+    component in its own Wasmtime instance with only the staged inputs
+    and output, then run the ordinary package checks on its result.
+    """
+    fs = ctx.std.fs
+    work = scratch_dir(ctx, "quarry-sql-lint-")
+    source = root + "/" + SQL_EXAMPLE
+    manifest = fs.read_to_string(source + "/Loom.toml")
+    before, marker, after = manifest.partition(_EXAMPLE_TABLE)
+    _require(ctx, marker and not after.strip(), "the declared SQL example inputs disagree with its lint context")
+    inputs = work + "/input"
+    output = work + "/output"
+    fs.create_dir_all(inputs + "/migrations")
+    fs.create_dir_all(output)
+    fs.copy(source + _EXAMPLE_MAIN, inputs + "/source.ves")
+    fs.copy(source + "/" + _EXAMPLE_DDL, inputs + "/" + _EXAMPLE_DDL)
+    fs.write(inputs + "/migrations.txt", _EXAMPLE_DDL + "\n")
+    guest = executable(ctx, root, _SQL_WASM)
+    check(ctx, wasmtime, [
+        "run", "-W", "fuel=" + _SQL_FUEL,
+        "--dir", inputs + "::/in", "--dir", output + "::/out",
+        "--invoke", _SQL_STEP, guest,
+    ], work)
+    package = work + "/" + SQL_EXAMPLE
+    fs.create_dir_all(package + "/src")
+    fs.write(package + "/Loom.toml", before)
+    fs.copy(output + "/expanded.ves", package + _EXAMPLE_MAIN)
+    fs.create_dir_all(work + _SQL + "src")
+    for file in ["Loom.toml", "src/lib.ves"]:
+        fs.copy(root + _SQL + file, work + _SQL + file)
+    return work
+
+def _reject(ctx, program, args, cwd, reason):
+    ran = command(ctx, program, args, cwd).stdout("piped").stderr("piped").spawn().wait_with_output()
+    observed = ran.stderr + ran.stdout
+    _require(ctx, not ran.status.success and reason in observed, "expected %s from %s, got %s" % (reason, args, observed))
+    return ran
+
+def _wasm_result(ctx, compiler, wasmtime, cwd, package, output):
+    # Exercise the library backend separately from the command component.
+    check(ctx, compiler, [
+        "build", package, "--target", _WASI_TARGET, "--entry", "main", "--simple", "-o", output,
+    ], cwd, {"VESPER_WASM_LIBRARY": "1"})
+    answer = capture(ctx, wasmtime, ["run", "-W", "fuel=" + _QUERY_FUEL, "--invoke", "main", output], cwd)
+    _require(ctx, answer.strip() == "0", output + " returned " + answer)
+
+def _example(ctx, compiler, root, wasmtime):
+    fs = ctx.std.fs
+    staged = stage_sql_example(ctx, root, wasmtime)
+    expanded = capture(ctx, compiler, ["forge", "sql", SQL_EXAMPLE], root)
+    source = SQL_EXAMPLE + _EXAMPLE_MAIN
+    _require(ctx, expanded == fs.read_to_string(staged + "/" + source), "native and WASI expansion disagree")
+    check(ctx, compiler, ["fmt", "--check", source], root)
+    check(ctx, compiler, ["check", SQL_EXAMPLE, "--target", _LINUX_TARGET], root)
+    for engine in ["run", "jit"]:
+        _require(ctx, capture(ctx, compiler, [engine, SQL_EXAMPLE], root).strip() == "0", "example failed in " + engine)
+    _reject(ctx, compiler, ["jit", SQL_EXAMPLE, "--entry", "revenue"], root, "JIT entry must take no arguments")
+    _reject(ctx, compiler, ["jit", SQL_EXAMPLE, "--entry", "absent"], root, "missing entry function")
+    binary = staged + "/example"
+    check(ctx, compiler, ["build", SQL_EXAMPLE, "--simple", "-o", binary], root)
+    check(ctx, binary, [], staged)
+    for target, options in [(_WASI_TARGET, []), (_WASI_PREVIEW3, _PREVIEW3_OPTIONS)]:
+        component = binary + "-" + target + ".wasm"
+        check(ctx, compiler, ["build", SQL_EXAMPLE, "--target", target, "--simple", "-o", component], root)
+        run = ["run", "-W", "fuel=" + _QUERY_FUEL] + options
+        if target == _WASI_TARGET:
+            check(ctx, wasmtime, run + [component], staged)
+        answer = capture(ctx, wasmtime, run + ["--invoke", "main()", component], staged)
+        _require(ctx, answer.strip() == "0", target + " example returned " + answer)
+    _wasm_result(ctx, compiler, wasmtime, root, SQL_EXAMPLE, binary + "-library.wasm")
+    for path in [source, SQL_EXAMPLE]:
+        report = json.decode(capture(ctx, compiler, ["lint", path, "--json"], root))
+        if path == SQL_EXAMPLE:
+            _require(ctx, report["status"] == "passed" and not report["partial_files"] and len(report["files"]) == 1, "incomplete SQL package lint")
+            report = report["files"][0]["report"]
+        _require(ctx, report["status"] == "checked" and not report["diagnostics"] and not report["skipped"], "incomplete example lint for " + path)
+        tests = capture(ctx, compiler, ["test", path, "--no-cache", "--fail-not-run"], root)
+        _require(ctx, "PASS test_tenant_revenue" in tests, "missing example test in " + path)
+    ctx.std.io.stdout.write("checked the example in both hosts, including format, lint and tests\n")
+
+def _allocations(ctx, compiler, cwd, root, pages):
+    # The GNU ld wrapper flags apply to just this object. The two calls
+    # to query_allocations bracket the whole handler and its region.
+    if ctx.std.env.os() != "linux" or ctx.std.env.arch() != "x86_64":
+        return
+    fs = ctx.std.fs
+    shop = cwd + "/shop"
+    measurement = pages.replace('"Fail"]', '"Fail", "Ffi[QueryStats]"]')
+    measurement = measurement.replace("[sql]", '[sql]\nsources = ["src/queries.ves"]')
+    fs.write(shop + "/Loom.toml", measurement + '\n[vsys.stats]\npath = "sys/stats.vsys"\n')
+    fs.create_dir_all(shop + "/sys")
+    fs.copy(root + _DATA + "stats.vsys", shop + "/sys/stats.vsys")
+    fs.copy(root + _DATA + "pages.ves.in", shop + "/src/queries.ves")
+    fs.copy(root + _DATA + "allocations.ves.in", shop + _EXAMPLE_MAIN)
+    obj = cwd + "/measure.o"
+    binary = cwd + "/measure"
+    check(ctx, compiler, ["emit", "shop", "--emit", "object", "-o", obj], cwd)
+    check(ctx, "cc", [
+        "-Wall", "-Wextra", "-Werror", "-O2", root + _DATA + "allocations.c",
+        obj, "-Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc", "-o", binary,
+    ], cwd)
+    check(ctx, binary, [], cwd)
+    fs.remove_file(shop + "/src/queries.ves")
+    fs.remove_file(shop + "/sys/stats.vsys")
+    ctx.std.io.stdout.write("measured zero heap requests for a full scan, overflow and CRC failure\n")
+
+def _store(ctx, compiler, cwd, root):
+    fs = ctx.std.fs
+    manifest = cwd + "/shop/Loom.toml"
+    deps = "".join([
+        '"@vesper/%s" = { version = "^0.1", path = %s }\n' % (name, json.encode(root + "/packages/vesper-" + name))
+        for name in ["quarry-device", "quarry-error", "quarry-store", "quarry-txn", "sql-pax", "sql-store"]
+    ])
+    deps += '"@vesper-std/env" = { version = "^0.1", path = %s }\n' % json.encode(root + "/packages/vesper-std/env")
+    store = _MANIFEST.replace('"../runtime"', json.encode(root + _SQL.rstrip("/"))).replace('"Fail"]', '"Fail", "Ffi[QuarryOs]", "Ffi[StdEnv]"]')
+    fs.write(manifest, store.replace("[sql]", deps + '\n[sql]\nsources = ["src/read.ves"]'))
+    fs.copy(root + _DATA + "store.ves.in", cwd + "/shop/src/main.ves")
+    fs.copy(root + _DATA + "store_query.ves.in", cwd + "/shop/src/read.ves")
+    expanded = capture(ctx, compiler, ["forge", "sql", "shop"], cwd)
+    _require(ctx, "BufferPool::fix_shared(" in expanded and "store_open(" not in expanded, "non-root query module not expanded")
+    check(ctx, compiler, ["check", "shop"], cwd)
+    check(ctx, compiler, ["build", "shop", "--simple", "-o", cwd + "/store"], cwd)
+    database = cwd + "/database"
+    check(ctx, cwd + "/store", [database], cwd)
+    other = cwd + "/database-aarch64"
+    cross = _aarch64(ctx, compiler, cwd, "store", [other])
+    for file in ["quarry.data", "quarry.wal"]:
+        _require(ctx, fs.metadata(database + "/" + file).size > 0, "empty store file " + file)
+        if cross:
+            check(ctx, "cmp", [database + "/" + file, other + "/" + file], cwd)
+    fs.remove_file(cwd + "/shop/src/read.ves")
+    ctx.std.io.stdout.write("read Quarry snapshots across tree splits, buffered writes, commit, flush, close and reopen\n")
+
+def _modules(ctx, compiler, cwd, original):
+    fs = ctx.std.fs
+    manifest = cwd + "/shop/Loom.toml"
+    main = cwd + "/shop/src/main.ves"
+    other = cwd + "/shop/src/other.ves"
+    settings = '[sql]\nsources = ["src/other.ves", "src/main.ves"]'
+    fs.write(manifest, _MANIFEST.replace("[sql]", settings))
+    first = "use self::other::again;\n" + original.replace("fn main()", "fn first()") + "\nfn main() -> u64 { first() +% again() }\n"
+    second = original.replace("fn main()", "pub fn again()")
+    fs.write(main, first)
+    fs.write(other, second)
+    check(ctx, compiler, ["check", "shop"], cwd)
+    _require(ctx, capture(ctx, compiler, ["run", "shop"], cwd).strip() == "0", "second SQL module did not run")
+    output = cwd + "/combined"
+    check(ctx, compiler, ["build", "shop", "--simple", "-o", output], cwd)
+    check(ctx, output, [], cwd)
+    _reject(ctx, compiler, ["lint", "shop", "--fix"], cwd, "cannot edit expanded")
+    _require(ctx, fs.read_to_string(main) == first and fs.read_to_string(other) == second, "SQL edits changed the package")
+    _reject(ctx, compiler, ["forge", "sql", "shop"], cwd, "multiple [sql] sources")
+    _reject(ctx, compiler, ["forge", "sql", "shop", "src/unknown.ves"], cwd, "declared by [sql]")
+    selected = capture(ctx, compiler, ["forge", "sql", "shop", "src/other.ves"], cwd)
+    _require(ctx, "pub fn again()" in selected and "fn first()" not in selected, "wrong file selected")
+    fs.write(other, second.replace("FROM orders", "FROM hidden"))
+    failed = _reject(ctx, compiler, ["forge", "sql", "shop", "src/main.ves"], cwd, "other.ves")
+    _require(ctx, not failed.stdout, "a later bad module published an earlier expansion")
+
+def _libraries(ctx, compiler, cwd, original):
+    """A plain application can call a SQL library through a second package."""
+    fs = ctx.std.fs
+    shop = cwd + "/shop"
+    fs.remove_file(shop + "/src/other.ves")
+    fs.remove_file(shop + "/src/main.ves")
+    fs.write(shop + "/Loom.toml", _MANIFEST)
+    library = original.replace("fn main()", "pub fn validate_orders()")
+    fs.write(shop + "/src/lib.ves", library)
+    _require(ctx, "pub fn validate_orders()" in capture(ctx, compiler, ["forge", "sql", "shop"], cwd), "library root did not expand")
+    for name, dependency in [("reports", "shop"), ("app", "reports")]:
+        package = cwd + "/" + name
+        fs.create_dir_all(package + "/src")
+        manifest = _MANIFEST.partition("[dependencies]")[0].replace("@example/shop", "@example/" + name)
+        manifest += '[dependencies]\n"@example/%s" = { version = "^0.1", path = "../%s" }\n' % (dependency, dependency)
+        fs.write(package + "/Loom.toml", manifest)
+    fs.write(cwd + "/reports/src/lib.ves", "pub fn report() -> u64 { @example/shop::validate_orders() }\n")
+    fs.write(cwd + "/app/src/main.ves", "fn main() -> u64 { @example/reports::report() }\n" + _TEST)
+    check(ctx, compiler, ["check", "app"], cwd)
+    _require(ctx, capture(ctx, compiler, ["run", "app"], cwd).strip() == "0", "library query gave the wrong result")
+    output = cwd + "/orders-app"
+    check(ctx, compiler, ["build", "app", "--simple", "-o", output], cwd)
+    check(ctx, output, [], cwd)
+    tests = capture(ctx, compiler, ["test", "app", "--no-cache", "--fail-not-run"], cwd)
+    _require(ctx, "PASS test_orders" in tests, "application tests cannot read the SQL dependency")
+    report = json.decode(capture(ctx, compiler, ["lint", "app", "--json"], cwd))
+    _require(ctx, report["status"] == "passed" and not report["partial_files"], "incomplete SQL consumer lint")
+    _require(ctx, fs.read_to_string(shop + "/src/lib.ves") == library, "compile modified the SQL library")
+    # The application and its dependency both call their table orders.
+    # The app's second migration replaces the first declaration. Its
+    # manifest lists them backwards, so only byte-sorted replay works.
+    app = cwd + "/app"
+    fs.create_dir_all(app + "/migrations")
+    first = "migrations/010_base.sql"
+    second = "migrations/020_receipts.sql"
+    fs.write(app + "/" + first, "CREATE TABLE orders (old_name BOOL);")
+    ddl = shop + "/migrations/001_orders.sql"
+    receipts = fs.read_to_string(ddl).replace("order_id", "receipt_id")
+    fs.write(app + "/" + second, "DROP TABLE orders;\n" + receipts)
+    manifest = fs.read_to_string(app + "/Loom.toml")
+    manifest += '"@vesper/sql" = { version = "^0.1", path = "../runtime" }\n'
+    manifest += '[sql]\nmigrations = ["%s", "%s"]\n' % (second, first)
+    fs.write(app + "/Loom.toml", manifest)
+    local = original.replace("order_id", "receipt_id").replace("fn main()", "fn receipts()")
+    fs.write(app + _EXAMPLE_MAIN, local + "\nfn main() -> u64 { receipts() +% @example/reports::report() }\n" + _TEST)
+    check(ctx, compiler, ["check", "app"], cwd)
+    _require(ctx, capture(ctx, compiler, ["run", "app"], cwd).strip() == "0", "package catalogs interfered")
+    check(ctx, compiler, ["build", "app", "--simple", "-o", output], cwd)
+    check(ctx, output, [], cwd)
+    fs.write(ddl, fs.read_to_string(ddl).replace("total_cents I64", "total_cents U64"))
+    failed = _reject(ctx, compiler, ["check", "app", "--json"], cwd, "identical types")
+    _require(ctx, json.decode(failed.stdout)[0]["file"].endswith("/shop/src/lib.ves"), "wrong SQL dependency path")
+    _reject(ctx, compiler, ["test", "app", "--no-cache"], cwd, "identical types")
+    ctx.std.io.stdout.write("checked independent catalogs, ordered DDL and a changed transitive migration\n")
+
+def _pin_ownership(ctx, compiler, cwd, expanded):
+    """Check the actual scan with a missing, duplicated or conditional unpin."""
+    fs = ctx.std.fs
+    module = cwd + "/pin-check"
+    fs.create_dir_all(module + "/src")
+    manifest = fs.read_to_string(cwd + "/shop/Loom.toml").partition("[sql]")[0]
+    fs.write(module + "/Loom.toml", manifest)
+    path = module + _EXAMPLE_MAIN
+    fs.write(path, expanded)
+    check(ctx, compiler, ["check", module], cwd)
+    before, call, rest = expanded.partition(_UNPIN)
+    pin, close, after = rest.partition(");")
+    _require(ctx, call and pin and close, "missing page release in the scan")
+    release = call + pin + close
+    on_success = "if @vesper/sql-pax::valid(in %s) { %s }" % (pin, release)
+    for replacement, code in [
+        ("", "E0302"),
+        (release + "\n" + release, "E0303"),
+        (on_success, "E0309"),
+    ]:
+        fs.write(path, before + replacement + after)
+        result = _reject(ctx, compiler, ["check", module, "--json"], cwd, code)
+        errors = json.decode(result.stdout)
+        _require(ctx, len(errors) == 1 and errors[0]["code"] == code and pin in errors[0]["message"], "wrong page ownership error")
+    ctx.std.io.stdout.write("checked linear pin consumption on success and CRC failure\n")
+
+def _check_program(ctx, compiler, wasmtime, cwd, name, original):
+    path = cwd + "/shop/src/main.ves"
+    ctx.std.fs.write(path, original)
+    expanded = capture(ctx, compiler, ["forge", "sql", "shop"], cwd)
+    again = capture(ctx, compiler, ["forge", "sql", cwd + "/shop"], cwd)
+    _require(ctx, expanded == again and ".fetch_into_tiles[" not in expanded, "nondeterministic or incomplete expansion for " + name)
+    if name == "orders":
+        for fragment in ["VVec::load_masked(", ".simd_eq(", ".simd_ge(", ".to_bitmask64()", "org_grant.org_id", "rows.push("]:
+            _require(ctx, fragment in expanded, "missing " + fragment)
+        check(ctx, compiler, ["emit", "shop", "--emit", "object", "-o", cwd + "/shop.o"], cwd)
+        _require(ctx, ctx.std.fs.metadata(cwd + "/shop.o").size > 0, "empty query object")
+    if name in _PINNED:
+        for fragment in ["BufferPool::fix_shared(", _UNPIN, "VVec::load_masked("]:
+            _require(ctx, fragment in expanded, "missing " + fragment)
+    if name == "pages":
+        _pin_ownership(ctx, compiler, cwd, expanded)
+    check(ctx, compiler, ["check", "shop"], cwd)
+    for engine in ["run", "jit"]:
+        flags = ["--entry", "smoke", "--fuel", _PAGE_FUEL] if name in _PINNED + [_MASKS, _ORACLE] else []
+        answer = capture(ctx, compiler, [engine, "shop"] + flags, cwd)
+        _require(ctx, answer.strip() == "0", "%s %s gave %s" % (engine, name, answer))
+    output = cwd + "/" + name
+    check(ctx, compiler, ["build", "shop", "--simple", "-o", output], cwd)
+    check(ctx, output, [], cwd)
+    _wasm_result(ctx, compiler, wasmtime, cwd, "shop", output + ".wasm")
+    if name in _PINNED + [_MASKS, _ORACLE]:
+        _aarch64(ctx, compiler, cwd, name)
+    _require(ctx, ctx.std.fs.read_to_string(path) == original, "compile modified the input")
+    ctx.std.io.stdout.write("checked, evaluated and executed " + name + " natively and in Wasmtime\n")
+
+def _join_reference(ctx, compiler, wasmtime, cwd, source, name):
+    query = source.partition('@sql(r#"')[2].partition('"#)')[0]
+    _require(ctx, query.startswith("SELECT "), "missing query for " + name)
+    ctx.std.fs.write(cwd + "/shop/reference.sql", query)
+    if name == _ORACLE:
+        _check_program(ctx, compiler, wasmtime, cwd, name, source)
+    else:
+        ctx.std.fs.write(cwd + "/shop/src/main.ves", source)
+        output = cwd + "/" + name
+        check(ctx, compiler, ["build", "shop", "--simple", "-o", output], cwd)
+        check(ctx, output, [], cwd)
+        _wasm_result(ctx, compiler, wasmtime, cwd, "shop", output + ".wasm")
+
+def _join_oracles(ctx, compiler, wasmtime, cwd, root):
+    """Compare each join's result cells to the row executor on the same inputs."""
+    fs = ctx.std.fs
+    full = fs.read_to_string(root + _DATA + _ORACLE + ".ves.in")
+    # Only the missing side needs nullable IDs. The Boolean expression
+    # reads both sides and is non-null only for an inner join. Wrap the
+    # definite values only when passing them to the comparison helper.
+    first = ("first_id", "u64")
+    second = ("second_id", "u64")
+    for kind, definite in [
+        ("FULL OUTER", []),
+        ("LEFT", [first]),
+        ("RIGHT", [second]),
+        ("INNER", [first, second, ("priority", "bool")]),
+    ]:
+        source = full.replace("FULL OUTER JOIN", kind + " JOIN")
+        for name, ty in definite:
+            field = "cold " + name + ": "
+            source = source.replace(field + "Option[" + ty + "]", field + ty)
+            source = source.replace("row." + name + ")", "Option::Some(row." + name + "))")
+        _require(ctx, kind + " JOIN " in source, "missing " + kind + " query for the row executor")
+        name = _ORACLE if kind == "FULL OUTER" else "oracle-" + kind.lower()
+        _join_reference(ctx, compiler, wasmtime, cwd, source, name)
+    # An unmatched second join can null-extend the entire first result,
+    # including columns that were required on the left of the first join.
+    chain = fs.read_to_string(root + _DATA + "join-chain.sql").strip()
+    literal = full.partition('@sql(r#"')[2].partition('"#)')[0]
+    _require(ctx, literal and "LEFT JOIN" in chain and "FULL OUTER JOIN" in chain, "missing outer join chain")
+    _join_reference(ctx, compiler, wasmtime, cwd, full.replace(literal, chain), "oracle-chain")
+    ctx.std.io.stdout.write("compared all four join kinds and chained outer joins against the Quarry row executor\n")
+
+def _authored(ctx, text, before, word):
+    prefix, found, rest = text.partition(before)
+    _require(ctx, found and rest.startswith(word), "missing location probe " + before)
+    start = len(bytes(prefix + before))
+    return {"start": start, "end": start + len(bytes(word))}
+
+def _source_locations(ctx, compiler, cwd, original):
+    """Generated code, deleted width arguments and inserted match arms shift offsets."""
+    path = cwd + "/shop/src/main.ves"
+    value = "7788u64"
+    for marker in ["let mut rows =", "let mut valid =", "let grant ="]:
+        text = original.replace(marker, "let wrong: bool = " + value + ";\n    " + marker)
+        ctx.std.fs.write(path, text)
+        prefix, found, _ = text.partition(value)
+        _require(ctx, found and marker in original, "missing location probe")
+        start = len(bytes(prefix))
+        expected = {"start": start, "end": start + len(value)}
+        result = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "E0200")
+        diagnostics = json.decode(result.stdout)
+        _require(ctx, len(diagnostics) == 1 and diagnostics[0]["span"] == expected, "wrong authored span at " + marker)
+        line = prefix.count("\n") + 1
+        column = len(prefix.rpartition("\n")[2]) + 1
+        _reject(ctx, compiler, ["check", "shop"], cwd, "main.ves:%d:%d" % (line, column))
+    # The build also checks the mounted package in a fresh session.
+    _reject(ctx, compiler, ["build", "shop", "--simple", "-o", cwd + "/bad-span"], cwd, "let wrong: bool")
+    # Assembly diagnostics take a different path from the type checker.
+    broken = original.replace("let grant =", "// café\n    let x: bool = ;\n    let grant =")
+    ctx.std.fs.write(path, broken)
+    result = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "E0002")
+    first = json.decode(result.stdout)[0]
+    _require(ctx, first["span"] == _authored(ctx, broken, "let x: bool = ", ";"), "wrong parse error location")
+    # Check both ends of a move, including the two related labels.
+    moved = original.replace("let grant =", "let moved = orders;\n    let grant =")
+    ctx.std.fs.write(path, moved)
+    result = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "E0303")
+    error = json.decode(result.stdout)[0]
+    sites = [
+        _authored(ctx, moved, "fn main() -> u64 {\n    let mut ", "orders"),
+        _authored(ctx, moved, "let moved = ", "orders"),
+    ]
+    use = _authored(ctx, moved, "match fetch_org_revenue[Baseline128](in ", "orders")
+    _require(ctx, error["span"] == use and [r["span"] for r in error["related"]] == sites, "wrong ownership locations")
+
+def _test_positions(ctx, compiler, cwd, module):
+    """Cases, ordinary tests and expected errors use their authored positions."""
+    fs = ctx.std.fs
+    path = cwd + "/shop" + _EXAMPLE_MAIN
+    fs.write(path, module)
+    anchors = {
+        "test_tenant_revenue": "fn test_tenant_revenue",
+        "test_order_code::expected": "// @case expected",
+        "test_order_code::repeat": "// @case repeat",
+        "abandoned_ticket": "@test(expect_error",
+    }
+    for selected, engines in [("shop", ["--engines", "all"]), ("shop" + _EXAMPLE_MAIN, [])]:
+        args = ["test", selected, "--json", "--fail-not-run"] + engines
+        report = json.decode(capture(ctx, compiler, args, cwd))
+        _require(ctx, report["passed"] and report["total"] == len(anchors), "missing case in " + selected)
+        cases = report["files"][0]["tests"]
+        _require(ctx, sorted([case["name"] for case in cases]) == sorted(anchors.keys()), "wrong tests")
+        for case in cases:
+            prefix, found, _ = module.partition(anchors[case["name"]])
+            line = prefix.count("\n") + 1
+            column = len(prefix.rpartition("\n")[2]) + 1
+            _require(ctx, found and case["line"] == line and case["column"] == column, "wrong test location")
+    _require(ctx, fs.read_to_string(path) == module, "test harness overwrote a query")
+
+def _engine_sources(ctx, compiler, cwd, example):
+    """Reports refer to authored text through both expansion passes."""
+    fs = ctx.std.fs
+    path = cwd + "/shop" + _EXAMPLE_MAIN
+    _test_positions(ctx, compiler, cwd, example + _TEST_CASES)
+    combined = example.replace("test {", _LOCAL_SUGAR + "test {").replace("main() == 0", "sql_code() == 0")
+    _test_positions(ctx, compiler, cwd, combined + _TEST_CASES)
+    lint = example + "\nfn overbroad(inout orders: Orders) -> u64 { orders.order_id.len() }\n"
+    fs.write(path, lint)
+    before = "fn overbroad("
+    span = _authored(ctx, lint, before, "inout orders: Orders")
+    for selected in ["shop", "shop" + _EXAMPLE_MAIN]:
+        report = json.decode(capture(ctx, compiler, ["lint", selected, "--json"], cwd))
+        if selected == "shop":
+            report = report["files"][0]["report"]
+        findings = [d for d in report["diagnostics"] if d["code"] == "L0103"]
+        _require(ctx, len(findings) == 1 and findings[0]["span"] == span and not findings[0]["fixable"], "wrong lint location")
+    line = lint.partition(before)[0].count("\n") + 1
+    where = "main.ves:%d:%d" % (line, len(before) + 1)
+    _require(ctx, where in capture(ctx, compiler, ["lint", "shop"], cwd), "wrong terminal lint location")
+    _require(ctx, fs.read_to_string(path) == lint, "lint overwrote a query")
+    ctx.std.io.stdout.write("checked authored lint and test locations, case wrappers and native harnesses\n")
+
+def _bad_inputs(ctx, compiler, cwd, original):
+    manifest = cwd + "/shop/Loom.toml"
+    path = cwd + "/shop/src/main.ves"
+    _source_locations(ctx, compiler, cwd, original)
+    # Checking the generated code in the ordinary caller context is part
+    # of the contract. A manifest and a valid query cannot grant Isa.
+    missing_isa = original.replace(" eff [Isa[P]]", "")
+    ctx.std.fs.write(path, missing_isa)
+    result = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "E1403")
+    start = len(bytes(missing_isa.partition("let sum = @sql")[0]))
+    end = len(bytes(missing_isa.partition("inout rows)?;")[0])) + len("inout rows)?;")
+    for diagnostic in json.decode(result.stdout):
+        _require(ctx, diagnostic["span"] == {"start": start, "end": end}, "generated operator diagnostic escaped its query")
+    for before, after, reason in [
+        ("min_cents: i64", "min_cents: u64", "identical types"),
+        (":org_grant.org_id", ":org_grant.unknown", "missing or untyped bind"),
+        ("tiled(16)", "tiled(8)", "tiled(16)"),
+        ("hot order_id: u64", "hot order_id: i64", "output name"),
+        ("InlineStr[32]", "InlineStr[31]", "output name"),
+        ("FROM orders", "FROM hidden", "hidden"),
+        ("SELECT order_id", "SELECT , order_id", "@sql at byte"),
+        ("(in q_arena, inout rows)", "(in other, inout rows)", "fetch arena"),
+    ]:
+        ctx.std.fs.write(path, original.replace(before, after))
+        result = _reject(ctx, compiler, ["forge", "sql", "shop"], cwd, reason)
+        _require(ctx, not result.stdout, "failed expansion published partial output")
+        if before == "min_cents: i64":
+            _require(ctx, ":min_cents as u64" in result.stderr and ", column " in result.stderr, "missing bind type or call location")
+        _reject(ctx, compiler, ["check", "shop"], cwd, reason)
+    invalid = cwd + "/invalid"
+    _reject(ctx, compiler, ["build", "shop", "--simple", "-o", invalid], cwd, "fetch arena")
+    _require(ctx, not ctx.std.fs.exists(invalid), "failed check produced an executable")
+    rejected = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "E0115")
+    # The first apparent invocation is in a comment. Pin the diagnostic
+    # to the token in the unexpanded module, even for a multiline call.
+    errors = json.decode(rejected.stdout)
+    marker = "@sql"
+    position = len(original.rpartition(marker)[0])
+    _require(ctx, len(errors) == 1 and errors[0]["file"].endswith("/shop/src/main.ves"), "wrong diagnostic file")
+    _require(ctx, errors[0]["span"] == {"start": position, "end": position + len(marker)}, "wrong diagnostic span")
+    ctx.std.fs.write(path, original)
+    ctx.std.fs.write(manifest, _MANIFEST.partition("[sql]")[0])
+    _reject(ctx, compiler, ["check", "shop"], cwd, "unexpanded @sql")
+    missing = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "unexpanded @sql")
+    problem = json.decode(missing.stdout)[0]
+    _require(ctx, problem["span"] == {"start": position, "end": position + len(marker)}, "wrong undeclared call location")
+    for before, after, reason in [
+        ("001_orders.sql", "missing.sql", "missing.sql"),
+        ("003_samples.sql", "001_orders.sql", "distinct migrations"),
+        ("migrations/001_orders.sql", "../secret.sql", "distinct migrations"),
+        ("effects = []", 'effects = ["Log"]', "macro_emits_effects"),
+        ("[sql]", '[sql]\ncomponent = "other.wasm"', "invalid [sql]"),
+    ]:
+        ctx.std.fs.write(manifest, _MANIFEST.replace(before, after))
+        _reject(ctx, compiler, ["check", "shop"], cwd, reason)
+    ctx.std.fs.write(manifest, _MANIFEST)
+    ddl = cwd + "/shop/migrations/001_orders.sql"
+    saved = ctx.std.fs.read_to_string(ddl)
+    ctx.std.fs.write(ddl, saved + "\nCREATE TABLE orders(id BOOL);\n")
+    bad_ddl = _reject(ctx, compiler, ["check", "shop", "--json"], cwd, "duplicate table orders")
+    errors = json.decode(bad_ddl.stdout)
+    _require(ctx, len(errors) == 1 and errors[0]["file"].endswith("/shop/" + _EXAMPLE_DDL), "wrong DDL diagnostic file")
+    _require(ctx, "@sql migration #1" in errors[0]["message"], "wrong migration ordinal")
+    ctx.std.fs.write(ddl, saved.replace("total_cents I64", "total_cents U64"))
+    _reject(ctx, compiler, ["check", "shop"], cwd, "identical types")
+    ctx.std.fs.write(ddl, saved)
+    if ctx.std.env.os() != "windows":
+        # A link has the right name and resolves to valid DDL, but the
+        # declared file itself must be regular.
+        link = "migrations/linked.sql"
+        check(ctx, "ln", ["-s", "001_orders.sql", link], cwd + "/shop")
+        ctx.std.fs.write(manifest, _MANIFEST.replace(_EXAMPLE_DDL, link))
+        _reject(ctx, compiler, ["check", "shop"], cwd, "invalid, linked or oversized SQL input " + link)
+        ctx.std.fs.remove_file(cwd + "/shop/" + link)
+        ctx.std.fs.write(manifest, _MANIFEST)
+    check(ctx, compiler, ["check", "shop"], cwd)
+
+def _component_protocol(ctx, wasmtime, guest, inputs, cwd):
+    # The trusted runner constructs a valid envelope. Exercise the adapter
+    # directly for malformed envelopes the runner cannot express.
+    args = ["run", "-W", "fuel=" + _SQL_FUEL]
+    version = capture(ctx, wasmtime, args + ["--invoke", "protocol-version()", guest], cwd)
+    _require(ctx, version.strip() == _PROTOCOL_VERSION, "wrong SQL step protocol")
+    output = cwd + "/step-output"
+    ctx.std.fs.create_dir_all(output)
+    args += ["--dir", inputs + "::/in", "--dir", output + "::/out", "--invoke"]
+    expanded = output + "/expanded.ves"
+    for before, after in [
+        ("protocol-version: " + _PROTOCOL_VERSION, "protocol-version: 0"),
+        ("proc-macro", "derive-macro"),
+        ("tokens: []", "tokens: [" + _TOKEN + "]"),
+        (', "/in/migrations.txt"', ""),
+    ]:
+        invocation = _SQL_STEP.replace(before, after)
+        result = capture(ctx, wasmtime, args + [invocation, guest], cwd)
+        _require(ctx, result.startswith("err(") and not ctx.std.fs.exists(expanded), "invalid SQL step accepted: " + invocation)
+    result = capture(ctx, wasmtime, args + [_SQL_STEP, guest], cwd)
+    _require(ctx, result.startswith("ok(") and ctx.std.fs.exists(expanded), "valid SQL step rejected")
+
+def _sandbox(ctx, tools, wasmtime, cwd):
+    inputs = cwd + "/input"
+    ctx.std.fs.create_dir_all(inputs + "/migrations")
+    ctx.std.fs.copy(cwd + "/shop/src/main.ves", inputs + "/source.ves")
+    ctx.std.fs.copy(cwd + "/shop/migrations/001_orders.sql", inputs + "/migrations/001_orders.sql")
+    ctx.std.fs.write(inputs + "/migrations.txt", "migrations/001_orders.sql\n")
+    _component_protocol(ctx, wasmtime, tools + _GUEST, inputs, cwd)
+    base = ["--component", tools + _GUEST, "--input", "/in=" + inputs]
+    args = ["--max-output-bytes", _OUTPUT_LIMIT, "--", "/in/source.ves", "/in/migrations.txt"]
+    # An ordinary Loom build step must not enter the macro. With the
+    # right kind, fuel, entry and the two declared inputs are mandatory.
+    for name, flags, entry, budget, extra, why in [
+        ("build-script", [], "sql", _SQL_FUEL, [], "GuestFailed"),
+        ("fuel", ["--proc-macro"], "sql", _TINY_FUEL, [], "FuelExhausted"),
+        ("wrong-entry", ["--proc-macro"], "unknown", _SQL_FUEL, [], "invalid SQL step invocation"),
+        ("unexpected-policy", ["--proc-macro"], "sql", _SQL_FUEL, ["policy"], "GuestFailed"),
+    ]:
+        output = cwd + "/" + name
+        request = base + flags + ["--entry", entry, "--out", output, "--fuel", budget] + args + extra
+        _reject(ctx, tools + _RUNNER, request, cwd, why)
+        _require(ctx, not ctx.std.fs.exists(output), name + " published a failed expansion")
+
+def _acceptance(ctx: TaskContext) -> int:
+    root = ctx.std.env.aspect_root_dir()
+    override = ctx.std.env.var("VESPER_SQL_ACCEPTANCE_COMPILER")
+    compiler = root_path(root, override) if override else executable(ctx, root, VESPER)
+    tools = ctx.std.env.var("VESPER_SQL_TOOL_DIR") or compiler.rpartition("/")[0]
+    wasmtime = ctx.std.env.var("WASMTIME_BIN") or executable(ctx, root, _WASMTIME)
+    _example(ctx, compiler, root, wasmtime)
+    work = scratch_dir(ctx, "quarry-sql-")
+    for sub in ["shop/src", "shop/migrations", "runtime/src"]:
+        ctx.std.fs.create_dir_all(work + "/" + sub)
+    for file in ["Loom.toml", "src/lib.ves"]:
+        ctx.std.fs.copy(root + _SQL + file, work + "/runtime/" + file)
+    ctx.std.fs.write(work + "/shop/Loom.toml", _MANIFEST)
+    for name in _MIGRATIONS:
+        ctx.std.fs.copy(root + _DATA + "migrations/" + name, work + "/shop/migrations/" + name)
+    # A directory walk would expose this undeclared table to a query.
+    ctx.std.fs.write(work + "/shop/migrations/004_hidden.sql", "CREATE TABLE hidden(id U64 NOT NULL);")
+    for name in ["orders", "joins", "scalars", "bounds", _MASKS]:
+        source = ctx.std.fs.read_to_string(root + _DATA + name + ".ves.in")
+        _check_program(ctx, compiler, wasmtime, work, name, source)
+    runtime = root + _SQL.rstrip("/")
+    deps = "".join([
+        '"@vesper/%s" = { version = "^0.1", path = %s }\n' % (name, json.encode(root + "/packages/vesper-" + name))
+        for name in ["sql-pax", "quarry", "quarry-tree"]
+    ])
+    pages = _MANIFEST.replace('"../runtime"', json.encode(runtime)).replace("[sql]", deps + "\n[sql]")
+    ctx.std.fs.write(work + "/shop/Loom.toml", pages)
+    _join_oracles(ctx, compiler, wasmtime, work, root)
+    for name in _PINNED:
+        _check_program(ctx, compiler, wasmtime, work, name, ctx.std.fs.read_to_string(root + _DATA + name + ".ves.in"))
+    _allocations(ctx, compiler, work, root, pages)
+    _store(ctx, compiler, work, root)
+    ctx.std.fs.write(work + "/shop/Loom.toml", _MANIFEST)
+    original = ctx.std.fs.read_to_string(root + _DATA + "orders.ves.in")
+    _engine_sources(ctx, compiler, work, ctx.std.fs.read_to_string(root + "/" + SQL_EXAMPLE + _EXAMPLE_MAIN))
+    _bad_inputs(ctx, compiler, work, original)
+    _sandbox(ctx, tools, wasmtime, work)
+    ctx.std.fs.write(work + "/shop/src/main.ves", original + _TEST)
+    answer = capture(ctx, compiler, ["test", "shop", "--no-cache", "--fail-not-run"], work)
+    _require(ctx, "PASS test_orders" in answer, "package test did not run:\n" + answer)
+    _modules(ctx, compiler, work, original)
+    _libraries(ctx, compiler, work, original)
+    return 0
+
+test_quarry_sql = task(
+    kind = "test-quarry-sql",
+    group = ["acceptance"],
+    summary = "Check SQL expansion, sandbox limits and native tiled execution",
+    implementation = _acceptance,
+)

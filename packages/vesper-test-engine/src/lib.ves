@@ -65,13 +65,20 @@ use @vesper/driver-front::load::{
     package_display,
     read_graph_overlays,
 };
+use @vesper/driver-front::overlays::{SourceExpansion, copy_expansions, find_original};
 use @vesper/driver-front::test_manifest::TestScope;
-use @vesper/exe-builder::jit_check::{assembly_test_program, compile_test_imports};
+use @vesper/exe-builder::jit_check::{Imports, assembly_test_program, compile_test_imports};
 use @vesper/forge-engine::policy::checked_regions;
 use @vesper/place-ir-lower::lower::L;
 use @vesper/run-host::{HostState, add_assembly, add_search_dir, bind_externs, checked_test_host};
 use @vesper/run-input::{run_unit_test, unit_tests};
-use @vesper/sugar::driver::{ForgeRegion, expand_words, imports_none, original_span_words};
+use @vesper/sugar::driver::{
+    ForgeRegion,
+    compose_maps,
+    expand_words,
+    imports_none,
+    original_span_words,
+};
 use @vesper/test-runner::fingerprint::source_digest;
 use @vesper/test-runner::source::{Expanded, case_row_at, discover_input, expand_cases};
 use @vesper/test-runner::util::{location, push_decimal};
@@ -120,6 +127,7 @@ use self::negative::{
     NegativeFile,
     blanked_overlays,
     blanked_text,
+    discovery_text,
     kept_alone,
     negative_file_at,
     negative_files,
@@ -159,6 +167,7 @@ use self::source::{
     below_root,
     has_development_edges,
     manifest_name,
+    module_text,
     probe,
     probe_dir,
     read_source,
@@ -711,6 +720,7 @@ fn without_files(in stream: Slice[u8]) -> (u64, ChunkSeq[u8]) {
 // The package at `root` loaded with only the `expect_error` function `keep`
 // of the file `display` left in, and what that finds verified against `spec`.
 fn package_verdict(
+    in o: Options,
     in root: Slice[u8],
     in files: Slice[NegativeFile],
     in display: Slice[u8],
@@ -720,7 +730,13 @@ fn package_verdict(
     let mut session = host_session_new();
     let mut maps = ChunkSeq::new[FileMap]();
     let overlays = blanked_overlays(in root, in files, in display, in keep);
-    match load_package(inout session, in root, true, sink overlays, inout maps) {
+    match load_package(
+        inout session,
+        in root,
+        true,
+        with_generated(in o, sink overlays),
+        inout maps,
+    ) {
         LoadEnd::LoadClean => {
             guard let Option::Some(text) = dh_session_text(in session) else {
                 return Negative::NegativeUnanswered;
@@ -772,6 +788,7 @@ fn package_digest(in root: Slice[u8], in whole: Slice[u8]) -> ChunkSeq[u8] eff [
 // `negative_case` of a test of a package, in the file `display`. Each check
 // loads the package again, so its memory is given back.
 fn package_negative_case(
+    in o: Options,
     in root: Slice[u8],
     in files: Slice[NegativeFile],
     in display: Slice[u8],
@@ -814,7 +831,7 @@ fn package_negative_case(
     let mut message: ChunkSeq[u8] = ChunkSeq::with_capacity[u8](MAX_EXPECTATION_BYTES);
     let mark = stage2_heap_mark();
     let answer = verdict_into(
-        package_verdict(in root, in files, in display, in entry, in spec),
+        package_verdict(in o, in root, in files, in display, in entry, in spec),
         inout message,
     );
     if mark != 0 {
@@ -1118,6 +1135,7 @@ fn object_step(
                 )
             } else {
                 package_negative_case(
+                    in o,
                     in package_root,
                     in negative_sources,
                     in display,
@@ -1214,48 +1232,35 @@ fn object_step(
     )
 }
 
-// Gives `host` the assembly a package's tests call: each `.vasm` source, and
-// the assembly imports compiled from the checked module. Answers the step's
-// result when the file stops here.
-fn load_assembly(
-    inout host: HostState,
+// Native projection consumes some of the type facts the evaluator uses.
+// Lower both from the same checked module, then let the test host take
+// ownership of the compiled imports.
+fn compiled_imports(
     in session: HostSession,
     in joined: Str,
     in merged: Ast,
     in display: Slice[u8],
     total: u64,
-) -> Option[FileStep] eff [Ffi[CodegenProgress]] {
+) -> Result[Imports, FileStep] eff [Ffi[CodegenProgress]] {
     let triple = dh_assembly_target(in session);
-    for i in 0..session.asm_sources.len() {
-        if let Option::Some(body) = session.asm_sources.try_get(i) {
-            add_assembly(inout host, in triple.as_bytes(), in body.as_slice());
-        }
+    let native = match lowered_program_of(in joined, in merged) {
+        Option::Some(l) => l,
+        Option::None => match lowered_package_pass(in joined, in merged) {
+            Option::Some((l, _)) => l,
+            Option::None =>
+                return Result::Err(step_declined("the test's assembly imports do not lower")),
+        },
+    };
+    let mut imports = session.asm_imports.declarations();
+    let (ok, reason) = compile_test_imports(
+        assembly_test_program(sink native),
+        in triple.as_bytes(),
+        inout imports,
+    );
+    if !ok {
+        return Result::Err(FileStep::StepReported(file_error(in display, sink reason), total));
     }
-    if !session.asm_imports.functions.is_empty() {
-        // Native projection consumes some of the type facts that the
-        // evaluator uses. Lower both from the same checked module.
-        let native = match lowered_program_of(in joined, in merged) {
-            Option::Some(l) => l,
-            Option::None => match lowered_package_pass(in joined, in merged) {
-                Option::Some((l, _)) => l,
-                Option::None =>
-                    return Option::Some(step_declined("the test's assembly imports do not lower")),
-            },
-        };
-        let mut imports = session.asm_imports.declarations();
-        let (ok, reason) = compile_test_imports(
-            assembly_test_program(sink native),
-            in triple.as_bytes(),
-            inout imports,
-        );
-        if !ok {
-            return Option::Some(
-                FileStep::StepReported(file_error(in display, sink reason), total),
-            );
-        }
-        bind_externs(inout host, sink imports);
-    }
-    Option::None
+    Result::Ok(imports)
 }
 
 // The host is owned here and lent to `file_step_on`: a host local in a
@@ -1295,12 +1300,38 @@ fn file_step(
     )
 }
 
-// The source a file's native engines build when the loader expanded its
-// sugar: the file as written, followed by the wrappers that follow the first
-// `loaded` bytes of the text its tests run from.
-fn as_written(in written: Str, in text: Slice[u8], loaded: u64) -> ChunkSeq[u8] {
+// A private native harness builds the authored file with appended wrappers.
+// A loader expansion is redone in that copy, including its declared inputs.
+fn harness_module(
+    in written: Str,
+    in text: Slice[u8],
+    loaded: u64,
+    unexpanded: bool,
+    in display: Slice[u8],
+    in files: Slice[NegativeFile],
+    in ast: Ast,
+    in negatives: Slice[u64],
+) -> ChunkSeq[u8] {
+    if !unexpanded {
+        return without_items(in text, in ast, in negatives);
+    }
     let mut source = ChunkSeq::new[u8]();
-    source.extend(in written.as_bytes());
+    if negatives.is_empty() {
+        source.extend(in written.as_bytes());
+    } else {
+        if let Option::Some(i) = negative_file_at(in files, in display) {
+            if let Option::Some(file) = files.try_get(i) {
+                if file.authored.is_empty() {
+                    source = blanked_text(in file, in "".as_bytes());
+                } else {
+                    source.extend(in file.authored.as_slice());
+                }
+            }
+        }
+        if source.is_empty() {
+            return without_items(in text, in ast, in negatives);
+        }
+    }
     if loaded < text.len() {
         source.extend(in text[loaded..text.len()]);
     }
@@ -1579,6 +1610,7 @@ fn file_step_on(
         }
         for t in selected.as_slice() {
             match package_negative_case(
+                in o,
                 in package_root,
                 in negative_sources,
                 in display,
@@ -1634,15 +1666,15 @@ fn file_step_on(
         };
         // No tensor lowering runs on a package.
         lower_wire_fields(inout merged);
-        if let Option::Some(stopped) = load_assembly(
-            inout host,
-            in session,
-            in joined.as_str(),
-            in merged,
-            in display,
-            total,
-        ) {
-            return stopped;
+        let triple = dh_assembly_target(in session);
+        for body in session.asm_sources.as_slice() {
+            add_assembly(inout host, in triple.as_bytes(), in body.as_slice());
+        }
+        if !session.asm_imports.functions.is_empty() {
+            match compiled_imports(in session, in joined.as_str(), in merged, in display, total) {
+                Result::Ok(imports) => bind_externs(inout host, sink imports),
+                Result::Err(stopped) => return stopped,
+            }
         }
         match lowered_program_of(in joined.as_str(), in merged) {
             Option::Some(l) => l,
@@ -1842,6 +1874,7 @@ fn file_step_on(
                     checks.declarations = package_digest(in package_root, in joined.as_bytes());
                 }
                 package_negative_case(
+                    in o,
                     in package_root,
                     in negative_sources,
                     in display,
@@ -2135,11 +2168,16 @@ fn file_step_on(
         let outcome = if generated_gate {
             Outcome::TestNotRun(text_of(in "Unsupported: native test gates require a nullary test"))
         } else if guarded {
-            let cleaned = if unexpanded && negatives.is_empty() {
-                as_written(in written, in text.as_bytes(), original_text.len())
-            } else {
-                without_items(in text.as_bytes(), in ast, in negatives.as_slice())
-            };
+            let cleaned = harness_module(
+                in written,
+                in text.as_bytes(),
+                original_text.len(),
+                unexpanded,
+                in display,
+                in negative_sources,
+                in ast,
+                in negatives.as_slice(),
+            );
             let plan = gate_plan(in rows.as_slice(), at, in o, !ambient && libraries.is_empty());
             run_guarded(
                 in package_root,
@@ -2266,11 +2304,16 @@ fn file_step_on(
         };
     }
     if !parity.is_empty() {
-        let cleaned = if unexpanded && negatives.is_empty() {
-            as_written(in written, in text.as_bytes(), original_text.len())
-        } else {
-            without_items(in text.as_bytes(), in ast, in negatives.as_slice())
-        };
+        let cleaned = harness_module(
+            in written,
+            in text.as_bytes(),
+            original_text.len(),
+            unexpanded,
+            in display,
+            in negative_sources,
+            in ast,
+            in negatives.as_slice(),
+        );
         compare_cases(
             in package_root,
             in negative_sources,
@@ -2293,7 +2336,8 @@ fn file_step_on(
 // The tests of the package at `root`, over one loaded program: its source
 // files' (`whole`) or only the file `o.path`'s. The package is loaded with
 // its test blocks.
-// `overlays` with copies of the generated modules `o` mounts.
+// Caller-provided wrappers and blanked tests already contain the expansion
+// of their module. The loader takes its first match, so mount these last.
 fn with_generated(
     in o: Options,
     sink overlays: ChunkSeq[SourceOverlay],
@@ -2307,6 +2351,13 @@ fn with_generated(
             text.extend(in one.text.as_slice());
             all.push(SourceOverlay { path, text });
         }
+    }
+    for file in o.expansions.as_slice() {
+        let mut path = ChunkSeq::new[u8]();
+        path.extend(in file.path.as_slice());
+        let mut text = ChunkSeq::new[u8]();
+        text.extend(in file.expanded.as_slice());
+        all.push(sink SourceOverlay { path, text });
     }
     all
 }
@@ -2368,7 +2419,7 @@ pub fn collect_package(
     guard let Option::Some(scope) = scope_for(in root) else {
         return Result::Err(failed_run(in o, in INVALID_SANDBOX.as_bytes()));
     };
-    let declared = negative_files(in root);
+    let declared = negative_files(in root, in o.expansions.as_slice());
     let blanked = !declared.is_empty();
     let negative_sources = with_mutant(sink declared, in root, in change);
     let none = "".as_bytes();
@@ -2384,7 +2435,7 @@ pub fn collect_package(
             inout production,
             in root,
             false,
-            ChunkSeq::new[SourceOverlay](),
+            with_generated(in o, ChunkSeq::new[SourceOverlay]()),
             inout production_maps,
             inout why,
         ) {
@@ -2447,6 +2498,7 @@ pub fn collect_package(
     };
     let (wrappers, wrapped) = case_overlays(
         in plain,
+        in o.expansions.as_slice(),
         in root,
         in shown.as_slice(),
         in listing.as_slice(),
@@ -2542,28 +2594,41 @@ pub fn collect_package(
         // The loader expanded the file's local sugar; the file parses on
         // its own only in that form. A file with `@case` rows is read from
         // the load that came before its wrappers.
-        // Its tests are shown where the file on disk declares them. A file
-        // with `expect_error` tests was loaded with them blanked, so its
-        // tests are read from disk.
-        let negative = negative_file_at(in negative_sources.as_slice(), in display).is_some();
-        let loaded_text = if negative {
-            Option::None
-        } else {
-            dh_file_text(in session, in full)
-        };
+        let input = find_original(
+            in o.expansions.as_slice(),
+            in path.as_slice(),
+            in disk.as_bytes(),
+        );
         let text = match wrapped_text(in wrapped.as_slice(), in display) {
             Option::Some(t) => t,
-            Option::None => match loaded_text {
+            Option::None => match dh_file_text(in session, in full) {
                 Option::Some(expanded) => expanded,
-                Option::None => {
-                    let mut unexpanded = String::new();
-                    unexpanded.push_str(in disk.as_str());
-                    unexpanded
-                },
+                Option::None => module_text(in o.expansions.as_slice(), input, in disk.as_str()),
             },
         };
         let prefix = entry_prefix(in name.as_slice(), in display);
         let origins = origins_of(in maps.as_slice(), in full);
+        // The blanking precedes local sugar and follows package macros.
+        // Restore the negative tests before composing the two source maps.
+        let text = if let Option::Some(i) = negative_file_at(
+            in negative_sources.as_slice(),
+            in display,
+        ) {
+            match negative_sources.try_get(i) {
+                Option::Some(file) => discovery_text(in file, sink text, in origins),
+                Option::None => text,
+            }
+        } else {
+            text
+        };
+        let origins = if let Option::Some(i) = input {
+            match o.expansions.try_get(i) {
+                Option::Some(file) => compose_maps(in origins, in file.spans),
+                Option::None => origins,
+            }
+        } else {
+            origins
+        };
         match file_step(
             in o,
             in display,
@@ -2896,6 +2961,7 @@ fn origins_of(in maps: Slice[FileMap], in display: Slice[u8]) -> ChunkSeq[u64] {
 // step answers that.
 fn case_overlays(
     in session: HostSession,
+    in inputs: Slice[SourceExpansion],
     in root: Slice[u8],
     in shown: Slice[u8],
     in listing: Slice[u8],
@@ -2921,24 +2987,34 @@ fn case_overlays(
         if !whole && !same_bytes(in display, in wanted) {
             continue;
         }
-        let disk = match source_with_change(
-            in join(in root, in display, false).as_slice(),
-            in change,
-        ) {
+        let path = join(in root, in display, false);
+        let disk = match source_with_change(in path.as_slice(), in change) {
             Source::SourceText(t) => t,
             Source::SourceFailed(_) => continue,
             Source::SourceNotUtf8 => continue,
         };
-        // The loader keeps the text of a file only where it expanded its
-        // local sugar; any other file is as it is on disk. A file with
-        // `expect_error` tests is wrapped as it was loaded, with them
-        // blanked, which moves no byte.
-        let negative = negative_file_at(in negative_sources, in display);
-        let loaded_text = match negative {
-            Option::Some(_) => Option::None,
-            Option::None => dh_file_text(in session, in full),
+        // Use the same blanked input as the loader, both when discovering
+        // cases in expanded text and when reattaching their wrappers to the
+        // module with its local sugar declarations.
+        let disk = if let Option::Some(i) = negative_file_at(in negative_sources, in display) {
+            guard let Option::Some(file) = negative_sources.try_get(i) else {
+                continue;
+            };
+            guard let Option::Some(blank) = String::from_utf8(
+                in blanked_text(in file, in "".as_bytes()).as_slice()
+            ) else {
+                continue;
+            };
+            blank
+        } else {
+            let input = find_original(in inputs, in path.as_slice(), in disk.as_bytes());
+            if input.is_some() {
+                module_text(in inputs, input, in disk.as_str())
+            } else {
+                disk
+            }
         };
-        let (text, written) = match loaded_text {
+        let (text, written) = match dh_file_text(in session, in full) {
             Option::Some(t) => (t, Option::Some(disk)),
             Option::None => (disk, Option::None),
         };
@@ -2950,14 +3026,7 @@ fn case_overlays(
         let mut changed = false;
         let mut case_rows: ChunkSeq[u64] = ChunkSeq::new[u64]();
         let mut case_names: ChunkSeq[u8] = ChunkSeq::new[u8]();
-        match negative {
-            Option::Some(index) => {
-                if let Option::Some(file) = negative_sources.try_get(index) {
-                    overlay.extend(in blanked_text(in file, in "".as_bytes()).as_slice());
-                }
-            },
-            Option::None => overlay.extend(in text.as_bytes()),
-        };
+        overlay.extend(in text.as_bytes());
         // The wrappers extend the overlay, so they keep what it blanks.
         if has_cases {
             if let Option::Some(base) = String::from_utf8(in overlay.as_slice()) {
@@ -3418,7 +3487,16 @@ fn conclude_kept(
 // validated.
 pub fn run_unit_tests(in packed: Slice[u8]) -> Run
     eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
-    let o = parse_options(in packed);
+    run_unit_tests_expanded(in packed, in ChunkSeq::new[SourceExpansion]())
+}
+
+pub fn run_unit_tests_expanded(in packed: Slice[u8], in expanded: ChunkSeq[SourceExpansion]) -> Run
+    eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut o = parse_options(in packed);
+    if !expanded.is_empty() {
+        o.cache_dir.clear();
+        o.expansions = copy_expansions(in expanded.as_slice());
+    }
     if o.empty_search_path {
         return failed_run(in o, in "--link-search requires a directory".as_bytes());
     }

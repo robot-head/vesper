@@ -2,6 +2,13 @@ use self::host::{module_head, put_bytes, put_uleb, section};
 use self::wit::SANDBOX_STEP_NAME;
 
 pub const ADAPTER_GUEST_IMPORT: Str = "guest";
+pub copy enum SandboxEncoding {
+    DirectComponent,
+    LegacySandboxCommand,
+    ModeSandboxCommand,
+    SourceMacro,
+}
+
 const GUEST_ENTRY: Str = "vesper:program/entry@0.1.0#main";
 const REALLOC_NAME: Str = "cabi_realloc";
 const MEMORY_NAME: Str = "memory";
@@ -34,6 +41,8 @@ const OP_PREFIX: u8 = 252;
 const BULK_FILL: u8 = 11;
 
 const PROTOCOL_VERSION: u8 = 1;
+// `step-kind` in vesper:sandbox/types. Build scripts use discriminant zero.
+const PROC_MACRO: u8 = 1;
 const INVALID_INVOCATION: u8 = 1;
 const PROTOCOL_ARG: u8 = 0;
 const STEP_ARG: u8 = 1;
@@ -57,6 +66,8 @@ const I32_ALIGN_EXPONENT: u8 = 2;
 // A result discriminant, padding, and four empty pointer/length pairs.
 const RESULT_BYTES: u8 = 36;
 const FLAT_STEP_PARAMS: u64 = 8;
+// Entry, source and declared inputs, each flattened to a pointer and length.
+const FLAT_MACRO_PARAMS: u64 = 6;
 const FLAT_GUEST_MODE_PARAMS: u64 = 10;
 const REALLOC_PARAMS: u64 = 4;
 const TYPE_COUNT: u8 = 3;
@@ -69,7 +80,7 @@ const MIN_MEMORY_PAGES: u8 = 1;
 const T_FLAT_ENTRY: u8 = 0;
 const T_REALLOC: u8 = 1;
 const T_PROTOCOL: u8 = 2;
-const T_GUEST_MODE: u8 = 3;
+const T_GUEST_COMMAND: u8 = 3;
 const F_GUEST_ENTRY: u8 = 0;
 const F_REALLOC: u8 = 1;
 const F_PROTOCOL: u8 = 2;
@@ -142,7 +153,9 @@ fn load_optional(inout code: ChunkSeq[u8], preceding_args: u8, operand: u8, pres
     code.push(OP_END);
 }
 
-fn run_body(with_mode: bool) -> ChunkSeq[u8] {
+fn run_body(encoding: SandboxEncoding) -> ChunkSeq[u8] {
+    let with_mode = encoding == SandboxEncoding::ModeSandboxCommand;
+    let source_macro = encoding == SandboxEncoding::SourceMacro;
     let mut code = ChunkSeq::new[u8]();
     // Local declaration vector: one group of two i32 locals.
     code.push(1);
@@ -152,6 +165,10 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     op(inout code, OP_I32_CONST, PROTOCOL_VERSION);
     code.push(OP_NE);
     op(inout code, OP_GET, STEP_ARG);
+    if source_macro {
+        op(inout code, OP_I32_CONST, PROC_MACRO);
+        code.push(OP_NE);
+    }
     code.push(OP_OR);
     op(inout code, OP_GET, TOKENS_LEN);
     code.push(OP_OR);
@@ -160,7 +177,9 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     code.push(OP_LT_U);
     code.push(OP_OR);
     op(inout code, OP_GET, ARGS_LEN);
-    let max_args = if with_mode {
+    let max_args = if source_macro {
+        REQUIRED_ARGS
+    } else if with_mode {
         MAX_ARGS_WITH_MODE
     } else {
         MAX_ARGS
@@ -168,8 +187,10 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     op(inout code, OP_I32_CONST, max_args);
     code.push(OP_GT_U);
     code.push(OP_OR);
-    let skip_policy = if with_mode { OP_LT_U } else { OP_NE };
-    reject_empty_arg(inout code, MAX_ARGS, POLICY_ARG_OFFSET, skip_policy);
+    if !source_macro {
+        let skip_policy = if with_mode { OP_LT_U } else { OP_NE };
+        reject_empty_arg(inout code, MAX_ARGS, POLICY_ARG_OFFSET, skip_policy);
+    }
     if with_mode {
         reject_empty_arg(inout code, MAX_ARGS_WITH_MODE, MODE_ARG_OFFSET, OP_NE);
     }
@@ -182,8 +203,10 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     load_arg(inout code, SOURCE_ARG_OFFSET + STRING_LENGTH_OFFSET);
     load_arg(inout code, PROFILE_ARG_OFFSET);
     load_arg(inout code, PROFILE_ARG_OFFSET + STRING_LENGTH_OFFSET);
-    load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET, OP_NE);
-    load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET, OP_NE);
+    if !source_macro {
+        load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET, OP_NE);
+        load_optional(inout code, REQUIRED_ARGS, POLICY_ARG_OFFSET + STRING_LENGTH_OFFSET, OP_NE);
+    }
     if with_mode {
         load_optional(inout code, MAX_ARGS, MODE_ARG_OFFSET, OP_GT_U);
         load_optional(inout code, MAX_ARGS, MODE_ARG_OFFSET + STRING_LENGTH_OFFSET, OP_GT_U);
@@ -214,14 +237,25 @@ fn run_body(with_mode: bool) -> ChunkSeq[u8] {
     code
 }
 
-// Bridge the canonical step ABI to a guest command with an optional mode
-// string after the former arguments. Both modules share the guest's memory.
+// Preserve the build-script adapter API for four- and five-string commands.
 pub fn sandbox_adapter_module(with_mode: bool, inout body: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let kind = if with_mode {
+        SandboxEncoding::ModeSandboxCommand
+    } else {
+        SandboxEncoding::LegacySandboxCommand
+    };
+    adapter_module(kind, inout body)
+}
+
+// Bridge the canonical step ABI to the command's exact signature. Only
+// the four-string command shares its type with the flat step function.
+pub fn adapter_module(encoding: SandboxEncoding, inout body: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let separate_type = encoding != SandboxEncoding::LegacySandboxCommand;
     let mut output = ChunkSeq::new[u8]();
     module_head(inout output);
     body.clear();
     body.push(
-        if with_mode {
+        if separate_type {
             TYPE_COUNT + 1
         } else {
             TYPE_COUNT
@@ -230,7 +264,9 @@ pub fn sandbox_adapter_module(with_mode: bool, inout body: ChunkSeq[u8]) -> Chun
     signature(inout body, FLAT_STEP_PARAMS);
     signature(inout body, REALLOC_PARAMS);
     signature(inout body, 0);
-    if with_mode {
+    if encoding == SandboxEncoding::SourceMacro {
+        signature(inout body, FLAT_MACRO_PARAMS);
+    } else if separate_type {
         signature(inout body, FLAT_GUEST_MODE_PARAMS);
     }
     section(inout output, S_TYPE, in body.as_slice());
@@ -239,8 +275,8 @@ pub fn sandbox_adapter_module(with_mode: bool, inout body: ChunkSeq[u8]) -> Chun
     body.push(IMPORT_COUNT);
     guest_import(inout body, in GUEST_ENTRY.as_bytes(), KIND_FUNC);
     body.push(
-        if with_mode {
-            T_GUEST_MODE
+        if separate_type {
+            T_GUEST_COMMAND
         } else {
             T_FLAT_ENTRY
         }
@@ -270,7 +306,7 @@ pub fn sandbox_adapter_module(with_mode: bool, inout body: ChunkSeq[u8]) -> Chun
     body.push(0);
     op(inout body, OP_I32_CONST, PROTOCOL_VERSION);
     body.push(OP_END);
-    let run = run_body(with_mode);
+    let run = run_body(encoding);
     put_bytes(inout body, in run.as_slice());
     section(inout output, S_CODE, in body.as_slice());
     output

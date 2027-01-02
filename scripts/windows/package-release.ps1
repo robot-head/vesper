@@ -16,6 +16,11 @@ $hostName = 'x86_64-windows'
 $receiptChecker = 'tools/receipt-component/vesper-receipt-checker.wasm'
 $receiptRuntime = 'vesper-receipt-runtime.exe'
 $wasmtime = '@wasmtime//:wasmtime'
+$sqlGuest = 'vesper-quarry-sql.wasm'
+$sqlHost = 'vesper-loom-step.exe'
+$sqlWit = 'crates/vesper-loom-sandbox/wit/sandbox.wit'
+$sqlExample = 'share/vesper/examples/quarry-sql'
+$sqlSuccess = '0'
 $example = 'examples/fibonacci.ves'
 $exampleExit = 55
 # The sources a program's standard imports resolve to, as release-archive
@@ -23,6 +28,8 @@ $exampleExit = 55
 $sources = @{
     'packages/vesper-std'  = 'share/vesper/std'
     'packages/vesper-ffi'  = 'share/vesper/vesper-ffi'
+    'packages/vesper-sql'  = 'share/vesper/packages/vesper-sql'
+    'examples/quarry-sql'  = $sqlExample
 }
 $assets = 'target/release'
 
@@ -71,6 +78,16 @@ try {
         Get-ChildItem -LiteralPath $stage -File | Where-Object { $expected -notcontains $_.Name } | Remove-Item -Force
         Copy-Item -LiteralPath $receiptChecker -Destination $stage
         Copy-Item -LiteralPath (Get-BazelOutput $wasmtime) -Destination (Join-Path $stage $receiptRuntime)
+        $savedWit = $env:VESPER_WASM_SANDBOX_WIT
+        try {
+            $env:VESPER_WASM_SANDBOX_WIT = $sqlWit
+            Invoke-Tool $compiler @(
+                'build', 'packages/vesper-quarry-sql', '--target', 'wasm32-wasip2',
+                '--entry', 'loom_step', '--simple', '-o', (Join-Path $stage $sqlGuest)
+            )
+        } finally {
+            $env:VESPER_WASM_SANDBOX_WIT = $savedWit
+        }
 
         foreach ($source in $sources.Keys) {
             $files = @(& git ls-files $source)
@@ -96,6 +113,10 @@ try {
             & ./example.exe
             if ($LASTEXITCODE -ne $exampleExit) {
                 throw "$example built from $name.zip exited $LASTEXITCODE, not $exampleExit"
+            }
+            if (Test-Path -LiteralPath (Join-Path $name $sqlHost)) {
+                $result = (Invoke-Tool $unpacked @('run', (Join-Path $name $sqlExample)) | Out-String).Trim()
+                if ($result -ne $sqlSuccess) { throw "$sqlExample failed in $name.zip" }
             }
         } finally {
             Pop-Location

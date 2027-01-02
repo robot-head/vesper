@@ -1,0 +1,126 @@
+//! Only the fixed step entry is exported to the Loom component ABI.
+//! The trusted launcher snapshots the source and each declared migration.
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{IoError, create_staged, read_nofollow_limit, write_stderr};
+use @vesper/quarry::sql::{SqlCatalog, sql_catalog, sql_default_limits, sql_migrate};
+use @vesper/sql-contract::{
+    LF,
+    MAX_DDL,
+    MAX_LIST,
+    MAX_MIGRATION,
+    MAX_MIGRATIONS,
+    MAX_SOURCE,
+    MIGRATION_SITE,
+    MOUNT,
+    ORIGINS_PATH,
+    OUTPUT_PATH,
+    before,
+    migration_path,
+};
+use self::{error, named};
+use self::expand::expand_mapped;
+
+const OWNER_READ_WRITE: u32 = 384;
+const BAD_LIST: Str = "expected distinct migrations/*.sql inputs in lexical order";
+const READ_FAILURE: Str = "unreadable, nonregular or oversized SQL input ";
+
+fn read(in path: Slice[u8], limit: u64) -> Result[ChunkSeq[u8], ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let opened = handle Fail[IoError] in {
+        Option::Some(read_nofollow_limit(in path, limit +% 1))
+    } with {
+        return value => value,
+        raise(_, _) => Option::None,
+    };
+    if let Option::Some(file) = opened {
+        if file.id.regular && file.id.size <= limit && file.id.size == file.bytes.len() {
+            return Result::Ok(file.bytes);
+        }
+    }
+    Result::Err(named(in READ_FAILURE, in path))
+}
+
+pub fn replay(in list: Slice[u8]) -> Result[SqlCatalog, ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut catalog = sql_catalog(0);
+    let mut revision: u64 = 0;
+    let mut total: u64 = 0;
+    let mut count: u64 = 0;
+    let mut start: u64 = 0;
+    let mut previous: u64 = 0;
+    for i in 0..list.len() {
+        if list.try_get(i) != Option::Some(LF) {
+            continue;
+        }
+        let name = list[start..i];
+        count = count +% 1;
+        if count > MAX_MIGRATIONS
+            || !migration_path(in name)
+            || (start > 0 && !before(in list[previous..(start -% 1)], in name))
+        {
+            return Result::Err(error(in BAD_LIST));
+        }
+        let mut path = error(in MOUNT);
+        path.extend(in "/".as_bytes());
+        path.extend(in name);
+        let ddl = read(in path.as_slice(), MAX_MIGRATION)?;
+        total = total +% ddl.len();
+        if total > MAX_DDL {
+            return Result::Err(error(in "migration byte limit"));
+        }
+        revision = match sql_migrate(
+            inout catalog,
+            revision,
+            in ddl.as_slice(),
+            sql_default_limits(),
+        ) {
+            Result::Ok(version) => version,
+            Result::Err(reason) => {
+                let mut message = error(in MIGRATION_SITE);
+                write_u64(inout message, count);
+                message.extend(in " ".as_bytes());
+                message.extend(in name);
+                message.extend(in ": ".as_bytes());
+                message.extend(in reason.as_slice());
+                return Result::Err(message);
+            },
+        };
+        previous = start;
+        start = i +% 1;
+    }
+    if start != list.len() || count == 0 {
+        return Result::Err(error(in BAD_LIST));
+    }
+    Result::Ok(catalog)
+}
+
+pub fn run(in source: Slice[u8], in manifest: Slice[u8]) -> Result[Unit, ChunkSeq[u8]]
+    eff [Ffi[StdFs]] {
+    let list = read(in manifest, MAX_LIST)?;
+    let catalog = replay(in list.as_slice())?;
+    let bytes = read(in source, MAX_SOURCE)?;
+    let Option::Some(text) = String::from_utf8(in bytes.as_slice()) else {
+        return Result::Err(error(in "invalid UTF-8 in source module"));
+    };
+    let result = expand_mapped(sink text, in catalog)?;
+    let ok = handle Fail[IoError] in {
+        create_staged(in ORIGINS_PATH.as_bytes(), in result.origins.as_slice(), OWNER_READ_WRITE);
+        create_staged(in OUTPUT_PATH.as_bytes(), in result.code.as_slice(), OWNER_READ_WRITE);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !ok {
+        return Result::Err(error(in "cannot publish expanded source"));
+    }
+    Result::Ok(())
+}
+
+pub fn report(in message: Slice[u8]) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_stderr(in message);
+        write_stderr(in "\n".as_bytes());
+    } with {
+        return v => v,
+        raise(_, _) => (),
+    }
+}

@@ -9,7 +9,8 @@ archive builds a program, and `publish-release` creates the release.
 load("@std//hash.axl", "sha256")
 load("./lib/bazel_exec.axl", "executable")
 load("./lib/process.axl", "capture", "check", "command", "exit_code", "root_path", "scratch_dir")
-load("./shipped-compiler.axl", "VESPER_TOOL_NAMES")
+load("./quarry-sql.axl", "SQL_EXAMPLE")
+load("./shipped-compiler.axl", "SQL_GUEST", "SQL_RUNNER", "VESPER_TOOL_NAMES")
 
 HOST_LINUX = "x86_64-linux"
 HOST_MACOS = "aarch64-macos"
@@ -21,13 +22,18 @@ _RECEIPT_CHECKER = "vesper-receipt-checker.wasm"
 _RECEIPT_CHECKER_SOURCE = "tools/receipt-component/" + _RECEIPT_CHECKER
 _RECEIPT_RUNTIME = "vesper-receipt-runtime"
 _WASMTIME = "@wasmtime//:wasmtime"
+_SQL_PACKAGE = "packages/vesper-quarry-sql"
+_SQL_WIT = "crates/vesper-loom-sandbox/wit/sandbox.wit"
+_SQL_RUNTIME = "packages/vesper-sql"
+_SHARE = "share/vesper/"
+_SQL_SUCCESS = "0"
 
 # The tools whose packages do not build for Windows (`_NO_WINDOWS_TOOLS` in
 # BUILD.bazel).
 WINDOWS_EXCLUDED_TOOLS = ["anvil", "fetch", "registry"]
 
 # The tools whose package is not `packages/vesper-tool-<name>`.
-_TOOL_PACKAGES = {"anvil": "packages/vesper-anvil/runner"}
+_TOOL_PACKAGES = {"anvil": "packages/vesper-anvil/runner", "loom-step": "packages/vesper-loom-step"}
 
 # The native libraries a tool's package links (`_TOOL_LINK_LIBRARIES` in
 # BUILD.bazel).
@@ -59,6 +65,9 @@ _STD_SCRIPT = "tests/fixtures/release/std_script.ves.in"
 _SOURCES = {
     "packages/vesper-std": "share/vesper/std",
     "packages/vesper-ffi": "share/vesper/vesper-ffi",
+    # Preserve the example's relative dependency on the SQL runtime.
+    _SQL_RUNTIME: _SHARE + _SQL_RUNTIME,
+    SQL_EXAMPLE: _SHARE + SQL_EXAMPLE,
 }
 _EVENT_PUSH = "push"
 _EVENT_PULL_REQUEST = "pull_request"
@@ -99,7 +108,7 @@ def tool_specs(host: str) -> list:
             libraries = [_CRYPTO]
         elif name in ["fetch", "registry"]:
             libraries = [_CRYPTO, _WARP_KEYS]
-        elif name == "script-sandbox":
+        elif name in ["script-sandbox", "loom-step"]:
             libraries = [_WASMTIME_C_API[host]]
         specs.append({
             "name": _TOOL_PREFIX + name,
@@ -203,6 +212,12 @@ def _build_tools(ctx: TaskContext) -> int:
         # reports it and fails the job.
         if not command(ctx, compiler, arguments, root).status().success:
             ctx.std.io.stderr.write("release-tools: %s did not build\n" % spec["name"])
+    # The host links the Wasmtime C API. The guest uses the same WIT and
+    # entry as //:quarry_sql_guest, built here with the release compiler.
+    check(ctx, compiler, [
+        "build", _SQL_PACKAGE, "--target", "wasm32-wasip2", "--entry", "loom_step",
+        "--simple", "-o", directory + "/" + SQL_GUEST,
+    ], root, {"VESPER_WASM_SANDBOX_WIT": _SQL_WIT})
     fs.copy(root + "/" + _RECEIPT_CHECKER_SOURCE, directory + "/" + _RECEIPT_CHECKER)
     fs.copy(executable(ctx, root, _WASMTIME), directory + "/" + _RECEIPT_RUNTIME)
     return 0
@@ -238,6 +253,10 @@ def _smoke(ctx, root: str, archive: str, name: str):
     _expect_exit(ctx, work + "/example", [], work, _EXAMPLE + " built from " + archive)
     ctx.std.fs.copy(root + "/" + _STD_SCRIPT, work + "/script.ves")
     _expect_exit(ctx, compiler, ["run", "script.ves"], work, _STD_SCRIPT + " run from " + archive)
+    if ctx.std.fs.exists(work + "/" + name + "/" + SQL_RUNNER):
+        sql = name + "/" + _SOURCES[SQL_EXAMPLE]
+        if capture(ctx, compiler, ["run", sql], work).strip() != _SQL_SUCCESS:
+            ctx.std.process.exit(1, SQL_EXAMPLE + " failed in " + archive)
 
 def _archive(ctx: TaskContext) -> int:
     root = ctx.std.env.aspect_root_dir()
@@ -250,7 +269,7 @@ def _archive(ctx: TaskContext) -> int:
     work = scratch_dir(ctx, "vesper-release-")
     stage = work + "/" + name
     fs.create_dir_all(stage)
-    for file in [_COMPILER, _RECEIPT_CHECKER, _RECEIPT_RUNTIME]:
+    for file in [_COMPILER, _RECEIPT_CHECKER, _RECEIPT_RUNTIME, SQL_GUEST]:
         fs.copy(source + "/" + file, stage + "/" + file)
     missing = []
     for spec in tool_specs(host):

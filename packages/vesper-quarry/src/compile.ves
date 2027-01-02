@@ -1,0 +1,493 @@
+//! Read-only view of the checked and optimized plan for source generation.
+//! Indexes into the expression pool belong to this plan only. In particular,
+//! nullability is read at the expression, not from the final column list.
+//! A LEFT JOIN's ON clause sees its right input before null extension.
+use self::Q;
+use self::check::{ex_end, ex_nullable, ex_ty};
+use self::lex::lex;
+use self::plan::{PROJECTION_EXPR, PROJECTION_WORDS, optimize_node};
+use self::sql::{SqlCatalog, SqlLimits, SqlParams, sql_check, sql_failure, sql_limit_words};
+use self::util::{
+    bcol,
+    ccol,
+    ctab,
+    cw,
+    ex,
+    find_table,
+    link,
+    load_limits,
+    new_q,
+    node,
+    same,
+    tk_param,
+};
+
+pub const SQL_U64: u64 = 0;
+pub const SQL_I64: u64 = 1;
+pub const SQL_F64: u64 = 2;
+pub const SQL_BOOL: u64 = 3;
+pub const SQL_TEXT: u64 = 4;
+pub const SQL_BYTES: u64 = 5;
+
+pub const JOIN_INNER: u64 = 0;
+pub const JOIN_LEFT: u64 = 1;
+pub const JOIN_RIGHT: u64 = 2;
+pub const JOIN_FULL: u64 = 3;
+
+pub const CMP_EQ: u64 = 0;
+pub const CMP_NE: u64 = 1;
+pub const CMP_LT: u64 = 2;
+pub const CMP_LE: u64 = 3;
+pub const CMP_GT: u64 = 4;
+pub const CMP_GE: u64 = 5;
+
+const SCAN: u64 = 0;
+const FILTER: u64 = 1;
+const COLUMN: u64 = 0;
+const PARAMETER: u64 = 1;
+const LITERAL: u64 = 2;
+const COMPARE: u64 = 3;
+const AND: u64 = 4;
+const OR: u64 = 5;
+const NOT: u64 = 6;
+const IS_NULL: u64 = 7;
+const PAYLOAD: u64 = 3;
+const VALUE_NULL: u64 = 0;
+
+// A name or literal in the plan's UTF-8 pool. For sql_parameters the
+// range is relative to the caller's SQL source instead.
+pub copy struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+fn span(start: u64, len: u64) -> Span {
+    Span { start, end: start +% len }
+}
+
+// Distinct places, in first-use order. Use the SQL lexer so that a colon
+// inside a literal is never a capture. SQL folds names, Vesper does not.
+// Refuse different source spellings of the same bind rather than capture
+// whichever variable was mentioned first.
+pub fn sql_parameters(
+    in sql: Slice[u8],
+    limits: SqlLimits,
+) -> Result[ChunkSeq[Span], ChunkSeq[u8]] {
+    let words = sql_limit_words(limits);
+    let mut q = new_q();
+    if load_limits(inout q, in words.as_slice()) {
+        lex(inout q, in sql);
+    }
+    if q.err != 0 {
+        return Result::Err(q.msg);
+    }
+    let mut found = ChunkSeq::new[Span]();
+    let mut normalized = ChunkSeq::new[Span]();
+    for token in q.toks.as_slice() {
+        if token.kind != tk_param() {
+            continue;
+        }
+        let original = span(token.kw, token.b);
+        let mut repeated = false;
+        for i in 0..normalized.len() {
+            if let Option::Some(other) = normalized.try_get(i) {
+                if same(in q.pool, token.a, token.b, other.start, other.end -% other.start) {
+                    if let Option::Some(place) = found.try_get(i) {
+                        if !sql[place.start..place.end].eq(in sql[original.start..original.end]) {
+                            let mut msg = ChunkSeq::new[u8]();
+                            msg.extend(in "inconsistent case of parameter :".as_bytes());
+                            msg.extend(in sql[original.start..original.end]);
+                            return Result::Err(msg);
+                        }
+                    }
+                    repeated = true;
+                    break;
+                }
+            }
+        }
+        if !repeated {
+            if found.len() >= limits.nodes {
+                let mut msg = ChunkSeq::new[u8]();
+                msg.extend(in "parameter count limit".as_bytes());
+                return Result::Err(msg);
+            }
+            found.push(original);
+            normalized.push(span(token.a, token.b));
+        }
+    }
+    Result::Ok(found)
+}
+
+pub copy struct Field {
+    pub name: Span,
+    pub ty: u64,
+    pub nullable: bool,
+}
+
+pub copy struct Projection {
+    pub field: Field,
+    pub expr: u64,
+}
+
+// Column slots index Query.fields. Both condition ranges index Query.conditions.
+pub copy struct Relation {
+    // One catalog name range per physical table, shared by all its aliases.
+    pub table: Span,
+    pub fields: Span,
+    pub kind: u64,
+    pub on: Option[u64],
+    pub predicates: Span,
+    pub filters: Span,
+}
+
+pub struct Query {
+    pub relations: ChunkSeq[Relation],
+    pub fields: ChunkSeq[Field],
+    pub conditions: ChunkSeq[u64],
+    pub outputs: ChunkSeq[Projection],
+    pub pool: ChunkSeq[u8],
+    checked: Q,
+}
+
+// The SQL grammar builds a left-deep plan. Keep pushed filters on their
+// scans, and post-join filters above the nullable sides of outer joins.
+pub fn compile_sql(
+    in catalog: SqlCatalog,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+) -> Result[Query, ChunkSeq[u8]] {
+    let mut q = sql_check(in catalog, in sql, in params, limits);
+    if q.err != 0 {
+        return Result::Err(sql_failure(q.err, sink q.msg));
+    }
+    let last = q.plan.len() -% 1;
+    let top = optimize_node(inout q, last);
+    let mut relations = ChunkSeq::new[Relation]();
+    let mut fields = ChunkSeq::new[Field]();
+    let mut conditions = ChunkSeq::new[u64]();
+    for i in 0..q.binds.len() {
+        let mut scan = node(in q, top);
+        let mut on: Option[u64] = Option::None;
+        let mut kind = JOIN_INNER;
+        for _ in (i +% 1)..q.binds.len() {
+            while scan.kind == FILTER {
+                scan = node(in q, scan.b);
+            }
+            scan = node(in q, scan.b);
+        }
+        let residuals = conditions.len();
+        while scan.kind == FILTER {
+            conditions.push(scan.a);
+            scan = node(in q, scan.b);
+        }
+        if scan.kind != SCAN {
+            kind = scan.a;
+            on = Option::Some(scan.d);
+            scan = node(in q, scan.c);
+        }
+        let pushed = conditions.len();
+        let mut cursor = scan.f;
+        while let Option::Some(id) = cursor {
+            let edge = link(in q, id);
+            conditions.push(edge.expr);
+            cursor = edge.next;
+        }
+        let first_slot = fields.len();
+        let Option::Some(id) = find_table(in q, scan.a, scan.b) else {
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in "checked scan has no catalog table".as_bytes());
+            return Result::Err(message);
+        };
+        let table = ctab(in q, id);
+        for k in 0..table.n {
+            let col = ccol(in q, table.start +% k);
+            fields.push(Field {
+                name: span(col.noff, col.nlen),
+                ty: col.ty,
+                nullable: col.nullable,
+            });
+        }
+        relations.push(Relation {
+            table: span(table.noff, table.nlen),
+            fields: Span { start: first_slot, end: fields.len() },
+            kind,
+            on,
+            predicates: Span { start: pushed, end: conditions.len() },
+            filters: Span { start: residuals, end: pushed },
+        });
+    }
+    let mut outputs = ChunkSeq::new[Projection]();
+    for i in 0..(q.rows.len() / PROJECTION_WORDS) {
+        let at = i *% PROJECTION_WORDS;
+        let expr = cw(in q.rows, at +% PROJECTION_EXPR);
+        let name = span(cw(in q.rows, at), cw(in q.rows, at +% 1));
+        let field = Field { name, ty: ex_ty(in q, expr) -% 1, nullable: ex_nullable(in q, expr) };
+        outputs.push(Projection { field, expr });
+    }
+    let mut pool = ChunkSeq::new[u8]();
+    swap(inout pool, inout q.pool);
+    Result::Ok(Query { relations, fields, conditions, outputs, pool, checked: q })
+}
+
+pub copy enum Term {
+    SqlColumn(u64, u64),
+    SqlParameter(Span),
+    SqlNull,
+    SqlScalar(u64),
+    SqlText(Span),
+    SqlCompare(u64, u64, u64),
+    SqlAnd(u64, u64),
+    SqlOr(u64, u64),
+    SqlNot(u64),
+    SqlIsNull(bool, u64),
+}
+
+pub copy struct Expression {
+    pub ty: u64,
+    pub nullable: bool,
+    pub term: Term,
+}
+
+// Convert only nodes the emitter visits. No second SQL parser or type
+// inference is involved.
+pub fn expression(in query: Query, id: u64) -> Option[Expression] {
+    checked_expression(in query.checked, id)
+}
+
+fn checked_expression(in q: Q, id: u64) -> Option[Expression] {
+    if id >= q.ex.len() {
+        return Option::None;
+    }
+    let tag = ex(in q, id);
+    let at = id +% PAYLOAD;
+    let a = ex(in q, at);
+    let b = ex(in q, at +% 1);
+    let term = if tag == COLUMN {
+        let col = bcol(in q, a);
+        Term::SqlColumn(col.binding, col.slot)
+    } else if tag == PARAMETER {
+        Term::SqlParameter(span(a, b))
+    } else if tag == LITERAL {
+        if a == VALUE_NULL {
+            Term::SqlNull
+        } else if a == SQL_TEXT +% 1 {
+            Term::SqlText(span(b, ex(in q, at +% 2)))
+        } else {
+            Term::SqlScalar(b)
+        }
+    } else if tag == COMPARE {
+        let first = at +% 1;
+        Term::SqlCompare(a, first, ex_end(in q, first))
+    } else if tag == AND {
+        Term::SqlAnd(at, ex_end(in q, at))
+    } else if tag == OR {
+        Term::SqlOr(at, ex_end(in q, at))
+    } else if tag == NOT {
+        Term::SqlNot(at)
+    } else if tag == IS_NULL {
+        Term::SqlIsNull(a != 0, at +% 1)
+    } else {
+        return Option::None;
+    };
+    // An untyped NULL may occur only below IS [NOT] NULL. Its payload
+    // is unobservable, so use the same type as for NULL = NULL.
+    let word = ex_ty(in q, id);
+    let ty = if word == 0 { SQL_BOOL } else { word -% 1 };
+    Option::Some(Expression { ty, nullable: ex_nullable(in q, id), term })
+}
+
+test {
+    use self::sql::{
+        sql_bind,
+        sql_catalog,
+        sql_data_end,
+        sql_data_row,
+        sql_data_table,
+        sql_data_value,
+        sql_declare,
+        sql_default_limits,
+        sql_migrate,
+        sql_params,
+        sql_prepare,
+        sql_run_vectorized,
+    };
+
+    fn test_migrations_are_atomic() -> bool {
+        let mut catalog = sql_catalog(0);
+        let limits = sql_default_limits();
+        let first = "CREATE TABLE z(n I64); CREATE TABLE a(n BOOL NOT NULL)";
+        let Result::Ok(version) = sql_migrate(inout catalog, 0, in first.as_bytes(), limits) else {
+            return false;
+        };
+        let bad = "DROP TABLE a; CREATE TABLE z(b U64)";
+        let Result::Err(message) = sql_migrate(
+            inout catalog,
+            version,
+            in bad.as_bytes(),
+            limits,
+        ) else {
+            return false;
+        };
+        if version != 2 || !message.as_slice().eq(in "duplicate table z".as_bytes()) {
+            return false;
+        }
+        let change = "DROP TABLE a; CREATE TABLE a(id U64 NOT NULL); DROP TABLE z";
+        let Result::Ok(next) = sql_migrate(
+            inout catalog,
+            version,
+            in change.as_bytes(),
+            limits,
+        ) else {
+            return false;
+        };
+        let params = sql_params();
+        let valid = sql_check(in catalog, in "SELECT id FROM a".as_bytes(), in params, limits);
+        let dropped = sql_check(in catalog, in "SELECT n FROM z".as_bytes(), in params, limits);
+        next == 5
+            && valid.err == 0
+            && dropped.err != 0
+            && catalog.text.as_slice().eq(in "aid".as_bytes())
+    }
+
+    fn test_projected_bind_runs() -> bool {
+        let mut catalog = sql_catalog(0);
+        let limits = sql_default_limits();
+        let ddl = "CREATE TABLE orders(org_id U64 NOT NULL, total_cents I64 NOT NULL)";
+        let Result::Ok(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) else {
+            return false;
+        };
+        let query = "SELECT total_cents FROM orders WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents";
+        let mut params = sql_params();
+        let org = "org_grant.org_id";
+        let min = "min_cents";
+        sql_declare(inout params, in org.as_bytes(), SQL_U64, false);
+        sql_declare(inout params, in min.as_bytes(), SQL_I64, false);
+        sql_bind(inout params, in org.as_bytes(), 1, 7, in "".as_bytes());
+        sql_bind(inout params, in min.as_bytes(), 2, 20, in "".as_bytes());
+        let mut st = sql_prepare(in catalog, in query.as_bytes(), in params, limits);
+        if st.err != 0 {
+            return false;
+        }
+        sql_data_table(inout st, 0);
+        for i in 0..4 {
+            sql_data_row(inout st, 2);
+            sql_data_value(inout st, 1, if i == 3 { 8 } else { 7 }, in "".as_bytes());
+            sql_data_value(inout st, 2, i *% 10, in "".as_bytes());
+        }
+        if !sql_data_end(inout st) {
+            return false;
+        }
+        let rows = sql_run_vectorized(sink st, 16);
+        rows.err == 0 && rows.rows == 1 && rows.values.try_get(1) == Option::Some(20)
+    }
+
+    fn test_parameter_spelling() -> bool {
+        let query = "SELECT 'it''s :not.a.bind' AS note FROM t WHERE :g.a = :g.a AND :key1 = id";
+        let limits = sql_default_limits();
+        let Result::Ok(names) = sql_parameters(in query.as_bytes(), limits) else {
+            return false;
+        };
+        let Option::Some(first) = names.try_get(0) else {
+            return false;
+        };
+        names.len() == 2 && query.as_bytes()[first.start..first.end].eq(in "g.a".as_bytes())
+    }
+
+    // @case empty(":")
+    // @case leading(":.field")
+    // @case trailing(":grant.")
+    // @case middle(":grant..id")
+    // @case first_digit(":grant.2nd")
+    // @case folded_collision(":g.id = :g.ID")
+    fn test_invalid_parameter(in text: Str) -> bool {
+        match sql_parameters(in text.as_bytes(), sql_default_limits()) {
+            Result::Err(_) => true,
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_extra_parameter() -> bool {
+        let mut catalog = sql_catalog(0);
+        let limits = sql_default_limits();
+        let ddl = "CREATE TABLE t(id U64 NOT NULL)";
+        let Result::Ok(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) else {
+            return false;
+        };
+        let mut params = sql_params();
+        sql_declare(inout params, in "extra".as_bytes(), SQL_U64, false);
+        match compile_sql(in catalog, in "SELECT id FROM t".as_bytes(), in params, limits) {
+            Result::Err(message) =>
+                message.as_slice().eq(in "unused parameter declaration".as_bytes()),
+            Result::Ok(_) => false,
+        }
+    }
+
+    // @case missing_table("SELECT id FROM gone", "unknown table gone")
+    // @case missing_field("SELECT a.other FROM t a", "unknown column a.other")
+    // @case ambiguous("SELECT id FROM t a JOIN t b ON a.id=b.id", "ambiguous column id")
+    // @case duplicate("SELECT a.id FROM t a JOIN t a ON a.id=a.id", "duplicate table alias a")
+    fn test_name_failure(in sql: Str, in expected: Str) -> bool {
+        let mut catalog = sql_catalog(0);
+        let limits = sql_default_limits();
+        let ddl = "CREATE TABLE t(id U64 NOT NULL)";
+        let Result::Ok(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) else {
+            return false;
+        };
+        match compile_sql(in catalog, in sql.as_bytes(), in sql_params(), limits) {
+            Result::Err(message) => message.as_slice().eq(in expected.as_bytes()),
+            Result::Ok(_) => false,
+        }
+    }
+
+    // @case left("LEFT JOIN", false, true)
+    // @case right("RIGHT OUTER JOIN", true, false)
+    // @case full("FULL JOIN", true, true)
+    // @case inner("INNER JOIN", false, false)
+    fn test_join_types(in join: Str, left: bool, right: bool) -> bool {
+        let mut catalog = sql_catalog(0);
+        let ddl = "CREATE TABLE t(id U64 NOT NULL, label TEXT)";
+        let limits = sql_default_limits();
+        let Result::Ok(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) else {
+            return false;
+        };
+        let mut sql = ChunkSeq::new[u8]();
+        sql.extend(in "SELECT a.id AS x, b.id AS y, a.label FROM t a ".as_bytes());
+        sql.extend(in join.as_bytes());
+        sql.extend(in " t b ON a.id = b.id WHERE b.id IS NULL".as_bytes());
+        let Result::Ok(plan) = compile_sql(
+            in catalog,
+            in sql.as_slice(),
+            in sql_params(),
+            limits,
+        ) else {
+            return false;
+        };
+        let Option::Some(rel) = plan.relations.try_get(1) else {
+            return false;
+        };
+        let Option::Some(id) = rel.on else {
+            return false;
+        };
+        let Option::Some(on) = expression(in plan, id) else {
+            return false;
+        };
+        let Option::Some(x) = plan.outputs.try_get(0) else {
+            return false;
+        };
+        let Option::Some(y) = plan.outputs.try_get(1) else {
+            return false;
+        };
+        let Option::Some(label) = plan.outputs.try_get(2) else {
+            return false;
+        };
+        !on.nullable
+            && on.ty == SQL_BOOL
+            && x.field.nullable == left
+            && y.field.nullable == right
+            && label.field.nullable
+            && label.field.ty == SQL_TEXT
+            && (rel.filters.start < rel.filters.end) == right
+            && (rel.predicates.start < rel.predicates.end) != right
+    }
+}

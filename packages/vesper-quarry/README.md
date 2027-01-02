@@ -2,16 +2,23 @@
 
 `@vesper/quarry` is a bounded library for the catalog, query checking,
 relational optimization, row and vectorized execution and access planning of
-[manuscript §35](../../docs/manuscript/README.md), plus the page, log, pool and
-tree kernels of the storage packages. It is a library, not a source `@sql`
-macro, a WASI component or a compiler integration: `@sql` is a Forge-macro step
-that this package does not provide.
+[manuscript chapter 38](../../docs/manuscript/README.md), plus the page, log,
+pool and tree kernels of the storage packages. The
+[`@sql` macro](../vesper-sql/README.md) runs this same SQL front end in
+Forge and specializes the checked plan for a tiled destination.
 
 ## Packages
 
 | Package | Contents |
 | --- | --- |
 | `@vesper/quarry` | SQL front end, optimizer, executors, access planner, storage kernels |
+| [`@vesper/sql`](../vesper-sql) | Inline cells, SQL truth tables and errors for tiled queries |
+| [`@vesper/sql-pax`](../vesper-sql-pax) | Read-only snapshots and linear PAX page pins |
+| [`@vesper/sql-store`](../vesper-sql-store) | Snapshot adapter for transactional table stores |
+| [`@vesper/quarry-sql`](../vesper-quarry-sql) | Forge guest for `@sql` |
+| [`@vesper/quarry-sql-probe`](../vesper-quarry-sql-probe) | Check benchmark and native and WASI execution fixtures |
+| [`@vesper/sql-build`](../vesper-sql-build) | Declared input snapshots and Loom invocation |
+| [`@vesper/sql-contract`](../vesper-sql-contract) | Shared path and size limits for the guest and launcher |
 | [`@vesper/quarry-os`](../vesper-quarry-os) | System calls of the file device |
 | [`@vesper/quarry-device`](../vesper-quarry-device) | File device and simulated crash device |
 | [`@vesper/quarry-wal`](../vesper-quarry-wal) | Write-ahead log of the record store |
@@ -29,8 +36,11 @@ that this package does not provide.
 
 The `sql` module of `@vesper/quarry` is the typed interface over SQL text.
 
-1. Describe the tables with `sql_catalog` and, in name order,
-   `sql_catalog_table` and `sql_catalog_column`.
+1. Start with `sql_catalog(0)` and apply DDL with `sql_migrate`. Each
+   successful call returns the revision to use for the next one. A failed
+   batch leaves the catalog unchanged. Alternatively supply a table count
+   and describe the tables in name order with `sql_catalog_table` and
+   `sql_catalog_column`.
 2. Declare and bind the parameters with `sql_params`, `sql_declare` and
    `sql_bind`. A name is bound once, without the `:`.
 3. `sql_prepare` parses, checks and optimizes one statement. A failure is in the
@@ -69,7 +79,7 @@ join_kind := INNER | LEFT OUTER? | RIGHT OUTER? | FULL OUTER?
 selection := '*' | expr (AS ident)?
 expr      := expr OR expr | expr AND expr | NOT expr
            | atom compare atom | atom IS NOT? NULL | atom
-atom      := ident | ident '.' ident | ':' ident
+atom      := ident | ident '.' ident | ':' ident ('.' ident)*
            | signed_i64 | string | TRUE | FALSE | NULL | '(' expr ')'
 compare   := '=' | '<>' | '!=' | '<' | '<=' | '>' | '>='
 ```
@@ -81,9 +91,11 @@ checked i64; u64, f64 and bytes values are supplied through typed parameters or
 tables. A non-column projection requires `AS name`, a bare NULL projection is
 rejected, and output names are unique. `*` expands the columns of the FROM
 bindings in order. Parameters have explicit types and nullability; duplicate,
-unknown and unused declarations are errors, and dotted parameters such as
-`:grant.org_id` are unsupported. Repeated use of one table requires distinct
-aliases.
+unknown and unused declarations are errors. Declare a dotted parameter such
+as `:grant.org_id` under the full name `grant.org_id`. In an `@sql` invocation,
+this names the caller's field. The macro preserves Vesper spelling and
+rejects different capitalizations of the same parameter within one query.
+Repeated use of one table requires distinct aliases.
 
 Aggregates, functions, casts, DISTINCT, ORDER BY, LIMIT, OFFSET, GROUP BY,
 HAVING, UNION, subqueries, IN, LIKE, CROSS and NATURAL JOIN, USING, qualified
@@ -282,9 +294,11 @@ packages under `aspect acceptance test-goldens`:
 - [`tests/platform/quarry-device`](../../tests/platform/quarry-device): the file
   device and recovery on macOS and Windows.
 
-`lean/QuarryWal.lean`, checked by `aspect ci check-quarry-lean-model`, proves
-properties of small models only: redo by page LSN from a WAL-consistent disk
-yields the full history and is idempotent, recovery ignores a torn trailing
-group, undo of losers under strict record locks restores the winners' state, and
-pin conservation holds for a reference pool scan. It is not a proof about the
-code.
+[`lean/QuarryWal.lean`](../../lean/QuarryWal.lean) models redo by page LSN,
+recovery after a torn commit group and undo under strict record locks.
+Its query models cover pin conservation on both passes of a scan, CRC
+and capacity errors, tenant isolation and wrapping sums across tiles.
+They also show why a visibility cursor must cover successive leaves
+when a deleted row has older versions on another page.
+`aspect ci check-quarry-lean-model` checks these models and the axioms
+their proofs use. The executable tests check the implementation.

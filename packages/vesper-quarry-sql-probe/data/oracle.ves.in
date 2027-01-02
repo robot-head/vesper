@@ -1,0 +1,165 @@
+// Compare the generated operator with Quarry's row interpreter. The test
+// copies the SQL literal verbatim into reference.sql for sql_prepare.
+use @vesper/quarry::compile::{SQL_BOOL, SQL_BYTES, SQL_F64, SQL_I64, SQL_U64};
+use @vesper/quarry::sql::{
+    SqlRows, sql_bind, sql_catalog, sql_data_end, sql_data_row, sql_data_table,
+    sql_data_value, sql_declare, sql_default_limits, sql_migrate, sql_params,
+    sql_prepare, sql_run, sql_table_count,
+};
+
+const NULL: u64 = 0;
+const VALUE_U64: u64 = SQL_U64 + 1;
+const VALUE_I64: u64 = SQL_I64 + 1;
+const VALUE_F64: u64 = SQL_F64 + 1;
+const VALUE_BOOL: u64 = SQL_BOOL + 1;
+const VALUE_BYTES: u64 = SQL_BYTES + 1;
+const VALUE_WORDS: u64 = 3;
+const SAMPLE_FIELDS: u64 = 6;
+const PAIR_FIELDS: u64 = 6;
+const FAILURE_CODES: u64 = 255;
+const CASES: u64 = 512;
+const MAX_ROWS: u64 = 19;
+const CAPACITY: u64 = 512;
+const THRESHOLD: Str = "threshold";
+
+struct Samples {
+    id: ChunkSeq[u64],
+    total_cents: ChunkSeq[Option[i64]],
+    visible: ChunkSeq[bool],
+}
+
+tiled(16) copy struct Pair {
+    hot right_only: bool,
+    cold first_id: Option[u64],
+    cold second_id: Option[u64],
+    cold total_cents: Option[i64],
+    cold priority: Option[bool],
+    cold same: Option[bool],
+}
+
+fn data(seed: u64) -> Samples {
+    let mut samples = Samples {
+        id: ChunkSeq::new[u64](),
+        total_cents: ChunkSeq::new[Option[i64]](),
+        visible: ChunkSeq::new[bool](),
+    };
+    let n = seed % (MAX_ROWS +% 1);
+    for i in 0..n {
+        let bucket = (seed +% i *% (seed % 7) +% (i / 3)) % 5;
+        samples.id.push(i +% 1);
+        samples.total_cents.push(if bucket == 0 {
+            Option::None
+        } else {
+            Option::Some(wrapping_i64(bucket) -% 3)
+        });
+        samples.visible.push((seed ^ i) % 3 != 0);
+    }
+    samples
+}
+
+fn reference(in samples: Samples, threshold: i64) -> Option[SqlRows] {
+    let mut catalog = sql_catalog(0);
+    let limits = sql_default_limits();
+    let ddl = include_str("migrations/003_samples.sql");
+    let Result::Ok(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) else {
+        return Option::None;
+    };
+    let mut params = sql_params();
+    sql_declare(inout params, in THRESHOLD.as_bytes(), SQL_I64, false);
+    sql_bind(inout params, in THRESHOLD.as_bytes(), VALUE_I64, wrapping_u64(threshold), in "".as_bytes());
+    let text = include_str("reference.sql");
+    let mut st = sql_prepare(in catalog, in text.as_bytes(), in params, limits);
+    if st.err != 0 {
+        return Option::None;
+    }
+    for k in 0..sql_table_count(in st) {
+        sql_data_table(inout st, k);
+        for i in 0..samples.id.len() {
+            let id = samples.id.try_get(i)?;
+            let visible = samples.visible.try_get(i)?;
+            sql_data_row(inout st, SAMPLE_FIELDS);
+            sql_data_value(inout st, VALUE_U64, id, in "".as_bytes());
+            match samples.total_cents.try_get(i)? {
+                Option::Some(v) => sql_data_value(inout st, VALUE_I64, wrapping_u64(v), in "".as_bytes()),
+                Option::None => sql_data_value(inout st, NULL, 0, in "".as_bytes()),
+            }
+            sql_data_value(inout st, VALUE_F64, 0, in "".as_bytes());
+            sql_data_value(inout st, VALUE_BOOL, if visible { 1 } else { 0 }, in "".as_bytes());
+            sql_data_value(inout st, NULL, 0, in "".as_bytes());
+            sql_data_value(inout st, VALUE_BYTES, 0, in "".as_bytes());
+        }
+        if !sql_data_end(inout st) {
+            return Option::None;
+        }
+    }
+    Option::Some(sql_run(sink st))
+}
+
+fn logical(b: Option[bool]) -> Option[u64] {
+    Option::Some(if b? { 1 } else { 0 })
+}
+
+fn signed(x: Option[i64]) -> Option[u64] {
+    Option::Some(wrapping_u64(x?))
+}
+
+fn matches(in gold: SqlRows, slot: u64, tag: u64, word: Option[u64]) -> bool {
+    let index = slot *% VALUE_WORDS;
+    if let Option::Some(value) = word {
+        gold.values.try_get(index) == Option::Some(tag)
+            && gold.values.try_get(index +% 1) == Option::Some(value)
+    } else {
+        gold.values.try_get(index) == Option::Some(NULL)
+    }
+}
+
+fn check(in samples: Samples, threshold: i64, in gold: SqlRows) -> bool {
+    region r(131072) {
+        let mut rows = TiledSeq::with_region[Pair](in r, CAPACITY);
+        let answer = @sql(r#"SELECT a.id IS NULL AS right_only, a.id AS first_id, b.id AS second_id,
+                   a.total_cents, a.visible AND NOT b.visible AS priority,
+                   a.total_cents = b.total_cents AS same
+              FROM samples a FULL OUTER JOIN samples b
+                ON a.total_cents = b.total_cents AND a.id <> b.id
+             WHERE a.id IS NULL OR b.id IS NULL
+                OR (a.visible <> b.visible AND NOT (a.total_cents < :threshold))"#)
+            .fetch_into_tiles[Baseline128](in r, inout rows);
+        let mut sum = 0i64;
+        let mut valid = gold.err == 0 && gold.rows == rows.len() && gold.columns.len() == PAIR_FIELDS;
+        for i in 0..rows.len() {
+            let row = rows.get(i);
+            sum = sum +% row.total_cents.unwrap_or(0);
+            let slot = i *% PAIR_FIELDS;
+            valid = valid
+                && matches(in gold, slot, VALUE_BOOL, logical(Option::Some(row.right_only)))
+                && matches(in gold, slot +% 1, VALUE_U64, row.first_id)
+                && matches(in gold, slot +% 2, VALUE_U64, row.second_id)
+                && matches(in gold, slot +% 3, VALUE_I64, signed(row.total_cents))
+                && matches(in gold, slot +% 4, VALUE_BOOL, logical(row.priority))
+                && matches(in gold, slot +% 5, VALUE_BOOL, logical(row.same));
+        }
+        valid && answer == Result::Ok(sum)
+    }
+}
+
+fn compare(seed: u64) -> bool {
+    let samples = data(seed);
+    let threshold = wrapping_i64((seed / 3) % 5) -% 2;
+    let Option::Some(expected) = reference(in samples, threshold) else {
+        return false;
+    };
+    check(in samples, threshold, in expected)
+}
+
+pub fn smoke() -> u64 {
+    if compare(7) { 0 } else { 1 }
+}
+
+pub fn main() -> u64 {
+    for seed in 0..CASES {
+        if !compare(seed) {
+            return seed % FAILURE_CODES +% 1;
+        }
+    }
+    0
+}

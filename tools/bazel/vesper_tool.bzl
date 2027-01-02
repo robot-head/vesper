@@ -26,6 +26,42 @@ LINK_SEARCH_FLAG = "--link-search"
 # The suffix of an executable file name on Windows.
 WINDOWS_EXE_SUFFIX = ".exe"
 
+def _loom_component_impl(ctx):
+    package = ctx.attr.package[VesperPackageInfo]
+    wit = ctx.file.sandbox_wit
+    output = ctx.outputs.out
+    ctx.actions.run(
+        executable = ctx.file.compiler,
+        arguments = [
+            "build",
+            package.manifest.dirname,
+            "--target",
+            "wasm32-wasip2",
+            "--entry",
+            "loom_step",
+            "--simple",
+            "-o",
+            output.path,
+        ],
+        inputs = depset([wit], transitive = [package.files]),
+        outputs = [output],
+        env = {"VESPER_WASM_SANDBOX_WIT": wit.path},
+        mnemonic = "VesperLoomComponent",
+        progress_message = "Building %s with the shipped compiler" % output.basename,
+    )
+    return [DefaultInfo(files = depset([output]))]
+
+loom_component = rule(
+    implementation = _loom_component_impl,
+    doc = "Build a Loom step with the native compiler's preview 2 backend.",
+    attrs = {
+        "compiler": attr.label(allow_single_file = True, mandatory = True),
+        "package": attr.label(providers = [VesperPackageInfo], mandatory = True),
+        "sandbox_wit": attr.label(allow_single_file = [".wit"], mandatory = True),
+        "out": attr.output(mandatory = True),
+    },
+)
+
 def _vesper_tool_impl(ctx):
     package = ctx.attr.package[VesperPackageInfo]
     # `vesper <tool>` looks for `vesper-<tool>.exe` on Windows

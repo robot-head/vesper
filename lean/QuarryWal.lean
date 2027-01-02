@@ -58,6 +58,22 @@ error.
   the scan has the same pin counts as before.
 * `scan_conserves_page_pins`: the §24.4 statement, the pinned-frame count over
   any frame list is invariant.
+* `fetch_restores_pool`: validation followed by materialization preserves
+  the pool, including on a capacity error.
+
+## 5. Tenant-scoped selection
+
+Filtering each tile independently and concatenating the results preserves
+the selected rows, their order and duplicates for any split into tiles.
+Summing the selected cents modulo the i64 word size gives the same bit
+pattern for every split, including negative amounts and overflow.
+
+## 6. Snapshot visibility across PAX leaves
+
+The visibility cursor records the last row whose visible version has
+been visited, including a tombstone. Carrying it to the next leaf gives
+the same rows as scanning their concatenation. Within a row's versions
+in newest-first order, the first visible version decides its presence.
 -/
 
 namespace Vesper.QuarryWal
@@ -449,6 +465,7 @@ def Pool.pinnedFrameCount (P : Pool) (frames : List Nat) : Nat :=
 
 inductive ScanError where
   | crc (page : Nat)
+  | outputFull
 
 /-- Pin each page, check its CRC, read it, unpin it; on a CRC error unpin and
 stop with the error. Collects values at least `min`. -/
@@ -481,6 +498,49 @@ theorem scan_conserves_page_pins (min : Nat) (P : Pool) (pages frames acc : List
     (scan min P pages acc).1.pinnedFrameCount frames = P.pinnedFrameCount frames := by
   rw [scan_restores_pool]
 
+/-- A page can appear once for each morsel read from that frame. Validate
+the run and count matches before a second traversal of the same snapshot.
+Capacity is the number of free slots in the destination. -/
+noncomputable def fetch (min capacity : Nat) (P : Pool) (pages : List Nat) :
+    Pool × Except ScanError (List Nat) :=
+  let checked := scan min P pages []
+  match checked.2 with
+  | .error e => (checked.1, .error e)
+  | .ok rows =>
+    if capacity < rows.length then (checked.1, .error .outputFull)
+    else if rows.isEmpty then (checked.1, .ok [])
+    else scan min checked.1 pages []
+
+theorem fetch_restores_pool (min capacity : Nat) (P : Pool) (pages : List Nat) :
+    (fetch min capacity P pages).1 = P := by
+  unfold fetch
+  simp only [scan_restores_pool]
+  split
+  · rfl
+  · split
+    · rfl
+    · split
+      · rfl
+      · exact scan_restores_pool min pages P []
+
+theorem fetch_returns_checked_rows (min capacity : Nat) (P : Pool) (pages rows : List Nat)
+    (ok : (scan min P pages []).2 = .ok rows) (fits : rows.length ≤ capacity) :
+    (fetch min capacity P pages).2 = .ok rows := by
+  simp only [fetch, scan_restores_pool, ok, Nat.not_lt.mpr fits, ite_false]
+  cases rows with
+  | nil => rfl
+  | cons => exact ok
+
+theorem fetch_rejects_excess_rows (min capacity : Nat) (P : Pool) (pages rows : List Nat)
+    (ok : (scan min P pages []).2 = .ok rows) (full : capacity < rows.length) :
+    fetch min capacity P pages = (P, .error .outputFull) := by
+  simp [fetch, scan_restores_pool, ok, full]
+
+theorem fetch_propagates_page_error (min capacity page : Nat) (P : Pool) (pages : List Nat)
+    (bad : (scan min P pages []).2 = .error (.crc page)) :
+    fetch min capacity P pages = (P, .error (.crc page)) := by
+  simp [fetch, scan_restores_pool, bad]
+
 /-! ## 5. Tenant-scoped order selection -/
 
 structure OrderRow where
@@ -490,6 +550,34 @@ structure OrderRow where
 def materializeOrders (rows : List OrderRow) (org : Nat) (minCents : Int) : List OrderRow :=
   rows.filter (fun row => decide (row.orgId = org ∧ minCents ≤ row.totalCents))
 
+theorem materialize_tiles_eq (tiles : List (List OrderRow)) (org : Nat) (minCents : Int) :
+    (tiles.map (fun t => materializeOrders t org minCents)).flatten =
+      materializeOrders tiles.flatten org minCents := by
+  induction tiles with
+  | nil => rfl
+  | cons tile rest ih =>
+    simp only [List.map_cons, List.flatten_cons, ih]
+    simp only [materializeOrders, List.filter_append]
+
+/-- The bit pattern of a wrapping i64 sum is its residue modulo 2^64. -/
+private def i64Modulus : Int := 2 ^ 64
+
+def tileRevenue (org : Nat) (minCents : Int) : List (List OrderRow) → Int
+  | [] => 0
+  | tile :: rest =>
+    let cents := ((materializeOrders tile org minCents).map OrderRow.totalCents).sum
+    (cents % i64Modulus + tileRevenue org minCents rest) % i64Modulus
+
+theorem tile_revenue_eq (tiles : List (List OrderRow)) (org : Nat) (minCents : Int) :
+    tileRevenue org minCents tiles =
+      ((materializeOrders tiles.flatten org minCents).map OrderRow.totalCents).sum % i64Modulus := by
+  induction tiles with
+  | nil => rfl
+  | cons tile rest ih =>
+    simp only [tileRevenue, List.flatten_cons, ih]
+    simp only [materializeOrders, List.filter_append, List.map_append, List.sum_append_int,
+      Int.emod_add_emod, Int.add_emod_emod]
+
 theorem fetch_org_revenue_tenant_isolated
     (rows : List OrderRow) (targetOrg : Nat) (minCents : Int) (row : OrderRow) :
     row ∈ materializeOrders rows targetOrg minCents ↔
@@ -498,6 +586,64 @@ theorem fetch_org_revenue_tenant_isolated
 
 theorem selection_checks_both_tenant_and_threshold :
     materializeOrders [⟨1, 100⟩, ⟨2, 200⟩, ⟨1, 50⟩] 1 100 = [⟨1, 100⟩] := rfl
+
+/-! ## 6. Snapshot visibility across PAX leaves -/
+
+/-- A physical version in key order. A value of `none` deletes the row. -/
+structure OrderVersion where
+  rowId : Nat
+  committed : Nat
+  value : Option OrderRow
+
+/-- The cursor and visible rows after admitting a leaf. A version newer
+than the requested timestamp leaves the cursor unchanged. -/
+def visibleOrders (stamp : Nat) (cursor : Option Nat) :
+    List OrderVersion → Option Nat × List OrderRow
+  | [] => (cursor, [])
+  | v :: vs =>
+    if v.committed ≤ stamp ∧ cursor ≠ some v.rowId then
+      let rest := visibleOrders stamp (some v.rowId) vs
+      (rest.1, v.value.toList ++ rest.2)
+    else visibleOrders stamp cursor vs
+
+theorem snapshot_pages_eq (stamp : Nat) (cursor : Option Nat) (a b : List OrderVersion) :
+    visibleOrders stamp cursor (a ++ b) =
+      let first := visibleOrders stamp cursor a
+      let second := visibleOrders stamp first.1 b
+      (second.1, first.2 ++ second.2) := by
+  induction a generalizing cursor with
+  | nil => simp [visibleOrders]
+  | cons v vs ih =>
+    simp only [List.cons_append, visibleOrders]
+    split <;> simp [ih, List.append_assoc]
+
+private theorem visible_seen (stamp key : Nat) (versions : List OrderVersion)
+    (same : ∀ v ∈ versions, v.rowId = key) :
+    visibleOrders stamp (some key) versions = (some key, []) := by
+  induction versions with
+  | nil => rfl
+  | cons v vs ih =>
+    simp only [List.forall_mem_cons] at same
+    simp [visibleOrders, same.1, ih same.2]
+
+/-- For a single key, a visible tombstone consumes the run just as a
+visible order does. Only the latter contributes a row to the query. -/
+theorem first_visible_version (stamp key : Nat) (cursor : Option Nat)
+    (versions : List OrderVersion) (fresh : cursor ≠ some key)
+    (same : ∀ v ∈ versions, v.rowId = key) :
+    (visibleOrders stamp cursor versions).2 =
+      ((versions.find? (fun v => decide (v.committed ≤ stamp))).bind OrderVersion.value).toList := by
+  induction versions with
+  | nil => rfl
+  | cons v vs ih =>
+    simp only [List.forall_mem_cons] at same
+    by_cases h : v.committed ≤ stamp
+    · simp [visibleOrders, h, same.1, fresh, visible_seen stamp key vs same.2]
+    · simp [visibleOrders, h, ih same.2]
+
+theorem tombstone_masks_older_orders :
+    visibleOrders 5 none [⟨7, 6, some ⟨1, 500⟩⟩, ⟨7, 5, none⟩, ⟨7, 2, some ⟨1, 100⟩⟩,
+      ⟨8, 4, some ⟨2, 200⟩⟩] = (some 8, [⟨2, 200⟩]) := rfl
 
 private def corruptPool : Pool := ⟨fun _ => 1, (· == 2), fun _ => 100⟩
 
@@ -516,3 +662,14 @@ end Vesper.QuarryWal
 #print axioms Vesper.QuarryWal.no_steal_needs_no_undo
 #print axioms Vesper.QuarryWal.scan_restores_pool
 #print axioms Vesper.QuarryWal.scan_conserves_page_pins
+#print axioms Vesper.QuarryWal.fetch_restores_pool
+#print axioms Vesper.QuarryWal.fetch_returns_checked_rows
+#print axioms Vesper.QuarryWal.fetch_rejects_excess_rows
+#print axioms Vesper.QuarryWal.fetch_propagates_page_error
+#print axioms Vesper.QuarryWal.materialize_tiles_eq
+#print axioms Vesper.QuarryWal.tile_revenue_eq
+#print axioms Vesper.QuarryWal.fetch_org_revenue_tenant_isolated
+#print axioms Vesper.QuarryWal.snapshot_pages_eq
+#print axioms Vesper.QuarryWal.first_visible_version
+#print axioms Vesper.QuarryWal.tombstone_masks_older_orders
+#print axioms Vesper.QuarryWal.corrupt_scan_releases_pin_and_discards_rows

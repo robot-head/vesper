@@ -1,0 +1,81 @@
+use @vesper/sql::{DbError, InlineStr, compare_text, empty_text, sql_text};
+
+// A decoded PAX page. Its columns stay borrowed throughout the query.
+struct Orders {
+    order_id: ChunkSeq[u64],
+    org_id: ChunkSeq[u64],
+    total_cents: ChunkSeq[i64],
+    created_epoch_s: ChunkSeq[u64],
+    customer_ref: ChunkSeq[InlineStr],
+}
+
+copy struct OrgReadCap {
+    org_id: u64,
+}
+
+tiled(16) copy struct TenantOrderSummary {
+    hot order_id: u64,
+    hot org_id: u64,
+    hot total_cents: i64,
+    hot created_epoch_s: u64,
+    cold customer_ref: InlineStr[32],
+}
+
+const TENANT: u64 = 7;
+const OTHER: u64 = 12;
+const FIRST_ORDER: u64 = 1000;
+const EPOCH: u64 = 1700000000;
+const ROWS: u64 = 35;
+
+fn fetch_org_revenue[P: IsaProfile](
+    in orders: Orders,
+    org_grant: OrgReadCap,
+    min_cents: i64,
+) -> Result[(i64, u64), DbError] eff [Isa[P]] {
+    Region::scoped(128 .kib(), |cap q_arena| {
+        let mut rows = TiledSeq::with_region[TenantOrderSummary](in q_arena, 1024);
+        // @sql("SELECT not_a_column FROM a_comment")
+        let sum = @sql(
+            "SELECT order_id, org_id, total_cents, created_epoch_s, customer_ref\n             FROM orders\n             WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents"
+        ).fetch_into_tiles[P](in q_arena, inout rows)?;
+        let mut valid = true;
+        for i in 0..rows.len() {
+            let row = rows.get(i);
+            let index = row.order_id -% FIRST_ORDER;
+            if row.org_id != org_grant.org_id || row.total_cents < min_cents
+                || row.created_epoch_s != EPOCH +% index
+                || compare_text(row.customer_ref, sql_text(in "buyer").unwrap_or(empty_text())) != 0 {
+                valid = false;
+            }
+        }
+        if valid { Result::Ok((sum, rows.len())) } else { Result::Err(DbError::SqlInvalidColumns) }
+    })
+}
+
+fn main() -> u64 {
+    let mut orders = Orders {
+        order_id: ChunkSeq::new[u64](),
+        org_id: ChunkSeq::new[u64](),
+        total_cents: ChunkSeq::new[i64](),
+        created_epoch_s: ChunkSeq::new[u64](),
+        customer_ref: ChunkSeq::new[InlineStr](),
+    };
+    for i in 0..ROWS {
+        orders.order_id.push(FIRST_ORDER +% i);
+        orders.org_id.push(if i % 2 == 0 { TENANT } else { OTHER });
+        orders.total_cents.push(wrapping_i64(i));
+        orders.created_epoch_s.push(EPOCH +% i);
+        orders.customer_ref.push(sql_text(in "buyer").unwrap_or(empty_text()));
+    }
+    let grant = OrgReadCap { org_id: TENANT };
+    if Isa::supported[Baseline128]() {
+        // Even totals from 10 through 34 include the inclusive boundary
+        // and the last partial tile.
+        match fetch_org_revenue[Baseline128](in orders, grant, 10) {
+            Result::Ok((sum, count)) => if sum == 286 && count == 13 { 0 } else { 1 },
+            Result::Err(_) => 2,
+        }
+    } else {
+        3
+    }
+}

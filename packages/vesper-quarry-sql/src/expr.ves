@@ -1,0 +1,231 @@
+//! Straight-line evaluation of a typed Quarry expression. Nullable
+//! intermediates use Option. No value is unwrapped outside its validity
+//! guard and only SQL TRUE admits a row.
+use @vesper/ast::text::push_string_literal;
+use @vesper/quarry::compile::{
+    CMP_EQ,
+    CMP_GE,
+    CMP_GT,
+    CMP_LE,
+    CMP_LT,
+    CMP_NE,
+    Expression,
+    SQL_BOOL,
+    SQL_BYTES,
+    SQL_I64,
+    SQL_TEXT,
+    Term,
+    expression,
+};
+use @vesper/sql::INLINE_BYTES;
+use self::layout::Scalar;
+use self::writer::{Context, Writer};
+
+pub fn read(in ctx: Context, id: u64) -> Expression {
+    // Every id originates in compile_sql or an operand of that plan.
+    expression(in ctx.query, id)
+        .unwrap_or(Expression { ty: SQL_BOOL, nullable: true, term: Term::SqlNull })
+}
+
+pub fn literal(inout w.{code, problem}: Writer, ty: u64, value: u64) {
+    if ty == SQL_I64 {
+        // Includes i64::MIN without an overflowing positive literal.
+        w.put(in "wrapping_i64(");
+        w.number(value);
+        w.put(in "u64)");
+    } else if value == 0 {
+        w.put(in "false");
+    } else {
+        w.put(in "true");
+    }
+}
+
+fn comparison(inout w.{code, problem}: Writer, op: u64) {
+    if op == CMP_EQ {
+        w.put(in " == ");
+    } else if op == CMP_NE {
+        w.put(in " != ");
+    } else if op == CMP_LT {
+        w.put(in " < ");
+    } else if op == CMP_LE {
+        w.put(in " <= ");
+    } else if op == CMP_GT {
+        w.put(in " > ");
+    } else if op == CMP_GE {
+        w.put(in " >= ");
+    } else {
+        w.fail(in "invalid comparison");
+    }
+}
+
+fn operand(inout w: Writer, in ctx: Context, id: u64) {
+    let v = read(in ctx, id);
+    if v.ty == SQL_BOOL {
+        w.put(in "(if ");
+    }
+    w.id(in "v", id);
+    if v.nullable {
+        w.put(in ".unwrap_or(");
+        w.fallback(v.ty);
+        w.put(in ")");
+    }
+    if v.ty == SQL_BOOL {
+        w.put(in " { 1u64 } else { 0u64 })");
+    }
+}
+
+fn compare(inout w: Writer, in ctx: Context, op: u64, a: u64, b: u64) {
+    let x = read(in ctx, a);
+    let y = read(in ctx, b);
+    if x.nullable || y.nullable {
+        w.put(in "if ");
+        if x.nullable {
+            w.template(in "$v#.is_some()", a);
+        }
+        if x.nullable && y.nullable {
+            w.put(in " && ");
+        }
+        if y.nullable {
+            w.template(in "$v#.is_some()", b);
+        }
+        w.put(in " { Option::Some(");
+    }
+    if x.ty == SQL_TEXT || x.ty == SQL_BYTES {
+        if x.ty == SQL_TEXT {
+            w.put(in "@vesper/sql::compare_text(");
+        } else {
+            w.put(in "@vesper/sql::compare_bytes(");
+        }
+        operand(inout w, in ctx, a);
+        w.put(in ", ");
+        operand(inout w, in ctx, b);
+        w.put(in ")");
+        comparison(inout w, op);
+        w.put(in "0i64");
+    } else {
+        operand(inout w, in ctx, a);
+        comparison(inout w, op);
+        operand(inout w, in ctx, b);
+    }
+    if x.nullable || y.nullable {
+        w.put(in ") } else { Option::None }");
+    }
+}
+
+fn as_option(inout w: Writer, in ctx: Context, id: u64) {
+    let wrap = !read(in ctx, id).nullable;
+    if wrap {
+        w.put(in "Option::Some(");
+    }
+    w.id(in "v", id);
+    if wrap {
+        w.put(in ")");
+    }
+}
+
+fn boolean(inout w: Writer, in ctx: Context, a: u64, b: u64, both: bool, nullable: bool) {
+    if nullable {
+        if both {
+            w.put(in "@vesper/sql::sql_and(");
+        } else {
+            w.put(in "@vesper/sql::sql_or(");
+        }
+        as_option(inout w, in ctx, a);
+        w.put(in ", ");
+        as_option(inout w, in ctx, b);
+        w.put(in ")");
+    } else {
+        w.id(in "v", a);
+        if both {
+            w.put(in " && ");
+        } else {
+            w.put(in " || ");
+        }
+        w.id(in "v", b);
+    }
+}
+
+fn column(inout w: Writer, in ctx: Context, binding: u64, slot: u64, nullable: bool) {
+    let Option::Some(field) = ctx.query.fields.try_get(slot) else {
+        w.fail(in "invalid slot");
+        return;
+    };
+    w.template(in "$col#.try_get(", ctx.physical_slot(binding, slot));
+    w.template(in "$row#)", binding);
+    // An absent side of an outer join is represented by a position
+    // outside every column. try_get already provides null extension
+    // for non-nullable columns. Nullable storage needs one flatten.
+    if field.nullable {
+        w.put(in ".unwrap_or(Option::None)");
+    } else if !nullable {
+        w.put(in ".unwrap_or(");
+        w.fallback(field.ty);
+        w.put(in ")");
+    }
+}
+
+pub fn value(inout w: Writer, in ctx: Context, id: u64) {
+    let node = read(in ctx, id);
+    match node.term {
+        Term::SqlCompare(_, a, b) | Term::SqlAnd(a, b) | Term::SqlOr(a, b) => {
+            value(inout w, in ctx, a);
+            if w.problem.is_empty() {
+                value(inout w, in ctx, b);
+            }
+        },
+        Term::SqlNot(a) | Term::SqlIsNull(_, a) => value(inout w, in ctx, a),
+        _ => (),
+    }
+    w.template(in "let $v#: ", id);
+    w.scalar(Scalar { ty: node.ty, nullable: node.nullable });
+    w.put(in " = ");
+    match node.term {
+        Term::SqlColumn(binding, slot) => column(inout w, in ctx, binding, slot, node.nullable),
+        Term::SqlParameter(name) => w.capture(in ctx, name),
+        Term::SqlScalar(v) => literal(inout w, node.ty, v),
+        Term::SqlText(s) => {
+            if s.end -% s.start > INLINE_BYTES {
+                w.fail(in "inline SQL text exceeds 32 bytes");
+                return;
+            }
+            w.put(in "@vesper/sql::sql_text(in ");
+            push_string_literal(inout w.code, in ctx.query.pool[s.start..s.end]);
+            w.put(in ").unwrap_or(@vesper/sql::empty_text())");
+        },
+        Term::SqlNull => w.put(in "Option::None"),
+        Term::SqlCompare(op, a, b) => compare(inout w, in ctx, op, a, b),
+        Term::SqlAnd(a, b) => boolean(inout w, in ctx, a, b, true, node.nullable),
+        Term::SqlOr(a, b) => boolean(inout w, in ctx, a, b, false, node.nullable),
+        Term::SqlNot(a) => {
+            if node.nullable {
+                w.template(in "@vesper/sql::sql_not($v#)", a);
+            } else {
+                w.template(in "!$v#", a);
+            }
+        },
+        Term::SqlIsNull(negated, a) => {
+            if read(in ctx, a).nullable {
+                w.id(in "v", a);
+                if negated {
+                    w.put(in ".is_some()");
+                } else {
+                    w.put(in ".is_none()");
+                }
+            } else if negated {
+                w.put(in "true");
+            } else {
+                w.put(in "false");
+            }
+        },
+    }
+    w.put(in ";\n");
+}
+
+pub fn guard(inout w: Writer, in ctx: Context, id: u64) {
+    value(inout w, in ctx, id);
+    w.template(in "if !$v#", id);
+    if read(in ctx, id).nullable {
+        w.put(in ".unwrap_or(false)");
+    }
+    w.put(in " { continue; }\n");
+}

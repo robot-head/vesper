@@ -1,0 +1,336 @@
+//! Share immutable input columns, then saturate legal orders of adjacent
+//! inner joins. Sharing a physical read leaves its aliases' predicates,
+//! null extension and row positions independent.
+use @vesper/egraph::graph::{EGraph, egraph_new};
+use @vesper/quarry::compile::{JOIN_INNER, Query, Term, expression};
+
+// A window of six joins has at most 64 prefix classes and 192 extensions.
+// Bound the guest's work even on the maximum-size FROM list.
+const WINDOW: u64 = 6;
+const BASE: u32 = 0;
+const EXTEND: u32 = 1;
+const MISSING: u32 = 4294967295;
+const WORST: u64 = 18446744073709551615;
+
+// The projection graph describes buffers before predicate evaluation.
+// Project(slot, Alias(i)) and Project(slot, Table(t)) become congruent
+// when the binding refers to t. The first binding loads exactly the
+// union of the columns demanded through any of its aliases.
+const TABLE: u32 = 0;
+const ALIAS: u32 = 1;
+const PROJECT: u32 = 2;
+
+fn mark(in q: Query, id: u64, inout used: ChunkSeq[bool]) {
+    let Option::Some(node) = expression(in q, id) else {
+        return;
+    };
+    match node.term {
+        Term::SqlColumn(_, slot) => {
+            used.try_set(slot, true);
+        },
+        Term::SqlCompare(_, a, b) => {
+            mark(in q, a, inout used);
+            mark(in q, b, inout used);
+        },
+        Term::SqlAnd(a, b) => {
+            mark(in q, a, inout used);
+            mark(in q, b, inout used);
+        },
+        Term::SqlOr(a, b) => {
+            mark(in q, a, inout used);
+            mark(in q, b, inout used);
+        },
+        Term::SqlNot(a) => mark(in q, a, inout used),
+        Term::SqlIsNull(_, a) => mark(in q, a, inout used),
+        _ => (),
+    }
+}
+
+pub fn project_scans(in q: Query) -> (ChunkSeq[bool], ChunkSeq[u64]) {
+    let mut used = ChunkSeq::new[bool]();
+    used.resize(q.fields.len(), false);
+    for output in q.outputs.as_slice() {
+        mark(in q, output.expr, inout used);
+    }
+    for cond in q.conditions.as_slice() {
+        mark(in q, cond, inout used);
+    }
+    for rel in q.relations.as_slice() {
+        if let Option::Some(on) = rel.on {
+            mark(in q, on, inout used);
+        }
+    }
+    let sources = scan_sources(in q, inout used);
+    (used, sources)
+}
+
+fn scan_sources(in q: Query, inout used: ChunkSeq[bool]) -> ChunkSeq[u64] {
+    let mut sources = ChunkSeq::new[u64]();
+    if q.relations.len() == 1 {
+        return sources;
+    }
+    let mut arities = ChunkSeq::new[u8]();
+    arities.push(0);
+    arities.push(0);
+    arities.push(1);
+    let mut graph = egraph_new(in arities);
+    for i in 0..q.relations.len() {
+        let Option::Some(rel) = q.relations.try_get(i) else {
+            continue;
+        };
+        let table = graph.add(TABLE, wrapping_i64(rel.table.start), 0, 0);
+        let alias = graph.add(ALIAS, wrapping_i64(i), 0, 0);
+        for slot in rel.fields.start..rel.fields.end {
+            if used.try_get(slot) == Option::Some(true) {
+                graph.add(PROJECT, wrapping_i64(slot -% rel.fields.start), alias, 0);
+            }
+        }
+        graph.union(table, alias);
+    }
+    graph.rebuild();
+    let mut owners = ChunkSeq::new[Option[u64]]();
+    owners.resize(graph.raw_len(), Option::None);
+    for i in 0..q.relations.len() {
+        let binding = graph.lookup(ALIAS, wrapping_i64(i), 0, 0);
+        let key = widen_u64(binding);
+        if let Option::Some(Option::Some(first)) = owners.try_get(key) {
+            sources.push(first);
+            continue;
+        }
+        owners.try_set(key, Option::Some(i));
+        sources.push(i);
+        if let Option::Some(rel) = q.relations.try_get(i) {
+            for slot in rel.fields.start..rel.fields.end {
+                let column = wrapping_i64(slot -% rel.fields.start);
+                if graph.lookup(PROJECT, column, binding, 0) != MISSING {
+                    used.try_set(slot, true);
+                }
+            }
+        }
+    }
+    sources
+}
+
+fn bit(i: u64) -> u64 {
+    wrapping_shl_u64(1, wrapping_u32(i))
+}
+
+fn references(in q: Query, id: u64) -> u64 {
+    let Option::Some(e) = expression(in q, id) else {
+        return WORST;
+    };
+    match e.term {
+        Term::SqlColumn(table, _) => bit(table),
+        Term::SqlCompare(_, a, b) | Term::SqlAnd(a, b) | Term::SqlOr(a, b) => {
+            references(in q, a) | references(in q, b)
+        },
+        Term::SqlNot(a) | Term::SqlIsNull(_, a) => references(in q, a),
+        _ => 0,
+    }
+}
+
+copy struct Step {
+    needs: u64,
+    score: u64,
+}
+
+fn steps(in q: Query, start: u64, end: u64) -> ChunkSeq[Step] {
+    let mut result = ChunkSeq::new[Step]();
+    for i in start..end {
+        let Option::Some(rel) = q.relations.try_get(i) else {
+            break;
+        };
+        let mut used: u64 = 0;
+        if let Option::Some(on) = rel.on {
+            used = references(in q, on);
+        }
+        for j in rel.filters.start..rel.filters.end {
+            if let Option::Some(id) = q.conditions.try_get(j) {
+                used = used | references(in q, id);
+            }
+        }
+        let others = used & ~bit(i);
+        let connected = if others == 0 { 0u64 } else { 1u64 };
+        // No row statistics are available offline. Prefer a connected
+        // join and scans with more pushed restrictions. Break ties in
+        // source order so equally ranked plans stay deterministic.
+        result.push(Step {
+            needs: wrapping_shr_u64(others, wrapping_u32(start)),
+            score: connected +% (rel.predicates.end -% rel.predicates.start),
+        });
+    }
+    result
+}
+
+// Extend every reachable prefix with each available relation. Union
+// the alternatives only when every referenced binding is in scope.
+fn saturate(inout graph: EGraph, in plan: Slice[Step]) -> ChunkSeq[u32] {
+    let mut roots = ChunkSeq::new[u32]();
+    roots.push(graph.add(BASE, 0, 0, 0));
+    for set in 1..bit(plan.len()) {
+        let mut root = MISSING;
+        for i in 0..plan.len() {
+            let Option::Some(step) = plan.try_get(i) else {
+                continue;
+            };
+            if (set & bit(i)) == 0 || (step.needs & set) != step.needs {
+                continue;
+            }
+            let prior = roots.try_get(set & ~bit(i)).unwrap_or(MISSING);
+            if prior == MISSING {
+                continue;
+            }
+            let node = graph.add(EXTEND, wrapping_i64(i), prior, 0);
+            if root == MISSING {
+                root = node;
+            } else {
+                graph.union(root, node);
+            }
+        }
+        roots.push(root);
+    }
+    graph.rebuild();
+    roots
+}
+
+copy struct Choice {
+    cost: u64,
+    last: u64,
+    prior: u32,
+}
+
+// Removing a bit always gives an earlier prefix. A single forward
+// pass over the rebuilt classes therefore suffices for extraction.
+fn extract(in graph: EGraph, in plan: Slice[Step], in roots: Slice[u32]) -> ChunkSeq[Choice] {
+    let unset = Choice { cost: WORST, last: 0, prior: MISSING };
+    let mut best = ChunkSeq::new[Choice]();
+    best.resize(graph.raw_len(), unset);
+    for set in 0..roots.len() {
+        let id = roots.try_get(set).unwrap_or(MISSING);
+        if id == MISSING {
+            continue;
+        }
+        let class = graph.find(id);
+        let begin = graph.class_start(class);
+        let mut winner = unset;
+        for node in begin..begin +% graph.class_len(class) {
+            if graph.node_op(node) == BASE {
+                winner = Choice { cost: 0, last: 0, prior: MISSING };
+                continue;
+            }
+            let prior = graph.find(graph.node_child(node, 0));
+            let child = best.try_get(widen_u64(prior)).unwrap_or(unset);
+            let last = wrapping_u64(graph.node_data(node));
+            let Option::Some(step) = plan.try_get(last) else {
+                continue;
+            };
+            if child.cost == WORST {
+                continue;
+            }
+            let cost = child.cost +% widen_u64(count_ones_u64(set)) *% step.score;
+            if cost < winner.cost || (cost == winner.cost && last > winner.last) {
+                winner = Choice { cost, last, prior };
+            }
+        }
+        best.try_set(widen_u64(class), winner);
+    }
+    best
+}
+
+fn reorder(in q: Query, start: u64, end: u64, inout order: ChunkSeq[u64]) {
+    let plan = steps(in q, start, end);
+    let mut arities = ChunkSeq::new[u8]();
+    arities.push(0);
+    arities.push(1);
+    let mut graph = egraph_new(in arities);
+    let roots = saturate(inout graph, in plan.as_slice());
+    let best = extract(in graph, in plan.as_slice(), in roots.as_slice());
+    let mut current = roots.try_get(roots.len() -% 1).unwrap_or(MISSING);
+    let mut selected = ChunkSeq::new[u64]();
+    while selected.len() < end -% start && current != MISSING {
+        let Option::Some(choice) = best.try_get(widen_u64(graph.find(current))) else {
+            return;
+        };
+        if choice.cost == WORST {
+            return;
+        }
+        selected.push(start +% choice.last);
+        current = choice.prior;
+    }
+    if selected.len() == end -% start {
+        for i in start..end {
+            order.try_set(i, selected.try_get(end -% i -% 1).unwrap_or(i));
+        }
+    }
+}
+
+pub fn join_order(in q: Query) -> ChunkSeq[u64] {
+    let mut order = ChunkSeq::new[u64]();
+    let n = q.relations.len();
+    if n == 1 {
+        return order;
+    }
+    for i in 0..n {
+        order.push(i);
+    }
+    // The first scan is fixed. Never commute a join past a null
+    // extension or change which side supplies unmatched rows.
+    let mut start: u64 = 1;
+    while start < n {
+        let mut end = start;
+        while end < n && end -% start < WINDOW {
+            let Option::Some(rel) = q.relations.try_get(end) else {
+                break;
+            };
+            if rel.kind != JOIN_INNER {
+                break;
+            }
+            end = end +% 1;
+        }
+        if end -% start > 1 {
+            reorder(in q, start, end, inout order);
+        }
+        start = if end == start { start +% 1 } else { end };
+    }
+    order
+}
+
+test {
+    // @case selective("JOIN t b ON TRUE JOIN t c ON a.id = c.id WHERE c.id = 1", 2)
+    // @case uses_prior("JOIN t b ON TRUE JOIN t c ON b.id = c.id WHERE c.id = 1", 1)
+    // @case residual("JOIN t b ON TRUE JOIN t c ON a.id = c.id WHERE b.id = c.id AND c.id = 1", 1)
+    // @case left_barrier("LEFT JOIN t b ON TRUE JOIN t c ON a.id = c.id WHERE c.id = 1", 1)
+    // @case right_barrier("JOIN t b ON TRUE RIGHT JOIN t c ON a.id = c.id WHERE c.id = 1", 1)
+    // @case full_barrier("JOIN t b ON TRUE FULL JOIN t c ON a.id = c.id WHERE c.id = 1", 1)
+    // @case stable_order("JOIN t b ON a.id = b.id JOIN t c ON a.id = c.id", 1)
+    fn test_orders(in tail: Str, first: u64) -> bool {
+        let mut catalog = @vesper/quarry::sql::sql_catalog(0);
+        let ddl = "CREATE TABLE t(id I64 NOT NULL)";
+        let limits = @vesper/quarry::sql::sql_default_limits();
+        let Result::Ok(_) = @vesper/quarry::sql::sql_migrate(
+            inout catalog,
+            0,
+            in ddl.as_bytes(),
+            limits,
+        ) else {
+            return false;
+        };
+        let mut sql = String::new();
+        sql.push_str(in "SELECT a.id FROM t a ");
+        sql.push_str(in tail);
+        let params = @vesper/quarry::sql::sql_params();
+        let Result::Ok(q) = @vesper/quarry::compile::compile_sql(
+            in catalog,
+            in sql.as_bytes(),
+            in params,
+            limits,
+        ) else {
+            return false;
+        };
+        let order = join_order(in q);
+        order.len() == 3
+            && order.try_get(0) == Option::Some(0)
+            && order.try_get(1) == Option::Some(first)
+            && order.try_get(2) == Option::Some(3 -% first)
+    }
+}

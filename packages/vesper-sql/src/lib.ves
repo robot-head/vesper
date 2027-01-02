@@ -1,0 +1,307 @@
+//! Allocation-free values and three-valued logic for Quarry's `@sql` operators.
+//! The macro runs in Forge. Application code needs only this runtime.
+
+pub copy enum DbError {
+    SqlInvalidColumns,
+    SqlNonFinite,
+    SqlOutputFull,
+    SqlScratchFull,
+    SqlWorkLimit,
+    SqlCorruptPage,
+    SqlPageUnavailable,
+    SqlInlineOverflow,
+    SqlUnsupportedIsa,
+}
+
+pub const INLINE_BYTES: u64 = 32;
+pub const TILE_WIDTH: u64 = 16;
+pub const WORD_BYTES: u64 = 8;
+const BITS_PER_BYTE: u32 = 8;
+
+pub fn tile_end(size: u64, base: u64) -> u64 {
+    if base >= size || size -% base < TILE_WIDTH {
+        size
+    } else {
+        base +% TILE_WIDTH
+    }
+}
+
+// Constrain the receiver of each generated as_slice() to the built-in
+// column type. A user-defined accessor cannot introduce extra effects.
+pub fn column_len[T: mod copy](in column: ChunkSeq[T]) -> u64 {
+    column.len()
+}
+
+// Four big-endian words preserve lexicographic order, including any
+// embedded zero bytes. The length breaks ties on zero-padded prefixes.
+pub copy struct InlineBytes {
+    a: u64,
+    b: u64,
+    c: u64,
+    d: u64,
+    len: u64,
+}
+
+pub copy struct InlineStr {
+    data: InlineBytes,
+}
+
+pub fn label_word(in src: Slice[u8], start: u64) -> u64 {
+    if start >= src.len() {
+        return 0;
+    }
+    let mut v: u64 = 0;
+    for i in 0..WORD_BYTES {
+        v = wrapping_shl_u64(v, BITS_PER_BYTE) | widen_u64(src.try_get(start +% i).unwrap_or(0));
+    }
+    v
+}
+
+pub fn sql_bytes(in src: Slice[u8]) -> Option[InlineBytes] {
+    if src.len() > INLINE_BYTES {
+        return Option::None;
+    }
+    Option::Some(InlineBytes {
+        a: label_word(in src, 0),
+        b: label_word(in src, WORD_BYTES),
+        c: label_word(in src, WORD_BYTES *% 2),
+        d: label_word(in src, WORD_BYTES *% 3),
+        len: src.len(),
+    })
+}
+
+pub fn sql_text(in src: Str) -> Option[InlineStr] {
+    let data = sql_bytes(in src.as_bytes())?;
+    Option::Some(InlineStr { data })
+}
+
+const CONTINUATION_MIN: u8 = 0x80;
+const CONTINUATION_MAX: u8 = 0xbf;
+const TWO_BYTE_MIN: u8 = 0xc2;
+const THREE_BYTE_MIN: u8 = 0xe0;
+const THREE_BYTE_SECOND_MIN: u8 = 0xa0;
+const SURROGATE_PREFIX: u8 = 0xed;
+const BEFORE_SURROGATES: u8 = 0x9f;
+const FOUR_BYTE_MIN: u8 = 0xf0;
+const FOUR_BYTE_SECOND_MIN: u8 = 0x90;
+const FOUR_BYTE_MAX: u8 = 0xf4;
+const FOUR_BYTE_SECOND_MAX: u8 = 0x8f;
+
+// Check the raw-byte constructor independently of page admission. The
+// first continuation excludes overlong forms, surrogates and non-scalars.
+// Neither the check nor the copy constructs an intermediate heap String.
+pub fn validated_text(in src: Slice[u8]) -> Option[InlineStr] {
+    let data = sql_bytes(in src)?;
+    let mut left = 0u64;
+    let mut lo = CONTINUATION_MIN;
+    let mut hi = CONTINUATION_MAX;
+    for byte in src {
+        if left != 0 {
+            if byte < lo || byte > hi {
+                return Option::None;
+            }
+            left = left -% 1;
+            lo = CONTINUATION_MIN;
+            hi = CONTINUATION_MAX;
+        } else if byte >= CONTINUATION_MIN {
+            if byte < TWO_BYTE_MIN || byte > FOUR_BYTE_MAX {
+                return Option::None;
+            }
+            if byte < THREE_BYTE_MIN {
+                left = 1;
+            } else if byte < FOUR_BYTE_MIN {
+                left = 2;
+                if byte == THREE_BYTE_MIN {
+                    lo = THREE_BYTE_SECOND_MIN;
+                } else if byte == SURROGATE_PREFIX {
+                    hi = BEFORE_SURROGATES;
+                }
+            } else {
+                left = 3;
+                if byte == FOUR_BYTE_MIN {
+                    lo = FOUR_BYTE_SECOND_MIN;
+                } else if byte == FOUR_BYTE_MAX {
+                    hi = FOUR_BYTE_SECOND_MAX;
+                }
+            }
+        }
+    }
+    if left != 0 {
+        return Option::None;
+    }
+    Option::Some(InlineStr { data })
+}
+
+pub fn empty_bytes() -> InlineBytes {
+    InlineBytes { a: 0, b: 0, c: 0, d: 0, len: 0 }
+}
+
+pub fn empty_text() -> InlineStr {
+    InlineStr { data: empty_bytes() }
+}
+
+const EXPONENT: u64 = 0x7ff0000000000000;
+
+pub fn finite(x: f64) -> bool {
+    (to_bits_f64(x) & EXPONENT) != EXPONENT
+}
+
+impl InlineStr {
+    pub fn bytes(self) -> InlineBytes {
+        self.data
+    }
+
+    pub fn len(self) -> u64 {
+        self.data.len
+    }
+}
+
+impl InlineBytes {
+    pub fn len(self) -> u64 {
+        self.len
+    }
+
+    pub fn byte(self, i: u64) -> Option[u8] {
+        if i >= self.len {
+            return Option::None;
+        }
+        let w = match i / WORD_BYTES {
+            0 => self.a,
+            1 => self.b,
+            2 => self.c,
+            _ => self.d,
+        };
+        let shift = wrapping_u32(WORD_BYTES -% 1 -% (i % WORD_BYTES)) *% BITS_PER_BYTE;
+        Option::Some(wrapping_u8(wrapping_shr_u64(w, shift)))
+    }
+}
+
+fn order(a: u64, b: u64) -> i64 {
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn compare_bytes(a: InlineBytes, b: InlineBytes) -> i64 {
+    if a.a != b.a {
+        order(a.a, b.a)
+    } else if a.b != b.b {
+        order(a.b, b.b)
+    } else if a.c != b.c {
+        order(a.c, b.c)
+    } else if a.d != b.d {
+        order(a.d, b.d)
+    } else {
+        order(a.len, b.len)
+    }
+}
+
+pub fn compare_text(a: InlineStr, b: InlineStr) -> i64 {
+    compare_bytes(a.data, b.data)
+}
+
+// NULL is unknown. Only TRUE passes a WHERE or ON predicate.
+pub fn sql_and(a: Option[bool], b: Option[bool]) -> Option[bool] {
+    if a == Option::Some(false) || b == Option::Some(false) {
+        Option::Some(false)
+    } else if a.is_none() || b.is_none() {
+        Option::None
+    } else {
+        Option::Some(true)
+    }
+}
+
+pub fn sql_or(a: Option[bool], b: Option[bool]) -> Option[bool] {
+    if a == Option::Some(true) || b == Option::Some(true) {
+        Option::Some(true)
+    } else if a.is_none() || b.is_none() {
+        Option::None
+    } else {
+        Option::Some(false)
+    }
+}
+
+pub fn sql_not(a: Option[bool]) -> Option[bool] {
+    Option::Some(!a?)
+}
+
+test {
+    fn test_inline_utf8() -> bool {
+        let text = "Zß水🍵";
+        let truncated = [240u8, 144, 128];
+        let overlong = [224u8, 159, 191];
+        let surrogate = [237u8, 160, 128];
+        let last = [244u8, 143, 191, 191];
+        let too_large = [244u8, 144, 128, 128];
+        let bad_continuation = [194u8, 32];
+        let overlong_null = [192u8, 128];
+        validated_text(in text.as_bytes()) == sql_text(in text)
+            && validated_text(in truncated[0..3]).is_none()
+            && validated_text(in overlong[0..3]).is_none()
+            && validated_text(in surrogate[0..3]).is_none()
+            && validated_text(in last[0..4]).is_some()
+            && validated_text(in too_large[0..4]).is_none()
+            && validated_text(in bad_continuation[0..2]).is_none()
+            && validated_text(in overlong_null[0..2]).is_none()
+            && label_word(in text.as_bytes(), 18446744073709551615) == 0
+    }
+
+    fn test_inline() -> bool {
+        let text = "abcdefghijklmnopqrstuvwx12345678";
+        let Option::Some(a) = sql_text(in text) else {
+            return false;
+        };
+        let Option::Some(b) = sql_text(in "abcdefghijklmnopqrstuvwx12345677") else {
+            return false;
+        };
+        for i in 0..a.len() {
+            if a.bytes().byte(i) != text.as_bytes().try_get(i) {
+                return false;
+            }
+        }
+        a.bytes().byte(a.len()).is_none()
+            && compare_text(a, a) == 0
+            && compare_text(a, b) > 0
+            && sql_text(in "abcdefghijklmnopqrstuvwx123456789").is_none()
+    }
+
+    fn test_unknown_truth() -> bool {
+        let t = Option::Some(true);
+        let f = Option::Some(false);
+        let n: Option[bool] = Option::None;
+        sql_and(t, n) == n
+            && sql_and(f, n) == f
+            && sql_or(t, n) == t
+            && sql_or(f, n) == n
+            && sql_not(n) == n
+            && sql_not(t) == f
+    }
+
+    fn test_zero_bytes_are_significant() -> bool {
+        let a = [65u8, 0, 0];
+        let b = [65u8, 0, 1];
+        let x = sql_bytes(in a[0..1]).unwrap_or(empty_bytes());
+        let y = sql_bytes(in a[0..3]).unwrap_or(empty_bytes());
+        let z = sql_bytes(in b[0..3]).unwrap_or(empty_bytes());
+        compare_bytes(x, y) < 0
+            && compare_bytes(y, z) < 0
+            && compare_bytes(z, x) > 0
+            && y.byte(2) == Option::Some(0)
+            && x.byte(1).is_none()
+    }
+
+    fn test_nonfinite_and_tail() -> bool {
+        finite(0.0)
+            && finite(-1.25)
+            && !finite(from_bits_f64(0x7ff0000000000000))
+            && !finite(from_bits_f64(0x7ff8000000000001))
+            && tile_end(17, 0) == 16
+            && tile_end(17, 16) == 17
+            && tile_end(0, 0) == 0
+            && tile_end(3, 4) == 3
+    }
+}

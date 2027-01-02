@@ -30,6 +30,7 @@ use @vesper/front::kinds::{
     k_amp_eq,
     k_and,
     k_arrow,
+    k_at,
     k_caret,
     k_caret_eq,
     k_colon,
@@ -974,6 +975,16 @@ pub fn inspect_module_sugars(
     };
     for node_index in 0..cst.nodes.len() {
         let node = node_at(in cst, node_index);
+        // A Forge invocation such as @sql needs its package's declared
+        // inputs. It has no call-sugar rule. Leave the original parser
+        // diagnostic intact even if this module also uses ordinary sugar.
+        if node.kind == NodeKind::SurfaceMacroCall {
+            let end = widen_u64(node.hi);
+            let head = next_surface_leaf(in cst, widen_u64(node.lo), end);
+            if head < end && leaf_k(in cst, head) == k_at() {
+                return Option::None;
+            }
+        }
         let call = call_node(node.kind) || node.kind == NodeKind::SurfaceMacroCall;
         if node.kind == NodeKind::SugarDecl || call {
             surface.has_sugar = true;
@@ -2397,14 +2408,16 @@ fn project_span(
 }
 
 // `emit(from, to)` of `apply`: the old mappings over `from` moved to `to`.
-fn emit_maps(in state: St, from_start: u64, from_end: u64, to: u64, inout r#out: ChunkSeq[u64]) {
-    let n = nmaps(in state);
-    for map_row in 0..n {
-        let exp_start = mp(in state, map_row, 0);
-        let exp_end = mp(in state, map_row, 1);
-        if exp_end <= from_start {
-            continue;
-        }
+fn emit_maps(
+    in maps: ChunkSeq[u64],
+    from_start: u64,
+    from_end: u64,
+    to: u64,
+    inout r#out: ChunkSeq[u64],
+) {
+    for map_row in first_mapping(in maps, from_start)..mapping_count(in maps) {
+        let exp_start = map_word(in maps, map_row, MAP_EXPANDED_START);
+        let exp_end = map_word(in maps, map_row, MAP_EXPANDED_END);
         if exp_start >= from_end {
             break;
         }
@@ -2419,14 +2432,41 @@ fn emit_maps(in state: St, from_start: u64, from_end: u64, to: u64, inout r#out:
             from_end
         };
         if lo < hi {
-            let (orig_start, orig_end) = project(in state.maps, map_row, lo, hi);
+            let (orig_start, orig_end) = project(in maps, map_row, lo, hi);
             r#out.push(sub(add(to, lo), from_start));
             r#out.push(sub(add(to, hi), from_start));
             r#out.push(orig_start);
             r#out.push(orig_end);
-            r#out.push(mp(in state, map_row, 4));
+            r#out.push(map_word(in maps, map_row, MAP_COPIED));
         }
     }
+}
+
+// A package macro can expand a file before local sugar moves its text.
+// Split copies at the earlier map's boundaries, just as for two successive
+// local edits. A generated range points to its entire original invocation.
+pub fn compose_maps(in local: ChunkSeq[u64], in prior: ChunkSeq[u64]) -> ChunkSeq[u64] {
+    let mut rows = ChunkSeq::new[u64]();
+    if local.is_empty() {
+        rows.extend(in prior.as_slice());
+    } else if prior.is_empty() {
+        rows.extend(in local.as_slice());
+    } else {
+        for i in 0..mapping_count(in local) {
+            let (start, end, from, to, copied) = mapping(in local, i);
+            if copied && start < end {
+                emit_maps(in prior, from, to, start, inout rows);
+            } else {
+                let (lo, hi) = original_span_words(in prior, from, to);
+                rows.push(start);
+                rows.push(end);
+                rows.push(lo);
+                rows.push(hi);
+                rows.push(0);
+            }
+        }
+    }
+    rows
 }
 
 // `ExpandedSugar::apply(edit, work)` of edit `edit_index`.
@@ -2530,7 +2570,7 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         return_vector[u64](inout state.scratch.words, sink spans);
     }
     let mut maps = take_vector[u64](inout state.scratch.words);
-    emit_maps(in state, 0, old_start, 0, inout maps);
+    emit_maps(in state.maps, 0, old_start, 0, inout maps);
     let copy_first = ed(in edits, edit_index, 16);
     for copy in 0..ncopies {
         let row = add(copy_first, copy) << 2;
@@ -2539,10 +2579,10 @@ fn apply(inout state: St, in edits: Eds, edit_index: u64, inout work: u64) -> Dg
         let prior_start = w64(in edits.copies, add(row, 2));
         let prior_end = w64(in edits.copies, add(row, 3));
         if sub(new_end, new_start) == sub(prior_end, prior_start) {
-            emit_maps(in state, prior_start, prior_end, add(old_start, new_start), inout maps);
+            emit_maps(in state.maps, prior_start, prior_end, add(old_start, new_start), inout maps);
         }
     }
-    emit_maps(in state, old_end, state.src.len(), end, inout maps);
+    emit_maps(in state.maps, old_end, state.src.len(), end, inout maps);
     let mut complete = ChunkSeq::new[u64]();
     let mut fill: u64 = 0;
     for map_row in 0..(maps.len() / 5) {
@@ -6388,6 +6428,60 @@ test {
             && w64(in selected, 1) == 13
             && w64(in selected, 2) == 17
             && w64(in selected, 3) == 2
+    }
+
+    fn test_composed_origins() -> bool {
+        // A removed width, a generated expression and an unmodified tail.
+        let mut first = ChunkSeq::new[u64]();
+        for word in [
+            0u64, 2, 0, 2, 1,
+            2, 2, 2, 5, 0,
+            2, 6, 5, 6, 0,
+            6, 10, 6, 10, 1,
+        ] {
+            first.push(word);
+        }
+        // A local expansion copies across the expression boundary, emits a
+        // token and copies the beginning of the input to a different place.
+        let mut next = ChunkSeq::new[u64]();
+        for word in [
+            0u64, 5, 5, 10, 1,
+            5, 6, 0, 2, 0,
+            6, 9, 1, 4, 1,
+        ] {
+            next.push(word);
+        }
+        let combined = compose_maps(in next, in first);
+        let empty_rows = ChunkSeq::new[u64]();
+        let before = compose_maps(in combined, in empty_rows);
+        let after = compose_maps(in empty_rows, in combined);
+        for i in 0..9 {
+            let (from, to) = original_span_words(in next, i, i +% 1);
+            let expected = original_span_words(in first, from, to);
+            if original_span_words(in combined, i, i +% 1) != expected
+                || original_span_words(in before, i, i +% 1) != expected
+                || original_span_words(in after, i, i +% 1) != expected
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_forge_invocation_requires_the_package_loader() -> bool {
+        let mut module = ChunkSeq::new[u8]();
+        module.extend(in "// @sql(\"unused\")\nfn f() -> Str { \"@sql(...)\" }".as_bytes());
+        let Option::Some(first) = inspect_module_sugars(in module, false) else {
+            return false;
+        };
+        if first.has_calls {
+            return false;
+        }
+        module.extend(in " fn g() { @sql(\"SELECT id FROM orders\"); }".as_bytes());
+        match inspect_module_sugars(in module, false) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
     }
 
     fn test_unit_import_visibility() -> bool {

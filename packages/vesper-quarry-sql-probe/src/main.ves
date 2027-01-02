@@ -1,0 +1,167 @@
+//! Chapter 38.1. In-process timings for a single five-column catalog and one
+//! five-column SELECT with two typed binds. The call check starts at the
+//! invocation in a tokenized module. Expansion includes the whole orders
+//! module from source bytes. Timings exclude process and Wasmtime startup.
+use @vesper-std/fmt::{write_str, write_u64};
+use @vesper-std/fs::{IoError, write_stdout};
+use @vesper-std/process::{command_status, monotonic_nanos};
+use @vesper/quarry-sql::expand;
+use @vesper/quarry-sql::expand::check_call;
+use @vesper/quarry-sql::operator::emit;
+use @vesper/quarry-sql::source::{Source, tokenize};
+use @vesper/quarry-sql::writer::writer;
+use @vesper/quarry::compile::{Query, SQL_I64, SQL_U64, Span, compile_sql, sql_parameters};
+use @vesper/quarry::sql::{
+    SqlCatalog,
+    sql_catalog,
+    sql_declare,
+    sql_default_limits,
+    sql_migrate,
+    sql_params,
+};
+
+const WARMUP: u64 = 20;
+const BATCHES: u64 = 11;
+const TRIALS: u64 = 100;
+const ORDER_FIELDS: u64 = 5;
+const TENANT: Str = "org_grant.org_id";
+const MINIMUM: Str = "min_cents";
+const STATEMENT: Str = "SELECT order_id, org_id, total_cents, created_epoch_s, customer_ref FROM orders WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents";
+
+copy enum Work {
+    Plan,
+    Call,
+    Operator,
+    Tokenize,
+    Module,
+}
+
+fn output_count(in query: Query) -> u64 {
+    if query.outputs.len() == ORDER_FIELDS {
+        query.outputs.len()
+    } else {
+        0
+    }
+}
+
+fn plan(in catalog: SqlCatalog, in names: Slice[Span]) -> u64 {
+    let mut params = sql_params();
+    for name in names {
+        let raw = STATEMENT.as_bytes()[name.start..name.end];
+        if raw.eq(in TENANT.as_bytes()) {
+            sql_declare(inout params, in raw, SQL_U64, false);
+        } else if raw.eq(in MINIMUM.as_bytes()) {
+            sql_declare(inout params, in raw, SQL_I64, false);
+        } else {
+            return 0;
+        }
+    }
+    match compile_sql(in catalog, in STATEMENT.as_bytes(), in params, sql_default_limits()) {
+        Result::Ok(query) => output_count(in query),
+        Result::Err(_) => 0,
+    }
+}
+
+fn orders() -> String {
+    let mut text = String::new();
+    text.push_str(in include_str("data/orders.ves.in"));
+    text
+}
+
+fn check(kind: Work, in file: Source, at: u64) -> u64 {
+    let mut catalog = sql_catalog(0);
+    let limits = sql_default_limits();
+    let ddl = include_str("data/migrations/001_orders.sql");
+    if let Result::Err(_) = sql_migrate(inout catalog, 0, in ddl.as_bytes(), limits) {
+        return 0;
+    }
+    match kind {
+        Work::Plan => match sql_parameters(in STATEMENT.as_bytes(), limits) {
+            Result::Ok(names) => plan(in catalog, in names.as_slice()),
+            Result::Err(_) => 0,
+        },
+        Work::Call | Work::Operator => {
+            let mut widths = ChunkSeq::new[bool]();
+            let Result::Ok(ctx) = check_call(in file, at, in catalog, inout widths) else {
+                return 0;
+            };
+            let count = output_count(in ctx.query);
+            if kind == Work::Call || count == 0 {
+                return count;
+            }
+            let mut w = writer(in file, in ctx);
+            emit(inout w, in file, in ctx);
+            if w.problem.is_empty() {
+                w.code.len()
+            } else {
+                0
+            }
+        },
+        Work::Tokenize => match tokenize(orders()) {
+            Result::Ok(source) => source.tokens.len(),
+            Result::Err(_) => 0,
+        },
+        Work::Module => match expand(orders(), in catalog) {
+            Result::Ok(bytes) => bytes.len(),
+            Result::Err(_) => 0,
+        },
+    }
+}
+
+fn measure(kind: Work, in label: Str, inout rows: ChunkSeq[u8]) -> bool eff [Ffi[StdProcess]] {
+    let Result::Ok(file) = tokenize(orders()) else {
+        return false;
+    };
+    let mut at: u64 = 0;
+    while at < file.tokens.len() && !file.is_sql(at) {
+        at = at +% 1;
+    }
+    let expected = check(kind, in file, at);
+    if expected == 0 {
+        return false;
+    }
+    for _ in 0..WARMUP {
+        if check(kind, in file, at) != expected {
+            return false;
+        }
+    }
+    for _ in 0..BATCHES {
+        let mut sum: u64 = 0;
+        let start = monotonic_nanos().unwrap_or(0);
+        for _ in 0..TRIALS {
+            sum = sum +% check(kind, in file, at);
+        }
+        let end = monotonic_nanos().unwrap_or(0);
+        if start == 0 || end <= start || sum != expected *% TRIALS {
+            return false;
+        }
+        write_str(inout rows, in label);
+        write_str(inout rows, in ",");
+        write_u64(inout rows, TRIALS);
+        write_str(inout rows, in ",");
+        write_u64(inout rows, (end -% start) / TRIALS);
+        write_str(inout rows, in "\n");
+    }
+    true
+}
+
+pub fn main() -> u64 eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let mut rows = ChunkSeq::new[u8]();
+    write_str(inout rows, in "work,trials,ns_per_check\n");
+    if !measure(Work::Plan, in "ddl_and_plan", inout rows)
+        || !measure(Work::Call, in "ddl_and_check", inout rows)
+        || !measure(Work::Operator, in "ddl_and_operator", inout rows)
+        || !measure(Work::Tokenize, in "ddl_and_tokenize", inout rows)
+        || !measure(Work::Module, in "ddl_and_expansion", inout rows)
+    {
+        return command_status(1);
+    }
+    let status = handle Fail[IoError] in {
+        write_stdout(in rows.as_slice());
+        0u64
+    } with {
+        return v => v,
+        raise(_, _) => 1,
+    };
+    command_status(status)
+}

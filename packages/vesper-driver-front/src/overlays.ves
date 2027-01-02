@@ -1,0 +1,117 @@
+//! A compiler expansion keeps the authored source and its span map with
+//! the exact bytes mounted in the graph. Editor buffers and generated
+//! modules have no such map. They keep their own source coordinates.
+use @vesper-std/fs::{IoError, canonicalize_path};
+use self::push_source_overlay;
+
+pub use @vesper/driver::SourceExpansion;
+
+pub struct Overlays {
+    pub records: ChunkSeq[u8],
+    pub origins: ChunkSeq[SourceExpansion],
+}
+
+pub fn unmapped(sink records: ChunkSeq[u8]) -> Overlays {
+    Overlays { records, origins: ChunkSeq::new[SourceExpansion]() }
+}
+
+pub fn empty() -> Overlays {
+    unmapped(ChunkSeq::new[u8]())
+}
+
+fn bytes(in data: Slice[u8]) -> ChunkSeq[u8] {
+    let mut copy = ChunkSeq::with_capacity[u8](data.len());
+    copy.extend(in data);
+    copy
+}
+
+pub fn add_expansion(
+    inout files: Overlays,
+    in path: Slice[u8],
+    in original: Slice[u8],
+    in expanded: Slice[u8],
+    sink spans: ChunkSeq[u64],
+) {
+    push_source_overlay(inout files.records, in path, in expanded);
+    files.origins.push(sink SourceExpansion {
+        path: bytes(in path),
+        original: bytes(in original),
+        expanded: bytes(in expanded),
+        spans,
+    });
+}
+
+// A package check and the following compilation own separate sessions.
+pub fn duplicate(in files: Overlays) -> Overlays {
+    Overlays {
+        records: bytes(in files.records.as_slice()),
+        origins: copy_expansions(in files.origins.as_slice()),
+    }
+}
+
+pub fn copy_expansions(in files: Slice[SourceExpansion]) -> ChunkSeq[SourceExpansion] {
+    let mut result = ChunkSeq::with_capacity[SourceExpansion](files.len());
+    for origin in files {
+        let mut spans = ChunkSeq::with_capacity[u64](origin.spans.len());
+        spans.extend(in origin.spans.as_slice());
+        result.push(sink SourceExpansion {
+            path: bytes(in origin.path.as_slice()),
+            original: bytes(in origin.original.as_slice()),
+            expanded: bytes(in origin.expanded.as_slice()),
+            spans,
+        });
+    }
+    result
+}
+
+// Match both the module and the source generation. For example, another
+// pass can own a different expansion with the same display name.
+pub fn find(
+    in origins: Slice[SourceExpansion],
+    in display: Slice[u8],
+    in expanded: Slice[u8],
+) -> Option[u64] eff [Ffi[StdFs]] {
+    matching_source(in origins, in display, in expanded, false)
+}
+
+pub fn find_original(
+    in origins: Slice[SourceExpansion],
+    in display: Slice[u8],
+    in original: Slice[u8],
+) -> Option[u64] eff [Ffi[StdFs]] {
+    matching_source(in origins, in display, in original, true)
+}
+
+fn matching_source(
+    in origins: Slice[SourceExpansion],
+    in display: Slice[u8],
+    in content: Slice[u8],
+    original: bool,
+) -> Option[u64] eff [Ffi[StdFs]] {
+    let mut next: u64 = 0;
+    for item in origins {
+        let i = next;
+        next = next +% 1;
+        let matches = if original {
+            item.original.as_slice().eq(in content)
+        } else {
+            item.expanded.as_slice().eq(in content)
+        };
+        if !matches {
+            continue;
+        }
+        if item.path.as_slice().eq(in display) {
+            return Option::Some(i);
+        }
+        let real = handle Fail[IoError] in {
+            canonicalize_path(in display)
+        } with {
+            return path => path,
+            raise(_, _) => ChunkSeq::new[u8](),
+        };
+        if item.path.as_slice().eq(in real.as_slice()) {
+            return Option::Some(i);
+        }
+    }
+    Option::None
+}
