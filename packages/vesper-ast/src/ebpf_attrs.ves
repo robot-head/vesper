@@ -1,7 +1,7 @@
-// The eBPF attributes of Chapter 28: `@xdp_prog(...)` on the function of an XDP
-// program, and `@btf_core(...)` on a struct that views a kernel struct. The
-// parser checks their arguments, and `build --target bpf` reads them from the
-// source.
+// The eBPF attributes of Chapter 28: `@xdp_prog(...)` and `@lsm_prog(...)` on
+// the function of an XDP or LSM program, and `@btf_core(...)` on a struct that
+// views a kernel struct. The parser checks their arguments, and `build --target
+// bpf` reads them from the source.
 
 use @vesper/front::diag::diags_new;
 use @vesper/front::kinds::{
@@ -22,7 +22,7 @@ use @vesper/front::kinds::{
     k_whitespace,
 };
 use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start};
-use @vesper/front::parse::{BTF_ATTRIBUTE, XDP_ATTRIBUTE, integer_word};
+use @vesper/front::parse::{BTF_ATTRIBUTE, LSM_ATTRIBUTE, XDP_ATTRIBUTE, integer_word};
 
 // The kernel's stack limit, and the budget of a program that names none.
 pub const MAX_STACK_BUDGET: u64 = 512;
@@ -31,6 +31,7 @@ const SECTION_KEY: Str = "section";
 const BUDGET_KEY: Str = "stack_budget_bytes";
 const NAME_KEY: Str = "name";
 const POINTERS_KEY: Str = "pointers";
+const HOOK_KEY: Str = "hook";
 const LIST_SEPARATOR: u8 = 44;
 const SPACE: u8 = 32;
 const QUOTE_BYTES: u64 = 1;
@@ -53,6 +54,8 @@ pub copy enum BadAttribute {
     StackBudget,
     KernelName,
     Repeated,
+    LsmShape,
+    Hook,
 }
 
 pub fn bad_attribute_text(bad: BadAttribute) -> Str {
@@ -66,6 +69,8 @@ pub fn bad_attribute_text(bad: BadAttribute) -> Str {
             "`stack_budget_bytes` is from 1 to 512, the kernel's stack limit",
         BadAttribute::KernelName => "a kernel struct's name is a C identifier",
         BadAttribute::Repeated => "an attribute names each argument once",
+        BadAttribute::LsmShape => "`@lsm_prog` takes `hook = \"...\"`",
+        BadAttribute::Hook => "an LSM hook's name is a C identifier, such as `file_open`",
     }
 }
 
@@ -94,6 +99,13 @@ pub copy struct BtfArguments {
 pub copy struct XdpProgram {
     function: AttrSpan,
     arguments: XdpArguments,
+}
+
+// A function marked `@lsm_prog`, by where its name is in the source.
+pub copy struct LsmProgram {
+    function: AttrSpan,
+    // the LSM hook's name between its quotes
+    hook: AttrSpan,
 }
 
 // A struct marked `@btf_core`, by where its name is in the source.
@@ -237,6 +249,37 @@ fn xdp_at(
     Result::Ok(found)
 }
 
+// The hook of the `@lsm_prog` whose parentheses start at lexeme `at`.
+fn lsm_at(
+    in source: Slice[u8],
+    in all: ChunkSeq[Lexeme],
+    at: u64,
+) -> Result[AttrSpan, BadAttribute] {
+    if lexeme(in all.as_slice(), at).kind != k_l_paren() {
+        return Result::Err(BadAttribute::LsmShape);
+    }
+    let key = lexeme(in all.as_slice(), at +% 1);
+    let value = lexeme(in all.as_slice(), at +% 3);
+    if key.kind != k_lower()
+        || !spells(in source, key, in HOOK_KEY)
+        || lexeme(in all.as_slice(), at +% 2).kind != k_eq()
+        || value.kind != k_string()
+    {
+        return Result::Err(BadAttribute::LsmShape);
+    }
+    let mut close = lexeme(in all.as_slice(), at +% 4);
+    if close.kind == k_comma() {
+        close = lexeme(in all.as_slice(), at +% 5);
+    }
+    if close.kind != k_r_paren() {
+        return Result::Err(BadAttribute::LsmShape);
+    }
+    match string_text(in source, value) {
+        Option::Some(hook) if c_identifier(in source[hook.start..hook.end]) => Result::Ok(hook),
+        _ => Result::Err(BadAttribute::Hook),
+    }
+}
+
 fn trimmed(in source: Slice[u8], start: u64, end: u64) -> AttrSpan {
     let mut from = start;
     let mut to = end;
@@ -361,6 +404,11 @@ pub fn attribute_problem(in text: Slice[u8]) -> Option[BadAttribute] {
             Result::Ok(_) => Option::None,
             Result::Err(message) => Option::Some(message),
         }
+    } else if spells(in text, name, in LSM_ATTRIBUTE) {
+        match lsm_at(in text, in all, arguments) {
+            Result::Ok(_) => Option::None,
+            Result::Err(message) => Option::Some(message),
+        }
     } else {
         match btf_at(in text, in all, arguments) {
             Result::Ok(_) => Option::None,
@@ -420,6 +468,28 @@ pub fn xdp_programs(in source: Slice[u8]) -> ChunkSeq[XdpProgram] {
         };
         if let Option::Some(function) = declared_after(in all, i +% 2, k_fn()) {
             found.push(XdpProgram { function, arguments });
+        }
+    }
+    found
+}
+
+// The functions of `source` marked `@lsm_prog`, in source order. An attribute
+// the parser refuses is left out.
+pub fn lsm_programs(in source: Slice[u8]) -> ChunkSeq[LsmProgram] {
+    let mut found = ChunkSeq::new[LsmProgram]();
+    if !contains(in source, in LSM_ATTRIBUTE) {
+        return found;
+    }
+    let all = lexemes(in source);
+    for i in 0..all.len() {
+        if !attribute_at(in source, in all, i, in LSM_ATTRIBUTE) {
+            continue;
+        }
+        let Result::Ok(hook) = lsm_at(in source, in all, i +% 2) else {
+            continue;
+        };
+        if let Option::Some(function) = declared_after(in all, i +% 2, k_fn()) {
+            found.push(LsmProgram { function, hook });
         }
     }
     found
