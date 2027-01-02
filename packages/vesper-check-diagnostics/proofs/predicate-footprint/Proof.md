@@ -123,6 +123,52 @@ arbitrary descriptor semantic validity, source metadata correctness,
 arbitrary source typing, source/runtime equivalence or linked solver
 soundness.
 
+## Guarded actual scalar and ordinary descriptor shape
+
+`RealFreshLoop`, `RealFreshGuard` and `RealFreshSuccess` prove that every
+successful return of the actual normally emitted `fresh$fuel` routine
+passes the original width, Boolean-width, Context input bound and cursor
+wrap guards. The loop proof derives the exact indexed raw modular
+`input_bit(ctx.next+j)` schedule, term kind and width, updated cursor
+and defined flag; it does not assert AIG valuation or linked solver truth.
+The same normal emission already used below contains the 27 actual fresh
+declaration lines (concatenated in emitted order, with their LF, SHA-256
+`f753246e904e1b5fe2fe204d39259149cc73dbb33f05294ffd500bbda3d38d8a`).
+No additional emitted source or fixture is required.
+
+`OrdinaryDescriptorDispatch` follows the actual ordinary scalar and
+product dispatch, including the precise residual-fuel metadata query
+responses and original intern. `OrdinaryDescriptorModel` defines physical
+recursive descriptor realization for unsigned widths and nonempty ordered
+ordinary products of at most 256 children. It retains actual raw ordinal
+kid and label rows, in-bounds scalar wire spans, and strictly earlier
+product-child extents. Existing realization is stable under arena growth.
+The actual scalar term result and admitted actual parent publication
+construct realized descriptors under representable capacity and aligned
+pool guards.
+
+`OrdinaryDescriptorRun` and `OrdinaryDescriptorSound` use a mutually
+recursive finite admitted source-run certificate and induction to derive
+the actual returned source state, recursively realized descriptor and
+balanced stored pool. Child realization, arena growth, pending restoration
+and custody are derived through the inductive source return and the
+previous actual family theorems; they are not supplied as child-shape
+conclusions. The certificate retains the actual finite schedule, exact
+read-only metadata responses at their original residual fuel, healthy
+child conditions, representable wire and arena capacities, aligned
+pending budget, and terminal guards. `OrdinaryDescriptorIndex` proves
+the nonwrapping iteration reaches the actual element count from ordinal
+zero. `OrdinaryDescriptorOrigin` identifies each actual raw label and
+recursive child type at its original ordinal.
+
+These 38 named audits cover successful scalar construction and soundness
+of the admitted ordinary descriptor certificate, not completeness or
+inversion for arbitrary successful source runs, ordinary source nominal
+metadata correctness, arbitrary enum or special-type descriptor shape,
+semantic bit valuation, actual linked SMT solver soundness, source/runtime
+equivalence or complete item 7. The earlier native fixture source and its
+controls are unchanged.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -366,6 +412,15 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `PendingFamilyPartSteps17.lean`
 - `PendingFamilyPartJoin.lean`
 - `PendingJoin.lean`
+- `RealFreshLoop.lean`
+- `RealFreshGuard.lean`
+- `RealFreshSuccess.lean`
+- `OrdinaryDescriptorDispatch.lean`
+- `OrdinaryDescriptorModel.lean`
+- `OrdinaryDescriptorRun.lean`
+- `OrdinaryDescriptorSound.lean`
+- `OrdinaryDescriptorIndex.lean`
+- `OrdinaryDescriptorOrigin.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
