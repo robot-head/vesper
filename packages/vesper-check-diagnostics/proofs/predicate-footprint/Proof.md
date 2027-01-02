@@ -399,6 +399,54 @@ establish arbitrary production nominal or special metadata, full
 verify_pass, AIG/solver truth, semantic runtime values or complete
 item 7. No new native run is required for this kernel replay.
 
+## Finite ordinary selected entry inventory
+
+The actual emitted selected parameter entry projection has a guarded
+inverse for all three nonerased ordinary modes In, Inout and Sink.
+The original Inout-only refined update query is required at its actual
+residual fuel; the other modes take the original separate bypass.
+An actual accepted projected step derives its actual returned
+fresh_typed descriptor and producer state, healthy descriptor and exact
+ordered entry/frame pushes. The actual accepted loop successor derives
+the successful step and the next loop result at the original seven-fuel
+decrement, not an assumed successful trace.
+
+The independent `EntryRowsReady` condition uses the actual selected
+row table, supported shape, mode/erased classification, precise
+Inout query outcome and static OrdinaryDomain. It does not mention a
+returned descriptor, state, step or execution schedule.
+`entry_inventory_inverse` inducts over the finite remaining count,
+inverting the actual selected loop return. The original actual
+ordinary producer's inverse and growth theorems derive each
+OrdinaryRun witness, its exact input/output state, preserved arena and
+pending prefix, and conservative resource bound. The inventory retains
+each source row, corresponding local descriptor and recursive ordinary
+schema. Its count and per-index row identity are derived from the
+actual selected source order; its descriptor names and physical
+realizations remain valid in the actual final arena. The returned
+entry/frame arrays are the original prefix followed by those ordered
+locals, with the original reach retained. Final arena prefix growth and
+StoredAligned are proved.
+
+The source initial literal's actual selected five empty array fields
+give initial stored alignment and aligned pending room for the
+`entry_initial_inventory` corollary. It still requires a finite
+representable selected row table, the independent static row guard at
+the precise query fuel, accepted projected execution and conservative
+input arena room. The sufficient bound uses
+`rows.size * OrdinaryAllocBound 0`, i.e. 2^61 per row. Under empty
+initial strict kid room below 2^64 this conservatively admits at most
+seven parameters; it is not a compiler parameter limit or unrestricted
+source-run completeness claim. The source evaluator fuel and resource
+bounds are distinct from production checker work fuel.
+
+These eleven named audits extend the previous concrete projected
+entry controls without a new native run. They operate on the existing
+normally emitted selected projection, not a full original verify_pass
+extraction or general production metadata mapping; solver truth, AIG
+valuation, arbitrary nominal/special semantics, concrete runtime
+ownership and complete item 7 are not established.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -689,6 +737,9 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `OrdinaryNestedForward.lean`
 - `ObservedNested20.lean`
 - `ObservedNested21.lean`
+
+- `EntryGeneralInverse.lean`
+- `EntryGeneralInventory.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
