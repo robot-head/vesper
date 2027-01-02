@@ -405,10 +405,6 @@ copy struct Outcome {
     aborted: u64,
 }
 
-fn no_outcome() -> Outcome {
-    Outcome { handle: NONE64, reader: NONE64, aborted: NONE64 }
-}
-
 // Ownership an abort leaves a binding in, to restore in the arm of `reader`
 // that only an abort reaches.
 copy struct Revival {
@@ -518,7 +514,7 @@ struct Lc {
     reached_clauses: ChunkSeq[bool],
     // Saved ownership of outer bindings at locally caught Result exits.
     failure_states: ChunkSeq[u64],
-    outcome: Outcome,
+    outcome: Option[Outcome],
     revivals: ChunkSeq[Revival],
     parts: ChunkSeq[Part],
     sequence_probe: bool,
@@ -1161,10 +1157,9 @@ fn consumes_linear_item_pattern(inout c: Ctx, inout lc: Lc, in a: Ast, pid: u64,
     }
     let name = c.types.name(ty);
     let (_, short) = split_last_colon(inout c.names, n32(p.a));
-    let variant = constructor(in c.world, name, short);
-    if variant == NONE64 {
+    let Option::Some(variant) = constructor(in c.world, name, short) else {
         return false;
-    }
+    };
     let adt = c.world.adt(c.world.lookup(name));
     let vars = c.world.vars_of(in c.types, adt, ty);
     let entry = c.world.variant(variant & HALF_WORD_MASK);
@@ -4136,12 +4131,11 @@ fn walk_flow(inout c: Ctx, inout lc: Lc, in a: Ast, id: u64, moving: bool, carry
         forget(inout c, inout lc, in a, e.c);
     } else if k == X_HANDLE {
         let handler = a.handler(e.a);
-        let outcome = if lc.outcome.handle == id {
-            lc.outcome
-        } else {
-            no_outcome()
+        let outcome = match lc.outcome {
+            Option::Some(found) if found.handle == id => Option::Some(found),
+            _ => Option::None,
         };
-        lc.outcome = no_outcome();
+        lc.outcome = Option::None;
         if let Option::Some(call) = checked_generator_poll_handler(
             inout c,
             inout lc,
@@ -4970,7 +4964,7 @@ fn walk_handled_body(
     handler: Hd,
     expr: Ex,
     moving: bool,
-    outcome: Outcome,
+    outcome: Option[Outcome],
 ) {
     let first = lc.reached_clauses.len();
     let start = lc.failure_states.len();
@@ -5062,12 +5056,12 @@ fn walk_handled_body(
             }
         } else if finished {
             let mut exit = exit;
-            if outcome.reader != NONE64 {
+            if let Option::Some(found) = outcome {
                 set_aside_abort_states(
                     inout lc,
                     in joined.states.as_slice(),
                     inout exit.states,
-                    outcome,
+                    found,
                 );
             }
             join_paths(inout lc, inout joined, in exit, disagree);
@@ -5346,7 +5340,7 @@ pub fn callee_params(in c: Ctx, in a: Ast, name: u32) -> u64 {
 
 pub fn is_constructor(in c: Ctx, name: u32) -> bool {
     let (qual, short) = split_path(in c.names, name);
-    short != NONE32 && constructor(in c.world, qual, short) != NONE64
+    short != NONE32 && constructor(in c.world, qual, short).is_some()
 }
 
 // Expression `id` without the empty blocks around it.
@@ -5371,36 +5365,36 @@ fn tail_value(in a: Ast, id: u64) -> u64 {
     at
 }
 
-// The constructor `name` spells, or NONE64.
-fn named_constructor(in c: Ctx, name: u32) -> u64 {
+// The constructor `name` spells.
+fn named_constructor(in c: Ctx, name: u32) -> Option[u64] {
     let (qual, short) = split_path(in c.names, name);
     if short == NONE32 {
-        return NONE64;
+        return Option::None;
     }
     constructor(in c.world, qual, short)
 }
 
-// The constructor expression `id` calls, or NONE64.
-fn built_constructor(in c: Ctx, in a: Ast, id: u64) -> u64 {
+// The constructor expression `id` calls.
+fn built_constructor(in c: Ctx, in a: Ast, id: u64) -> Option[u64] {
     let e = handled_expression(in a, id);
     if e.kind != X_CALL {
-        return NONE64;
+        return Option::None;
     }
     let callee = a.ex(e.a);
     if callee.kind != X_NAME {
-        return NONE64;
+        return Option::None;
     }
     named_constructor(in c, n32(callee.a))
 }
 
 // `built_constructor` when every argument is a name, so that evaluating it
 // moves nothing but what it names.
-fn plain_construction(in c: Ctx, in a: Ast, id: u64) -> u64 {
+fn plain_construction(in c: Ctx, in a: Ast, id: u64) -> Option[u64] {
     let e = handled_expression(in a, id);
     for i in 0..e.n {
         let value = a.x(add(e.b, add(i *% CALL_ARG_WORDS, CALL_ARG_VALUE_OFFSET)));
         if a.ex(value).kind != X_NAME {
-            return NONE64;
+            return Option::None;
         }
     }
     built_constructor(in c, in a, id)
@@ -5408,18 +5402,17 @@ fn plain_construction(in c: Ctx, in a: Ast, id: u64) -> u64 {
 
 // The constructor the `raise` clause of `handler` builds, when its value says
 // whether the body finished: the return and `raise` clauses build different
-// constructors, `done` and the result. NONE64 otherwise.
-fn abort_constructor(in c: Ctx, in a: Ast, handler: Hd) -> (u64, u64) {
-    let none: (u64, u64) = (NONE64, NONE64);
+// constructors, `done` and the result.
+fn abort_constructor(in c: Ctx, in a: Ast, handler: Hd) -> Option[(u64, u64)] {
     if handler.has_state
         || handler.op_count != 1
         || !c.names.spells(handler.eff_name, in FAIL_NAME.as_bytes())
     {
-        return none;
+        return Option::None;
     }
     let raises = a.clause(inc(handler.return_clause));
     if !c.names.spells(raises.name, in RAISE_OPERATION.as_bytes()) {
-        return none;
+        return Option::None;
     }
     let completes = a.clause(handler.return_clause);
     let value = handled_expression(in a, completes.body);
@@ -5434,30 +5427,32 @@ fn abort_constructor(in c: Ctx, in a: Ast, handler: Hd) -> (u64, u64) {
         plain_construction(in c, in a, completes.body)
     };
     let aborted = plain_construction(in c, in a, raises.body);
-    if done == NONE64 || aborted == NONE64 || done == aborted {
-        return none;
+    match (done, aborted) {
+        (Option::Some(completed), Option::Some(raised)) if completed != raised => {
+            Option::Some((completed, raised))
+        }
+        _ => Option::None,
     }
-    (done, aborted)
 }
 
-// The constructor of an unguarded arm of `m`, or NONE64.
-fn arm_constructor(in c: Ctx, in a: Ast, m: Ex, arm: u64) -> u64 {
+// The constructor of an unguarded arm of `m`.
+fn arm_constructor(in c: Ctx, in a: Ast, m: Ex, arm: u64) -> Option[u64] {
     let pattern = a.pt(a.match_pattern(m, arm));
     if pattern.kind != Pat::Constructor || a.guarded_arm(a.match_body(m, arm)) {
-        return NONE64;
+        return Option::None;
     }
     named_constructor(in c, n32(pattern.a))
 }
 
 // The outcome statement `at` of `block` binds, if the expression after it is a
 // `match` on that name with one arm for each way the handled body can leave.
-fn outcome_of(in c: Ctx, in a: Ast, block: Ex, at: u64) -> Outcome {
+fn outcome_of(in c: Ctx, in a: Ast, block: Ex, at: u64) -> Option[Outcome] {
     let row = add(block.a, at *% STATEMENT_WORDS);
     let pattern = a.pt(a.x(inc(row)));
     let handle = a.x(add(row, PAIR_WORDS));
     let value = a.ex(handle);
     if value.kind != X_HANDLE || pattern.kind != Pat::Bind {
-        return no_outcome();
+        return Option::None;
     }
     let next = add(row, STATEMENT_WORDS);
     let after = if inc(at) == block.n {
@@ -5468,26 +5463,31 @@ fn outcome_of(in c: Ctx, in a: Ast, block: Ex, at: u64) -> Outcome {
         NONE64
     };
     if after == NONE64 {
-        return no_outcome();
+        return Option::None;
     }
     let reader = unwrapped(in a, after);
     let m = a.ex(reader);
     if m.kind != X_MATCH || m.n != OUTCOME_ARMS {
-        return no_outcome();
+        return Option::None;
     }
     let scrutinee = a.ex(m.a);
     if scrutinee.kind != X_NAME || scrutinee.a != pattern.a {
-        return no_outcome();
+        return Option::None;
     }
-    let (done, aborted) = abort_constructor(in c, in a, a.handler(value.a));
-    let first = arm_constructor(in c, in a, m, 0);
-    let second = arm_constructor(in c, in a, m, 1);
-    if done == NONE64
-        || !((first == done && second == aborted) || (first == aborted && second == done))
-    {
-        return no_outcome();
+    let (done, aborted) = match abort_constructor(in c, in a, a.handler(value.a)) {
+        Option::Some(pair) => pair,
+        Option::None => return Option::None,
+    };
+    let Option::Some(first) = arm_constructor(in c, in a, m, 0) else {
+        return Option::None;
+    };
+    let Option::Some(second) = arm_constructor(in c, in a, m, 1) else {
+        return Option::None;
+    };
+    if !((first == done && second == aborted) || (first == aborted && second == done)) {
+        return Option::None;
     }
-    Outcome { handle, reader, aborted }
+    Option::Some(Outcome { handle, reader, aborted })
 }
 
 // Where an abort leaves a binding owned that the body consumes, keeps the
@@ -5526,7 +5526,7 @@ fn revive(inout lc: Lc, in c: Ctx, in a: Ast, reader: u64, pattern: u64) -> bool
         let matched = a.pt(pattern);
         if revival.reader != reader
             || matched.kind != Pat::Constructor
-            || named_constructor(in c, n32(matched.a)) != revival.aborted
+            || named_constructor(in c, n32(matched.a)) != Option::Some(revival.aborted)
         {
             continue;
         }
@@ -8194,7 +8194,7 @@ fn ownership_context(
         catches: ChunkSeq::new[CatchFrame](),
         reached_clauses: ChunkSeq::new[bool](),
         failure_states: ChunkSeq::new[u64](),
-        outcome: no_outcome(),
+        outcome: Option::None,
         revivals: ChunkSeq::new[Revival](),
         parts: ChunkSeq::new[Part](),
         sequence_probe: false,
