@@ -9,6 +9,34 @@ shifts every span to its file's offset in the virtual concatenation, and
 reports E0111 (unknown import), E0112 (private item) and E0113 (ambiguous
 name).
 
+An import `use P::item as _;` checks the same item and visibility as a
+named import but the package resolver records no local name, enum-member
+binding or sugar import. A public exclusion likewise exports no name. An
+excluded name cannot stand for a module alias.
+
+Private module rest imports use `use P::..;` or
+`use P::{x as y, z as _, ..};`.
+The resolver considers public ordinary items from the resolved module,
+excluding explicitly named source names from every rest of that module
+in the importing scope. Explicit bindings and lexical declarations take
+precedence. Distinct canonical rest definitions are ambiguous only when
+referenced; equal definitions reached through repeated or diamond imports
+are deduplicated. Module rest does not activate unqualified ADT variants,
+sugar rules, foreign authority aliases, or foreign bridge types. A value
+enum's head provides qualified member access without binding bare members.
+
+Private enum-member imports use `use P::Color::Red;` or
+`use P::Color::{Red as R, Blue as _, ..};`. A final upper-case path
+component selects an actual ADT enum or value-enum head rather than a
+module. Direct members are value bindings, not whole-enum targets.
+Their aliases and exclusions resolve by the source member name; rest
+candidates use canonical member identity (including the ADT owner).
+Explicit members take precedence over rest members, and a value-enum
+constant remains a constant in expressions, patterns, and named sizes.
+
+Public rest and public direct member imports, explicit sugar preludes,
+and editor/documentation/sugar-scope consumers require separate support.
+
 A variant belongs to its enum, so enums may share variant names, while effect
 operation names are unique in the program. Later passes read a bare variant
 name as the program's first variant of it, so the renamer writes a bare name

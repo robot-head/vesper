@@ -234,6 +234,51 @@ theorem word_read (s : Array UInt64) (x : UInt64) :
   simp [sw]
   cases s[x.toNat]? <;> rfl
 
+theorem slot_entry (s : Array (Option UInt64)) (x : UInt64) :
+    slot s x = s[x.toNat]?.getD Option.none := by
+  simp [slot, «$block_slot_0», «Option::unwrap_or», «$block_Option::unwrap_or_0»]
+  cases s[x.toNat]? <;> rfl
+
+theorem is_some_eq {α : Type} (o : Option α) : «Option::is_some» o = o.isSome := by
+  cases o <;> rfl
+
+theorem is_none_eq {α : Type} (o : Option α) : «Option::is_none» o = o.isNone := by
+  cases o <;> rfl
+
+-- The value a table slot holds, for slots known to hold one.
+def entry (s : Array (Option UInt64)) (x : UInt64) : UInt64 := (slot s x).getD 0
+
+theorem cx_entry (l : L) (id : UInt64) : cx l id = entry l.cmap id := by
+  unfold entry
+  simp only [cx, «$block_cx_0», «Option::unwrap_or», «$block_Option::unwrap_or_0»]
+  cases slot l.cmap id <;> rfl
+
+theorem fx_entry (l : L) (id : UInt64) : fx l id = entry l.fmap id := by
+  unfold entry
+  simp only [fx, «$block_fx_0», «Option::unwrap_or», «$block_Option::unwrap_or_0»]
+  cases slot l.fmap id <;> rfl
+
+theorem entry_some {s : Array (Option UInt64)} {x v : UInt64} (hit : slot s x = some v) :
+    entry s x = v := by rw [entry, hit]; rfl
+
+theorem entry_slot {s : Array (Option UInt64)} {x : UInt64} (present : slot s x ≠ Option.none) :
+    slot s x = some (entry s x) := by
+  cases h : slot s x with
+  | none => exact (present h).elim
+  | some v => rw [entry_some h]
+
+theorem set_slot_size (s : Array (Option UInt64)) (i : UInt64) (v : Option UInt64) :
+    (set_slot s i v).2.size = s.size :=
+  Array.size_setIfInBounds
+
+theorem set_slot_read (s : Array (Option UInt64)) (i q : UInt64) (v : Option UInt64)
+    (fit : i.toNat < s.size) : slot (set_slot s i v).2 q = if i = q then v else slot s q := by
+  rw [slot_entry, slot_entry]
+  change (s.setIfInBounds i.toNat v)[q.toNat]?.getD Option.none = _
+  rw [Array.getElem?_setIfInBounds, ite_eq_left fit]
+  simp only [UInt64.toNat_inj]
+  split <;> rfl
+
 theorem set_read (s : Array Bool) (x y : UInt64) (v : Bool) (ok : x.toNat < s.size) :
     sbool (setb s x v).2 y = if x = y then v else sbool s y := by
   rw [bit_read, bit_read]
@@ -1456,24 +1501,24 @@ theorem scan_done (l : L) (w : Bool) (n : UInt64) : IndexRuns (.nodes n n l w) l
     rfl
 
 theorem write_link (l : L) (w : Bool) (j count p n base q : UInt64) (lt : j < count)
-    (target : edge_target l (add base j) = q) (hit : q ≠ Vesper.none) :
+    (target : edge_target l (add base j) = some q) :
     Advances (.links j count p n p base l w)
       (.links (j + 1) count p n p base (record l w p q) w) := by
   refine ⟨fun f => ?_, linkCost, fun f => ?_⟩
   · rw [indexCode]
-    cases w <;> simp only [openI7, decide_eq_true lt, target, bne_iff_ne.mpr hit] <;> rfl
-  · cases w <;> simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_10$fuel», «$block_index_edges_13$fuel», «$block_index_edges_14$fuel», «$block_index_edges_15$fuel», «$block_index_edges_12$fuel», «$block_index_edges_16$fuel»,
-      decide_eq_true lt, target, bne_iff_ne.mpr hit] <;> rfl
+    cases w <;> simp only [openI7, decide_eq_true lt, target] <;> rfl
+  · cases w <;> simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_11$fuel», «$block_index_edges_13$fuel», «$block_index_edges_14$fuel», «$block_index_edges_15$fuel», «$block_index_edges_10$fuel», «$block_index_edges_16$fuel»,
+      decide_eq_true lt, target] <;> rfl
 
 theorem skip_link (l : L) (w : Bool) (j count p n base : UInt64) (lt : j < count)
-    (target : edge_target l (add base j) = Vesper.none) :
+    (target : edge_target l (add base j) = Option.none) :
     Advances (.links j count p n p base l w) (.links (j + 1) count p n p base l w) := by
   refine ⟨fun f => ?_, absentCost, fun f => ?_⟩
   · rw [indexCode]
-    simp only [openI7, decide_eq_true lt, target, bne_self_eq_false]
+    simp only [openI7, decide_eq_true lt, target]
     rfl
-  · simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_11$fuel», «$block_index_edges_12$fuel», «$block_index_edges_16$fuel»,
-      decide_eq_true lt, target, bne_self_eq_false]
+  · simp only [indexFuel, «$block_index_edges_7$fuel», «$block_index_edges_8$fuel», «$block_index_edges_12$fuel», «$block_index_edges_10$fuel», «$block_index_edges_16$fuel»,
+      decide_eq_true lt, target]
     rfl
 
 theorem links_done (l : L) (w : Bool) (count p n base : UInt64) :
@@ -1498,8 +1543,7 @@ def forward (l : L) : L := { l with pcount := #[], pstart := #[], plist := #[] }
 def targets (b : L) (p : UInt64) : Nat → Visits
   | 0 => []
   | j + 1 =>
-    let q := child b p j.toUInt64
-    targets b p j ++ if q = Vesper.none then [] else [(p, q)]
+    targets b p j ++ ((child b p j.toUInt64).map (p, ·)).toList
 
 def visits (b : L) : Nat → Visits
   | 0 => []
@@ -1550,11 +1594,13 @@ theorem row_scan (w : Bool) (same : forward l = forward b)
     rw [successor lt, targets, replay_append] at run
     have index : i.toNat.toUInt64 = i := UInt64.ofNat_toNat
     simp only [index] at run
-    by_cases absent : child b p i = Vesper.none
-    · rw [ite_eq_left absent] at run
-      exact (skip_link _ _ _ _ _ _ _ lt (read.trans absent)).before run
-    · rw [ite_eq_right absent] at run
-      exact (write_link _ _ _ _ _ _ _ _ lt read absent).before run
+    cases found : child b p i with
+    | none =>
+      simp only [found, Option.map_none, Option.toList_none, List.append_nil] at run
+      exact (skip_link _ _ _ _ _ _ _ lt (read.trans found)).before run
+    | some q =>
+      simp only [found, Option.map_some, Option.toList_some] at run
+      exact (write_link _ _ _ _ _ _ _ q lt (read.trans found)).before run
 
 theorem all_rows (w : Bool) (same : forward l = forward b) (left : Nat)
     (endAt : i.toNat + left = b.np.toNat) :
@@ -2147,7 +2193,7 @@ variable {b l : L} {p q j : UInt64}
 
 theorem targets_mem (b : L) (p r q : UInt64) (n : Nat) (small : n ≤ (edgeCount b p).toNat) :
     (r, q) ∈ targets b p n ↔
-      r = p ∧ ∃ j : UInt64, j.toNat < n ∧ child b p j = q ∧ q ≠ Vesper.none := by
+      r = p ∧ ∃ j : UInt64, j.toNat < n ∧ child b p j = some q := by
   induction n with
   | zero => simp [targets]
   | succ n ih =>
@@ -2156,23 +2202,24 @@ theorem targets_mem (b : L) (p r q : UInt64) (n : Nat) (small : n ≤ (edgeCount
         (Nat.le_of_lt (UInt64.toNat_lt _)))
     rw [targets, List.mem_append, ih (Nat.le_of_succ_le small)]
     constructor
-    · rintro (⟨eq, j, lt, hit, live⟩ | last)
-      · exact ⟨eq, j, Nat.lt_succ_of_lt lt, hit, live⟩
-      · split at last
-        · contradiction
-        · rename_i ne
-          cases List.mem_singleton.mp last
-          exact ⟨rfl, n.toUInt64, by omega, rfl, ne⟩
-    · rintro ⟨rfl, j, lt, hit, live⟩
+    · rintro (⟨eq, j, lt, hit⟩ | last)
+      · exact ⟨eq, j, Nat.lt_succ_of_lt lt, hit⟩
+      · cases found : child b p n.toUInt64 with
+        | none => simp [found] at last
+        | some v =>
+          simp only [found, Option.map_some, Option.toList_some, List.mem_singleton] at last
+          cases last
+          exact ⟨rfl, n.toUInt64, by omega, found⟩
+    · rintro ⟨rfl, j, lt, hit⟩
       by_cases eq : j.toNat = n
       · have same := UInt64.toNat_inj.mp (eq.trans fitting.symm)
         subst j
-        exact Or.inr (by simp [hit, live])
-      · exact Or.inl ⟨rfl, j, by omega, hit, live⟩
+        exact Or.inr (by simp [hit])
+      · exact Or.inl ⟨rfl, j, by omega, hit⟩
 
 theorem visits_mem (b : L) (p q : UInt64) (n : Nat) (small : n ≤ b.np.toNat) :
     (p, q) ∈ visits b n ↔ p.toNat < n ∧ sbool b.hasn p = true ∧
-      ∃ j, j < edgeCount b p ∧ child b p j = q ∧ q ≠ Vesper.none := by
+      ∃ j, j < edgeCount b p ∧ child b p j = some q := by
   induction n with
   | zero => simp [visits]
   | succ n ih =>
@@ -2185,46 +2232,49 @@ theorem visits_mem (b : L) (p q : UInt64) (n : Nat) (small : n ≤ b.np.toNat) :
       · exact ⟨Nat.lt_succ_of_lt lt, prev⟩
       · split at last
         · rename_i active
-          obtain ⟨rfl, j, lower, hit, live⟩ := (targets_mem _ _ _ _ _ (Nat.le_refl _)).mp last
-          exact ⟨by omega, active, j, UInt64.lt_iff_toNat_lt.mpr lower, hit, live⟩
+          obtain ⟨rfl, j, lower, hit⟩ := (targets_mem _ _ _ _ _ (Nat.le_refl _)).mp last
+          exact ⟨by omega, active, j, UInt64.lt_iff_toNat_lt.mpr lower, hit⟩
         · contradiction
-    · rintro ⟨lt, active, j, lower, hit, live⟩
+    · rintro ⟨lt, active, j, lower, hit⟩
       by_cases eq : p.toNat = n
       · have same := UInt64.toNat_inj.mp (eq.trans fitting.symm)
         subst p
         right
         rw [ite_eq_left active]
         exact (targets_mem _ _ _ _ _ (Nat.le_refl _)).mpr
-          ⟨rfl, j, UInt64.lt_iff_toNat_lt.mp lower, hit, live⟩
-      · exact Or.inl ⟨by omega, active, j, lower, hit, live⟩
+          ⟨rfl, j, UInt64.lt_iff_toNat_lt.mp lower, hit⟩
+      · exact Or.inl ⟨by omega, active, j, lower, hit⟩
 
 theorem edges_mem (b : L) (p q : UInt64) :
-    (p, q) ∈ edges b ↔ active b p ∧ ∃ j, j < edgeCount b p ∧ child b p j = q ∧ q ≠ Vesper.none := by
+    (p, q) ∈ edges b ↔ active b p ∧ ∃ j, j < edgeCount b p ∧ child b p j = some q := by
   rw [edges, visits_mem _ _ _ _ (Nat.le_refl _), active, UInt64.lt_iff_toNat_lt, and_assoc]
 
 theorem resolve_child (b : L) (e : UInt64) :
-    let t := sw b.pof (dep b (sw b.ea e)).name
-    edge_target b e = if t ≠ Vesper.none ∧ sbool b.hasn t = true then t else Vesper.none := by
+    edge_target b e = (slot b.pof (dep b (sw b.ea e)).name).bind
+      (fun t => if sbool b.hasn t = true then some t else Option.none) := by
   simp only [edge_target, «$block_edge_target_0», «$block_edge_target_1», «$block_edge_target_2»,
-    «$block_edge_target_3», «$block_edge_target_4», «$block_edge_target_6», bne_iff_ne]
-  split <;> split <;> simp_all
+    «$block_edge_target_3», «$block_edge_target_4», «$block_edge_target_5», «$block_edge_target_6»]
+  cases slot b.pof (dep b (sw b.ea e)).name with
+  | none => rfl
+  | some t => cases h : sbool b.hasn t <;> simp [h]
 
-theorem active_child (size : b.hasn.size = b.np.toNat) (hit : child b p j = q)
-    (found : q ≠ Vesper.none) : active b q := by
+theorem active_child (size : b.hasn.size = b.np.toNat) (hit : child b p j = some q) :
+    active b q := by
   rw [child, resolve_child] at hit
-  split at hit
-  · rename_i valid
-    rw [← hit]
-    refine ⟨?_, valid.2⟩
+  obtain ⟨t, _, valid⟩ := Option.bind_eq_some_iff.mp hit
+  split at valid
+  · rename_i present
+    cases valid
+    refine ⟨?_, present⟩
     apply UInt64.lt_iff_toNat_lt.mpr
     rw [← size]
-    have present := valid.2
-    rw [bit_read] at present
+    have bit := present
+    rw [bit_read] at bit
     apply Classical.byContradiction
     intro missing
-    rw [Array.getElem?_eq_none (Nat.le_of_not_gt missing)] at present
+    rw [Array.getElem?_eq_none (Nat.le_of_not_gt missing)] at bit
     contradiction
-  · exact (found hit.symm).elim
+  · contradiction
 
 end
 
@@ -2242,7 +2292,7 @@ def Slot (b : L) (p j : UInt64) (d : Dep) : Prop :=
   ∃ k : UInt64, b.ea[(dependencyStart b p).toNat + j.toNat]? = some k ∧ b.deps[k.toNat]? = some d
 
 def outgoing (b : L) (p q : UInt64) : Prop :=
-  active b p ∧ active b q ∧ ∃ j d, j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some q
+  active b p ∧ active b q ∧ ∃ j d, j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some (some q)
 
 def slots (b : L) : Nat → Nat
   | 0 => 0
@@ -2291,37 +2341,31 @@ theorem actual_edges (table : Table b) (p q : UInt64) :
     (p, q) ∈ edges b ↔ outgoing b p q := by
   rw [edges_mem]
   constructor
-  · rintro ⟨ap, j, lt, hit, found⟩
-    have aq := active_child table.flags hit found
+  · rintro ⟨ap, j, lt, hit⟩
+    have aq := active_child table.flags hit
     rw [(span_fields table ap).2] at lt
     obtain ⟨d, slot, bound⟩ := table.links p j ap lt
     refine ⟨ap, aq, j, d, lt, slot, ?_⟩
     rw [child, resolve_child, slot_read table ap slot] at hit
-    split at hit
-    · rw [word_read, Array.getElem?_eq_getElem bound] at hit
+    obtain ⟨t, found, valid⟩ := Option.bind_eq_some_iff.mp hit
+    split at valid
+    · cases valid
+      rw [slot_entry, Array.getElem?_eq_getElem bound] at found
       rw [Array.getElem?_eq_getElem bound]
-      exact congrArg some hit
-    · exact (found hit.symm).elim
+      exact congrArg some found
+    · contradiction
   · rintro ⟨ap, aq, j, d, lt, slot, lookup⟩
-    have found : q ≠ Vesper.none := by
-      intro eq
-      have less := UInt64.lt_iff_toNat_lt.mp aq.1
-      rw [eq] at less
-      have top : Vesper.none.toNat + 1 = UInt64.size := rfl
-      have bound := UInt64.toNat_lt b.np
-      unfold UInt64.size at top
-      omega
-    refine ⟨ap, j, by rwa [(span_fields table ap).2], ?_, found⟩
+    refine ⟨ap, j, by rwa [(span_fields table ap).2], ?_⟩
     rw [child, resolve_child, slot_read table ap slot]
-    have read : sw b.pof d.name = q := by rw [word_read, lookup]; rfl
-    simp [read, found, aq.2]
+    have read : Vesper.slot b.pof d.name = some q := by rw [slot_entry, lookup]; rfl
+    simp [read, aq.2]
 
 theorem targets_size (b : L) (p : UInt64) (n : Nat) : (targets b p n).length ≤ n := by
   induction n with
   | zero => exact Nat.le_refl _
   | succ n ih =>
     rw [targets, List.length_append]
-    split <;> simp <;> omega
+    cases child b p n.toUInt64 <;> simp <;> omega
 
 theorem visit_size (table : Table b) (n : Nat) (bound : n ≤ b.np.toNat) :
     (visits b n).length ≤ slots b n := by
@@ -2465,13 +2509,12 @@ theorem inactive_node (skip : sbool v.hasn p = false) : NodeRun v p v := by
   · simp only [«check_node$fuel», «$block_check_node_0$fuel», «$block_check_node_1$fuel», skip]
     rfl
 
-theorem inactive_edge (name : UInt64) (skip : edge_target v e = Vesper.none) :
+theorem inactive_edge (name : UInt64) (skip : edge_target v e = Option.none) :
     EdgeRun v name e v := by
   refine ⟨⟨0, fun _ => ?_⟩, skipMaskCost, fun f => ?_⟩
-  · simp only [openE, skip, beq_self_eq_true]
+  · simp only [openE, skip]
     rfl
-  · simp only [«check_edge$fuel», «$block_check_edge_0$fuel», «$block_check_edge_1$fuel»,
-      skip, beq_self_eq_true]
+  · simp only [«check_edge$fuel», «$block_check_edge_0$fuel», «$block_check_edge_3$fuel», skip]
     rfl
 
 theorem node_call (ap : active v p) (read : man v (sw v.psel p) = m)
@@ -2488,19 +2531,19 @@ theorem node_call (ap : active v p) (read : man v (sw v.psel p) = m)
       «$block_check_node_3$fuel», ap.2, read, proof]
     rfl
 
-theorem edge_call (name : UInt64) (target : edge_target v e = q) (live : q ≠ Vesper.none)
+theorem edge_call (name : UInt64) (target : edge_target v e = some q)
     (read : dep v (sw v.ea e) = d)
     (run : Runs (.compare v (mul q v.nc) d.eff_at d.eff_n) out) :
     EdgeRun v name e out := by
   obtain ⟨a, code⟩ := run.code
   obtain ⟨b, proof⟩ := run.proof
   refine ⟨⟨a, fun f => ?_⟩, b + callMaskCost, fun f => ?_⟩
-  · simp only [openE, target, beq_eq_false_iff_ne.mpr live, read, collector, code]
+  · simp only [openE, target, read, collector, code]
     rfl
   · simp only [fuel] at proof
     rw [← Nat.add_assoc]
     simp only [«check_edge$fuel», «$block_check_edge_0$fuel», «$block_check_edge_2$fuel»,
-      «$block_check_edge_3$fuel», target, beq_eq_false_iff_ne.mpr live, read, proof]
+      «$block_check_edge_1$fuel», target, read, proof]
     rfl
 
 theorem NodeRun.unique {u : L} (first : NodeRun v p u) (second : NodeRun v p out) : u = out := by
@@ -2528,7 +2571,7 @@ def Selected (b : L) (p : UInt64) (m : Man) : Prop :=
   ∃ i : UInt64, b.psel[p.toNat]? = some i ∧ b.mans[i.toNat]? = some m
 
 def Link (b : L) (p q j : UInt64) (d : Dep) : Prop :=
-  active b p ∧ active b q ∧ j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some q
+  active b p ∧ active b q ∧ j < degree b p ∧ Slot b p j d ∧ b.pof[d.name.toNat]? = some (some q)
 
 def declarationGraph (b : L) : Network where
   edge := outgoing b
@@ -2570,50 +2613,43 @@ theorem manifest_read (view : dataView v = dataView b) (selected : Selected b p 
   change man b i = m
   simp [man, selected]
 
-theorem live_name (aq : active b q) : q ≠ Vesper.none := by
-  intro eq
-  have less := UInt64.lt_iff_toNat_lt.mp aq.1
-  rw [eq] at less
-  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
-  have bound := UInt64.toNat_lt b.np
-  unfold UInt64.size at top
-  omega
-
 def addressOf (b : L) (p j : UInt64) := add (beginEdge b p) j
 
 theorem selected_dependency (table : Table b) (view : dataView v = dataView b)
     (link : Link b p q j d) :
-    dep v (sw v.ea (addressOf v p j)) = d ∧ edge_target v (addressOf v p j) = q := by
+    dep v (sw v.ea (addressOf v p j)) = d ∧ edge_target v (addressOf v p j) = some q := by
   change dep (dataView v) (sw (dataView v).ea (addressOf (dataView v) p j)) = d ∧
-    edge_target (dataView v) (addressOf (dataView v) p j) = q
+    edge_target (dataView v) (addressOf (dataView v) p j) = some q
   rw [view]
-  change dep b (sw b.ea (addressOf b p j)) = d ∧ edge_target b (addressOf b p j) = q
+  change dep b (sw b.ea (addressOf b p j)) = d ∧ edge_target b (addressOf b p j) = some q
   have record := slot_read table link.1 link.2.2.2.1
-  have name : sw b.pof d.name = q := by rw [word_read, link.2.2.2.2]; rfl
+  have name : Vesper.slot b.pof d.name = some q := by rw [slot_entry, link.2.2.2.2]; rfl
   refine ⟨record, ?_⟩
   rw [resolve_child, addressOf, record, name]
-  simp [live_name link.2.1, link.2.1.2]
+  simp [link.2.1.2]
 
 theorem live_link (table : Table b) (view : dataView v = dataView b)
     (ap : active b p) (lt : j < edgeCount v p)
-    (hit : edge_target v (addressOf v p j) ≠ Vesper.none) :
+    (hit : edge_target v (addressOf v p j) ≠ Option.none) :
     ∃ q d, Link b p q j d := by
   change j < edgeCount (dataView v) p at lt
-  change edge_target (dataView v) (addressOf (dataView v) p j) ≠ Vesper.none at hit
+  change edge_target (dataView v) (addressOf (dataView v) p j) ≠ Option.none at hit
   rw [view] at lt hit
   change j < edgeCount b p at lt
-  change child b p j ≠ Vesper.none at hit
-  have aq := active_child (p := p) (j := j) table.flags rfl hit
+  change child b p j ≠ Option.none at hit
+  obtain ⟨q, found⟩ := Option.ne_none_iff_exists'.mp hit
+  have aq := active_child (p := p) (j := j) table.flags found
   rw [(span_fields table ap).2] at lt
   obtain ⟨d, slot, bound⟩ := table.links p j ap lt
-  refine ⟨_, d, ap, aq, lt, slot, ?_⟩
-  rw [child, resolve_child, slot_read table ap slot] at hit ⊢
-  split
-  · rw [word_read, Array.getElem?_eq_getElem bound]
-    rfl
-  · rename_i fail
-    rw [ite_eq_right fail] at hit
-    contradiction
+  refine ⟨q, d, ap, aq, lt, slot, ?_⟩
+  rw [child, resolve_child, slot_read table ap slot] at found
+  obtain ⟨t, read, valid⟩ := Option.bind_eq_some_iff.mp found
+  split at valid
+  · cases valid
+    rw [slot_entry, Array.getElem?_eq_getElem bound] at read
+    rw [Array.getElem?_eq_getElem bound]
+    exact congrArg some read
+  · contradiction
 
 end
 
@@ -2687,16 +2723,16 @@ theorem selected_budget (ok : Declarations b) (view : dataView v = dataView b)
   rw [← view_accept view ok.scratch valid link.2.1]
   constructor
   · intro success
-    have same := (edge_call name target (live_name link.2.1) read scan).unique success
+    have same := (edge_call name target read scan).unique success
     rwa [same] at scan
-  · exact edge_call name target (live_name link.2.1) read
+  · exact edge_call name target read
 
 -- Quantify over the actual slots, not just distinct package pairs.
 -- Different declarations for the same endpoints must all accept.
 def Decisions (v : L) : Prop :=
   ∀ p, active v p →
     NodeRun v p { v with work := #[] } ∧
-    ∀ j, j < edgeCount v p → edge_target v (addressOf v p j) ≠ Vesper.none →
+    ∀ j, j < edgeCount v p → edge_target v (addressOf v p j) ≠ Option.none →
       EdgeRun v (man v (sw v.psel p)).name (addressOf v p j) { v with work := #[] }
 
 theorem decisions_iff (ok : Declarations b) (view : dataView v = dataView b)
@@ -2718,9 +2754,9 @@ theorem decisions_iff (ok : Declarations b) (view : dataView v = dataView b)
         change j < edgeCount b p
         rw [(span_fields ok.table link.1).2]
         exact link.2.2.1
-      have found : edge_target v (addressOf v p j) ≠ Vesper.none := by
+      have found : edge_target v (addressOf v p j) ≠ Option.none := by
         rw [target]
-        exact live_name link.2.1
+        exact Option.some_ne_none q
       have pass := (all p ((view_active view).mpr link.1)).2 j lt found
       exact (selected_budget ok view link _).mp pass c ((rows q c).mpr used)
   · rintro ⟨nodes, edges⟩ p present
@@ -3594,7 +3630,7 @@ def nodeLoop : Nat → UInt64 → UInt64 → L → Unit × L
 def runChecks (f : Nat) := openS (nodeLoop f)
 
 def edgePass (v : L) (name p j : UInt64) : Prop :=
-  edge_target v (addressOf v p j) ≠ Vesper.none →
+  edge_target v (addressOf v p j) ≠ Option.none →
     EdgeRun v name (addressOf v p j) { v with work := #[] }
 
 abbrev edgeMessage := "dependency exceeds edge capability ceiling: "
@@ -3603,7 +3639,7 @@ variable {b v l : L} {p j : UInt64}
 
 theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     (same : stable l = stable v) (name : UInt64) (ap : active v p) (lt : j < edgeCount v p)
-    (live : edge_target v (addressOf v p j) ≠ Vesper.none) :
+    (live : edge_target v (addressOf v p j) ≠ Option.none) :
     ∃ out, Observed l out (edgePass v name p j) ∧ warningNames out = warningNames l ∧
       Both (fun f => runEdge f l name (addressOf v p j))
         (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
@@ -3612,7 +3648,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
   have valid := view_span view (ok.budgets _ _ _ _ link)
   have scratch := view_scratch view ok.scratch
   have pass : passes v (mul q v.nc) (budgetSpan d) ↔ edgePass v name p j := by
-    have actual := edge_call name target (live_name link.2.1) read
+    have actual := edge_call name target read
       (emitted_mask valid scratch (mul q v.nc))
     constructor
     · intro empty _
@@ -3627,7 +3663,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
   obtain ⟨x, rx, cx⟩ := collect.bound
   obtain ⟨y, ry, cy⟩ := send.bound
   let k := x + y
-  have tgt : edge_target l (addressOf v p j) = q := by
+  have tgt : edge_target l (addressOf v p j) = some q := by
     change edge_target (stable l) _ = q
     rw [same]; exact target
   have depEq : dep l (sw l.ea (addressOf v p j)) = d := by
@@ -3641,8 +3677,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     have t := ry (f + k) (by unfold k; omega)
     simp only [scan, edgeEscape, edgeMessage, budgetSpan] at r t
     rw [← nc] at r
-    simp only [runEdge, openA, tgt, beq_eq_false_iff_ne.mpr (live_name link.2.1),
-      depEq, r, t]
+    simp only [runEdge, openA, tgt, depEq, r, t]
     rfl
   · have r := cx (f + k) (by unfold k; omega)
     have t := cy (f + k) (by unfold k; omega)
@@ -3650,8 +3685,7 @@ theorem live_report (ok : Declarations b) (view : dataView v = dataView b)
     rw [← nc] at r
     rw [← Nat.add_assoc]
     simp only [«run_edge$fuel», «$block_run_edge_0$fuel», «$block_run_edge_2$fuel»,
-      «$block_run_edge_3$fuel», tgt, beq_eq_false_iff_ne.mpr (live_name link.2.1),
-      depEq, r, t, Bind.bind, Option.bind]
+      «$block_run_edge_1$fuel», tgt, depEq, r, t, Bind.bind, Option.bind]
     rfl
 
 theorem edge_report (ok : Declarations b) (view : dataView v = dataView b)
@@ -3659,16 +3693,15 @@ theorem edge_report (ok : Declarations b) (view : dataView v = dataView b)
     ∃ out, Observed l out (edgePass v name p j) ∧ warningNames out = warningNames l ∧
       Both (fun f => runEdge f l name (addressOf v p j))
         (fun f => «run_edge$fuel» f l name (addressOf v p j)) ((), out) := by
-  by_cases skip : edge_target v (addressOf v p j) = Vesper.none
-  · have tgt : edge_target l (addressOf v p j) = Vesper.none := by
+  by_cases skip : edge_target v (addressOf v p j) = Option.none
+  · have tgt : edge_target l (addressOf v p j) = Option.none := by
       change edge_target (stable l) _ = _
       rw [same]; exact skip
     refine ⟨l, (unchanged l).iff (by simp [edgePass, skip]), rfl, ⟨0, fun f => ?_⟩,
       skipMaskCost, fun f => ?_⟩
-    · simp only [runEdge, openA, tgt, beq_self_eq_true]
+    · simp only [runEdge, openA, tgt]
       rfl
-    · simp only [«run_edge$fuel», «$block_run_edge_0$fuel», «$block_run_edge_1$fuel»,
-        tgt, beq_self_eq_true]
+    · simp only [«run_edge$fuel», «$block_run_edge_0$fuel», «$block_run_edge_3$fuel», tgt]
       rfl
   · exact live_report ok view same name ap lt skip
 
@@ -4533,6 +4566,7 @@ def saved (l out : L) (na nn da dn : UInt64) : Prop :=
     out = { l with gl, snaps := l.snaps.push ⟨na, nn, ra, rn, ua, un, sa, sn, da, dn, dn == 0⟩ }
 
 abbrev systemCost : Nat := 7
+abbrev noSystemCost : Nat := 5
 abbrev flagCost : Nat := 5
 abbrev commitEntryCost : Nat := 2
 
@@ -4554,23 +4588,37 @@ theorem save_systems (l : L) (i n ra rn ua nn un sa sn da dn na : UInt64)
       rfl
   | succ left ih =>
     have lt : i < n := UInt64.lt_iff_toNat_lt.mpr (by omega)
-    let used := (sw l.sysof i != Vesper.none) && sbool l.usedsys i
-    let names := if used then (l.gl.push i).push (sw l.sysof i) else l.gl
-    let count := if used then inc sn else sn
-    obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
-      ih { l with gl := names } (i + 1) count (by rw [successor lt]; omega)
-    refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + systemCost, fun f => ?_⟩
-    · rw [← Nat.add_assoc, systemLoop]
-      cases present : (sw l.sysof i != Vesper.none) <;> cases bit : sbool l.usedsys i <;>
-        simp only [openV15, decide_eq_true lt, names, count, used, present, bit] at run ⊢ <;>
+    cases present : slot l.sysof i with
+    | none =>
+      obtain ⟨out, done, ⟨k, run⟩, j, check⟩ := ih l (i + 1) sn (by rw [successor lt]; omega)
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + noSystemCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, systemLoop]
+        simp only [openV15, decide_eq_true lt, present]
         exact run f
-    · rw [← Nat.add_assoc]
-      cases present : (sw l.sysof i != Vesper.none) <;> cases bit : sbool l.usedsys i <;>
-        simp only [«$block_commit_rest_15$fuel», «$block_commit_rest_16$fuel»,
-          «$block_commit_rest_18$fuel», «$block_commit_rest_19$fuel», «$block_commit_rest_20$fuel»,
-          «$block_commit_rest_21$fuel», «$block_commit_rest_22$fuel», «$block_commit_rest_23$fuel»,
-          «$block_commit_rest_24$fuel», decide_eq_true lt, names, count, used, present, bit] at check ⊢ <;>
+      · rw [← Nat.add_assoc]
+        simp only [«$block_commit_rest_15$fuel», «$block_commit_rest_16$fuel», «$block_commit_rest_20$fuel»,
+          «$block_commit_rest_18$fuel», «$block_commit_rest_24$fuel», decide_eq_true lt, present]
         exact check f
+    | some v =>
+      let used := sbool l.usedsys i
+      let names := if used then (l.gl.push i).push v else l.gl
+      let count := if used then inc sn else sn
+      obtain ⟨out, done, ⟨k, run⟩, j, check⟩ :=
+        ih { l with gl := names } (i + 1) count (by rw [successor lt]; omega)
+      refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, j + systemCost, fun f => ?_⟩
+      · rw [← Nat.add_assoc, systemLoop]
+        cases bit : sbool l.usedsys i <;>
+          simp only [openV15, decide_eq_true lt, names, count, used, present, bit, Bool.false_eq_true,
+            reduceIte] at run ⊢ <;>
+          exact run f
+      · rw [← Nat.add_assoc]
+        cases bit : sbool l.usedsys i <;>
+          simp only [«$block_commit_rest_15$fuel», «$block_commit_rest_16$fuel»,
+            «$block_commit_rest_18$fuel», «$block_commit_rest_19$fuel», «$block_commit_rest_21$fuel»,
+            «$block_commit_rest_22$fuel», «$block_commit_rest_23$fuel», «$block_commit_rest_24$fuel»,
+            decide_eq_true lt, names, count, used, present, bit, Bool.false_eq_true, reduceIte]
+            at check ⊢ <;>
+          exact check f
 
 theorem save_unused (l : L) (i n ra limit rn ua nn da dn na : UInt64)
     (left : Nat) (fit : i.toNat + left = n.toNat) :
@@ -5933,7 +5981,7 @@ def restoreLoop : Nat → UInt64 → UInt64 → L → UInt64 × L
   | 0 => fun _ _ _ => default
   | f + 1 => openg15 (restoreLoop f)
 
-def uniqueLoop : Nat → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 × L
+def uniqueLoop : Nat → UInt64 → UInt64 → Option UInt64 → UInt64 → L → UInt64 × L
   | 0 => fun _ _ _ _ _ => default
   | f + 1 => openg5 (compareDiags f) (uniqueLoop f) (restoreLoop f)
 
@@ -6020,7 +6068,7 @@ theorem codes_skip (l : L) (i n : UInt64) (len : n.toNat = l.idx.size) (lt : i <
   exact ⟨fun h => h.elim (fun g => .inl (g.elim id fun e => e.symm ▸ duplicate)) .inr,
     fun h => h.imp_left .inl⟩
 
-def uniqueRun (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L) :=
+def uniqueRun (p : UInt64 → L → Prop) (i n : UInt64) (last : Option UInt64) (da : UInt64) (l : L) :=
   ∃ dn out, p dn out ∧ Both (fun f => uniqueLoop f i n last da l)
     (fun f => «$block_sort_diags_5$fuel» f i n last da l) (dn, out)
 
@@ -6033,42 +6081,44 @@ end
 section
 
 
-theorem unique_step (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
-    (lt : i < n) (seen : last ≠ Vesper.none → (diag l.diags last).code ∈ codes l.dtmp.toList)
-    (take : uniqueRun p (i + 1) n (sw l.idx i) da (withDiag l (sw l.idx i)))
+theorem unique_step (p : UInt64 → L → Prop) (i n : UInt64) (last : Option UInt64) (da : UInt64)
+    (l : L) (lt : i < n)
+    (seen : ∀ before, last = some before → (diag l.diags before).code ∈ codes l.dtmp.toList)
+    (take : uniqueRun p (i + 1) n (some (sw l.idx i)) da (withDiag l (sw l.idx i)))
     (skip : (diag l.diags (sw l.idx i)).code ∈ codes l.dtmp.toList →
       uniqueRun p (i + 1) n last da l) : uniqueRun p i n last da l := by
-  by_cases first : last = Vesper.none
-  · obtain ⟨dn, out, post, ⟨k, run⟩, j, check⟩ := take
+  cases last with
+  | none =>
+    obtain ⟨dn, out, post, ⟨k, run⟩, j, check⟩ := take
     refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, j + uniqueCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, uniqueLoop]
-      simp only [openg5, decide_eq_true lt, first, bne_self_eq_false]
+      simp only [openg5, decide_eq_true lt]
       exact run f
     · rw [← Nat.add_assoc]
-      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_9$fuel»,
-        «$block_sort_diags_10$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
-        decide_eq_true lt, first, bne_self_eq_false]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_10$fuel»,
+        «$block_sort_diags_8$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt]
       exact check f
-  have live : (last != Vesper.none) = true := by simpa using first
-  obtain ⟨v, both, code⟩ := compare_diags l l.diags last (sw l.idx i)
+  | some before =>
+  obtain ⟨v, both, code⟩ := compare_diags l l.diags before (sw l.idx i)
   obtain ⟨x, rx, cx⟩ := both.bound
   by_cases equal : (v == 1) = true
   · have dup : (diag l.diags (sw l.idx i)).code ∈ codes l.dtmp.toList := by
       rw [← code (by simpa using equal)]
-      exact seen first
+      exact seen before rfl
     obtain ⟨dn, out, post, h⟩ := skip dup
     obtain ⟨y, ry, cy⟩ := h.bound
     let k := x + y
     refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, k + uniqueCost, fun f => ?_⟩
     · have r := rx (f + k) (by unfold k; omega)
       rw [← Nat.add_assoc, uniqueLoop]
-      simp only [openg5, decide_eq_true lt, live, r, equal]
+      simp only [openg5, decide_eq_true lt, r, equal]
       exact ry (f + k) (by unfold k; omega)
     · have r := cx (f + k + uniqueTailCost) (by unfold k uniqueTailCost; omega)
       rw [← Nat.add_assoc]
-      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_8$fuel»,
-        «$block_sort_diags_10$fuel», «$block_sort_diags_12$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
-        decide_eq_true lt, live, r, equal, Bind.bind, Option.bind]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_9$fuel»,
+        «$block_sort_diags_8$fuel», «$block_sort_diags_12$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt, r, equal, Bind.bind, Option.bind]
       exact cy (f + k) (by unfold k; omega)
   · have diff : (v == 1) = false := Bool.eq_false_iff.mpr equal
     obtain ⟨dn, out, post, h⟩ := take
@@ -6077,13 +6127,13 @@ theorem unique_step (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
     refine ⟨dn, out, post, ⟨k + 1, fun f => ?_⟩, k + uniqueCost, fun f => ?_⟩
     · have r := rx (f + k) (by unfold k; omega)
       rw [← Nat.add_assoc, uniqueLoop]
-      simp only [openg5, decide_eq_true lt, live, r, diff]
+      simp only [openg5, decide_eq_true lt, r, diff]
       exact ry (f + k) (by unfold k; omega)
     · have r := cx (f + k + uniqueTailCost) (by unfold k uniqueTailCost; omega)
       rw [← Nat.add_assoc]
-      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_8$fuel»,
-        «$block_sort_diags_10$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
-        decide_eq_true lt, live, r, diff, Bind.bind, Option.bind]
+      simp only [«$block_sort_diags_5$fuel», «$block_sort_diags_6$fuel», «$block_sort_diags_9$fuel»,
+        «$block_sort_diags_8$fuel», «$block_sort_diags_11$fuel», «$block_sort_diags_13$fuel», «$block_sort_diags_14$fuel»,
+        decide_eq_true lt, r, diff, Bind.bind, Option.bind]
       exact cy (f + k) (by unfold k; omega)
 
 end
@@ -6093,9 +6143,10 @@ section
 
 def writtenBack (l : L) (da : UInt64) := restoredDiags 0 { l with diags := l.diags.extract 0 da.toNat }
 
-theorem unique_loop (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
+theorem unique_loop (p : UInt64 → L → Prop) (i n : UInt64) (last : Option UInt64) (da : UInt64)
+    (l : L)
     (len : n.toNat = l.idx.size) (size : l.dtmp.size ≤ i.toNat) (inside : i.toNat ≤ n.toNat)
-    (seen : last ≠ Vesper.none → (diag l.diags last).code ∈ codes l.dtmp.toList)
+    (seen : ∀ before, last = some before → (diag l.diags before).code ∈ codes l.dtmp.toList)
     (post : ∀ t : Array Diag, t.size ≤ n.toNat →
       (∀ c, c ∈ codes t.toList ↔ c ∈ codes (toRead l i)) →
       p t.size.toUInt64 (writtenBack { l with dtmp := t } da)) :
@@ -6104,9 +6155,10 @@ theorem unique_loop (p : UInt64 → L → Prop) (i n last da : UInt64) (l : L)
   · have before : i.toNat < n.toNat := lt
     have step := successor lt
     refine unique_step p i n last da l lt seen ?_ ?_
-    · refine unique_loop p (i + 1) n (sw l.idx i) da (withDiag l (sw l.idx i)) len
+    · refine unique_loop p (i + 1) n (some (sw l.idx i)) da (withDiag l (sw l.idx i)) len
         (by simp only [withDiag, Array.size_push]; omega) (by omega) ?_ ?_
-      · intro _
+      · intro _ same
+        cases same
         simp [withDiag, codes]
       · intro t bounded kept
         exact post t bounded (by rw [codes_next l i n len lt]; exact kept)
@@ -6163,7 +6215,7 @@ theorem prepare_loop (p : UInt64 → L → Prop) (o : OtherOrders) (i n da : UIn
     (start : da.toNat ≤ i.toNat) (endAt : i.toNat ≤ n.toNat)
     (built : l.idx.toList = positions da i) (fit : indexFits (n.toNat - da.toNat))
     (next : ∀ t, scratchView t = scratchView l → t.idx.toList.Perm (positions da n) →
-      uniqueRun p 0 t.idx.size.toUInt64 Vesper.none da { t with dtmp := #[] }) :
+      uniqueRun p 0 t.idx.size.toUInt64 Option.none da { t with dtmp := #[] }) :
     preparedRun p o i n da l := by
   by_cases lt : i < n
   · have before : i.toNat < n.toNat := lt
@@ -6219,7 +6271,7 @@ structure Display (l : L) (da dn : UInt64) (out : L) : Prop where
 
 theorem display_unique (l : L) (da n : UInt64) (len : n.toNat = l.diags.size) (t : L)
     (view : scratchView t = scratchView l) (perm : t.idx.toList.Perm (positions da n)) :
-    uniqueRun (Display l da) 0 t.idx.size.toUInt64 Vesper.none da { t with dtmp := #[] } := by
+    uniqueRun (Display l da) 0 t.idx.size.toUInt64 Option.none da { t with dtmp := #[] } := by
   have size : t.idx.size = n.toNat - da.toNat := by simpa [positions] using perm.length_eq
   have exactSize : t.idx.size.toUInt64.toNat = t.idx.size :=
     Nat.mod_eq_of_lt (by rw [size]; exact Nat.lt_of_le_of_lt (Nat.sub_le _ _) (UInt64.toNat_lt n))
@@ -6993,8 +7045,8 @@ def denseView (caps : Bool) (l : L) :=
 
 def denseAdd (caps : Bool) (l : L) (id n : UInt64) :=
   let clear := (setb l.marks id false).2
-  if caps then { l with marks := clear, cmap := (setw l.cmap id n).2, clist := l.clist.push id }
-  else { l with marks := clear, fmap := (setw l.fmap id n).2, flist := l.flist.push id }
+  if caps then { l with marks := clear, cmap := (set_slot l.cmap id (some n)).2, clist := l.clist.push id }
+  else { l with marks := clear, fmap := (set_slot l.fmap id (some n)).2, flist := l.flist.push id }
 
 structure Numbered (b : L) (caps : Bool) (i n : UInt64) (l : L) : Prop where
   frame : denseView caps l = denseView caps b
@@ -7002,9 +7054,10 @@ structure Numbered (b : L) (caps : Bool) (i n : UInt64) (l : L) : Prop where
   mapSize : (denseMap caps l).size = b.k.toNat
   width : (denseList caps l).size = n.toNat
   order : (denseList caps l).toList = kept (sbool b.marks) 0 i.toNat
-  inverse : ∀ (j : Nat) id, (denseList caps l)[j]? = some id → sw (denseMap caps l) id = j.toUInt64
+  inverse : ∀ (j : Nat) id, (denseList caps l)[j]? = some id →
+    slot (denseMap caps l) id = some j.toUInt64
   unused : ∀ d, ¬ (d < i ∧ sbool b.marks d = true) →
-    sw (denseMap caps l) d = sw (denseMap caps b) d
+    slot (denseMap caps l) d = slot (denseMap caps b) d
   mask : ∀ d, sbool l.marks d = if d < i then false else sbool b.marks d
 
 variable {b l : L} {i n : UInt64} {caps : Bool}
@@ -7059,20 +7112,21 @@ theorem numbered_add (ok : Numbered b caps i n l) (lt : i < b.k)
     (yes : sbool l.marks i = true) : Numbered b caps (i + 1) (inc n) (denseAdd caps l i n) := by
   have view : denseView caps (denseAdd caps l i n) = denseView caps l := by cases caps <;> rfl
   have ids : denseList caps (denseAdd caps l i n) = (denseList caps l).push i := by cases caps <;> rfl
-  have maps : denseMap caps (denseAdd caps l i n) = (setw (denseMap caps l) i n).2 := by cases caps <;> rfl
+  have maps : denseMap caps (denseAdd caps l i n) = (set_slot (denseMap caps l) i (some n)).2 := by
+    cases caps <;> rfl
   have mask : (denseAdd caps l i n).marks = (setb l.marks i false).2 := by cases caps <;> rfl
   have num : n < b.k := UInt64.lt_iff_toNat_lt.mpr (Nat.lt_of_le_of_lt (numbered_size ok) lt)
   have count : (inc n).toNat = n.toNat + 1 := successor num
   have old : sbool b.marks i = true := by simpa [ok.mask] using yes
   have step := successor lt
   have fit : i.toNat < (denseMap caps l).size := by rw [ok.mapSize]; exact lt
-  refine ⟨view.trans ok.frame, by rw [mask, set_size, ok.maskSize], by rw [maps, setw_size, ok.mapSize],
+  refine ⟨view.trans ok.frame, by rw [mask, set_size, ok.maskSize], by rw [maps, set_slot_size, ok.mapSize],
     by rw [ids, Array.size_push, count, ok.width], ?_, ?_, ?_, ?_⟩
   · rw [ids, Array.toList_push, ok.order, mark_prefix b i lt, old]
     rfl
   · intro j id hit
     rw [ids, Array.getElem?_push] at hit
-    rw [maps, setw_read _ _ _ _ fit]
+    rw [maps, set_slot_read _ _ _ _ fit]
     split at hit
     · rename_i h
       cases hit
@@ -7087,7 +7141,7 @@ theorem numbered_add (ok : Numbered b caps i n l) (lt : i < b.k)
       intro eq
       subst d
       exact prior ⟨UInt64.lt_iff_toNat_lt.mpr (by omega), old⟩
-    rw [maps, setw_read _ _ _ _ fit, ite_eq_right diff]
+    rw [maps, set_slot_read _ _ _ _ fit, ite_eq_right diff]
     exact ok.unused d fun marked =>
       prior ⟨UInt64.lt_iff_toNat_lt.mpr (by have : d.toNat < i.toNat := marked.1; omega), marked.2⟩
   · intro d
@@ -7176,22 +7230,22 @@ variable {b l : L} {n : UInt64} {caps : Bool}
 
 theorem numbered_target (ok : Numbered b caps b.k n l) {d : UInt64} (lt : d < b.k)
     (yes : sbool b.marks d = true) :
-    sw (denseMap caps l) d < n ∧ sw (denseList caps l) (sw (denseMap caps l) d) = d := by
+    entry (denseMap caps l) d < n ∧ sw (denseList caps l) (entry (denseMap caps l) d) = d := by
   obtain ⟨j, inside, eq⟩ := List.mem_iff_getElem.mp ((numbered_member ok).mpr ⟨lt, yes⟩)
   have hit : (denseList caps l)[j]? = some d :=
     Array.getElem?_eq_some_iff.mpr ⟨by simpa using inside, by simpa using eq⟩
   have small : j < n.toNat := by simpa [ok.width] using inside
   have exactIndex : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (Nat.lt_trans small (UInt64.toNat_lt n))
-  rw [ok.inverse j d hit, UInt64.lt_iff_toNat_lt, word_read, exactIndex, hit]
+  rw [entry_some (ok.inverse j d hit), UInt64.lt_iff_toNat_lt, word_read, exactIndex, hit]
   exact ⟨small, rfl⟩
 
 theorem numbered_inverse (ok : Numbered b caps b.k n l) (j : UInt64) (lt : j < n) :
-    sw (denseMap caps l) (sw (denseList caps l) j) = j := by
+    entry (denseMap caps l) (sw (denseList caps l) j) = j := by
   have inside : j.toNat < (denseList caps l).size := by rw [ok.width]; exact lt
   have hit : (denseList caps l)[j.toNat]? = some (sw (denseList caps l) j) := by
     rw [word_read, Array.getElem?_eq_getElem inside]
     rfl
-  simpa using ok.inverse _ _ hit
+  simpa using entry_some (ok.inverse _ _ hit)
 
 theorem numbered_cleared (ok : Numbered b caps b.k n l) (d : UInt64) :
     sbool l.marks d = false := by
@@ -7996,22 +8050,22 @@ section
 -- A package name participates exactly when its winner table entry is
 -- present. Reuse the dense numbering invariant with this predicate.
 def winnerIndex (b : L) : L :=
-  { b with cmap := b.pof, clist := #[], marks := b.pof.map (fun mi => mi != Vesper.none) }
+  { b with cmap := b.pof, clist := #[], marks := b.pof.map Option.isSome }
 
 def packageView (l : L) := { l with pof := #[], pname := #[], psel := #[] }
 
 structure PackageColumns (b : L) (i n : UInt64) (l : L) : Prop where
   frame : packageView l = packageView b
   width : b.pof.size = b.k.toNat
-  winners : l.psel = l.pname.map (sw b.pof)
+  winners : l.psel = l.pname.map (entry b.pof)
   columns : ∃ g, Numbered (winnerIndex b) true i n g ∧ g.cmap = l.pof ∧ g.clist = l.pname
 
 variable {b l : L} {i n : UInt64}
 
 theorem winner_entry (width : b.pof.size = b.k.toNat) (lt : i < b.k) :
-    sbool (winnerIndex b).marks i = (sw b.pof i != Vesper.none) := by
+    sbool (winnerIndex b).marks i = (slot b.pof i).isSome := by
   have inside : i.toNat < b.pof.size := by rw [width]; exact lt
-  simp [winnerIndex, bit_read, word_read, Array.getElem?_map, Array.getElem?_eq_getElem inside]
+  simp [winnerIndex, bit_read, slot_entry, Array.getElem?_map, Array.getElem?_eq_getElem inside]
 
 theorem package_start (b : L) (width : b.pof.size = b.k.toNat) :
     PackageColumns b 0 0 { b with pname := #[], psel := #[] } := by
@@ -8020,27 +8074,28 @@ theorem package_start (b : L) (width : b.pof.size = b.k.toNat) :
 
 theorem package_entry {g : L} (ok : PackageColumns b i n l) (lt : i < b.k)
     (cols : Numbered (winnerIndex b) true i n g) (same : g.cmap = l.pof) :
-    sw l.pof i = sw b.pof i ∧ sbool g.marks i = (sw l.pof i != Vesper.none) := by
-  have eq : sw g.cmap i = sw b.pof i := cols.unused i (by simp)
+    slot l.pof i = slot b.pof i ∧ sbool g.marks i = (slot l.pof i).isSome := by
+  have eq : slot g.cmap i = slot b.pof i := cols.unused i (by simp)
   rw [same] at eq
   refine ⟨eq, ?_⟩
   simp [cols.mask, eq, winner_entry ok.width lt]
 
 def addPackage (l : L) (i n : UInt64) :=
-  { l with pname := l.pname.push i, psel := l.psel.push (sw l.pof i), pof := (setw l.pof i n).2 }
+  { l with pname := l.pname.push i, psel := l.psel.push (entry l.pof i),
+           pof := (set_slot l.pof i (some n)).2 }
 
 theorem package_skip (ok : PackageColumns b i n l) (lt : i < b.k)
-    (skip : (sw l.pof i != Vesper.none) = false) : PackageColumns b (i + 1) n l := by
+    (skip : (slot l.pof i).isSome = false) : PackageColumns b (i + 1) n l := by
   obtain ⟨g, cols, same, names⟩ := ok.columns
   have off := (package_entry ok lt cols same).2.trans skip
   exact ⟨ok.frame, ok.width, ok.winners, g, numbered_skip cols lt off, same, names⟩
 
 theorem package_add (ok : PackageColumns b i n l) (lt : i < b.k)
-    (yes : (sw l.pof i != Vesper.none) = true) : PackageColumns b (i + 1) (inc n) (addPackage l i n) := by
+    (yes : (slot l.pof i).isSome = true) : PackageColumns b (i + 1) (inc n) (addPackage l i n) := by
   obtain ⟨g, cols, same, names⟩ := ok.columns
   obtain ⟨winner, bit⟩ := package_entry ok lt cols same
   refine ⟨ok.frame, ok.width, ?_, denseAdd true g i n, numbered_add cols lt (bit.trans yes), ?_, ?_⟩
-  · simp [addPackage, ok.winners, winner]
+  · simp [addPackage, ok.winners, entry, winner]
   · simp [denseAdd, addPackage, same]
   · simp [denseAdd, addPackage, names]
 
@@ -8067,28 +8122,31 @@ theorem package_loop {b : L} {i n : UInt64} {l : L}
   by_cases lt : i < b.k
   · have before : i.toNat < b.k.toNat := lt
     have step := successor lt
-    cases yes : (sw l.pof i != Vesper.none)
-    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
-        package_loop (package_skip ok lt yes) (by omega)
+    cases found : slot l.pof i with
+    | none =>
+      obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        package_loop (package_skip ok lt (by rw [found]; rfl)) (by omega)
       refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + packageStepCost, fun f => ?_⟩
       · rw [← Nat.add_assoc, packageLoop]
-        simp only [openK1, decide_eq_true lt, yes]
+        simp only [openK1, decide_eq_true lt, found]
         exact run f
       · rw [← Nat.add_assoc]
         simp only [«$block_package_indices_1$fuel», «$block_package_indices_2$fuel»,
-          «$block_package_indices_5$fuel», «$block_package_indices_6$fuel»,
-          «$block_package_indices_7$fuel», decide_eq_true lt, yes]
+          «$block_package_indices_6$fuel», «$block_package_indices_4$fuel»,
+          «$block_package_indices_7$fuel», decide_eq_true lt, found]
         exact check f
-    · obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
-        package_loop (package_add ok lt yes) (by omega)
+    | some mi =>
+      obtain ⟨count, out, done, ⟨k, run⟩, j, check⟩ :=
+        package_loop (package_add ok lt (by rw [found]; rfl)) (by omega)
+      rw [addPackage, entry_some found] at run check
       refine ⟨count, out, done, ⟨k + 1, fun f => ?_⟩, j + packageStepCost, fun f => ?_⟩
       · rw [← Nat.add_assoc, packageLoop]
-        simp only [openK1, decide_eq_true lt, yes]
+        simp only [openK1, decide_eq_true lt, found]
         exact run f
       · rw [← Nat.add_assoc]
         simp only [«$block_package_indices_1$fuel», «$block_package_indices_2$fuel»,
-          «$block_package_indices_4$fuel», «$block_package_indices_6$fuel»,
-          «$block_package_indices_7$fuel», decide_eq_true lt, yes]
+          «$block_package_indices_5$fuel», «$block_package_indices_4$fuel»,
+          «$block_package_indices_7$fuel», decide_eq_true lt, found]
         exact check f
   · have eq := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
     subst i
@@ -8118,42 +8176,45 @@ section
 variable {b l : L} {n : UInt64}
 
 theorem winner_names (ok : PackageColumns b b.k n l) (d : UInt64) :
-    d ∈ l.pname.toList ↔ d < b.k ∧ sw b.pof d ≠ Vesper.none := by
+    d ∈ l.pname.toList ↔ d < b.k ∧ slot b.pof d ≠ Option.none := by
   obtain ⟨g, cols, _, names⟩ := ok.columns
   rw [← names]
   apply (numbered_member cols).trans
   apply and_congr_right
   intro lt
-  simp [winner_entry ok.width lt]
+  rw [winner_entry ok.width lt, Option.isSome_iff_ne_none]
 
 theorem package_lookup (ok : PackageColumns b b.k n l) {d : UInt64} (lt : d < b.k)
-    (present : sw b.pof d ≠ Vesper.none) :
-    sw l.pof d < n ∧ sw l.pname (sw l.pof d) = d := by
+    (present : slot b.pof d ≠ Option.none) :
+    entry l.pof d < n ∧ sw l.pname (entry l.pof d) = d := by
   obtain ⟨g, cols, same, names⟩ := ok.columns
   rw [← names, ← same]
-  exact numbered_target cols lt (by simpa [winner_entry ok.width lt])
+  exact numbered_target cols lt
+    (by rw [winner_entry ok.width lt, Option.isSome_iff_ne_none]; exact present)
 
 theorem package_missing (ok : PackageColumns b b.k n l) {d : UInt64} (lt : d < b.k) :
-    sw l.pof d = Vesper.none ↔ sw b.pof d = Vesper.none := by
+    slot l.pof d = Option.none ↔ slot b.pof d = Option.none := by
+  obtain ⟨g, cols, same, _⟩ := ok.columns
   constructor
   · intro eq
-    by_cases present : sw b.pof d = Vesper.none
+    by_cases present : slot b.pof d = Option.none
     · exact present
-    have less := UInt64.lt_iff_toNat_lt.mp (package_lookup ok lt present).1
-    rw [eq] at less
-    have top : Vesper.none.toNat + 1 = UInt64.size := rfl
-    have bound := UInt64.toNat_lt n
-    unfold UInt64.size at top
-    omega
+    have mem : d ∈ (denseList true g).toList := (numbered_member cols).mpr
+      ⟨lt, by rw [winner_entry ok.width lt, Option.isSome_iff_ne_none]; exact present⟩
+    obtain ⟨j, inside, found⟩ := List.mem_iff_getElem.mp mem
+    have hit : (denseList true g)[j]? = some d :=
+      Array.getElem?_eq_some_iff.mpr ⟨by simpa using inside, by simpa using found⟩
+    have stored := cols.inverse j d hit
+    rw [show denseMap true g = l.pof from same, eq] at stored
+    contradiction
   · intro absent
-    obtain ⟨g, cols, same, _⟩ := ok.columns
-    have unchanged : sw g.cmap d = sw b.pof d :=
+    have unchanged : slot g.cmap d = slot b.pof d :=
       cols.unused d (by simp [winner_entry ok.width lt, absent])
     rwa [← same, unchanged]
 
 theorem package_slot (ok : PackageColumns b b.k n l) {p : UInt64} (lt : p < n) :
-    ∃ d, d < b.k ∧ sw b.pof d ≠ Vesper.none ∧ l.pname[p.toNat]? = some d ∧
-      l.psel[p.toNat]? = some (sw b.pof d) ∧ sw l.pof d = p := by
+    ∃ d, d < b.k ∧ slot b.pof d ≠ Option.none ∧ l.pname[p.toNat]? = some d ∧
+      l.psel[p.toNat]? = some (entry b.pof d) ∧ slot l.pof d = some p := by
   obtain ⟨g, cols, same, names⟩ := ok.columns
   have width : l.pname.size = n.toNat := by rw [← names]; exact cols.width
   have inside : p.toNat < l.pname.size := by rw [width]; exact lt
@@ -8165,15 +8226,18 @@ theorem package_slot (ok : PackageColumns b b.k n l) {p : UInt64} (lt : p < n) :
   refine ⟨_, bound, present, hit, ?_, ?_⟩
   · rw [ok.winners, Array.getElem?_map, hit]
     rfl
-  · rw [← same, ← names]
-    exact numbered_inverse cols p lt
+  · rw [← same]
+    have listed : (denseList true g)[p.toNat]? = some (sw l.pname p) := by
+      rw [show denseList true g = l.pname from names]; exact hit
+    have stored := cols.inverse _ _ listed
+    rwa [show p.toNat.toUInt64 = p from UInt64.ofNat_toNat] at stored
 
-def ManifestWinners (b : L) := ∀ d, d < b.k → sw b.pof d ≠ Vesper.none →
-  ∃ m, b.mans[(sw b.pof d).toNat]? = some m ∧ m.name = d
+def ManifestWinners (b : L) := ∀ d, d < b.k → slot b.pof d ≠ Option.none →
+  ∃ m, b.mans[(entry b.pof d).toNat]? = some m ∧ m.name = d
 
 theorem package_selected (ok : PackageColumns b b.k n l) (wins : ManifestWinners b)
     {p : UInt64} (lt : p < n) :
-    ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p := by
+    ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ slot l.pof m.name = some p := by
   obtain ⟨d, bound, present, name, choice, lookup⟩ := package_slot ok lt
   obtain ⟨m, hit, eq⟩ := wins d bound present
   have mans := congrArg L.mans ok.frame
@@ -8214,7 +8278,7 @@ def validationView (b : L) := { b with pool := #[], diags := #[] }
 structure Candidates (b : L) : Prop where
   length : b.work.size < UInt64.size
   width : b.pof.size = b.k.toNat
-  empty : ∀ d, d < b.k → sw b.pof d = Vesper.none
+  empty : ∀ d, d < b.k → slot b.pof d = Option.none
   valid : ∀ j, j < b.work.size.toUInt64 →
     candidate b j ≠ Vesper.none ∧ b.mans[(candidate b j).toNat]? = some (man b (candidate b j)) ∧
     candidateName b j < b.k
@@ -8228,8 +8292,8 @@ def latestName (b : L) (i d mi : UInt64) :=
 structure Winners (b : L) (i : UInt64) (l : L) : Prop where
   frame : winnerView l = winnerView b
   width : l.pof.size = b.k.toNat
-  present : ∀ d, d < b.k → (sw l.pof d ≠ Vesper.none ↔ earlierName b i d)
-  latest : ∀ d, d < b.k → sw l.pof d ≠ Vesper.none → latestName b i d (sw l.pof d)
+  present : ∀ d, d < b.k → (slot l.pof d ≠ Option.none ↔ earlierName b i d)
+  latest : ∀ d, d < b.k → slot l.pof d ≠ Option.none → latestName b i d (entry l.pof d)
 
 end
 
@@ -8237,7 +8301,7 @@ section
 
 
 def recordWinner (l : L) (name mi : UInt64) :=
-  { l with pof := (setw l.pof name mi).2 }
+  { l with pof := (set_slot l.pof name (some mi)).2 }
 
 variable {b l : L} {i : UInt64}
 
@@ -8271,12 +8335,12 @@ theorem winners_next (ok : Candidates b) (current : Winners b i l)
   have step := successor lt
   obtain ⟨nonempty, _, inside⟩ := ok.valid i lt
   have fit : (candidateName b i).toNat < l.pof.size := by rw [current.width]; exact inside
-  refine ⟨current.frame, (setw_size _ _ _).trans current.width, ?_, ?_⟩
+  refine ⟨current.frame, (set_slot_size _ _ _).trans current.width, ?_, ?_⟩
   · intro d bound
-    simp only [recordWinner, setw_read _ _ _ _ fit]
+    simp only [recordWinner, set_slot_read _ _ _ _ fit]
     split
     · rename_i hit
-      exact ⟨fun _ => ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩, fun _ => nonempty⟩
+      exact ⟨fun _ => ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit⟩, fun _ => Option.some_ne_none _⟩
     · rename_i ne
       rw [current.present d bound]
       constructor
@@ -8286,7 +8350,7 @@ theorem winners_next (ok : Candidates b) (current : Winners b i l)
         have diff : j.toNat ≠ i.toNat := by intro eq; exact ne (UInt64.toNat_inj.mp eq ▸ found)
         exact ⟨j, UInt64.lt_iff_toNat_lt.mpr (by have : j.toNat < (i + 1).toNat := ltj; omega), found⟩
   · intro d bound
-    simp only [recordWinner, setw_read _ _ _ _ fit]
+    simp only [recordWinner, entry, set_slot_read _ _ _ _ fit]
     split
     · rename_i hit
       exact fun _ => ⟨i, UInt64.lt_iff_toNat_lt.mpr (by omega), hit, rfl, fun k lk _ =>
@@ -8342,7 +8406,7 @@ variable {validate : ManifestCode} {b l v : L} {i : UInt64}
 
 theorem winner_first (current : Winners b i l) (post : Winners b i v)
     (lt : i < b.work.size.toUInt64) (validation : validationRun validate l (candidate b i) v)
-    (first : (sw v.pof (candidateName b i) != Vesper.none) = false)
+    (first : (slot v.pof (candidateName b i)).isSome = false)
     (next : winnerResult validate b (i + 1) (recordWinner v (candidateName b i) (candidate b i))) :
     winnerResult validate b i l := by
   obtain ⟨out, done, rest⟩ := next
@@ -8356,14 +8420,14 @@ theorem winner_first (current : Winners b i l) (post : Winners b i v)
   refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + winnerStepCost, fun f => ?_⟩
   · specialize ar (f + k) (by unfold k; omega)
     rw [← Nat.add_assoc, winnerLoop]
-    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, first]
+    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, is_some_eq, first]
     exact cr (f + k) (by unfold k; omega)
   · specialize ac (f + k + winnerCheckOffset) (by unfold k; omega)
     unfold winnerCheckOffset at ac
     rw [← Nat.add_assoc]
     simp only [«$block_select_winners_1$fuel», «$block_select_winners_2$fuel»,
       «$block_select_winners_5$fuel», «$block_select_winners_6$fuel», «$block_select_winners_7$fuel»,
-      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, first]
+      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, is_some_eq, first]
     exact cc (f + k) (by unfold k; omega)
 
 end
@@ -8375,7 +8439,7 @@ variable {validate : ManifestCode} {b l v : L} {i : UInt64}
 
 theorem winner_repeat (current : Winners b i l) (post : Winners b i v)
     (lt : i < b.work.size.toUInt64) (validation : validationRun validate l (candidate b i) v)
-    (again : (sw v.pof (candidateName b i) != Vesper.none) = true) {w : L}
+    (again : (slot v.pof (candidateName b i)).isSome = true) {w : L}
     (report : Both (fun f => emitIdentity f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage)
       (fun f => «emit_id$fuel» f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage) ((), w))
     (next : winnerResult validate b (i + 1) (recordWinner w (candidateName b i) (candidate b i))) :
@@ -8394,7 +8458,7 @@ theorem winner_repeat (current : Winners b i l) (post : Winners b i v)
   · specialize ar (f + k) (by unfold k; omega)
     specialize dr (f + k) (by unfold k; omega)
     rw [← Nat.add_assoc, winnerLoop]
-    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, again, dr]
+    simp only [openwinner1, decide_eq_true lt, index, ar, manifest, is_some_eq, again, dr]
     exact cr (f + k) (by unfold k; omega)
   · specialize ac (f + k + winnerCheckOffset) (by unfold k; omega)
     specialize dc (f + k + winnerReportOffset) (by unfold k; omega)
@@ -8403,7 +8467,7 @@ theorem winner_repeat (current : Winners b i l) (post : Winners b i v)
     rw [← Nat.add_assoc]
     simp only [«$block_select_winners_1$fuel», «$block_select_winners_2$fuel»,
       «$block_select_winners_4$fuel», «$block_select_winners_6$fuel», «$block_select_winners_7$fuel»,
-      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, again, dc]
+      decide_eq_true lt, Bind.bind, Option.bind, index, ac, manifest, is_some_eq, again, dc]
     exact cc (f + k) (by unfold k; omega)
 
 end
@@ -8427,7 +8491,7 @@ theorem winner_loop (ok : Candidates b) (checks : Validates validate b)
     have step := successor lt
     obtain ⟨v, frame, validation⟩ := checks i l lt current
     have post := winners_after_report current frame
-    cases prior : (sw v.pof (candidateName b i) != Vesper.none)
+    cases prior : (slot v.pof (candidateName b i)).isSome
     · apply winner_first current post lt validation prior
       exact winner_loop ok checks (winners_next ok post lt) (by omega)
     · obtain ⟨pool, ml, _, report⟩ :=
@@ -8463,7 +8527,7 @@ section
 
 theorem candidate_table (b : L) (length : b.work.size < UInt64.size)
     (space : b.mans.size < UInt64.size) (width : b.pof.size = b.k.toNat)
-    (empty : ∀ d, d < b.k → sw b.pof d = Vesper.none)
+    (empty : ∀ d, d < b.k → slot b.pof d = Option.none)
     (records : ∀ mi ∈ b.work, ∃ m, b.mans[mi.toNat]? = some m ∧ m.name < b.k) :
     Candidates b := by
   refine ⟨length, width, empty, fun j lt => ?_⟩
@@ -8491,7 +8555,7 @@ section
 theorem ordered_packages {b : L} {validate : ManifestCode} (ok : Candidates b)
     (checks : Validates validate b) :
     ∃ v n l, Winners b b.work.size.toUInt64 v ∧ PackageColumns v b.k n l ∧
-      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p) ∧
+      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ slot l.pof m.name = some p) ∧
       Both (fun f => winnerCode validate f b) (fun f => «select_winners$fuel» f b) ((), v) ∧
       Both (fun f => packageCode f v b.k) (fun f => «package_indices$fuel» f v b.k) (n, l) := by
   obtain ⟨v, done, winners, run⟩ := ordered_winners ok checks
@@ -8858,7 +8922,7 @@ end
 section
 
 
-def findDepLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → UInt64
+def findDepLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → Option UInt64
   | 0 => fun _ _ _ _ _ => default
   | f + 1 => openfindDep1 (findDepLoop f)
 
@@ -8868,7 +8932,7 @@ theorem findDep_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
     ∃ r, Both (fun f => findDepLoop f lo hi l m x)
       (fun f => «$block_find_dep_1$fuel» f lo hi l m x) r := by
   by_cases more : lo ≥ hi
-  · refine ⟨Vesper.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
+  · refine ⟨Option.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
     · rw [findDepLoop]
       simp only [openfindDep1, decide_eq_true more] <;> rfl
     · simp only [«$block_find_dep_1$fuel», «$block_find_dep_3$fuel», decide_eq_true more] <;> rfl
@@ -8901,7 +8965,7 @@ theorem findDep_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
               «$block_find_dep_8$fuel», «$block_find_dep_9$fuel», «$block_find_dep_11$fuel»,
               «$block_find_dep_13$fuel», decide_eq_false more, hit, lower]
           exact check f
-    · refine ⟨(add m.dep_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
+    · refine ⟨some (add m.dep_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
       · rw [findDepLoop]
         simp only [openfindDep1, decide_eq_false more, hit] <;> rfl
       · simp only [«$block_find_dep_1$fuel», «$block_find_dep_4$fuel», «$block_find_dep_5$fuel»,
@@ -8916,7 +8980,7 @@ theorem findDep_total (l : L) (m : Man) (x : UInt64) :
   rw [← Nat.add_assoc]
   exact check f
 
-def findFeatLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → UInt64
+def findFeatLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → Option UInt64
   | 0 => fun _ _ _ _ _ => default
   | f + 1 => openfindFeat1 (findFeatLoop f)
 
@@ -8926,7 +8990,7 @@ theorem findFeat_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
     ∃ r, Both (fun f => findFeatLoop f lo hi l m x)
       (fun f => «$block_find_feat_1$fuel» f lo hi l m x) r := by
   by_cases more : lo ≥ hi
-  · refine ⟨Vesper.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
+  · refine ⟨Option.none, ⟨1, fun f => ?_⟩, searchEndCost, fun f => ?_⟩
     · rw [findFeatLoop]
       simp only [openfindFeat1, decide_eq_true more] <;> rfl
     · simp only [«$block_find_feat_1$fuel», «$block_find_feat_3$fuel», decide_eq_true more] <;> rfl
@@ -8959,7 +9023,7 @@ theorem findFeat_loop_total (lo hi : UInt64) (l : L) (m : Man) (x : UInt64) :
               «$block_find_feat_8$fuel», «$block_find_feat_9$fuel», «$block_find_feat_11$fuel»,
               «$block_find_feat_13$fuel», decide_eq_false more, hit, lower]
           exact check f
-    · refine ⟨(add m.feat_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
+    · refine ⟨some (add m.feat_at (searchMid lo hi)), ⟨1, fun f => ?_⟩, searchFoundCost, fun f => ?_⟩
       · rw [findFeatLoop]
         simp only [openfindFeat1, decide_eq_false more, hit] <;> rfl
       · simp only [«$block_find_feat_1$fuel», «$block_find_feat_4$fuel», «$block_find_feat_5$fuel»,
@@ -9257,7 +9321,7 @@ theorem checked_nested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
   · have before : j.toNat < endIx.toNat := lt
     have step := successor lt
     obtain ⟨result, decision⟩ := findFeat_total b m (id_at b (add row.sub_at j))
-    cases missing : result == Vesper.none
+    cases missing : result.isNone
     · obtain ⟨out, done, rest⟩ := checked_nested i n (j + 1) endIx row so sl m pkg b resume
       obtain ⟨a, ar, ac⟩ := decision.bound
       obtain ⟨z, zr, zc⟩ := rest.bound
@@ -9265,14 +9329,14 @@ theorem checked_nested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
       refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
       · specialize ar (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, checkFeatures]
-        simp only [openmanifest31, decide_eq_true lt, ar, missing]
+        simp only [openmanifest31, decide_eq_true lt, ar, is_none_eq, missing]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + refReadOffset) (by unfold k; omega)
         unfold refReadOffset at ac
         rw [← Nat.add_assoc]
         simp only [«$block_check_manifest_31$fuel», «$block_check_manifest_32$fuel»,
             «$block_check_manifest_35$fuel», «$block_check_manifest_36$fuel»,
-            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, missing, Bind.bind, Option.bind]
+            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, is_none_eq, missing, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
     · obtain ⟨pool, ml, _, report⟩ :=
         quote_report b unknownSub pkg so sl nestedPrefix (id_at b (add row.sub_at j)) closeQuote
@@ -9287,7 +9351,7 @@ theorem checked_nested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
       · specialize ar (f + k) (by unfold k; omega)
         specialize dr (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, checkFeatures]
-        simp only [openmanifest31, decide_eq_true lt, ar, missing, dr]
+        simp only [openmanifest31, decide_eq_true lt, ar, is_none_eq, missing, dr]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + refReadOffset) (by unfold k; omega)
         unfold refReadOffset at ac
@@ -9296,7 +9360,7 @@ theorem checked_nested (i n j endIx : UInt64) (row : Feat) (so sl : UInt64)
         rw [← Nat.add_assoc]
         simp only [«$block_check_manifest_31$fuel», «$block_check_manifest_32$fuel»,
             «$block_check_manifest_34$fuel», «$block_check_manifest_36$fuel»,
-            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, missing, dc, Bind.bind, Option.bind]
+            «$block_check_manifest_37$fuel», decide_eq_true lt, ac, is_none_eq, missing, dc, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
   · obtain ⟨out, done, rest⟩ := checked_systems i n 0 row.sys_n row so sl m pkg b resume
     obtain ⟨z, zr, zc⟩ := rest.bound
@@ -9321,7 +9385,7 @@ theorem checked_dependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64
   · have before : j.toNat < endIx.toNat := lt
     have step := successor lt
     obtain ⟨result, decision⟩ := findDep_total b m (id_at b (add row.deps_at j))
-    cases missing : result == Vesper.none
+    cases missing : result.isNone
     · obtain ⟨out, done, rest⟩ := checked_dependencies i n (j + 1) endIx row so sl m pkg b resume
       obtain ⟨a, ar, ac⟩ := decision.bound
       obtain ⟨z, zr, zc⟩ := rest.bound
@@ -9329,14 +9393,14 @@ theorem checked_dependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64
       refine ⟨out, done, ⟨k + 1, fun f => ?_⟩, k + refStepCost, fun f => ?_⟩
       · specialize ar (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, checkFeatures]
-        simp only [openmanifest24, decide_eq_true lt, ar, missing]
+        simp only [openmanifest24, decide_eq_true lt, ar, is_none_eq, missing]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + refReadOffset) (by unfold k; omega)
         unfold refReadOffset at ac
         rw [← Nat.add_assoc]
         simp only [«$block_check_manifest_24$fuel», «$block_check_manifest_25$fuel»,
             «$block_check_manifest_28$fuel», «$block_check_manifest_29$fuel»,
-            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, missing, Bind.bind, Option.bind]
+            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, is_none_eq, missing, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
     · obtain ⟨pool, ml, _, report⟩ :=
         quote_report b undeclaredDep pkg so sl dependenciesPrefix (id_at b (add row.deps_at j)) ""
@@ -9351,7 +9415,7 @@ theorem checked_dependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64
       · specialize ar (f + k) (by unfold k; omega)
         specialize dr (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, checkFeatures]
-        simp only [openmanifest24, decide_eq_true lt, ar, missing, dr]
+        simp only [openmanifest24, decide_eq_true lt, ar, is_none_eq, missing, dr]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + refReadOffset) (by unfold k; omega)
         unfold refReadOffset at ac
@@ -9360,7 +9424,7 @@ theorem checked_dependencies (i n j endIx : UInt64) (row : Feat) (so sl : UInt64
         rw [← Nat.add_assoc]
         simp only [«$block_check_manifest_24$fuel», «$block_check_manifest_25$fuel»,
             «$block_check_manifest_27$fuel», «$block_check_manifest_29$fuel»,
-            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, missing, dc, Bind.bind, Option.bind]
+            «$block_check_manifest_30$fuel», decide_eq_true lt, ac, is_none_eq, missing, dc, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
   · obtain ⟨out, done, rest⟩ := checked_nested i n 0 row.sub_n row so sl m pkg b resume
     obtain ⟨z, zr, zc⟩ := rest.bound
@@ -9705,7 +9769,7 @@ theorem manifest_validates (b : L) : Validates manifestCode b := by
 
 theorem validated_packages {b : L} (ok : Candidates b) :
     ∃ v n l, Winners b b.work.size.toUInt64 v ∧ PackageColumns v b.k n l ∧
-      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ sw l.pof m.name = p) ∧
+      (∀ p, p < n → ∃ m, Selected l p m ∧ l.pname[p.toNat]? = some m.name ∧ slot l.pof m.name = some p) ∧
       Both (fun f => winnerCode manifestCode f b) (fun f => «select_winners$fuel» f b) ((), v) ∧
       Both (fun f => packageCode f v b.k) (fun f => «package_indices$fuel» f v b.k) (n, l) := by
   exact ordered_packages ok (manifest_validates b)
@@ -9790,9 +9854,9 @@ structure FeatureOrder (b : L) (m : Man) : Prop where
   valid : ∀ i, i < m.feat_n → add m.feat_at i ≠ Vesper.none
   sorted : ∀ i j, i < j → j < m.feat_n → (featureAt b m i).name < (featureAt b m j).name
 
-def featureFound (b : L) (m : Man) (d result : UInt64) :=
-  (result ≠ Vesper.none → ∃ i, i < m.feat_n ∧ (featureAt b m i).name = d ∧ add m.feat_at i = result) ∧
-  ∀ i, i < m.feat_n → (featureAt b m i).name = d → add m.feat_at i = result
+def featureFound (b : L) (m : Man) (d : UInt64) (result : Option UInt64) :=
+  (∀ hit, result = some hit → ∃ i, i < m.feat_n ∧ (featureAt b m i).name = d ∧ add m.feat_at i = hit) ∧
+  ∀ i, i < m.feat_n → (featureAt b m i).name = d → result = some (add m.feat_at i)
 
 variable {b l : L} {m : Man} {d : UInt64}
 
@@ -9812,10 +9876,10 @@ theorem feature_search (order : FeatureOrder b m) (same : l.feats = b.feats)
   | succ fuel ih =>
     rw [findFeatLoop]
     by_cases stop : lo ≥ hi
-    · have eq : openfindFeat1 (findFeatLoop fuel) lo hi l m d = Vesper.none := by
+    · have eq : openfindFeat1 (findFeatLoop fuel) lo hi l m d = Option.none := by
         simp only [openfindFeat1, decide_eq_true stop] <;> rfl
       rw [eq]
-      refine ⟨fun impossible => False.elim (impossible rfl), ?_⟩
+      refine ⟨fun _ impossible => (by cases impossible), ?_⟩
       intro i lt hit
       have h := inside i lt hit
       have : hi.toNat ≤ lo.toNat := stop
@@ -9855,8 +9919,8 @@ theorem feature_search (order : FeatureOrder b m) (same : l.feats = b.feats)
       · have found := of_decide_eq_true (show decide ((featureAt b m mid).name = d) = true from test)
         unfold mid searchMid searchShift searchWordBits at test
         simp only [openfindFeat1, decide_eq_false stop, table, test]
-        change featureFound b m d (add m.feat_at mid)
-        refine ⟨fun _ => ⟨mid, within, found, rfl⟩, ?_⟩
+        change featureFound b m d (some (add m.feat_at mid))
+        refine ⟨fun _ eq => ⟨mid, within, found, Option.some.inj eq⟩, ?_⟩
         intro i lt hit
         have eq := Nat.le_antisymm
           (feature_order order lt (by rw [hit, found]; exact UInt64.le_refl _))
@@ -10211,15 +10275,15 @@ section
 
 abbrev missingFeatureMessage := "requested feature is not declared"
 
-variable {b l : L} {m : Man} {p i fi : UInt64}
+variable {b l : L} {m : Man} {p i : UInt64}
 
-theorem feature_children (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
-    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) fi) (present : fi ≠ Vesper.none) :
+theorem feature_children {fi : UInt64} (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
+    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) (some fi)) :
     let f := feat l fi
     ∃ v, FeatureQueue b p m (inc i) v ∧
       Both (fun k => nestedCode k l (mul p b.nf) f.sub_at f.sub_n)
         (fun k => «enqueue_nested$fuel» k l (mul p b.nf) f.sub_at f.sub_n) ((), v) := by
-  obtain ⟨j, lj, hit, rfl⟩ := found.1 present
+  obtain ⟨j, lj, hit, rfl⟩ := found.1 fi rfl
   have picked := (feature_tables q.items (add m.feat_at j)).2.2
   have before : i.toNat < l.work.toList.length := by
     rw [Array.length_toList, ← feature_work_length q.items]
@@ -10234,11 +10298,11 @@ theorem feature_children (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i 
   refine ⟨v, feature_advance q lt list kept ?_, ran⟩
   rintro e ⟨k, lk, equal, mem⟩
   unfold featureAt at mem
-  rw [found.2 k lk equal] at mem
+  rw [← Option.some.inj (found.2 k lk equal)] at mem
   exact all e mem
 
 theorem feature_missing (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
-    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) Vesper.none) :
+    (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) Option.none) :
     ∃ v, FeatureQueue b p m (inc i) v ∧
       Both (fun k => emitIdentity k l unknownSub m.name (sw l.work i) missingFeatureMessage)
         (fun k => «emit_id$fuel» k l unknownSub m.name (sw l.work i) missingFeatureMessage) ((), v) := by
@@ -10253,7 +10317,7 @@ theorem feature_missing (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l
       q.items.path, q.items.marked, q.items.other⟩
   refine ⟨v, feature_advance q lt list (List.prefix_refl _) ?_, ran⟩
   rintro e ⟨j, lj, hit, _⟩
-  exact False.elim (ok.order.valid j lj (found.2 j lj hit))
+  exact absurd (found.2 j lj hit) (by simp)
 
 end
 
@@ -10297,9 +10361,9 @@ theorem expansion_loop (ok : ExpansionInputs b p m) {i : UInt64} {l : L}
     have same := congrArg L.feats q.items.frame
     obtain ⟨fi, found, decision⟩ :=
       feature_lookup ok.order (l := l) same (sw l.work i)
-    cases present : fi != Vesper.none
-    · have miss : fi = Vesper.none := by simpa using present
-      obtain ⟨v, next, report⟩ := feature_missing ok q lt (miss ▸ found)
+    cases fi with
+    | none =>
+      obtain ⟨v, next, report⟩ := feature_missing ok q lt found
       obtain ⟨out, done, rest⟩ := expansion_loop ok next
       obtain ⟨a, ar, ac⟩ := decision.bound
       obtain ⟨d, dr, dc⟩ := report.bound
@@ -10310,18 +10374,18 @@ theorem expansion_loop (ok : ExpansionInputs b p m) {i : UInt64} {l : L}
       · specialize ar (f + k) (by unfold k; omega)
         specialize dr (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, expandLoop]
-        simp only [openexpand1, decide_eq_false stop, ar, present, dr]
+        simp only [openexpand1, decide_eq_false stop, ar, dr]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + expandLookupOffset) (by unfold k; omega)
         unfold expandLookupOffset at ac
         specialize dc (f + k + 1) (by unfold k; omega)
         rw [← Nat.add_assoc]
         simp only [«$block_expand_features_1$fuel», «$block_expand_features_4$fuel»,
-            «$block_expand_features_5$fuel», «$block_expand_features_8$fuel», «$block_expand_features_9$fuel»,
-            decide_eq_false stop, ac, present, dc, Bind.bind, Option.bind]
+            «$block_expand_features_5$fuel», «$block_expand_features_9$fuel», «$block_expand_features_7$fuel»,
+            decide_eq_false stop, ac, dc, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
-    · have hit : fi ≠ Vesper.none := by simpa using present
-      obtain ⟨v, next, scan⟩ := feature_children ok q lt found hit
+    | some at_ =>
+      obtain ⟨v, next, scan⟩ := feature_children ok q lt found
       obtain ⟨out, done, rest⟩ := expansion_loop ok next
       obtain ⟨a, ar, ac⟩ := decision.bound
       obtain ⟨d, dr, dc⟩ := scan.bound
@@ -10331,15 +10395,15 @@ theorem expansion_loop (ok : ExpansionInputs b p m) {i : UInt64} {l : L}
       · specialize ar (f + k) (by unfold k; omega)
         specialize dr (f + k) (by unfold k; omega)
         rw [← Nat.add_assoc, expandLoop]
-        simp only [openexpand1, decide_eq_false stop, ar, present, dr]
+        simp only [openexpand1, decide_eq_false stop, ar, dr]
         exact zr (f + k) (by unfold k; omega)
       · specialize ac (f + k + expandLookupOffset) (by unfold k; omega)
         unfold expandLookupOffset at ac
         specialize dc (f + k + 1) (by unfold k; omega)
         rw [← Nat.add_assoc]
         simp only [«$block_expand_features_1$fuel», «$block_expand_features_4$fuel»,
-            «$block_expand_features_5$fuel», «$block_expand_features_7$fuel», «$block_expand_features_9$fuel»,
-            decide_eq_false stop, ac, present, dc, Bind.bind, Option.bind]
+            «$block_expand_features_5$fuel», «$block_expand_features_8$fuel», «$block_expand_features_7$fuel»,
+            decide_eq_false stop, ac, dc, Bind.bind, Option.bind]
         exact zc (f + k) (by unfold k; omega)
 termination_by b.nf.toNat - i.toNat
 decreasing_by all_goals exact smaller
@@ -10954,12 +11018,15 @@ theorem prepared_capability (h : Prepared b l nf) (size : b.marks.size = b.k.toN
     change seen l x x.count d at mem
     unfold seen at mem
     rw [ids] at mem
-    change sw l.cmap d < l.nc ∧ sw l.clist (sw l.cmap d) = d
+    simp only [cx_entry]
+    change entry l.cmap d < l.nc ∧ sw l.clist (entry l.cmap d) = d
     rw [names, nc, cols]
     exact numbered_target h.caps (targets d mem) ((h.capIds.2 d).mpr (marked d mem))
-  · change ∀ j, j < l.nc → sw l.cmap (sw l.clist j) = j
+  · simp only [cx_entry]
+    change ∀ j, j < l.nc → entry l.cmap (sw l.clist j) = j
     rw [names, cols, nc]
-    exact numbered_inverse h.caps
+    have inverted := numbered_inverse h.caps
+    exact inverted
 
 theorem prepared_refresh (h : Prepared b l nf) (size : b.marks.size = b.k.toNat)
     (valid : UniverseInputs b true) (lt : i < b.sel_n) (inside : p < b.np)
@@ -13357,13 +13424,13 @@ abbrev missingDependencyText := "dependency closure requires a selected package"
 def depIndex (m : Man) (i : UInt64) := add m.dep_at i
 def visitDependency (l : L) (m : Man) (i : UInt64) := dep l (depIndex m i)
 def dependencyEnabled (l : L) (d : Dep) := d.opt = false ∨ sbool l.marks d.name = true
-def dependencyTarget (l : L) (d : Dep) := sw l.pof d.name
+def dependencyTarget (l : L) (d : Dep) := entry l.pof d.name
 def dependencyVersion (l : L) (d : Dep) := (man l (sw l.psel (dependencyTarget l d))).ver
 def dependencyAccepts (l : L) (d : Dep) :=
   satisfiesFrom l (req l d.req) (ver l (dependencyVersion l d)) 0
 
 def TransferReady (l : L) (d : Dep) :=
-  dependencyTarget l d ≠ Vesper.none →
+  slot l.pof d.name ≠ Option.none →
     FeatureSpan l (dependencyTarget l d) (depInterval false d)
 
 def DependenciesReady (l : L) (m : Man) :=
@@ -13400,12 +13467,12 @@ def dispatchLoop : Nat → UInt64 → UInt64 → L → Man → UInt64 → Unit �
   | 0 => fun _ _ _ _ _ => default
   | f + 1 =>
     let send := opendependencies15 (transferCode f) (dispatchLoop f)
-    let check := opendependencies10 (requirementCode f) (emitMismatch f) send
+    let check := opendependencies11 (requirementCode f) (emitMismatch f) send
     let dispatch := opendependencies7 check (emitIdentity f) (dispatchLoop f)
     opendependencies1 dispatch (dispatchLoop f)
 
 def sendCode (f : Nat) := opendependencies15 (transferCode f) (dispatchLoop f)
-def targetCode (f : Nat) := opendependencies10 (requirementCode f) (emitMismatch f) (sendCode f)
+def targetCode (f : Nat) := opendependencies11 (requirementCode f) (emitMismatch f) (sendCode f)
 def dispatchCode (f : Nat) := opendependencies7 (targetCode f) (emitIdentity f) (dispatchLoop f)
 def scanCode (f : Nat) := opendependencies (dispatchLoop f)
 
@@ -13451,7 +13518,7 @@ theorem send_requests (m : Man) (i : UInt64) (d : Dep) (l : L)
     have y := cb (f + k) (by unfold k; omega)
     unfold depSendBudget at x
     rw [← Nat.add_assoc]
-    simp only [«$block_select_dependencies_15$fuel», «$block_select_dependencies_12$fuel»,
+    simp only [«$block_select_dependencies_15$fuel», «$block_select_dependencies_10$fuel»,
       «$block_select_dependencies_9$fuel», «$block_select_dependencies_16$fuel»,
       Bind.bind, Option.bind, x]
     exact y
@@ -13462,7 +13529,7 @@ section
 
 def TargetRun (m : Man) (i : UInt64) (d : Dep) (l out : L) :=
   Both (fun f => targetCode f i m.dep_n d (dependencyTarget l d) l m m.name)
-    (fun f => «$block_select_dependencies_10$fuel» f i m.dep_n d (dependencyTarget l d)
+    (fun f => «$block_select_dependencies_11$fuel» f i m.dep_n d (dependencyTarget l d)
       l m m.name) ((), out)
 
 abbrev targetCheckCost : Nat := 2
@@ -13490,14 +13557,14 @@ theorem target_requests (m : Man) (i : UInt64) (d : Dep) (l : L)
       have y := rb (f + k) (by unfold k; omega)
       have z := rc (f + k) (by unfold k; omega)
       simp only [dependencyVersion] at x y
-      simp only [targetCode, opendependencies10, x, y]
+      simp only [targetCode, opendependencies11, x, y]
       exact z
     · have x := ca (f + k + 1) (by unfold k; omega)
       have y := cb (f + k) (by unfold k; omega)
       have z := cc (f + k) (by unfold k; omega)
       simp only [dependencyVersion] at x y
       rw [← Nat.add_assoc]
-      simp only [«$block_select_dependencies_10$fuel», «$block_select_dependencies_13$fuel»,
+      simp only [«$block_select_dependencies_11$fuel», «$block_select_dependencies_13$fuel»,
         x, y, Bind.bind, Option.bind]
       exact z
   · obtain ⟨w, sent, next⟩ := send_requests m i d l valid
@@ -13508,13 +13575,13 @@ theorem target_requests (m : Man) (i : UInt64) (d : Dep) (l : L)
     · have x := ra (f + k) (by unfold k; omega)
       have y := rb (f + k) (by unfold k; omega)
       unfold dependencyVersion at x
-      simp only [targetCode, opendependencies10, x]
+      simp only [targetCode, opendependencies11, x]
       exact y
     · have x := ca (f + k + 1) (by unfold k; omega)
       have y := cb (f + k) (by unfold k; omega)
       unfold dependencyVersion at x
       rw [← Nat.add_assoc]
-      simp only [«$block_select_dependencies_10$fuel», «$block_select_dependencies_14$fuel»,
+      simp only [«$block_select_dependencies_11$fuel», «$block_select_dependencies_14$fuel»,
         x, Bind.bind, Option.bind]
       exact y
 end
@@ -13549,10 +13616,10 @@ theorem missing_report (l : L) (m : Man) (i : UInt64) (d : Dep) :
     rfl
 
 inductive Dispatched (l : L) (m : Man) (i : UInt64) (d : Dep) : L → Prop where
-  | missing (notFound : dependencyTarget l d = Vesper.none) (pool : Array UInt8)
+  | missing (notFound : slot l.pof d.name = Option.none) (pool : Array UInt8)
       (bytes : pool.toList = l.pool.toList ++ missingDependencyText.toUTF8.data.toList) :
       Dispatched l m i d (missingOutput l m i d pool (since { l with pool } (mark l)))
-  | selected (found : dependencyTarget l d ≠ Vesper.none) {v w : L}
+  | selected (found : slot l.pof d.name ≠ Option.none) {v w : L}
       (checked : VersionCheck (recordIndex l (depIndex m i)) m.name d v) (sent : SentRequests v d w) :
       Dispatched l m i d w
 
@@ -13566,8 +13633,9 @@ abbrev missingBudget : Nat := 3
 theorem dispatch_dependency (l : L) (m : Man) (i : UInt64) (d : Dep) (ready : TransferReady l d) :
     ∃ v, Dispatched l m i d v ∧ ∀ out, DependencyRun m (i + 1) v out → DispatchRun m i d l out := by
   let pushed := recordIndex l (depIndex m i)
-  cases hit : (sw l.pof d.name != Vesper.none)
-  · have missing : dependencyTarget l d = Vesper.none := by simpa [dependencyTarget] using hit
+  cases hit : slot l.pof d.name with
+  | none =>
+    have missing : slot l.pof d.name = Option.none := hit
     obtain ⟨pool, bytes, report⟩ := missing_report l m i d
     refine ⟨_, .missing missing pool bytes, fun out rest => ?_⟩
     obtain ⟨a, ra, ca⟩ := report.bound
@@ -13583,11 +13651,13 @@ theorem dispatch_dependency (l : L) (m : Man) (i : UInt64) (d : Dep) (ready : Tr
       have y := cb (f + k) (by unfold k; omega)
       simp only [recordIndex, missingDependency, missingDependencyText, missingBudget] at x
       rw [← Nat.add_assoc]
-      simp only [«$block_select_dependencies_7$fuel», «$block_select_dependencies_11$fuel»,
-        «$block_select_dependencies_12$fuel», «$block_select_dependencies_9$fuel»,
+      simp only [«$block_select_dependencies_7$fuel», «$block_select_dependencies_12$fuel»,
+        «$block_select_dependencies_10$fuel», «$block_select_dependencies_9$fuel»,
         «$block_select_dependencies_16$fuel», hit, x, Bind.bind, Option.bind]
       exact y
-  · have found : dependencyTarget l d ≠ Vesper.none := by simpa [dependencyTarget] using hit
+  | some tp =>
+    have found : slot l.pof d.name ≠ Option.none := by rw [hit]; exact Option.some_ne_none _
+    have chosen : dependencyTarget pushed d = tp := entry_some hit
     have valid := ready found
     have target : FeatureSpan pushed (dependencyTarget pushed d) (depInterval false d) :=
       ⟨⟨valid.packed.extent, valid.packed.limit, valid.packed.targets⟩,
@@ -13595,6 +13665,8 @@ theorem dispatch_dependency (l : L) (m : Man) (i : UInt64) (d : Dep) (ready : Tr
     obtain ⟨v, w, checked, sent, next⟩ := target_requests m i d pushed target
     refine ⟨w, .selected found checked sent, fun out rest => ?_⟩
     obtain ⟨⟨k, run⟩, j, check⟩ := next out rest
+    unfold TargetRun at *
+    rw [chosen] at run check
     refine ⟨⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
     · simp only [dispatchCode, opendependencies7, hit]
       exact run f
@@ -13759,7 +13831,7 @@ section
 
 
 def routedTo (l : L) (d : Dep) (p : UInt64) :=
-  dependencyTarget l d ≠ Vesper.none ∧ dependencyTarget l d = p
+  slot l.pof d.name ≠ Option.none ∧ dependencyTarget l d = p
 
 def activeFrom (l : L) (m : Man) (i : UInt64) (P : Dep → Prop) :=
   ∃ k : UInt64, i.toNat ≤ k.toNat ∧ k.toNat < m.dep_n.toNat ∧
@@ -13972,7 +14044,7 @@ variable {b l v w : L} {p : UInt64} {m : Man}
 theorem prepared_dependencies {nf i : UInt64} (h : Prepared b l nf)
     (size : b.marks.size = b.k.toNat) (valid : UniverseInputs b false) (lt : i < b.sel_n)
     (fits : b.np.toNat * nf.toNat < UInt64.size)
-    (bounds : ∀ name, sw b.pof name ≠ Vesper.none → sw b.pof name < b.np) :
+    (bounds : ∀ name, slot b.pof name ≠ Option.none → entry b.pof name < b.np) :
     DependenciesReady (initialized { l with nf := nf } b.np) (man b (add b.sel_at i)) := by
   let m := man b (add b.sel_at i)
   let start := initialized { l with nf := nf } b.np
@@ -14496,7 +14568,7 @@ section
 section
 
 abbrev DistinctCode :=
-  Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
+  Nat → UInt64 → UInt64 → UInt64 → UInt64 → UInt64 → Option UInt64 → UInt64 → UInt64 → L → UInt64 → Unit × L
 
 def sortNative (o : OtherOrders) (next : DistinctCode) (f : Nat) := openvisit15 (runSort o f) (next f)
 
@@ -14508,8 +14580,8 @@ def nativeIndexLoop (o : OtherOrders) (next : DistinctCode) :
 def nativeCode (o : OtherOrders) (next : DistinctCode) (f : Nat) := openvisit7 (nativeIndexLoop o next f)
 
 def DistinctRun (next : DistinctCode) (p name start edges : UInt64) (l out : L) :=
-  Both (fun f => next f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Vesper.none name start l p)
-    (fun f => «$block_visit_17$fuel» f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Vesper.none
+  Both (fun f => next f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Option.none name start l p)
+    (fun f => «$block_visit_17$fuel» f 0 l.idx.size.toUInt64 edges l.eb.size.toUInt64 0 Option.none
       name start l p) ((), out)
 
 def NativeIndexRun (o : OtherOrders) (next : DistinctCode) (p name start edges i n : UInt64)
@@ -14749,12 +14821,12 @@ def NativeCheckRun (next : NativeCheckCode) (p name start edges base count : UIn
   Both (fun f => next f 0 count edges base count name start l p)
     (fun f => «$block_visit_30$fuel» f 0 count edges base count name start l p) ((), out)
 
-def DistinctLoopRun (next : NativeCheckCode) (p name start edges base i n count last : UInt64) (l out : L) :=
+def DistinctLoopRun (next : NativeCheckCode) (p name start edges base i n count : UInt64)
+    (last : Option UInt64) (l out : L) :=
   Both (fun f => distinctLoop next f i n edges base count last name start l p)
     (fun f => «$block_visit_17$fuel» f i n edges base count last name start l p) ((), out)
 
-def previousEdge (l : L) (last : UInt64) : Option SEdge :=
-  if last = Vesper.none then .none else some (sedge l.se last)
+def previousEdge (l : L) (last : Option UInt64) : Option SEdge := last.map (sedge l.se)
 
 def indexedEdge (l : L) (i : UInt64) := sedge l.se (sw l.idx i)
 
@@ -14768,66 +14840,66 @@ abbrev distinctLastCost : Nat := 9
 abbrev distinctFirstCost : Nat := 7
 abbrev distinctStopCost : Nat := 2
 
-variable {next : NativeCheckCode} {p name start edges base i n count last : UInt64} {l out : L}
+variable {next : NativeCheckCode} {p name start edges base i n count : UInt64}
+  {last : Option UInt64} {l out : L}
 
 theorem distinct_skip (lt : i < n) (dup : repeatsNative (previousEdge l last) (indexedEdge l i) = true)
     (rest : DistinctLoopRun next p name start edges base (i + 1) n count last l out) :
     DistinctLoopRun next p name start edges base i n count last l out := by
-  have existsLast : last ≠ Vesper.none := by
-    intro missing
-    simp [previousEdge, missing, repeatsNative] at dup
-  simp [previousEdge, existsLast, repeatsNative, indexedEdge] at dup
-  have present : (last != Vesper.none) = true := by simp [existsLast]
+  cases last with
+  | none => simp [previousEdge, repeatsNative] at dup
+  | some before => ?_
+  simp [previousEdge, repeatsNative, indexedEdge] at dup
   obtain ⟨⟨k, run⟩, j, check⟩ := rest
   refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
   · rw [← Nat.add_assoc, distinctLoop]
-    simp only [openvisit17, decide_eq_true lt, present, dup.1, dup.2, beq_self_eq_true]
+    simp only [openvisit17, decide_eq_true lt, dup.1, dup.2, beq_self_eq_true]
     exact run f
   · rw [← Nat.add_assoc]
-    simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
-      «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_27$fuel»,
-      «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, dup.1, dup.2, beq_self_eq_true]
+    simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_21$fuel»,
+      «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_20$fuel», «$block_visit_27$fuel»,
+      «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, dup.1, dup.2, beq_self_eq_true]
     exact check f
 
 theorem distinct_take (lt : i < n) (fresh : ¬repeatsNative (previousEdge l last) (indexedEdge l i) = true)
-    (rest : DistinctLoopRun next p name start edges base (i + 1) n (inc count) (sw l.idx i)
+    (rest : DistinctLoopRun next p name start edges base (i + 1) n (inc count) (some (sw l.idx i))
       (appendNative l (indexedEdge l i)) out) :
     DistinctLoopRun next p name start edges base i n count last l out := by
   obtain ⟨⟨k, run⟩, j, check⟩ := rest
-  by_cases missing : last = Vesper.none
-  · subst last
+  cases last with
+  | none =>
     refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctFirstCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, distinctLoop]
       simp only [openvisit17, decide_eq_true lt]
       exact run f
     · rw [← Nat.add_assoc]
-      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_21$fuel»,
-        «$block_visit_22$fuel», «$block_visit_26$fuel», «$block_visit_28$fuel», «$block_visit_29$fuel»,
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_22$fuel»,
+        «$block_visit_20$fuel», «$block_visit_26$fuel», «$block_visit_28$fuel», «$block_visit_29$fuel»,
         decide_eq_true lt]
       exact check f
-  have present : (last != Vesper.none) = true := by simp [missing]
-  simp [previousEdge, missing, repeatsNative, indexedEdge] at fresh
-  by_cases same : (sedge l.se last).name = (sedge l.se (sw l.idx i)).name
-  · have diff : ((sedge l.se last).text == (sedge l.se (sw l.idx i)).text) = false := by
+  | some before => ?_
+  simp [previousEdge, repeatsNative, indexedEdge] at fresh
+  by_cases same : (sedge l.se before).name = (sedge l.se (sw l.idx i)).name
+  · have diff : ((sedge l.se before).text == (sedge l.se (sw l.idx i)).text) = false := by
       simp [fresh same]
     refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, distinctLoop]
-      simp only [openvisit17, decide_eq_true lt, present, same, beq_self_eq_true, diff]
+      simp only [openvisit17, decide_eq_true lt, same, beq_self_eq_true, diff]
       exact run f
     · rw [← Nat.add_assoc]
-      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
-        «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_26$fuel»,
-        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, same, beq_self_eq_true, diff]
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_21$fuel»,
+        «$block_visit_23$fuel», «$block_visit_25$fuel», «$block_visit_20$fuel», «$block_visit_26$fuel»,
+        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, same, beq_self_eq_true, diff]
       exact check f
-  · have diff : ((sedge l.se last).name == (sedge l.se (sw l.idx i)).name) = false := by simp [same]
+  · have diff : ((sedge l.se before).name == (sedge l.se (sw l.idx i)).name) = false := by simp [same]
     refine ⟨⟨k + 1, fun f => ?_⟩, j + distinctLastCost, fun f => ?_⟩
     · rw [← Nat.add_assoc, distinctLoop]
-      simp only [openvisit17, decide_eq_true lt, present, diff]
+      simp only [openvisit17, decide_eq_true lt, diff]
       exact run f
     · rw [← Nat.add_assoc]
-      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_20$fuel»,
-        «$block_visit_24$fuel», «$block_visit_25$fuel», «$block_visit_22$fuel», «$block_visit_26$fuel»,
-        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, present, diff]
+      simp only [«$block_visit_17$fuel», «$block_visit_18$fuel», «$block_visit_21$fuel»,
+        «$block_visit_24$fuel», «$block_visit_25$fuel», «$block_visit_20$fuel», «$block_visit_26$fuel»,
+        «$block_visit_28$fuel», «$block_visit_29$fuel», decide_eq_true lt, diff]
       exact check f
 
 end
@@ -14840,47 +14912,29 @@ section
 section
 
 def remainingNative (l : L) (i : UInt64) := (l.idx.toList.drop i.toNat).map (sedge l.se)
-def selectedNative (l : L) (i last : UInt64) := distinctNative (previousEdge l last) (remainingNative l i)
+def selectedNative (l : L) (i : UInt64) (last : Option UInt64) := distinctNative (previousEdge l last) (remainingNative l i)
 
-def NativeIndices (l : L) (n : UInt64) :=
-  n.toNat = l.idx.size ∧ ∀ i, i < n → sw l.idx i ≠ Vesper.none
+def NativeIndices (l : L) (n : UInt64) := n.toNat = l.idx.size
 
-theorem valid_native_indices {l v : L} (ordered : NativeSorted l v) (limit : l.se.size < UInt64.size) :
-    NativeIndices v v.idx.size.toUInt64 := by
-  have len : v.idx.size < UInt64.size := by rwa [ordered.size]
-  have exactLen : v.idx.size.toUInt64.toNat = v.idx.size := Nat.mod_eq_of_lt len
-  refine ⟨exactLen, fun i lt => ?_⟩
-  have inside : i.toNat < v.idx.size := by rw [← exactLen]; exact lt
-  have member : sw v.idx i ∈ v.idx.toList := by
-    rw [word_read, Array.getElem?_eq_getElem inside]
-    exact List.getElem_mem (l := v.idx.toList) (n := i.toNat) (by simp [inside])
-  have hit := ordered.indices.mem_iff.mp member
-  simp [positions, show l.se.size.toUInt64.toNat = l.se.size from Nat.mod_eq_of_lt limit] at hit
-  obtain ⟨j, inBounds, eq⟩ := hit
-  intro absent
-  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
-  have bound : j.toUInt64.toNat = j := Nat.mod_eq_of_lt (Nat.lt_trans inBounds limit)
-  change j.toUInt64 = sw v.idx i at eq
-  rw [eq, absent] at bound
-  omega
+theorem valid_native_indices {v : L} (limit : v.idx.size < UInt64.size) :
+    NativeIndices v v.idx.size.toUInt64 := Nat.mod_eq_of_lt limit
 
 theorem remaining_native_step {l : L} {i n : UInt64} (valid : NativeIndices l n) (lt : i < n) :
     remainingNative l i = indexedEdge l i :: remainingNative l (i + 1) := by
-  have fit : i.toNat < l.idx.size := by rw [← valid.1]; exact lt
+  have fit : i.toNat < l.idx.size := by rw [← valid]; exact lt
   rw [remainingNative, remainingNative, successor lt,
     List.drop_eq_getElem_cons (by simp [fit]), List.map_cons, indexedEdge, word_read,
     Array.getElem?_eq_getElem fit]
   rfl
 
-theorem selected_take {l : L} {i n last : UInt64} (valid : NativeIndices l n) (lt : i < n)
+theorem selected_take {l : L} {i n : UInt64} {last : Option UInt64} (valid : NativeIndices l n) (lt : i < n)
     (fresh : ¬repeatsNative (previousEdge l last) (indexedEdge l i) = true) :
     selectedNative l i last = indexedEdge l i ::
-      selectedNative (appendNative l (indexedEdge l i)) (i + 1) (sw l.idx i) := by
-  rw [selectedNative, remaining_native_step valid lt, distinctNative, ite_eq_right fresh, selectedNative,
-    previousEdge, ite_eq_right (valid.2 i lt)]
+      selectedNative (appendNative l (indexedEdge l i)) (i + 1) (some (sw l.idx i)) := by
+  rw [selectedNative, remaining_native_step valid lt, distinctNative, ite_eq_right fresh, selectedNative]
   rfl
 
-theorem selected_skip {l : L} {i n last : UInt64} (valid : NativeIndices l n) (lt : i < n)
+theorem selected_skip {l : L} {i n : UInt64} {last : Option UInt64} (valid : NativeIndices l n) (lt : i < n)
     (dup : repeatsNative (previousEdge l last) (indexedEdge l i) = true) :
     selectedNative l i last = selectedNative l (i + 1) last := by
   rw [selectedNative, remaining_native_step valid lt, distinctNative, ite_eq_left dup]
@@ -14900,7 +14954,7 @@ structure NativeAppend (l : L) (count : UInt64) (selected : List SEdge) (v : L) 
   words : v.eb.toList = l.eb.toList ++ nativeWords selected
   size : total.toNat = count.toNat + selected.length
 
-theorem distinct_loop (p name start edges base i n count last : UInt64) (l : L)
+theorem distinct_loop (p name start edges base i n count : UInt64) (last : Option UInt64) (l : L)
     (valid : NativeIndices l n) (le : i.toNat ≤ n.toNat) (kept : count.toNat ≤ i.toNat) :
     ∃ v total, NativeAppend l count (selectedNative l i last) v total ∧
       ∀ next out, NativeCheckRun next p name start edges base total v out →
@@ -14916,7 +14970,7 @@ theorem distinct_loop (p name start edges base i n count last : UInt64) (l : L)
     · have incCount : (inc count).toNat = count.toNat + 1 :=
         successor (show count < n from Nat.lt_of_le_of_lt kept before)
       obtain ⟨v, total, app, run⟩ := distinct_loop p name start edges base (i + 1) n (inc count)
-        (sw l.idx i) (appendNative l (indexedEdge l i)) valid (by omega) (by omega)
+        (some (sw l.idx i)) (appendNative l (indexedEdge l i)) valid (by omega) (by omega)
       rw [selected_take valid lt dup]
       refine ⟨v, total, ⟨app.frame, ?_, ?_⟩, fun next out rest => distinct_take lt dup (run next out rest)⟩
       · rw [app.words]
@@ -14926,7 +14980,7 @@ theorem distinct_loop (p name start edges base i n count last : UInt64) (l : L)
   · have stop := UInt64.toNat_inj.mp (Nat.le_antisymm le (Nat.le_of_not_lt lt))
     subst i
     have empty : selectedNative l n last = [] := by
-      rw [selectedNative, remainingNative, valid.1, List.drop_eq_nil_of_le (by simp)]
+      rw [selectedNative, remainingNative, valid, List.drop_eq_nil_of_le (by simp)]
       rfl
     rw [empty]
     refine ⟨l, count, ⟨rfl, by simp [nativeWords], rfl⟩, fun next out rest => ?_⟩
@@ -14958,8 +15012,8 @@ structure NativeEdges (l : L) (es : List SEdge) : Prop where
 
 theorem selected_native {l v : L} (perm : (nativeList v).Perm l.se.toList)
     (sorted : (nativeList v).Pairwise nativeLe) :
-    NativeEdges l (selectedNative v 0 Vesper.none) := by
-  have eq : selectedNative v 0 Vesper.none = distinctNative .none (nativeList v) := by
+    NativeEdges l (selectedNative v 0 Option.none) := by
+  have eq : selectedNative v 0 Option.none = distinctNative .none (nativeList v) := by
     simp [selectedNative, remainingNative, previousEdge, nativeList]
   rw [eq]
   have sub := native_sublist .none (nativeList v)
@@ -14981,8 +15035,8 @@ theorem visit_native_edges (o : OtherOrders) (l : L) (p name start : UInt64)
     omega
   obtain ⟨v, ordered, perm, sorted, run⟩ := visit_native_order o l p name start fit
   obtain ⟨w, total, app, proceed⟩ := distinct_loop p name start (l.ea.size.toUInt64 - start)
-    v.eb.size.toUInt64 0 v.idx.size.toUInt64 0 Vesper.none v
-    (valid_native_indices ordered limit) (Nat.zero_le _) (Nat.zero_le _)
+    v.eb.size.toUInt64 0 v.idx.size.toUInt64 0 Option.none v
+    (valid_native_indices (by rw [ordered.size]; exact limit)) (Nat.zero_le _) (Nat.zero_le _)
   exact ⟨v, _, w, total, ordered, selected_native perm sorted, app,
     fun next out rest => run (distinctLoop next) out (proceed next out rest)⟩
 
@@ -15083,7 +15137,7 @@ abbrev missingSystem : UInt64 := 11
 abbrev missingSystemText := "active feature requires a native package selection"
 abbrev nativeVersionPrefix := "native version "
 
-def systemVersion (l : L) (e : SEdge) := sw l.sysof e.name
+def systemVersion (l : L) (e : SEdge) := entry l.sysof e.name
 def systemAccepts (l : L) (e : SEdge) :=
   satisfiesFrom l (req l e.req) (ver l (systemVersion l e)) 0
 
@@ -15108,12 +15162,12 @@ theorem missing_system_report (l : L) (name : UInt64) (e : SEdge) :
     rfl
 
 inductive SystemCheck (l : L) (name : UInt64) (e : SEdge) : L → Prop where
-  | absent (missing : systemVersion l e = Vesper.none) (pool : Array UInt8)
+  | absent (missing : slot l.sysof e.name = Option.none) (pool : Array UInt8)
       (bytes : pool.toList = l.pool.toList ++ missingSystemText.toUTF8.data.toList) :
       SystemCheck l name e (absentSystem l name e pool)
-  | accepted (present : systemVersion l e ≠ Vesper.none) (ok : systemAccepts l e) :
+  | accepted (present : slot l.sysof e.name ≠ Option.none) (ok : systemAccepts l e) :
       SystemCheck l name e l
-  | mismatch (present : systemVersion l e ≠ Vesper.none) (bad : ¬ systemAccepts l e)
+  | mismatch (present : slot l.sysof e.name ≠ Option.none) (bad : ¬ systemAccepts l e)
       (pool : Array UInt8)
       (bytes : MismatchInput l nativeVersionPrefix (systemVersion l e) e.text →
         pool.toList = l.pool.toList ++ mismatchBytes l nativeVersionPrefix (systemVersion l e) e.text) :
@@ -15165,14 +15219,15 @@ theorem check_system (p name start edges base count i : UInt64) (l : L) (lt : i 
       SystemRun p name start edges base count (i + 1) v out →
         SystemRun p name start edges base count i l out := by
   let e := systemEdgeAt l base i
-  cases hit : (systemVersion l e != Vesper.none)
-  · have missing : systemVersion l e = Vesper.none := by simpa using hit
+  cases hit : slot l.sysof e.name with
+  | none =>
+    have missing : slot l.sysof e.name = Option.none := hit
     obtain ⟨pool, bytes, report⟩ := missing_system_report l name e
     refine ⟨_, .absent missing pool bytes, fun out rest => ?_⟩
     obtain ⟨a, ra, ca⟩ := report.bound
     obtain ⟨b, rb, cb⟩ := Both.bound rest
     let k := a + b
-    simp only [systemVersion, e, systemEdgeAt, nativeStride] at hit
+    simp only [e, systemEdgeAt, nativeStride] at hit
     refine ⟨⟨k + 1, fun f => ?_⟩, k + absentSystemCost, fun f => ?_⟩
     · have x := ra (f + k) (by unfold k; omega)
       simp only [missingSystem, missingSystemText, e, systemEdgeAt, nativeStride] at x
@@ -15182,18 +15237,22 @@ theorem check_system (p name start edges base count i : UInt64) (l : L) (lt : i 
     · have x := ca (f + k + absentSystemBudget) (by unfold k; omega)
       simp only [missingSystem, missingSystemText, e, systemEdgeAt, nativeStride, absentSystemBudget] at x
       rw [← Nat.add_assoc]
-      simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_34$fuel»,
-        «$block_visit_35$fuel», «$block_visit_39$fuel», decide_eq_true lt, hit, x, Bind.bind, Option.bind]
+      simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_35$fuel»,
+        «$block_visit_33$fuel», «$block_visit_39$fuel», decide_eq_true lt, hit, x, Bind.bind, Option.bind]
       exact cb (f + k) (by unfold k; omega)
-  · have present : systemVersion l e ≠ Vesper.none := by simpa using hit
+  | some sv =>
+    have present : slot l.sysof e.name ≠ Option.none := by rw [hit]; exact Option.some_ne_none _
+    have chosen : systemVersion l e = sv := entry_some hit
     obtain ⟨pass, decision, test⟩ := requirement_match l e.req (systemVersion l e)
     obtain ⟨a, ra, ca⟩ := test.bound
-    simp only [systemVersion, e, systemEdgeAt, nativeStride] at hit
+    rw [chosen] at ra ca
+    simp only [e, systemEdgeAt, nativeStride] at hit
     cases pass
     · obtain ⟨pool, bytes, report⟩ := mismatch_report l name e.name nativeVersionPrefix (systemVersion l e) e.text
       have bad : ¬systemAccepts l e := fun h => Bool.noConfusion (decision.mpr h)
       refine ⟨_, .mismatch present bad pool (fun ok => (bytes ok).1), fun out rest => ?_⟩
       obtain ⟨b, rb, cb⟩ := report.bound
+      rw [chosen] at rb cb
       obtain ⟨c, rc, cc⟩ := Both.bound rest
       let k := a + b + c
       refine ⟨⟨k + 1, fun f => ?_⟩, k + presentSystemCost, fun f => ?_⟩
@@ -15208,8 +15267,8 @@ theorem check_system (p name start edges base count i : UInt64) (l : L) (lt : i 
         simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq, nativeVersionPrefix,
           systemMatchBudget, systemReportBudget] at x y
         rw [← Nat.add_assoc]
-        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_33$fuel»,
-          «$block_visit_36$fuel», «$block_visit_38$fuel», «$block_visit_35$fuel», «$block_visit_39$fuel»,
+        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_34$fuel»,
+          «$block_visit_36$fuel», «$block_visit_38$fuel», «$block_visit_33$fuel», «$block_visit_39$fuel»,
           decide_eq_true lt, hit, x, y, Bind.bind, Option.bind]
         exact cc (f + k) (by unfold k; omega)
     · refine ⟨l, .accepted present (decision.mp rfl), fun out rest => ?_⟩
@@ -15224,8 +15283,8 @@ theorem check_system (p name start edges base count i : UInt64) (l : L) (lt : i 
       · have x := ca (f + k + systemMatchBudget) (by unfold k; omega)
         simp only [systemVersion, e, systemEdgeAt, nativeStride, nativeReq, systemMatchBudget] at x
         rw [← Nat.add_assoc]
-        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_33$fuel»,
-          «$block_visit_37$fuel», «$block_visit_38$fuel», «$block_visit_35$fuel», «$block_visit_39$fuel»,
+        simp only [«$block_visit_30$fuel», «$block_visit_31$fuel», «$block_visit_34$fuel»,
+          «$block_visit_37$fuel», «$block_visit_38$fuel», «$block_visit_33$fuel», «$block_visit_39$fuel»,
           decide_eq_true lt, hit, x, Bind.bind, Option.bind]
         exact cb (f + k) (by unfold k; omega)
 

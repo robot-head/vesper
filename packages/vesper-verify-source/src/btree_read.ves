@@ -29,6 +29,7 @@ const PROBE: Str = "[ K : mod copy ] ( in keys : ChunkSeq [ K ] , base : u64 , n
 const COUNT_BOUND: Str = "match result { Option :: Some ( bound ) => bound <= count , Option :: None => i < count , }";
 const ROW_BOUND: Str = "match result { Option :: Some ( bound ) => bound <= n , Option :: None => i < n , }";
 const LEAF: Str = "( in self , leaf : u64 ) -> u64";
+const LINK: Str = "( in self , leaf : u64 ) -> Option [ u64 ]";
 const SEARCH: Str = "( in self , k : K ) -> u64";
 const SENTINEL: Str = "none_id ( )";
 const KEY_STRIDE: Str = "16";
@@ -44,6 +45,7 @@ copy enum Rule {
     Contains,
     Lookup,
     CopiedValue,
+    Linked,
 }
 
 copy struct Goal {
@@ -192,7 +194,7 @@ fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             inout g,
             in "btree_new",
             in "[ K : mod copy + Ord , V : mod affine ] ( ) -> CacheBTree [ K , V ]",
-            in "result . len == 0 && result . height == 0 && result . root == none_id ( )",
+            in "result . len == 0 && result . height == 0 && result . root = ~ = Option :: None",
             Rule::Empty,
         )
         && words(
@@ -215,7 +217,7 @@ fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             in "path : ChunkSeq :: new [ u64 ] ( ) , slots : ChunkSeq :: new [ u64 ] ( ) , split_keys : ChunkSeq :: new [ K ] ( ) , split_kids : ChunkSeq :: new [ u64 ] ( ) ,",
         )
-        && words(inout p, in src, in "root : none_id ( ) , height : 0 , len :")
+        && words(inout p, in src, in "root : Option :: None , height : 0 , len :")
         && choice(inout p, in src, inout g, in "btree_new", in "0", in "1")
         && words(
             inout p,
@@ -233,7 +235,7 @@ fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             inout g,
             in "clear",
             in "( inout self )",
-            in "self . len == 0 && self . height == 0 && self . root == none_id ( )",
+            in "self . len == 0 && self . height == 0 && self . root = ~ = Option :: None",
             Rule::Empty,
         )
         && words(
@@ -251,9 +253,31 @@ fn reset(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             in "self . ikeys . clear ( ) ; self . ikids . clear ( ) ; self . icount . clear ( ) ;",
         )
-        && words(inout p, in src, in "self . root = none_id ( ) ; self . height = 0 ; self . len =")
+        && words(
+            inout p,
+            in src,
+            in "self . root = Option :: None ; self . height = 0 ; self . len =",
+        )
         && choice(inout p, in src, inout g, in "clear", in "0", in "1")
         && words(inout p, in src, in "; }")
+}
+
+// `at ( in self . FIELD . as_slice ( ) , leaf , FALLBACK )`, the read behind an
+// accessor.
+fn arena_read(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout g: Goal,
+    in name: Str,
+    in field: Str,
+    in expected: Str,
+    in other: Str,
+) -> bool {
+    words(inout p, in src, in "at ( in self .")
+        && take_word(inout p, in src, in field)
+        && words(inout p, in src, in ". as_slice ( ) , leaf ,")
+        && choice(inout p, in src, inout g, in name, in expected, in other)
+        && take_word(inout p, in src, in ")")
 }
 
 fn accessor(
@@ -267,10 +291,23 @@ fn accessor(
     in other: Str,
 ) -> bool {
     declaration(inout p, in src, inout g, in name, in LEAF, in clause, Rule::Read)
-        && words(inout p, in src, in "at ( in self .")
-        && take_word(inout p, in src, in field)
-        && words(inout p, in src, in ". as_slice ( ) , leaf ,")
-        && choice(inout p, in src, inout g, in name, in expected, in other)
+        && arena_read(inout p, in src, inout g, in name, in field, in expected, in other)
+        && take_word(inout p, in src, in "}")
+}
+
+// A neighbour accessor answers the node its link word names, so equal words
+// give equal answers.
+fn link_accessor(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout g: Goal,
+    in name: Str,
+    in field: Str,
+    in clause: Str,
+) -> bool {
+    declaration(inout p, in src, inout g, in name, in LINK, in clause, Rule::Read)
+        && words(inout p, in src, in "linked (")
+        && arena_read(inout p, in src, inout g, in name, in field, in SENTINEL, in "0")
         && words(inout p, in src, in ") }")
 }
 
@@ -285,25 +322,21 @@ fn reads(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
         in "0",
         in "1",
     )
-        && accessor(
+        && link_accessor(
             inout p,
             in src,
             inout g,
             in "leaf_next",
             in "lnext",
-            in "result == if leaf < self . lnext . len ( ) { self . lnext [ leaf ] } else { none_id ( ) }",
-            in SENTINEL,
-            in "0",
+            in "result = ~ = linked ( if leaf < self . lnext . len ( ) { self . lnext [ leaf ] } else { none_id ( ) } )",
         )
-        && accessor(
+        && link_accessor(
             inout p,
             in src,
             inout g,
             in "leaf_prev",
             in "lprev",
-            in "result == if leaf < self . lprev . len ( ) { self . lprev [ leaf ] } else { none_id ( ) }",
-            in SENTINEL,
-            in "0",
+            in "result = ~ = linked ( if leaf < self . lprev . len ( ) { self . lprev [ leaf ] } else { none_id ( ) } )",
         )
         && declaration(
             inout p,
@@ -407,13 +440,13 @@ fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
         inout g,
         in "find_leaf",
         in SEARCH,
-        in "if self . height == 0 { result == self . root } else { exists ( | node : u64 | result == self . kid ( node , self . child_slot ( node , k ) ) ) }",
+        in "if self . height == 0 { result == self . root . unwrap_or ( none_id ( ) ) } else { exists ( | node : u64 | result == self . kid ( node , self . child_slot ( node , k ) ) ) }",
         Rule::Height,
     )
         && words(
             inout p,
             in src,
-            in "let mut node = self . root ; let mut h = self . height ; loop { if h == 0 { break node ; } node = self . kid ( node , self . child_slot ( node , k ) ) ; h =",
+            in "let mut node = self . root . unwrap_or ( none_id ( ) ) ; let mut h = self . height ; loop { if h == 0 { break node ; } node = self . kid ( node , self . child_slot ( node , k ) ) ; h =",
         )
         && words(
             inout p,
@@ -430,17 +463,17 @@ fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             inout g,
             in "position",
-            in SEARCH,
-            in "result == none_id ( ) || ( self . root != none_id ( ) && exists ( | i : u64 | i < self . lkeys . len ( ) && i < self . lvids . len ( ) && self . lkeys [ i ] . cmp ( k ) == Equal && self . lvids [ i ] == result ) )",
+            in "( in self , k : K ) -> Option [ u64 ]",
+            in "match result { Option :: Some ( id ) => self . root . is_some ( ) && exists ( | i : u64 | i < self . lkeys . len ( ) && i < self . lvids . len ( ) && self . lkeys [ i ] . cmp ( k ) == Equal && self . lvids [ i ] == id ) , Option :: None => true , }",
             Rule::Position,
         )
-        && words(inout p, in src, in "if self . root == none_id ( ) { return none_id ( ) ; }")
+        && words(inout p, in src, in "if self . root . is_none ( ) { return Option :: None ; }")
         && words(
             inout p,
             in src,
             in "let leaf = self . find_leaf ( k ) ; let n = self . leaf_count ( leaf ) ; let pos = self . leaf_pos ( leaf , k ) ;",
         )
-        && words(inout p, in src, in "if pos >= n { return none_id ( ) ; } let i =")
+        && words(inout p, in src, in "if pos >= n { return Option :: None ; } let i =")
         && offset(inout p, in src, true)
         && words(
             inout p,
@@ -450,7 +483,7 @@ fn lookup(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
         && words(
             inout p,
             in src,
-            in "Equal => at ( in self . lvids . as_slice ( ) , i , none_id ( ) ) , _ => none_id ( ) , } } , Option :: None => none_id ( ) , } }",
+            in "Equal => self . lvids . try_get ( i ) , _ => Option :: None , } } , Option :: None => Option :: None , } }",
         )
 }
 
@@ -462,25 +495,25 @@ fn options(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             inout g,
             in "contains_key",
             in "( in self , k : K ) -> bool",
-            in "result == ( self . position ( k ) != none_id ( ) )",
+            in "result == self . position ( k ) . is_some ( )",
             Rule::Contains,
         )
-        && words(inout p, in src, in "self . position ( k )")
-        && choice(inout p, in src, inout g, in "contains_key", in "!=", in "==")
-        && words(inout p, in src, in "none_id ( ) } pub")
+        && words(inout p, in src, in "self . position ( k ) .")
+        && choice(inout p, in src, inout g, in "contains_key", in "is_some", in "is_none")
+        && words(inout p, in src, in "( ) } pub")
         && declaration(
             inout p,
             in src,
             inout g,
             in "with_ref",
             in "[ R , e : eff ] ( in self , k : K , f : fn ( in V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ]",
-            in "( result = ~ = Option :: None ) == ( self . position ( k ) >= self . vals . len ( ) )",
+            in "( result = ~ = Option :: None ) == ( self . position ( k ) . unwrap_or ( self . vals . len ( ) ) >= self . vals . len ( ) )",
             Rule::Lookup,
         )
         && words(
             inout p,
             in src,
-            in "match self . vals . try_get ( self . position ( k ) ) { Option :: Some ( v ) => Option :: Some ( f ( in v ) ) , Option :: None => Option :: None , } } pub",
+            in "let i = match self . position ( k ) { Option :: Some ( v ) => v , Option :: None => return Option :: None , } ; match self . vals . try_get ( i ) { Option :: Some ( v ) => Option :: Some ( f ( in v ) ) , Option :: None => Option :: None , } } pub",
         )
         && declaration(
             inout p,
@@ -488,13 +521,13 @@ fn options(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             inout g,
             in "with_mut",
             in "[ R , e : eff ] ( inout self , k : K , f : fn ( inout V ) -> R eff [ e ] ) -> Option [ R ] eff [ e ]",
-            in "( result = ~ = Option :: None ) == ( old ( self . position ( k ) ) >= old ( self . vals . len ( ) ) )",
+            in "( result = ~ = Option :: None ) == ( old ( self . position ( k ) . unwrap_or ( self . vals . len ( ) ) ) >= old ( self . vals . len ( ) ) )",
             Rule::Lookup,
         )
         && words(
             inout p,
             in src,
-            in "let i = self . position ( k ) ; match self . vals . try_get_mut ( i ) { Option :: Some ( v ) => Option :: Some ( f ( inout v ) ) , Option :: None => Option :: None , } } }",
+            in "let i = match self . position ( k ) { Option :: Some ( v ) => v , Option :: None => return Option :: None , } ; match self . vals . try_get_mut ( i ) { Option :: Some ( v ) => Option :: Some ( f ( inout v ) ) , Option :: None => Option :: None , } } }",
         )
         && words(
             inout p,
@@ -507,18 +540,39 @@ fn options(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             inout g,
             in "get",
             in "( in self , k : K ) -> Option [ V ]",
-            in "result = ~ = self . vals . try_get ( self . position ( k ) )",
+            in "result = ~ = self . vals . try_get ( self . position ( k ) . unwrap_or ( self . vals . len ( ) ) )",
             Rule::CopiedValue,
+        )
+        && words(
+            inout p,
+            in src,
+            in "let i = match self . position ( k ) { Option :: Some ( v ) => v , Option :: None => return Option :: None , } ;",
         )
         && choice(
             inout p,
             in src,
             inout g,
             in "get",
-            in "self . vals . try_get ( self . position ( k ) )",
+            in "self . vals . try_get ( i )",
             in "Option :: None",
         )
         && words(inout p, in src, in "} }")
+}
+
+// `linked`, which every neighbour accessor decodes its word with.
+fn link(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
+    declaration(
+        inout p,
+        in src,
+        inout g,
+        in "linked",
+        in "( word : u64 ) -> Option [ u64 ]",
+        in "result . is_none ( ) == ( word == none_id ( ) )",
+        Rule::Linked,
+    )
+        && words(inout p, in src, in "if word ==")
+        && choice(inout p, in src, inout g, in "linked", in SENTINEL, in "0")
+        && words(inout p, in src, in "{ Option :: None } else { Option :: Some ( word ) } }")
 }
 
 fn unit(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
@@ -534,6 +588,7 @@ fn unit(inout p: Parser, in src: Slice[u8], inout g: Goal) -> bool {
             in src,
             in "match s . try_get ( i ) { Option :: Some ( x ) => x , Option :: None => fallback , } }",
         )
+        && link(inout p, in src, inout g)
         && probes(inout p, in src, inout g)
         && reset(inout p, in src, inout g)
         && reads(inout p, in src, inout g)
@@ -585,15 +640,13 @@ fn obligation(in g: Goal, budget: u64, inout receipts: Receipts) -> Option[u64] 
         },
         Rule::Position => {
             // The key and value-id probes use the same wrapping index.
-            // A non-sentinel id witnesses both reads and equality. It
-            // need not be a valid index into vals for a malformed tree.
+            // A present id witnesses both reads and equality. It need
+            // not be a valid index into vals for a malformed tree.
             let below_count = atom(inout f)?;
             let key_present = atom(inout f)?;
             let equal = atom(inout f)?;
             let id_present = atom(inout f)?;
-            let non_sentinel = atom(inout f)?;
-            let id_read = branch(inout f, id_present, non_sentinel, no)?;
-            let matched = branch(inout f, equal, id_read, no)?;
+            let matched = branch(inout f, equal, id_present, no)?;
             let present = branch(inout f, key_present, matched, no)?;
             let counted = branch(inout f, below_count, present, no)?;
             let hit = branch(inout f, guard, counted, no)?;
@@ -612,6 +665,12 @@ fn obligation(in g: Goal, budget: u64, inout receipts: Receipts) -> Option[u64] 
             // gives a present result. No callback axiom is needed.
             let absent = branch(inout f, guard, no, yes)?;
             (yes, absent, assume(inout f, guard, no)?)
+        },
+        Rule::Linked => {
+            // The answer is absent exactly when the word equals the link
+            // word of no node.
+            let taken = if g.changed { other } else { guard };
+            (yes, branch(inout f, taken, yes, no)?, guard)
         },
         Rule::CopiedValue => {
             let missing = assume(inout f, guard, no)?;

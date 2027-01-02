@@ -41,10 +41,20 @@ use @vesper/proof-audit::strs::{
     strs_new,
 };
 use self::contracts::put_index;
-use super::codes::{COLON, DECIMAL_RADIX, DIGIT_ZERO, EQUALS, HYPHEN, NEWLINE, SPACE};
+use super::codes::{
+    COLON,
+    DECIMAL_RADIX,
+    DIGIT_ZERO,
+    EQUALS,
+    HYPHEN,
+    MAX_FAILURE_MESSAGE_BYTES,
+    NEWLINE,
+    SPACE,
+};
 use super::contracts::bindings;
 use super::discover::discover;
 use super::run::{
+    COMPILE,
     CONFIG,
     CONTRACTS,
     DEFAULT_TIMEOUT_SECONDS,
@@ -71,6 +81,7 @@ use super::run::{
     read_source,
     stage_name,
     text,
+    verify_json_asked,
     write_file,
 };
 
@@ -296,32 +307,18 @@ fn rejected(in f: Failure, json: bool) -> Ran {
     r
 }
 
-// The arguments' `--json`, which also decides how a failure prints.
-fn json_asked(in args: Strs) -> bool {
-    for i in 0..count(in args) {
-        let a = arg_at(in args, i);
-        if same_str(in a.as_slice(), in "--") {
-            break;
-        }
-        if same_str(in a.as_slice(), in "--json") {
-            return true;
-        }
-    }
-    false
-}
-
 // A front-end refusal uses the same message bound, stage names and
 // rejection document as failures while extracting or running Lean.
 pub fn extract_rejection(in args: Strs, stage: u8, in message: Slice[u8]) -> Ran {
     let f = failure(stage, in message);
-    rejected(in f, json_asked(in args))
+    rejected(in f, verify_json_asked(in args))
 }
 
 // The first part of `execute_extract`: the options, the source and the
 // proofs file. The source stays in `source`; a failure is the whole answer.
 pub fn extract_source(in args: Strs) -> Sourced eff [Ffi[StdFs], Ffi[StdEnv]] {
     let mut s = sourced_new();
-    let json = json_asked(in args);
+    let json = verify_json_asked(in args);
     let mut f = ok();
     let o = ex_options(in args, inout f);
     if !failed(in f) {
@@ -574,6 +571,66 @@ fn csv(in names: Strs) -> ChunkSeq[u8] {
     result
 }
 
+// The proof file is appended after the extracted module and one separator LF.
+// Lean reports locations in the temporary VesperExtract.lean, not the original
+// proof file. Keep the raw diagnostic and describe only the exact proof range.
+fn line_breaks(in bytes: Slice[u8]) -> u64 {
+    let mut n: u64 = 0;
+    for i in 0..bytes.len() {
+        if byte(in bytes, i) == NEWLINE {
+            n = n +% 1;
+        }
+    }
+    n
+}
+
+fn has_model_location(in message: Slice[u8]) -> bool {
+    let marker = "VesperExtract.lean:".as_bytes();
+    if message.len() < marker.len() {
+        return false;
+    }
+    for i in 0..((message.len() -% marker.len()) +% 1) {
+        if same(in message[i..(i +% marker.len())], in marker) {
+            return true;
+        }
+    }
+    false
+}
+
+fn add_proof_range(
+    in extracted: Slice[u8],
+    in proofs: Slice[u8],
+    f.{inout message, stage}: Failure,
+) {
+    if f.stage != COMPILE || proofs.is_empty() || !has_model_location(in f.message.as_slice()) {
+        return;
+    }
+    let prefix_lines = line_breaks(in extracted) +% 1;
+    let first = prefix_lines +% 1;
+    let mut proof_lines = line_breaks(in proofs);
+    if byte(in proofs, proofs.len() -% 1) != NEWLINE {
+        proof_lines = proof_lines +% 1;
+    }
+    let last = prefix_lines +% proof_lines;
+    let mut note = ChunkSeq::new[u8]();
+    note.push(NEWLINE);
+    put_str(inout note, in "The supplied --proofs text occupies VesperExtract.lean lines ");
+    put_u64(inout note, first);
+    put_str(inout note, in "..");
+    put_u64(inout note, last);
+    put_str(inout note, in "; subtract ");
+    put_u64(inout note, prefix_lines);
+    put_str(
+        inout note,
+        in " from a line in that range for the proof-file line number. Locations outside the range are generated.",
+    );
+    if f.message.len() <= MAX_FAILURE_MESSAGE_BYTES
+        && note.len() <= MAX_FAILURE_MESSAGE_BYTES -% f.message.len()
+    {
+        f.message.extend(in note.as_slice());
+    }
+}
+
 // The second part of `execute_extract`, once the front end has produced the
 // report: the audited bundle and what the command prints. A failed front end
 // is the caller's to refuse; `report` is the extraction report's text, or
@@ -584,7 +641,7 @@ pub fn extract_run(
     in report: Slice[u8],
     inout cert: Certificate,
 ) -> Ran eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess], Ffi[Blake3]] {
-    let json = json_asked(in args);
+    let json = verify_json_asked(in args);
     let mut f = ok();
     let o = ex_options(in args, inout f);
     let mut r#out: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -755,6 +812,13 @@ fn in_stage(
         inout f,
     );
     if failed(in f) {
+        if o.has_proofs {
+            add_proof_range(
+                in extracted.as_slice(),
+                in proofs_text.as_slice(),
+                f.{inout message, stage},
+            );
+        }
         return none;
     }
     // `audit_generated_with_types` checks its request before the audit.
@@ -898,4 +962,66 @@ fn in_stage(
         return none;
     }
     r#out
+}
+
+test {
+    fn test_proof_range_uses_exact_joined_lines() -> bool {
+        let mut f = failure_str(
+            COMPILE,
+            in "Lean audit failed: VesperExtract.lean:5:2: error: bad proof",
+        );
+        add_proof_range(in "a\nb\n".as_bytes(), in "x\ny\n".as_bytes(), f.{inout message, stage});
+        same_str(
+            in f.message.as_slice(),
+            in "Lean audit failed: VesperExtract.lean:5:2: error: bad proof\nThe supplied --proofs text occupies VesperExtract.lean lines 4..5; subtract 3 from a line in that range for the proof-file line number. Locations outside the range are generated.",
+        )
+    }
+
+    fn test_proof_range_handles_no_final_newline() -> bool {
+        let mut f = failure_str(COMPILE, in "VesperExtract.lean:3:0: error: bad proof");
+        add_proof_range(
+            in "generated".as_bytes(),
+            in "proof\nlast".as_bytes(),
+            f.{inout message, stage},
+        );
+        same_str(
+            in f.message.as_slice(),
+            in "VesperExtract.lean:3:0: error: bad proof\nThe supplied --proofs text occupies VesperExtract.lean lines 2..3; subtract 1 from a line in that range for the proof-file line number. Locations outside the range are generated.",
+        )
+    }
+
+    fn test_proof_range_leaves_unrelated_failures_unchanged() -> bool {
+        let mut f = failure_str(TOOLCHAIN, in "VesperExtract.lean:1:0: error: unrelated");
+        add_proof_range(in "".as_bytes(), in "proof".as_bytes(), f.{inout message, stage});
+        let stage = same_str(
+            in f.message.as_slice(),
+            in "VesperExtract.lean:1:0: error: unrelated",
+        );
+        f = failure_str(COMPILE, in "Lean timed out");
+        add_proof_range(in "".as_bytes(), in "proof".as_bytes(), f.{inout message, stage});
+        let no_location = same_str(in f.message.as_slice(), in "Lean timed out");
+        f = failure_str(COMPILE, in "VesperExtract.lean:1:0: error: generated");
+        add_proof_range(in "generated".as_bytes(), in "".as_bytes(), f.{inout message, stage});
+        stage
+            && no_location
+            && same_str(in f.message.as_slice(), in "VesperExtract.lean:1:0: error: generated")
+    }
+
+    fn test_proof_range_preserves_message_bound() -> bool {
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.extend(in "VesperExtract.lean:1:0: error:".as_bytes());
+        bytes.resize(MAX_FAILURE_MESSAGE_BYTES, 65);
+        let mut f = failure(COMPILE, in bytes.as_slice());
+        add_proof_range(in "".as_bytes(), in "proof".as_bytes(), f.{inout message, stage});
+        same(in f.message.as_slice(), in bytes.as_slice())
+    }
+
+    fn test_proof_range_does_not_attribute_generated_wrapper() -> bool {
+        let mut f = failure_str(COMPILE, in "VesperExtract.lean:7:0: error: generated wrapper");
+        add_proof_range(in "model\n".as_bytes(), in "proof".as_bytes(), f.{inout message, stage});
+        same_str(
+            in f.message.as_slice(),
+            in "VesperExtract.lean:7:0: error: generated wrapper\nThe supplied --proofs text occupies VesperExtract.lean lines 3..3; subtract 2 from a line in that range for the proof-file line number. Locations outside the range are generated.",
+        )
+    }
 }

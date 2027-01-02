@@ -175,6 +175,7 @@ use @vesper/front::parse::{
     LINT_ALLOW,
     LINT_DENY,
     LINT_WARN,
+    LSM_ATTRIBUTE,
     MODE_AFFINE_BIT,
     MODE_COPY_BIT,
     MODE_LINEAR_BIT,
@@ -182,6 +183,7 @@ use @vesper/front::parse::{
     REALTIME_ATTRIBUTE,
     SENTINEL_PACKED_ATTRIBUTE,
     STACK_LIMIT_ATTRIBUTE,
+    SVD_PAC_ATTRIBUTE,
     TRUSTED_ATTRIBUTE,
     XDP_ATTRIBUTE,
     block_arm_ends,
@@ -2610,6 +2612,17 @@ fn stack_limit_attr(inout l: L) -> bool {
     true
 }
 
+// `@svd_pac(..)`: the package loader has already written the methods.
+fn svd_pac_attr(inout l: L) -> bool {
+    if !(at(in l, k_at()) && at_text(in l, 1, in SVD_PAC_ATTRIBUTE)) {
+        return false;
+    }
+    bump(inout l);
+    bump(inout l);
+    attr_paren_args(inout l);
+    true
+}
+
 fn at_lint_attr(in l: L, offset: u64) -> bool {
     let name = inc(offset);
     nth(in l, offset) == k_at()
@@ -2721,6 +2734,14 @@ fn check_xdp_function(inout l: L, f: u32, start: u64) {
             l.last,
             in "an `@xdp_prog` function takes one parameter, `in pkt: XdpPacketCtx`",
         );
+    }
+}
+
+// An LSM program is a function with no parameters.
+fn check_lsm_function(inout l: L, f: u32, start: u64) {
+    let function = fn_at(in l, f);
+    if list_len(in l.ast, function.params) != 0 {
+        declaration_error(inout l, start, l.last, in "an `@lsm_prog` function takes no parameters");
     }
 }
 
@@ -2884,8 +2905,10 @@ fn pub_item_follows(in l: L) -> bool {
         || at_ebpf_attr(in l, 1, in XDP_ATTRIBUTE)
         || at_ebpf_attr(in l, 1, in BTF_ATTRIBUTE)
         || at_isr(in l, 1)
+        || at_ebpf_attr(in l, 1, in LSM_ATTRIBUTE)
         || (nth(in l, 1) == k_at() && at_text(in l, 2, in BENCH_ATTRIBUTE))
         || at_sentinel_packed(in l, 1)
+        || (nth(in l, 1) == k_at() && at_text(in l, 2, in SVD_PAC_ATTRIBUTE))
         || (nth(in l, 1) == k_at()
             && (at_word(in l, 2, w_fip())
                 || at_word(in l, 2, w_test())
@@ -3125,6 +3148,7 @@ fn declaration(inout l: L) -> u32 {
     let mut packed = false;
     let mut xdp = false;
     let mut btf = false;
+    let mut lsm = false;
     let mut btf_start: u64 = 0;
     let mut btf_end: u64 = 0;
     let mut derive_requests = take_vector[u32](inout l.scratch.ids);
@@ -3150,11 +3174,18 @@ fn declaration(inout l: L) -> u32 {
             xdp = true;
             continue;
         }
+        if ebpf_attr(inout l, in LSM_ATTRIBUTE) {
+            lsm = true;
+            continue;
+        }
         let attribute_start = cur_start(in l);
         if ebpf_attr(inout l, in BTF_ATTRIBUTE) {
             btf = true;
             btf_start = attribute_start;
             btf_end = l.last;
+            continue;
+        }
+        if svd_pac_attr(inout l) {
             continue;
         }
         if at_inspect(in l, 0) {
@@ -3215,6 +3246,12 @@ fn declaration(inout l: L) -> u32 {
     }
     if xdp && kind(in l) != k_fn() {
         declaration_error(inout l, start, l.last, in "`@xdp_prog` marks a function");
+    }
+    if lsm && kind(in l) != k_fn() {
+        declaration_error(inout l, start, l.last, in "`@lsm_prog` marks a function");
+    }
+    if xdp && lsm {
+        declaration_error(inout l, start, l.last, in "a function is one eBPF program");
     }
     if at_word(in l, 0, w_const()) && nth(in l, 1) == k_upper() {
         let c = const_item(inout l, start, exported);
@@ -3518,9 +3555,12 @@ fn declaration(inout l: L) -> u32 {
             if xdp {
                 check_xdp_function(inout l, f, start);
             }
+            if lsm {
+                check_lsm_function(inout l, f, start);
+            }
             if realtime {
                 realtime_callback(inout l, f, start);
-            } else if public || fip || has_run_attr || inspect || limited || xdp {
+            } else if public || fip || has_run_attr || inspect || limited || xdp || lsm {
                 set_fn_start(inout l, f, start);
             }
             if copy != 0 {
@@ -7574,6 +7614,7 @@ fn use_item(inout l: L, public: bool) {
         push(inout l, s);
         segs = 1;
     }
+    let mut member_path = false;
     loop {
         if !eat(inout l, k_colon_colon()) {
             break;
@@ -7594,7 +7635,11 @@ fn use_item(inout l: L, public: bool) {
             expect(inout l, k_r_brace());
             break;
         }
-        if (at(in l, k_lower()) || at_contextual_name(in l)) && nth(in l, 1) == k_colon_colon() {
+        if !member_path
+            && (at(in l, k_lower()) || at(in l, k_upper()) || at_contextual_name(in l))
+            && nth(in l, 1) == k_colon_colon()
+        {
+            member_path = at(in l, k_upper());
             let i = bump(inout l);
             let s = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
             push(inout l, s);
@@ -7628,13 +7673,14 @@ fn use_name_kind(in l: L) -> bool {
 
 fn use_name(inout l: L) -> u32 {
     let start = cur_start(in l);
-    let name = if use_name_kind(in l) {
+    let rest = at(in l, k_dot_dot());
+    let name = if rest || use_name_kind(in l) {
         let i = bump(inout l);
         tok_name(inout l, token_name(in l.p.t, in l.symmap, i))
     } else {
         l.s.error
     };
-    let alias = if at_word(in l, 0, w_as()) {
+    let alias = if !rest && at_word(in l, 0, w_as()) {
         bump(inout l);
         if use_name_kind(in l) {
             let i = bump(inout l);
@@ -11305,6 +11351,13 @@ test {
             }
         }
         found == expected
+    }
+
+    fn test_a_peripheral_attribute_leaves_its_struct_as_written() -> bool {
+        let lowered = lower_source(
+            in "@svd_pac(\"c.svd\", peripheral = \"P\", mapping = self::sys::m::M)\npub linear struct U {}\n"
+        );
+        lowered.p.d.code.is_empty() && lowered.desync == 0
     }
 
     fn test_binary_operator_spans_preserve_spelling() -> bool {

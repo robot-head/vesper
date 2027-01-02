@@ -1498,6 +1498,7 @@ pub const REALTIME_ATTRIBUTE: Str = "realtime";
 // kernel struct.
 pub const XDP_ATTRIBUTE: Str = "xdp_prog";
 pub const BTF_ATTRIBUTE: Str = "btf_core";
+pub const LSM_ATTRIBUTE: Str = "lsm_prog";
 // The arguments of `@realtime(..)`, each a positive integer.
 pub const REALTIME_STACK_BUDGET: Str = "stack_budget_bytes";
 pub const REALTIME_PERIOD: Str = "period_us";
@@ -1511,6 +1512,9 @@ pub const ISR_ATTRIBUTE: Str = "isr";
 pub const ISR_IRQ: Str = "irq";
 // The attribute of a trusted axiom (§4.5), which builds erase before parsing.
 pub const TRUSTED_ATTRIBUTE: Str = "trusted";
+// `@svd_pac(..)` (§27.1) on a struct. The package loaders read its arguments
+// and write the methods from its description.
+pub const SVD_PAC_ATTRIBUTE: Str = "svd_pac";
 // The attribute of a type alias whose `Option` packs into its value (§2.2).
 pub const SENTINEL_PACKED_ATTRIBUTE: Str = "sentinel_packed";
 pub const LINT_ALLOW: Str = "allow";
@@ -1526,6 +1530,23 @@ fn at_realtime(in p: P, offset: u64) -> bool {
     nth(in p, offset) == k_at()
         && nth(in p, name) == k_lower()
         && tok_is(in p, idx(in p, name), in REALTIME_ATTRIBUTE)
+}
+
+fn at_svd_pac(in p: P, offset: u64) -> bool {
+    let name = inc(offset);
+    nth(in p, offset) == k_at()
+        && nth(in p, name) == k_lower()
+        && tok_is(in p, idx(in p, name), in SVD_PAC_ATTRIBUTE)
+}
+
+fn svd_pac_attr(inout p: P) -> bool {
+    if !at_svd_pac(in p, 0) {
+        return false;
+    }
+    bump(inout p);
+    bump(inout p);
+    attr_paren_args(inout p);
+    true
 }
 
 fn at_bench(in p: P, offset: u64) -> bool {
@@ -2041,8 +2062,10 @@ fn pub_item_follows(in p: P) -> bool {
         || at_ebpf_attr(in p, 1, in XDP_ATTRIBUTE)
         || at_ebpf_attr(in p, 1, in BTF_ATTRIBUTE)
         || at_isr(in p, 1)
+        || at_ebpf_attr(in p, 1, in LSM_ATTRIBUTE)
         || at_bench(in p, 1)
         || at_sentinel_packed(in p, 1)
+        || at_svd_pac(in p, 1)
         || (nth(in p, 1) == k_at()
             && (at_word(in p, 2, w_fip())
                 || at_word(in p, 2, w_test())
@@ -2219,7 +2242,11 @@ fn declaration(inout p: P) -> bool {
     let mut xdp = false;
     let mut btf = false;
     let mut choreography = false;
+    let mut lsm = false;
     let mut public = false;
+    // `@view`: the function's body is a tree of elements, which the sugar
+    // pass expands. Only the surface profile reads it.
+    let mut view = false;
     loop {
         if ebpf_attr(inout p, in XDP_ATTRIBUTE, xdp) {
             xdp = true;
@@ -2227,6 +2254,19 @@ fn declaration(inout p: P) -> bool {
         }
         if ebpf_attr(inout p, in BTF_ATTRIBUTE, btf) {
             btf = true;
+            continue;
+        }
+        if ebpf_attr(inout p, in LSM_ATTRIBUTE, lsm) {
+            lsm = true;
+            continue;
+        }
+        if p.surface && at_view_attribute(in p) {
+            if view {
+                err(inout p, in "duplicate @view attribute");
+            }
+            bump(inout p);
+            bump(inout p);
+            view = true;
             continue;
         }
         if fip_attr(inout p) {
@@ -2273,6 +2313,9 @@ fn declaration(inout p: P) -> bool {
             packed = true;
             bump(inout p);
             bump(inout p);
+            continue;
+        }
+        if svd_pac_attr(inout p) {
             continue;
         }
         if parse_test_attribute(inout p) {
@@ -2322,6 +2365,9 @@ fn declaration(inout p: P) -> bool {
         err(inout p, in "@choreography may only annotate a fn declaration");
     }
     p.choreography = choreography && at(in p, k_fn());
+    if view && !at(in p, k_fn()) {
+        err(inout p, in "@view may only annotate a fn declaration");
+    }
     if trusted && !at(in p, k_fn()) {
         err(inout p, in "@trusted may only annotate a fn declaration");
     }
@@ -2569,7 +2615,11 @@ fn declaration(inout p: P) -> bool {
         if !public && !fip {
             p.item_start = cur_start(in p);
         }
-        function(inout p, false);
+        if view {
+            view_function(inout p);
+        } else {
+            function(inout p, false);
+        }
         true
     } else if k == k_impl() {
         bump(inout p);
@@ -3181,6 +3231,116 @@ fn function(inout p: P, op: bool) {
     }
     rows_restore(inout p, rows);
     vals_restore(inout p, vals);
+}
+
+fn at_view_attribute(in p: P) -> bool {
+    at(in p, k_at())
+        && at_lower(in p, 1, in "view")
+        && tstart(in p, idx(in p, 1)) == tend(in p, idx(in p, 0))
+}
+
+fn view_function(inout p: P) {
+    let rows = p.rows_trail.len();
+    let vals = p.vals_trail.len();
+    function_header(inout p, false);
+    if at(in p, k_l_brace()) {
+        view_body(inout p);
+    } else {
+        err(inout p, in "a @view function has a body of elements in braces");
+    }
+    rows_restore(inout p, rows);
+    vals_restore(inout p, vals);
+}
+
+fn view_body(inout p: P) {
+    if !enter(inout p) {
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    view_children(inout p);
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+// `{ element* }`, where an element is `Name`, its arguments and its children,
+// or an `if` over more elements.
+fn view_children(inout p: P) {
+    expect(inout p, k_l_brace());
+    loop {
+        if at(in p, k_r_brace()) || at(in p, k_eof()) {
+            break;
+        }
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else if at(in p, k_upper()) {
+            view_element(inout p);
+        } else {
+            err(inout p, in "expected an element or `if` in a @view body");
+            bump(inout p);
+        }
+    }
+    expect(inout p, k_r_brace());
+}
+
+fn view_element(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    if eat(inout p, k_l_paren()) {
+        loop {
+            if at(in p, k_r_paren()) || at(in p, k_eof()) {
+                break;
+            }
+            if at(in p, k_lower()) && nth(in p, 1) == k_colon() {
+                bump(inout p);
+                bump(inout p);
+            }
+            // A node of its own, which the expansion reads the argument from.
+            trivia(inout p);
+            start_node(inout p, NodeKind::Expr);
+            eat(inout p, k_in());
+            expr(inout p);
+            finish_node(inout p);
+            if !eat(inout p, k_comma()) {
+                break;
+            }
+        }
+        expect(inout p, k_r_paren());
+    }
+    if at(in p, k_l_brace()) {
+        view_children(inout p);
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
+}
+
+fn view_branch(inout p: P) {
+    if !enter(inout p) {
+        bump(inout p);
+        return;
+    }
+    trivia(inout p);
+    start_node(inout p, NodeKind::ViewElement);
+    bump(inout p);
+    trivia(inout p);
+    start_node(inout p, NodeKind::Expr);
+    let _ = restricted(inout p);
+    finish_node(inout p);
+    view_children(inout p);
+    if eat(inout p, k_else()) {
+        if at(in p, k_if()) {
+            view_branch(inout p);
+        } else {
+            view_children(inout p);
+        }
+    }
+    finish_node(inout p);
+    p.depth = p.depth -% 1;
 }
 
 // The first `HeaderNote`: the scope sets are the symbols whose counts are
@@ -3850,6 +4010,7 @@ fn use_item(inout p: P) {
     } else {
         bump(inout p);
     }
+    let mut member_path = false;
     loop {
         if !eat(inout p, k_colon_colon()) {
             err(inout p, in "expected `::` and an imported item");
@@ -3860,6 +4021,12 @@ fn use_item(inout p: P) {
             let mut names: u64 = 0;
             loop {
                 if at(in p, k_r_brace()) || at(in p, k_eof()) {
+                    break;
+                }
+                if at(in p, k_dot_dot()) {
+                    bump(inout p);
+                    names = inc(names);
+                    eat(inout p, k_comma());
                     break;
                 }
                 let before = p.pos;
@@ -3875,11 +4042,25 @@ fn use_item(inout p: P) {
             }
             break;
         }
-        if (at(in p, k_lower()) || at_contextual_name(in p)) && nth(in p, 1) == k_colon_colon() {
-            bump(inout p);
-            continue;
+        if !member_path && nth(in p, 1) == k_colon_colon() {
+            if at(in p, k_upper()) {
+                member_path = true;
+                bump(inout p);
+                continue;
+            }
+            if at(in p, k_lower()) || at_contextual_name(in p) {
+                bump(inout p);
+                continue;
+            }
         }
-        use_name(inout p);
+        if at(in p, k_dot_dot()) {
+            bump(inout p);
+        } else {
+            if member_path && !at(in p, k_upper()) {
+                err(inout p, in "expected an enum member name");
+            }
+            use_name(inout p);
+        }
         break;
     }
     expect(inout p, k_semi());

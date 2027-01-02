@@ -26,7 +26,9 @@ use self::diag::{
     dver,
     emit,
     node,
+    set_slot,
     setw,
+    slot,
     subj_id,
     subj_lit,
 };
@@ -49,7 +51,7 @@ pub fn emit_unsupported(inout s: S, mi: u64) {
         "offline search cannot enforce optimization, namespace vetting, or reproducibility attestation policies for version ",
     );
     dver(inout s, m.ver);
-    emit(inout s, SolverCode::UnsupportedPolicy, m.name, so, sl, mo);
+    emit(inout s, SolverCode::UnsupportedPolicy, Option::Some(m.name), so, sl, mo);
 }
 
 // `unsupported_dependency_policy` (optimizer): emits and returns whether
@@ -63,7 +65,7 @@ fn dependency_policy(inout s: S, mi: u64) -> bool {
     let (so, sl, mo) = subj_lit(inout s, "resolver.policy");
     dlit(inout s, "optimizer cannot enforce dependency-level optimization policy for version ");
     dver(inout s, m.ver);
-    emit(inout s, SolverCode::UnsupportedPolicy, m.name, so, sl, mo);
+    emit(inout s, SolverCode::UnsupportedPolicy, Option::Some(m.name), so, sl, mo);
     true
 }
 
@@ -76,8 +78,11 @@ fn trust_ok(inout s: S, owner: u64, cand: u64) -> bool {
     }
     let m = man(in s.l, cand);
     let vt = ver(in s.l, m.ver).text;
-    let mi = find_meta(in s, m.name, vt);
-    let (repro, vetted) = match s.metas.try_get(mi) {
+    let entry = match find_meta(in s, m.name, vt) {
+        Option::Some(mi) => s.metas.try_get(mi),
+        Option::None => Option::None,
+    };
+    let (repro, vetted) = match entry {
         Option::Some(e) => (e.repro, e.vetted),
         Option::None => (0, false),
     };
@@ -89,7 +94,7 @@ fn trust_ok(inout s: S, owner: u64, cand: u64) -> bool {
         dnum(inout s, repro);
         dlit(inout s, " reproducibility attestation(s), fewer than required ");
         dnum(inout s, x.min);
-        emit(inout s, SolverCode::InsufficientReproAttestations, m.name, so, sl, mo);
+        emit(inout s, SolverCode::InsufficientReproAttestations, Option::Some(m.name), so, sl, mo);
         return false;
     }
     if x.block && !vetted {
@@ -97,7 +102,7 @@ fn trust_ok(inout s: S, owner: u64, cand: u64) -> bool {
         dlit(inout s, "version ");
         dver(inout s, m.ver);
         dlit(inout s, " is in an unvetted namespace blocked by resolver.policy");
-        emit(inout s, SolverCode::UnvettedNamespace, m.name, so, sl, mo);
+        emit(inout s, SolverCode::UnvettedNamespace, Option::Some(m.name), so, sl, mo);
         return false;
     }
     true
@@ -113,21 +118,21 @@ fn push_active(inout s: S, x: u64, mi: u64) {
         }
     }
     if has_entry(in s, x) {
-        let mut at = sw(in s.fhead, x);
+        let mut link = slot(in s.fhead, x);
         loop {
-            if at == none() {
+            let Option::Some(at) = link else {
                 break;
-            }
+            };
             let f = sw(in s.fl_id, at);
             let fi = find_feat(in s.l, in m, f);
-            if fi != none() {
-                let ft = feat(in s.l, fi);
+            if let Option::Some(found) = fi {
+                let ft = feat(in s.l, found);
                 for j in 0..ft.deps_n {
                     let d = id_at(in s.l, add(ft.deps_at, j));
                     s.bq.push(d);
                 }
             }
-            at = sw(in s.fl_next, at);
+            link = slot(in s.fl_next, at);
         }
     }
 }
@@ -139,10 +144,9 @@ fn reachable(inout s: S, owner: u64) -> u64 {
     let g = s.mgen;
     s.vis.clear();
     s.bq.clear();
-    let om = assigned(in s, owner);
-    if om == none() {
+    let Option::Some(om) = assigned(in s, owner) else {
         return g;
-    }
+    };
     push_active(inout s, owner, om);
     let mut head: u64 = 0;
     loop {
@@ -154,8 +158,7 @@ fn reachable(inout s: S, owner: u64) -> u64 {
         if x != owner && sw(in s.vmk, x) != g {
             setw(inout s.vmk, x, g);
             s.vis.push(x);
-            let mi = assigned(in s, x);
-            if mi != none() {
+            if let Option::Some(mi) = assigned(in s, x) {
                 push_active(inout s, x, mi);
             }
         }
@@ -165,23 +168,23 @@ fn reachable(inout s: S, owner: u64) -> u64 {
 
 // "<prefix><r1> and <r2> ..." over the requirements of x.
 fn emit_none_satisfies(inout s: S, x: u64, systems: bool) {
-    s.conflict = x;
+    s.conflict = Option::Some(x);
     let (so, sl, mo) = subj_id(inout s, x);
     if systems {
         dlit(inout s, "no local native version satisfies ");
     } else {
         dlit(inout s, "no local version satisfies ");
     }
-    let mut at = if systems {
-        sw(in s.yhead, x)
+    let mut link = if systems {
+        slot(in s.yhead, x)
     } else {
-        sw(in s.rhead, x)
+        slot(in s.rhead, x)
     };
     let mut first = true;
     loop {
-        if at == none() {
+        let Option::Some(at) = link else {
             break;
-        }
+        };
         if !first {
             dlit(inout s, " and ");
         }
@@ -192,16 +195,16 @@ fn emit_none_satisfies(inout s: S, x: u64, systems: bool) {
             sw(in s.rl_req, at)
         };
         dreq(inout s, r);
-        at = if systems {
-            sw(in s.yl_next, at)
+        link = if systems {
+            slot(in s.yl_next, at)
         } else {
-            sw(in s.rl_next, at)
+            slot(in s.rl_next, at)
         };
     }
     if systems {
-        emit(inout s, SolverCode::NoSystemCandidate, none(), so, sl, mo);
+        emit(inout s, SolverCode::NoSystemCandidate, Option::None, so, sl, mo);
     } else {
-        emit(inout s, SolverCode::NoCandidate, x, so, sl, mo);
+        emit(inout s, SolverCode::NoCandidate, Option::Some(x), so, sl, mo);
     }
 }
 
@@ -223,7 +226,7 @@ fn active_objectives(inout s: S) -> bool {
                 dlit(inout s, "unknown optimization objective '");
                 did(inout s, raw);
                 dlit(inout s, "'");
-                emit(inout s, SolverCode::UnknownOptimizeObjective, root, so, sl, mo);
+                emit(inout s, SolverCode::UnknownOptimizeObjective, Option::Some(root), so, sl, mo);
                 out_error(inout s, ErrorKind::UnsupportedPolicy, 0);
                 return false;
             }
@@ -278,16 +281,16 @@ fn key_less(in s: S) -> bool {
 fn materialize(inout s: S, n: u64) {
     s.agen = inc(s.agen);
     s.anames.clear();
-    let mut at = n;
+    let mut link = Option::Some(n);
     loop {
-        if at == none() {
+        let Option::Some(at) = link else {
             break;
-        }
+        };
         let x = node(in s, at);
-        setw(inout s.asg, x.name, x.man);
+        set_slot(inout s.asg, x.name, Option::Some(x.man));
         setw(inout s.ast, x.name, s.agen);
         s.anames.push(x.name);
-        at = x.parent;
+        link = x.parent;
     }
 }
 
@@ -300,12 +303,12 @@ fn admit(inout s: S, mi: u64, needs_meta: bool) -> bool {
     if needs_meta {
         let m = man(in s.l, mi);
         let vt = ver(in s.l, m.ver).text;
-        if find_meta(in s, m.name, vt) == none() {
+        if find_meta(in s, m.name, vt).is_none() {
             let (so, sl, mo) = subj_id(inout s, m.name);
             dlit(inout s, "version ");
             dver(inout s, m.ver);
             dlit(inout s, " lacks required candidate metadata for active optimization objectives");
-            emit(inout s, SolverCode::MissingCandidateMetadata, m.name, so, sl, mo);
+            emit(inout s, SolverCode::MissingCandidateMetadata, Option::Some(m.name), so, sl, mo);
             return false;
         }
     }
@@ -338,7 +341,8 @@ fn branch(inout s: S, n: u64, next: u64, opt: bool, needs_meta: bool) {
     if opt {
         for i in 0..s.anames.len() {
             let owner = sw(in s.anames, i);
-            let om = assigned(in s, owner);
+            // Every listed name has an assignment.
+            let om = assigned(in s, owner).unwrap_or(s.root);
             if mxv(in s, om).resolver {
                 let g = reachable(inout s, owner);
                 if sw(in s.vmk, next) == g {
@@ -357,7 +361,7 @@ fn branch(inout s: S, n: u64, next: u64, opt: bool, needs_meta: bool) {
         let mi = sw(in s.cbuf, j);
         if !opt || admit(inout s, mi, needs_meta) {
             let at = s.nodes.len();
-            s.nodes.push(Node { parent: n, name: next, man: mi });
+            s.nodes.push(Node { parent: Option::Some(n), name: next, man: mi });
             s.stack.push(at);
         }
     }
@@ -368,14 +372,15 @@ fn policies_hold(inout s: S) -> bool {
     let mut ok = true;
     for i in 0..s.anames.len() {
         let owner = sw(in s.anames, i);
-        let om = assigned(in s, owner);
+        let om = assigned(in s, owner).unwrap_or(s.root);
         if mxv(in s, om).resolver {
             reachable(inout s, owner);
             for j in 0..s.vis.len() {
                 let t = sw(in s.vis, j);
-                let tm = assigned(in s, t);
-                if tm != none() && !trust_ok(inout s, om, tm) {
-                    ok = false;
+                if let Option::Some(tm) = assigned(in s, t) {
+                    if !trust_ok(inout s, om, tm) {
+                        ok = false;
+                    }
                 }
             }
         }
@@ -388,14 +393,13 @@ fn version_conflicts(inout s: S) -> bool {
     let mut conflict = false;
     for i in 0..s.rnames.len() {
         let x = sw(in s.rnames, i);
-        let mi = assigned(in s, x);
-        if mi != none() {
+        if let Option::Some(mi) = assigned(in s, x) {
             let vi = man(in s.l, mi).ver;
-            let mut at = sw(in s.rhead, x);
+            let mut link = slot(in s.rhead, x);
             loop {
-                if at == none() {
+                let Option::Some(at) = link else {
                     break;
-                }
+                };
                 let r = sw(in s.rl_req, at);
                 if !matches_req(in s, r, vi) {
                     let (so, sl, mo) = subj_id(inout s, x);
@@ -403,11 +407,11 @@ fn version_conflicts(inout s: S) -> bool {
                     dver(inout s, vi);
                     dlit(inout s, " does not satisfy ");
                     dreq(inout s, r);
-                    emit(inout s, SolverCode::VersionConflict, x, so, sl, mo);
-                    s.conflict = x;
+                    emit(inout s, SolverCode::VersionConflict, Option::Some(x), so, sl, mo);
+                    s.conflict = Option::Some(x);
                     conflict = true;
                 }
-                at = sw(in s.rl_next, at);
+                link = slot(in s.rl_next, at);
             }
         }
     }
@@ -423,21 +427,21 @@ fn select_systems(inout s: S) -> bool {
         let x = sw(in s.ynames, i);
         let at = sw(in s.ystart, x);
         let cn = sw(in s.ycount, x);
-        let mut found = none();
+        let mut found: Option[u64] = Option::None;
         for j in 0..cn {
             let yi = sw(in s.ylist, add(at, j));
-            if found == none() {
+            if found.is_none() {
                 let vi = match s.sys.try_get(yi) {
                     Option::Some(y) => y.ver,
                     Option::None => 0,
                 };
                 if all_reqs_match(in s, x, vi, true) {
-                    found = yi;
+                    found = Option::Some(yi);
                 }
             }
         }
-        if found != none() {
-            s.ysel.push(found);
+        if let Option::Some(yi) = found {
+            s.ysel.push(yi);
         } else {
             ok = false;
             emit_none_satisfies(inout s, x, true);
@@ -489,21 +493,21 @@ fn matching(in s: S, x: u64) -> u64 {
     count
 }
 
-// The required name to choose a version of next, or none when all have one.
-fn unassigned(in s: S) -> u64 {
-    let mut next = none();
+// The required name to choose a version of next; none when all have one.
+fn unassigned(in s: S) -> Option[u64] {
+    let mut next: Option[u64] = Option::None;
     let mut fewest: u64 = 0;
     for i in 0..s.rnames.len() {
         let x = sw(in s.rnames, i);
-        if assigned(in s, x) != none() {
+        if assigned(in s, x).is_some() {
             continue;
         }
         if !s.fewest {
-            return x;
+            return Option::Some(x);
         }
         let count = matching(in s, x);
-        if next == none() || count < fewest {
-            next = x;
+        if next.is_none() || count < fewest {
+            next = Option::Some(x);
             fewest = count;
         }
     }
@@ -515,11 +519,11 @@ fn out_exhausted(inout s: S) {
     reset_diags(inout s);
     let (so, sl, mo) = subj_lit(inout s, "max_decisions");
     dlit(inout s, "search budget exhausted; satisfiability is unknown");
-    if s.conflict != none() {
+    if let Option::Some(name) = s.conflict {
         dlit(inout s, "; the last conflict was over ");
-        did(inout s, s.conflict);
+        did(inout s, name);
     }
-    emit(inout s, SolverCode::BudgetExhausted, none(), so, sl, mo);
+    emit(inout s, SolverCode::BudgetExhausted, Option::None, so, sl, mo);
     let d = s.sdec;
     out_error(inout s, ErrorKind::BudgetExhausted, d);
 }
@@ -542,7 +546,7 @@ fn step(inout s: S, n: u64, opt: bool, needs_meta: bool) -> u64 {
     let mut blocked = false;
     for i in 0..s.anames.len() {
         let x = sw(in s.anames, i);
-        let mi = assigned(in s, x);
+        let mi = assigned(in s, x).unwrap_or(s.root);
         if opt {
             if x != root && dependency_policy(inout s, mi) {
                 blocked = true;
@@ -569,8 +573,7 @@ fn step(inout s: S, n: u64, opt: bool, needs_meta: bool) -> u64 {
     if conflict {
         return Step::Continue;
     }
-    let next = unassigned(in s);
-    if next != none() {
+    if let Option::Some(next) = unassigned(in s) {
         branch(inout s, n, next, opt, needs_meta);
         return Step::Continue;
     }
@@ -595,7 +598,7 @@ pub fn search(inout s: S, opt: bool) {
             reset_diags(inout s);
             let (so, sl, mo) = subj_lit(inout s, "max_solutions");
             dlit(inout s, "max_solutions must be positive");
-            emit(inout s, SolverCode::InvalidMaxSolutions, none(), so, sl, mo);
+            emit(inout s, SolverCode::InvalidMaxSolutions, Option::None, so, sl, mo);
             out_error(inout s, ErrorKind::InvalidInput, 0);
             return;
         }
@@ -622,11 +625,11 @@ pub fn search(inout s: S, opt: bool) {
     }
     let root = man(in s.l, s.root).name;
     s.fewest = false;
-    s.conflict = none();
+    s.conflict = Option::None;
     loop {
         s.nodes.clear();
         s.stack.clear();
-        s.nodes.push(Node { parent: none(), name: root, man: rm });
+        s.nodes.push(Node { parent: Option::None, name: root, man: rm });
         s.stack.push(0);
         s.sdec = 0;
         s.sunsup = false;

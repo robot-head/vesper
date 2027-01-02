@@ -91,6 +91,9 @@ const PROG_LOG_LEVEL_AT: u64 = 24;
 const PROG_LOG_SIZE_AT: u64 = 28;
 const PROG_LOG_BUF_AT: u64 = 32;
 const PROG_FLAGS_AT: u64 = 44;
+const PROG_ATTACH_BTF_ID_AT: u64 = 108;
+// `BPF_LSM_MAC`, the attach type of an LSM program that returns a verdict.
+const BPF_LSM_MAC: u64 = 27;
 const PROG_NAME_AT: u64 = 48;
 const PROG_EXPECTED_ATTACH_TYPE_AT: u64 = 68;
 const PROG_BTF_FD_AT: u64 = 72;
@@ -354,6 +357,8 @@ pub struct Image {
     pub func_info: ChunkSeq[u8],
     pub line_info: ChunkSeq[u8],
     pub core_relos: ChunkSeq[u8],
+    // The kernel function an LSM program attaches to (`attach_btf_id`), or 0.
+    pub attach_btf_id: u64,
 }
 
 // One `BPF_PROG_LOAD` attempt: the descriptor or `-errno`, and the log
@@ -394,6 +399,10 @@ fn fill_prog_load_attr(inout a: ChunkSeq[u8], in img: Image, in addrs: ProgLoadA
         put_u32(inout a, PROG_LOG_LEVEL_AT, LOG_LEVEL_REASON);
         put_u32(inout a, PROG_LOG_SIZE_AT, addrs.log_len);
         put_address(inout a, PROG_LOG_BUF_AT, addrs.log_addr);
+    }
+    if img.attach_btf_id != 0 {
+        put_u32(inout a, PROG_EXPECTED_ATTACH_TYPE_AT, BPF_LSM_MAC);
+        put_u32(inout a, PROG_ATTACH_BTF_ID_AT, img.attach_btf_id);
     }
     // the filtered name is always a valid object name
     let _named = put_name(inout a, PROG_NAME_AT, in img.name.as_slice());
@@ -549,6 +558,7 @@ fn image(
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
         core_relos: ChunkSeq::new[u8](),
+        attach_btf_id: 0,
     }
 }
 
@@ -785,6 +795,7 @@ fn load_prog_raw(
     in ext_func_info: Slice[u8],
     in ext_line_info: Slice[u8],
     in ext_core_relos: Slice[u8],
+    attach_btf_id: u64,
 ) -> Result[Loaded, Fault] eff [Ffi[EbpfSys]] {
     let mut owned_maps: ChunkSeq[i64] = ChunkSeq::new[i64]();
     let reloc_fds = if use_existing {
@@ -821,6 +832,7 @@ fn load_prog_raw(
     }
     img.flags = xdp_load_flags(in prog);
     img.attach_type = xdp_attach_type(in prog);
+    img.attach_btf_id = attach_btf_id;
     if has_callbacks(in prog) || kernel_ext {
         if kernel_ext && !ext_btf.is_empty() {
             let mut btf_fd: i64 = 0;
@@ -881,7 +893,8 @@ fn load_prog_raw(
     }
 }
 
-fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Option[Fault] eff [Ffi[EbpfSys]] {
+fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn], attach_btf_id: u64) -> Option[Fault]
+    eff [Ffi[EbpfSys]] {
     let empty_fds: ChunkSeq[i64] = ChunkSeq::new[i64]();
     let empty_bytes: ChunkSeq[u8] = ChunkSeq::new[u8]();
     match load_prog_raw(
@@ -894,6 +907,7 @@ fn load_prog(in prog: Prog, in prepared: ChunkSeq[RawInsn]) -> Option[Fault] eff
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
+        attach_btf_id,
     ) {
         Result::Ok(loaded) => {
             close(sink loaded);
@@ -948,6 +962,7 @@ pub fn load_raw(in prog: Prog) -> Result[Loaded, Fault] eff [Ffi[EbpfSys], Ffi[S
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
+        prepared.attach_btf_id,
     );
     noted(sink loaded, in prepared.notes.as_slice())
 }
@@ -984,6 +999,7 @@ pub fn load_using(in prog: Prog, in existing_map_fds: Slice[i64]) -> Result[Load
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
         in empty_bytes.as_slice(),
+        prepared.attach_btf_id,
     );
     noted(sink loaded, in prepared.notes.as_slice())
 }
@@ -1027,6 +1043,7 @@ pub fn load_with_ext(
         in func_info,
         in line_info,
         in core_relos,
+        prepared.attach_btf_id,
     )
 }
 
@@ -1061,7 +1078,7 @@ pub fn load(in prog: Prog) -> Outcome eff [Ffi[EbpfSys], Ffi[StdFs]] {
             if prepared.status == PREPARE_INVALID {
                 Option::Some(invalid(in prepared.message.as_slice()))
             } else {
-                match load_prog(in prog, in prepared.insns) {
+                match load_prog(in prog, in prepared.insns, prepared.attach_btf_id) {
                     Option::Some(found) => {
                         let mut refused = found;
                         explain(inout refused, in prepared.notes.as_slice());
@@ -1141,6 +1158,7 @@ fn test_fill_prog_load_attr_with_ext_metadata() -> bool {
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
         core_relos: ChunkSeq::new[u8](),
+        attach_btf_id: 0,
     };
     let addrs = ProgLoadAddrs {
         insns_addr: 4096,
@@ -1190,6 +1208,7 @@ fn test_fill_prog_load_attr_without_ext_leaves_zero() -> bool {
         func_info: ChunkSeq::new[u8](),
         line_info: ChunkSeq::new[u8](),
         core_relos: ChunkSeq::new[u8](),
+        attach_btf_id: 0,
     };
     let addrs = ProgLoadAddrs {
         insns_addr: 4096,

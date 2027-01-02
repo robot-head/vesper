@@ -4,8 +4,6 @@ Part of #7802. This is a bounded source-to-semantics result for the
 reference translator's runtime hook, not a proof of an independently
 built compiler or a release acceptance gate.
 
-Tested on main `15bbfbc004ab9d867bdd96fa0b03bf9687771f74`.
-
 ## Actual call route
 
 The independent reference translator in
@@ -83,14 +81,14 @@ LEAN_PATH=. lean -o Extract.olean Extract.lean
 LEAN_PATH=. lean DdcExtractProof.lean
 ```
 
-Check returned empty diagnostics. Both output files were byte-identical
-SHA-256 `eb19141ca1aba7cce0170c516b714503a7589d59431a5851de95dc2b24f73456`.
-All six theorems and ten closed boundary controls passed. Each theorem
-reported only `propext`, `Classical.choice`, and `Quot.sound`.
+The check prints empty diagnostics and the two emitted modules are
+byte-identical. Lean accepts the six theorems and ten closed boundary
+controls, and each theorem reports only `propext`, `Classical.choice`,
+and `Quot.sound`.
 
-Five independent source mutations (fresh copies of extract.ves) all
-checked, emitted and kernel-compiled the mutated generated module;
-the unchanged proof suite rejected each:
+Apply each of these five mutations to a fresh copy of extract.ves. Each
+mutated source checks and emits, its generated module compiles, and the
+unchanged proof suite rejects it:
 
 1. Delete `bits == 0 ||` in the rejection guard.
 2. Replace `bits > WORD_BITS -% at` with `bits >= WORD_BITS -% at`.
@@ -193,13 +191,14 @@ vesper build consumer -o consumer_bin
 ./consumer_bin
 ```
 
-The actual checked-in guest module and bytes package pass empty
-diagnostics, evaluator output 42 and Linux x86_64 native exit 42.
+The checked-in guest module and bytes package check with empty
+diagnostics, and both the evaluator and the Linux x86_64 native binary
+give 42.
 There are 2,080 legal (offset,width) pairs for each of eight input
 patterns, 16,640 pairs in total; comparisons exercise both guest hook and
 real primary sugar against a separate per-bit reconstruction loop.
 The seven invalid intervals compare rejection and verify the guest does
-not overwrite the sentinel. The default evaluator fuel was insufficient
-for the full nested loop; the recorded successful run uses the explicit
-100 million fuel budget. This is finite differential evidence, not a
-measurement or a claim about an entire release build.
+not overwrite the sentinel. The full nested loop needs more than the
+default evaluator fuel, hence the explicit 100 million budget. This is
+finite differential evidence, not a measurement or a claim about an
+entire release build.

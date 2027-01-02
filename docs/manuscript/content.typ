@@ -9647,7 +9647,21 @@ The firmware runtime reserves static SRAM stacks for fibers. Stage 5 (`@vesper/s
 
 Acquiring a lock shared with an Interrupt Service Routine (ISR) without masking local CPU interrupts risks single-core self-deadlock, while cross-core synchronization on SMP targets additionally requires hardware atomic spinlocks and interrupt-priority ceilings (such as Cortex-M `BASEPRI` or RISC-V AIA thresholds when non-maskable or higher-priority nested interrupts remain active). Silicon ties local interrupt masking to a `linear + lifo + pinned struct IrqGuard` token (`E0315` on out-of-order release, `!portable` across cores) that restores `DAIF`, `RFLAGS.IF`, or `mstatus.MIE` on `restore_local`, and assigns `@isr` handlers an `AtomicCtx` frame restriction that rejects suspending effects (`Async`, `DmaWait`, `Storage`).
 
-Inside Vesper Forge's fuel-metered `wasm32-wasip2` sandbox (`macro_emits_effects = []`, #link(<ch-6-4>)[Section 7.4]), `@svd_pac` compiles CMSIS-SVD and RISC-V Devicetree descriptions into `Mode::Linear` peripheral singletons (`Spi1[Disabled] -> Spi1[MasterReady]`) and field-level access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`). Registers carrying `W1C` or `RC` fields omit whole-word read-modify-write combinators by construction, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags.
+`@svd_pac` turns a `linear struct` with an empty body into a peripheral of a CMSIS-SVD description, or of a node of a flattened devicetree (a `.dtb` file, whose `peripheral` is the node's path). The compiler reads the description, a path from the package's directory, and reaches the peripheral through a mapping of a `[vsys.<name>]` module (#link(<ch-15>)[Chapter 16]), so each method that touches the device has `Ffi[<name>]` in its row:
+
+```
+use self::sys::registers::Registers;
+
+copy struct Reset {}
+copy struct Ready {}
+
+@svd_pac("chip.svd", peripheral = "UART0", mapping = self::sys::registers::Registers, initial = Reset)
+pub linear struct Uart0[State] {}
+```
+
+`Uart0::take()` gives `Option[Uart0[Reset]]`, and `release` gives the struct up. `into_state` moves it to another state, as in `Uart0[Reset] -> Uart0[Ready]`, and is private to the declaring module, so only that module's functions change the state. The registers of a struct with a state parameter are private to that module too. A struct with no state parameter takes no `initial`. One peripheral has one owner: `take` claims the peripheral's base address and gives `None` while that claim is held, and `release` gives it back. Structs that name one base address share the claim, a struct dropped without `release` keeps it, and one program can hold claims on 256 addresses.
+
+Each register is a field with a type of its own, named after the register in lower case, as in `uart.dr`. It has the methods its fields' access policies (`RO`, `RW`, `W1C`, and read-to-clear `RC`) allow: `read()`, `write(value)` and `modify(clear, set)` for a plain register, only `read()` or `write(value)` for a read-only or write-only one, `read()` and `write_clear_mask(mask)` for one with write-clear fields, and `consume()` for one whose read has an effect. A register with `W1C` or `RC` fields has no `modify`, so clearing one status bit cannot silently clobber or acknowledge sibling hardware flags. `write_clear_mask(mask)` acknowledges the write-clear bits of `mask` and keeps the plain read/write bits. Each field also gives the constants `UART0_<REGISTER>_<FIELD>_SHIFT` and `_MASK`. A devicetree node has an address and a size and no register layout, so its struct reads and writes by offset (`read_u32(offset)`, `write_u32(offset, value)`).
 
 Passing a non-moving static SRAM buffer or a 4 KiB physical `PhysFrame4K` (`DmaSlab`, #link(<ch-12-3>)[Section 13.3]) to a bus-master DMA ring (VirtIO, NVMe, or MCU DMA) via `sink` removes host access and returns a `Mode::Linear` `DmaTransfer[B]` obligation. Relocatable fiber-stack locals never satisfy `DmaBuffer`. The lowering emits architecture cache-coherency barriers (`DC CVAC` / `DSB SY` on non-coherent Arm buses, `FENCE IORW, IORW` on RISC-V). Page-table unmapping returns `(PhysFrame4K, PendingTlbShootdown)`, so physical frame leaks and missed SMP `invlpg` or `tlbi` shootdowns fail type-checking under Theorem 2.
 
@@ -9841,16 +9855,41 @@ fn pass_group_leaders(in pkt: XdpPacketCtx) -> XdpAction eff [Bpf] {
 }
 ```
 
+`@lsm_prog(hook = "...")` marks the function an LSM program runs. It takes no parameters and returns an enum `LsmAction` declared with the variants `Allow` and `Deny`, in that order: `Deny` refuses the operation with `-EPERM`. The object's section is `lsm/<hook>`, and the loader attaches it to the kernel function `bpf_lsm_<hook>` found in the running kernel's BTF, which needs a kernel built with `CONFIG_BPF_LSM` and `bpf` in its list of active LSMs for the hook to call it. The program does not read the hook's arguments; it decides from maps and from the current task, as here, where a `file_open` program refuses every process that user space puts in the `denied` map. It uses `Task` and `Bpf` from the listing above and the map declarations of #link(<ch-25-2>)[Section 28.2]:
+
+```
+copy enum LsmAction { Allow, Deny }
+
+effect Denied {
+    fn lookup(key: u32) -> Option[u8];
+}
+
+fn denied_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::Hash, max_entries: 1024 }
+}
+
+@lsm_prog(hook = "file_open")
+fn deny_listed() -> LsmAction eff [Bpf, Denied] {
+    match Task::view_kernel(Bpf::get_current_task()) {
+        Option::Some(task) => match Denied::lookup(task.tgid) {
+            Option::Some(_) => LsmAction::Deny,
+            Option::None => LsmAction::Allow,
+        },
+        Option::None => LsmAction::Allow,
+    }
+}
+```
+
 Kernel eBPF probes and user-space Vesper Pulse `io_uring` consumers share one `wire struct` definition for events and BPF maps in the same workspace.
 
 Stage 5 (`packages/vesper-ebpf`) runs a pre-flight abstract interpreter over emitted eBPF bytecode to track scalar intervals, `PTR_TO_PACKET` validated byte ranges, call-graph depth, and live reference IDs before ELF emission; user-space loading invokes `bpf()` directly through `.vsys`. Lean 4 extraction (`packages/vesper-lean-extract`, #link(<ch-8>)[Chapter 9]) maps `@xdp_prog` and `@lsm_prog` functions to `BitVec` specifications to check filter accuracy and absence of false-positive drops.
 
 === 28.2 Zero-Copy `wire struct` Packet Views and Linear `BpfRingSlot` Protocol
 <ch-25-2>
-Vesper eBPF models kernel map lookups, per-CPU counters, and lock-free ring-buffer reservations under `linear effect BpfMaps`, sharing padding-free `wire struct` network headers (#link(<ch-15-2>)[Section 16.2]) directly with XDP DMA descriptors:
+Each map is one effect, and padding-free `wire struct`s (#link(<ch-15-2>)[Section 16.2]) describe both the packet headers the program reads and the events it sends. These declarations serve the program of #link(<ch-25-3>)[Section 28.3]:
 
 ```
-// Exact 54-byte Ethernet + IPv4 (no options) + TCP wire header (0 implicit padding):
+// Ethernet, IPv4 without options and TCP: 54 bytes, no padding.
 wire struct EthIpv4TcpWire {
     dst_mac: ByteArray[6],
     src_mac: ByteArray[6],
@@ -9875,107 +9914,131 @@ wire struct EthIpv4TcpWire {
     urgent_ptr: u16be,
 }
 
-// Shared kernel -> user-space security telemetry event (16 bytes exact, 0 implicit padding):
+// The event the kernel sends to user space: 16 bytes, no padding.
 wire struct SynDropAlertWire {
     src_ipv4: u32be,
     dst_port: u16be,
     tcp_flags: u16be,
-    observed_pps: u64le,
+    observed_syns: u64le,
 }
 
 copy enum XdpAction {
-    Aborted = 0,
-    Drop = 1,
-    Pass = 2,
-    Tx = 3,
-    Redirect = 4,
+    Aborted,
+    Drop,
+    Pass,
+    Tx,
+    Redirect,
 }
 
-// Mode::Linear kernel ringbuf reservation: MUST call submit or discard before returning XdpAction!
-linear struct BpfRingSlot[T] {
+copy enum BpfMapKind {
+    Hash,
+    Array,
+    PerCpuHash,
+    PerCpuArray,
+    LruHash,
+    RingBuf,
+}
+
+copy struct BpfMapSpec {
+    kind: BpfMapKind,
+    max_entries: u32,
+}
+
+// A reserved ring buffer record.
+linear struct BpfRingSlot {
     ring_ptr_id: u64,
 }
 
-linear effect BpfMaps {
-    fn percpu_increment_u64(map_id: u32, key: u32be) -> u64;
-    fn reserve_ringbuf[T: WireFrame](ring_id: u32) -> Option[BpfRingSlot[T]];
-    fn submit_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T], in val: T) -> Unit;
-    fn discard_ringbuf[T: WireFrame](sink slot: BpfRingSlot[T]) -> Unit;
+// SYN packets seen per source address, on each CPU.
+effect SynCounts {
+    fn add(key: u32, delta: u64) -> Unit;
+    fn lookup(key: u32) -> Option[u64];
+}
+
+fn syn_counts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::PerCpuHash, max_entries: 65536 }
+}
+
+linear effect SynAlerts {
+    fn reserve() -> Option[BpfRingSlot];
+    fn submit(sink slot: BpfRingSlot, in alert: SynDropAlertWire) -> Unit;
+    fn discard(sink slot: BpfRingSlot) -> Unit;
+}
+
+fn syn_alerts_map() -> BpfMapSpec {
+    BpfMapSpec { kind: BpfMapKind::RingBuf, max_entries: 65536 }
 }
 ```
 
-`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. Wire-struct records, generic operations and map ids, as in the listing above, are not implemented.
+`vesper build --target bpf` binds an effect whose operations are `output`, `reserve`, `submit` and `discard` to one ring buffer map, named and sized by a `<effect>_map` function like any other map. `output(value)` sends one record, and drops the value when the buffer is full. `reserve() -> Option[S]`, `submit(sink slot: S, value)` and `discard(sink slot: S)` share one struct `S` that stands for the reserved record, and no two effects share theirs; declaring it a `linear struct` makes `vesper check` require exactly one `submit` or `discard` on every path, and the verifier refuses an unreleased record in any case. A record is one `u8`, `u32` or `u64`, or a `wire struct` of 1 to 512 bytes whose fields are unsigned integers or `i64`, and `max_entries` is the buffer's size in bytes, a power of two of at least 4096. A `wire struct` record is built by a struct literal, each field written in its declared byte order, in the function that sends it: it is not a parameter or a result, and the kernel program does not read its fields back. A wire struct that is a record is not also viewed in a packet. Generic operations and map ids are not implemented: each ring buffer and each map has its own effect.
 
 === 28.3 Line-Rate XDP SYN-Flood Mitigator and Zero-Copy User-Space Consumer
 <ch-25-3>
-Keeping the kernel XDP filter and the user-space Vesper Pulse consumer in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
+Keeping the kernel XDP filter and the user-space reader of its events in one module keeps `SynDropAlertWire` bit-identical across the boundary, enforces the 512-byte stack ceiling, and prevents unreleased `bpf_ringbuf` reservations:
 
 ```
 const ETH_P_IPV4: u16 = 0x0800;
-const IPV4_VER_IHL_NO_OPTS: u8 = 0x45; // IPv4 (version 4) with fixed 20-byte header (IHL = 5 words)
+// IPv4 (version 4) with the fixed 20-byte header (IHL = 5 words).
+const IPV4_VER_IHL_NO_OPTS: u8 = 0x45;
 const IPPROTO_TCP: u8 = 6;
 const TCP_FLAG_SYN: u16 = 0x0002;
 const TCP_FLAG_ACK: u16 = 0x0010;
-const DEFAULT_SYN_PPS_THRESHOLD: u64 = 50_000;
+const TCP_FLAG_MASK: u16 = 0x003F;
+const SYN_THRESHOLD: u64 = 50_000;
 
-// 1. Kernel XDP Program: single-context XDP ABI (`xdp_md*` in R1), <= 512B stack, zero heap:
+// 1. The kernel program: no heap, at most 512 bytes of stack.
 @xdp_prog(section = "xdp", stack_budget_bytes = 512)
-fn mitigate_syn_flood(
-    in pkt: XdpPacketCtx,
-) -> XdpAction eff [BpfMaps] {
-    // Emits canonical `data + 54 <= data_end` verifier guard:
-    let Some(in hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
+fn mitigate_syn_flood(in pkt: XdpPacketCtx) -> XdpAction eff [SynCounts, SynAlerts] {
+    // Emits the `data + 54 <= data_end` guard the verifier requires.
+    let Some(hdr) = pkt.view_wire_prefix[EthIpv4TcpWire]() else {
         return XdpAction::Pass;
     };
-
-    // Match fixed 20-byte IPv4 header (`ver_ihl == 0x45`) so TCP flags lie at byte offset 46
-    // (IPv4 packets carrying options take the slow-path offset parser or pass to the host stack):
-    if hdr.ether_type.to_native() != ETH_P_IPV4
+    // A packet with IPv4 options has its TCP header elsewhere: pass it on.
+    if hdr.ether_type != ETH_P_IPV4
         || hdr.ver_ihl != IPV4_VER_IHL_NO_OPTS
         || hdr.proto != IPPROTO_TCP
     {
         return XdpAction::Pass;
     }
-
-    let flags = hdr.data_offset_flags.to_native() & 0x003F;
-    let is_syn_only = (flags & TCP_FLAG_SYN) != 0 && (flags & TCP_FLAG_ACK) == 0;
-    if !is_syn_only {
+    let flags = hdr.data_offset_flags & TCP_FLAG_MASK;
+    if (flags & TCP_FLAG_SYN) == 0 || (flags & TCP_FLAG_ACK) != 0 {
         return XdpAction::Pass;
     }
-
-    let src_count = BpfMaps::percpu_increment_u64(0, hdr.src_ipv4);
-    if src_count <= DEFAULT_SYN_PPS_THRESHOLD {
+    let source = hdr.src_ipv4;
+    SynCounts::add(source, 1);
+    let seen = match SynCounts::lookup(source) {
+        Some(n) => n,
+        None => 0,
+    };
+    if seen <= SYN_THRESHOLD {
         return XdpAction::Pass;
     }
-
-    // Reserve linear ringbuf slot; compiler REJECTS returning XdpAction::Drop without submit/discard!
-    match BpfMaps::reserve_ringbuf[SynDropAlertWire](1) {
+    // `vesper check` refuses a path that neither submits nor discards the slot.
+    match SynAlerts::reserve() {
         Some(slot) => {
             let alert = SynDropAlertWire {
-                src_ipv4: hdr.src_ipv4,
+                src_ipv4: source,
                 dst_port: hdr.dst_port,
-                tcp_flags: flags.to_be(),
-                observed_pps: src_count.to_le(),
+                tcp_flags: flags,
+                observed_syns: seen,
             };
-            BpfMaps::submit_ringbuf(sink slot, in alert);
+            SynAlerts::submit(sink slot, in alert);
             XdpAction::Drop
-        }
+        },
         None => XdpAction::Drop,
     }
 }
 
-// 2. User-Space Vesper Pulse Consumer: polls mmap'd BPF ring buffer via io_uring epoll_ctl (`0` Alloc!):
-fn drain_syn_drop_alerts(
-    inout ring: UserBpfRingReader[SynDropAlertWire],
-    inout metrics: EdgeMetricsShard,
-) eff [Storage, Trace] {
-    while let Some(in alert) = ring.peek_next_wire() {
-        metrics.blocked_syn_packets += 1;
-        metrics.last_blocked_ipv4 = alert.src_ipv4.to_native();
-        ring.advance_consumer();
+// 2. User space reads each ring record through the same wire struct.
+fn alert_source(in record: Slice[u8]) -> Option[u32] {
+    match record.view_wire[SynDropAlertWire]() {
+        Result::Ok(alert) => Option::Some(alert.src_ipv4),
+        Result::Err(_) => Option::None,
     }
 }
 ```
+
+The counts are kept per CPU and never reset, so the threshold is a total for each CPU rather than a rate. In user space, `MappedRing` (`@vesper/ebpf-load`) maps the ring buffer and `RingBufReader` (`@vesper/ebpf-host`) yields each record's bytes for `alert_source`.
 
 === 28.4 Lean 4 Firewall Safety Proofs (`vesper verify`)
 <ch-25-4>
@@ -12205,7 +12268,7 @@ linear enum Msg {
 }
 
 // 1. Declarative view over shared `in` projections—compiles to WinUI 3, GTK 4, and SwiftUI!
-@view // WASI wasm32-wasip2 Vesper Forge macro (emits_effects = [], <50us expansion)
+@view // expanded by the compiler; Section 40.12 gives the elements it accepts
 fn app_view(in app.{topics, selected_topic, filter_query, records}: InspectorApp)
     -> impl View[InspectorApp, Msg] eff [Theme]
 {
@@ -12744,6 +12807,45 @@ end Vesper.AuraWeb
 
 `@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
+
+=== 40.12 The `@view` Attribute
+<ch-37-12>
+`@view` turns a function whose body describes a window into ordinary code over `@vesper/aura::builder`. The compiler expands it, in a package that depends on `@vesper/aura`:
+
+```vesper
+enum Msg {
+    Named(String),
+    Add,
+}
+
+@view
+fn page(in m: Model) -> View[Msg] {
+    VStack("Guest list") {
+        TextField("Name", value: m.name.as_slice(), on_change: Msg::Named)
+        HStack("Actions") {
+            Button("Add", on_press: Msg::Add, enabled: !m.name.is_empty())
+        }
+        if m.count == 0 {
+            Text("No guests yet")
+        }
+    }
+}
+```
+
+The return type is `View[Msg]`, where `Msg` is the type of the messages the window sends. The body holds elements and `if` statements, with `else` and `else if`, over more elements.
+
+#table(
+    columns: 3,
+    [*Element*], [*Arguments*], [*Shows*],
+    [`VStack`, `HStack`], [an optional name; elements in braces], [its elements one above another, or side by side],
+    [`Text`], [a string], [a label],
+    [`Button`], [a label, `on_press:` a message], [a button],
+    [`TextField`], [a label, `value:` the bytes it holds, `on_change:` a function from `String` to a message], [a one-line text input],
+)
+
+Every element also takes `enabled:` and `hidden:`, each a `bool`. An element's place in the source is its key, so a backend keeps a widget across updates when the elements around it come and go.
+
+`@view` defines two functions. `page(in m)` builds the `View` a backend shows. `page_msg(in m, handler, in text)` returns, as an `Option[Msg]`, the message for an event whose handler is `handler`, where `text` holds a text input's new bytes. An application's loop passes each event to `page_msg` and each message to its update function, then shows `page` again. `packages/vesper-aura-gtk/examples/guest-list` is such an application on GTK 4.
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
 <ch-38>
@@ -15327,6 +15429,8 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [A separate model pairs exports by position and checks target and layout metadata as well. Every old slot must pass. The check composes across releases and permits additional slots at the end.],
   [#_evidence("ExportCorrespondence", "Catalogue.ordered_signatures", "Catalogue.table_preserved", "Catalogue.lookups", "Catalogue.slot_client")],
   [For numbered slots, any sequence of known lookups retains its signatures, including repeated requests. The passing mode, field access bounds and client predicate hold for each matched slot. The caller supplies the metadata and the address limit.],
+  [#_evidence("LoomCorrespondence", "is_some_eq", "is_none_eq", "slot_entry", "entry_some", "entry_slot", "cx_entry", "fx_entry", "set_slot_size", "set_slot_read")],
+  [The emitted table reads return the entry a slot holds, absent past the end of the table. An emitted write inside the table changes the slot it selects and no other.],
   [#_evidence("LoomCorrespondence", "Step.before", "enter", "seed_step", "seeded", "done", "pop")],
   [At each queue boundary, the extracted executable equations and fuel companion advance to the same next state or return the exhausted queue.],
   [#_evidence("LoomCorrespondence", "visit", "visited", "bit_step", "next_parent")],
@@ -15381,7 +15485,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [From valid forward records, initial rows and declaration spans, the emitted reverse index, worklist and scans recover finite-path uses and the ceiling and budget decision.],
   [#_evidence("LoomCorrespondence", "inactive_node", "inactive_edge", "node_call", "edge_call", "NodeRun.unique", "EdgeRun.unique")],
   [At the report boundary, inactive checks leave the state unchanged and live checks invoke the collector with the selected row and span. Each result is unique.],
-  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "live_name", "selected_dependency", "live_link")],
+  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "selected_dependency", "live_link")],
   [For valid packed records, the emitted selectors recover each chosen manifest and every live occurrence of a dependency.],
   [#_evidence("LoomCorrespondence", "view_span", "view_scratch", "view_active", "view_accept")],
   [Indexing and propagation preserve the declaration data, scratch space and meaning of a successful scan.],

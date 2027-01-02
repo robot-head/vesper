@@ -7,6 +7,8 @@ const LEAF_SPLIT_AT: u64 = 8;
 const INTERNAL_KEY_WIDTH: u64 = 16;
 const INTERNAL_CHILD_WIDTH: u64 = 17;
 
+// The link word of an arena slot that names no node or value.
+@allow(adhoc_sentinel_protocol, reason = "the arenas' link word for no node")
 // @verify ensures result == 18446744073709551615
 fn none_id() -> u64 { 18446744073709551615 }
 
@@ -157,12 +159,12 @@ fn link_leaf_after(
     inout backward: ChunkSeq[u64],
     leaf: u64,
     right: u64,
-    next: u64,
+    next: Option[u64],
 ) {
-    forward.try_set(right, next);
+    forward.try_set(right, next.unwrap_or(none_id()));
     backward.try_set(right, leaf);
-    if next != none_id() {
-        backward.try_set(next, right);
+    if let Option::Some(after) = next {
+        backward.try_set(after, right);
     }
     forward.try_set(leaf, right);
 }
@@ -367,18 +369,18 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // @verify ensures result =~= old(btree_bindings(self)).get(k)
     // @verify ensures is_sorted(btree_keys(self))
     pub fn insert(inout self, k: K, sink v: V) -> Option[V] {
-        if self.root == none_id() {
+        if self.root.is_none() {
             let leaf = self.new_leaf(k);
             let id = push_value(inout self.vals, inout self.vkeys, k, sink v);
             insert_leaf_row(inout self.lkeys, inout self.lvids, inout self.lcount, leaf, 0, k, id);
-            self.root = leaf;
+            self.root = Option::Some(leaf);
             self.height = 0;
             self.len = 1;
             return Option::None;
         }
         self.path.clear();
         self.slots.clear();
-        let mut node = self.root;
+        let mut node = self.root.unwrap_or(none_id());
         let mut h = self.height;
         loop {
             if h == 0 {
@@ -465,12 +467,12 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             if depth == 0 {
                 let top = self.new_internal(sep);
                 let tbase = top *% INTERNAL_CHILD_WIDTH;
-                let old = self.root;
+                let old = self.root.unwrap_or(none_id());
                 self.ikids.try_set(tbase, old);
                 self.ikids.try_set(tbase +% 1, child);
                 self.ikeys.try_set(top *% INTERNAL_KEY_WIDTH, sep);
                 self.icount.try_set(top, 1);
-                self.root = top;
+                self.root = Option::Some(top);
                 self.height = self.height +% 1;
                 break;
             }
@@ -566,9 +568,9 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     }
 
     // Remove `k`; its value, moved out, if it was present.
-    // @verify ensures old(self.root) == none_id() ==> result =~= Option::None
+    // @verify ensures old(self.root) =~= Option::None ==> result =~= Option::None
     pub fn remove(inout self, k: K) -> Option[V] {
-        if self.root == none_id() {
+        if self.root.is_none() {
             return Option::None;
         }
         let leaf = self.find_leaf(k);
@@ -619,7 +621,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         if self.height == 0 || n == 0 || n >= LEAF_SPLIT_AT {
             return;
         }
-        let mut parent = self.root;
+        let mut parent = self.root.unwrap_or(none_id());
         let mut h = self.height;
         while h > 1 {
             parent = self.kid(parent, self.child_slot(parent, k));
@@ -657,7 +659,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     fn drop_leaf(inout self, leaf: u64, k: K) {
         self.path.clear();
         self.slots.clear();
-        let mut node = self.root;
+        let mut node = self.root.unwrap_or(none_id());
         let mut h = self.height;
         while h > 0 {
             let slot = self.child_slot(node, k);
@@ -668,11 +670,11 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
         }
         let prev = self.leaf_prev(leaf);
         let next = self.leaf_next(leaf);
-        if prev != none_id() {
-            self.lnext.try_set(prev, next);
+        if let Option::Some(before) = prev {
+            self.lnext.try_set(before, next.unwrap_or(none_id()));
         }
-        if next != none_id() {
-            self.lprev.try_set(next, prev);
+        if let Option::Some(after) = next {
+            self.lprev.try_set(after, prev.unwrap_or(none_id()));
         }
         let mut dead = ChunkSeq::new[u64]();
         let mut depth = self.path.len();
@@ -688,9 +690,13 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             }
         }
         // A root with one child gives way to it.
-        while self.height > 0 && at(in self.icount.as_slice(), self.root, 0) == 0 {
-            dead.push(self.root);
-            self.root = self.kid(self.root, 0);
+        while self.height > 0 {
+            let top = self.root.unwrap_or(none_id());
+            if at(in self.icount.as_slice(), top, 0) != 0 {
+                break;
+            }
+            dead.push(top);
+            self.root = Option::Some(self.kid(top, 0));
             self.height = self.height -% 1;
         }
         self.free_leaf(leaf);
@@ -733,7 +739,7 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
     // in the range of `old`. Leaf ids and node ids overlap, so only the
     // children of the leaves' parents are taken for leaves.
     fn repoint(inout self, k: K, leaf: bool, old: u64, new: u64) {
-        let mut node = self.root;
+        let mut node = self.root.unwrap_or(none_id());
         let mut h = self.height;
         while h > 0 {
             let slot = self.child_slot(node, k);
@@ -763,17 +769,17 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
             self.lcount.try_set(hole, self.leaf_count(last));
             let prev = self.leaf_prev(last);
             let next = self.leaf_next(last);
-            self.lprev.try_set(hole, prev);
-            self.lnext.try_set(hole, next);
-            if prev != none_id() {
-                self.lnext.try_set(prev, hole);
+            self.lprev.try_set(hole, prev.unwrap_or(none_id()));
+            self.lnext.try_set(hole, next.unwrap_or(none_id()));
+            if let Option::Some(before) = prev {
+                self.lnext.try_set(before, hole);
             }
-            if next != none_id() {
-                self.lprev.try_set(next, hole);
+            if let Option::Some(after) = next {
+                self.lprev.try_set(after, hole);
             }
             // The root is a leaf only in a tree of height 0.
-            if self.height == 0 && self.root == last {
-                self.root = hole;
+            if self.height == 0 && self.root == Option::Some(last) {
+                self.root = Option::Some(hole);
             } else if let Option::Some(key) = self.lkeys.try_get(to) {
                 self.repoint(key, true, last, hole);
             }
@@ -807,8 +813,8 @@ impl [K: mod copy + Ord, V: mod affine] CacheBTree[K, V] {
                 self.ikids.try_set(hole *% INTERNAL_CHILD_WIDTH +% i, child);
             }
             self.icount.try_set(hole, at(in self.icount.as_slice(), last, 0));
-            if self.height > 0 && self.root == last {
-                self.root = hole;
+            if self.height > 0 && self.root == Option::Some(last) {
+                self.root = Option::Some(hole);
             } else if let Option::Some(key) = self.ikeys.try_get(kto) {
                 self.repoint(key, false, last, hole);
             }
@@ -893,16 +899,19 @@ test {
             return false;
         }
         let mut leaf = tree.cursor_first().leaf;
-        let mut prev = none_id();
+        let mut prev: Option[u64] = Option::None;
         let n = tree.lcount.len();
         for i in 0..n {
-            if leaf == none_id() || tree.leaf_prev(leaf) != prev {
+            let Option::Some(l) = leaf else {
+                return false;
+            };
+            if tree.leaf_prev(l) != prev {
                 return false;
             }
             prev = leaf;
-            leaf = tree.leaf_next(leaf);
+            leaf = tree.leaf_next(l);
         }
-        leaf == none_id()
+        leaf.is_none()
     }
 
     fn test_write_full_internal_node_preserves_next_row() -> bool {
@@ -1120,7 +1129,7 @@ test {
         }
         for i in 0..tree.vkeys.len() {
             if let Option::Some(k) = tree.vkeys.try_get(i) {
-                if tree.position(k) != i {
+                if tree.position(k) != Option::Some(i) {
                     return false;
                 }
             }
