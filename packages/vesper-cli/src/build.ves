@@ -173,8 +173,8 @@ use @vesper/exe-builder::object::{
     beside,
     build_stats,
     object_from_request_with_origin,
+    park_edited_request,
     park_request_emit,
-    park_request_verified,
     parked_text,
 };
 use @vesper/export-build::{
@@ -212,8 +212,13 @@ use @vesper/port-builder::steps::{
     request_step_tensor,
 };
 use @vesper/stage2::lint_override_dir;
-use @vesper/stage2-native::{entry_linkable, hosted_target};
-use @vesper/stage2::loader::discovered_vsys_paths;
+use @vesper/stage2-native::{entry_linkable_edited, hosted_target};
+use @vesper/stage2::loader::{
+    SourceReplacement,
+    discovered_vsys_paths,
+    graph_missing,
+    with_expanded_sources,
+};
 use self::bridge_inspect::{inspect_archive, record_pin, recorded_pin};
 use self::embedded::{bridge_linux_script, bridge_linux_source};
 use self::freestanding::{board_name, freestanding_image, push_address};
@@ -364,7 +369,8 @@ pub fn park_build_frame(inout ui.{hud.rows}: BuildUi) {
 }
 
 // Join the redraw before the caller can report an error or spawn a linker.
-fn begin_codegen_progress(inout ui: BuildUi) -> bool eff [NativeTerminal] {
+fn begin_codegen_progress(ui.{inout hud, mode, depth, dawn, columns}: BuildUi) -> bool
+    eff [NativeTerminal] {
     if let UiMode::VizLive = ui.mode {
         let mut packet: ChunkSeq[u8] = ChunkSeq::new[u8]();
         render_codegen_frames(inout ui.hud, ui.depth, ui.dawn, inout packet);
@@ -1208,7 +1214,8 @@ fn pulse_link_error(in diag: Slice[u8]) -> u64 eff [Ffi[StdFs], Fail[IoError]] {
     error(in m.as_slice())
 }
 
-fn pulse_unix_inputs(inout command: ProcCommand, in runtime: Slice[u8], mode: u64) {
+// The argument buffer fields of ProcCommand differ by host.
+fn pulse_unix_inputs(sink command: ProcCommand, in runtime: Slice[u8], mode: u64) -> ProcCommand {
     arg_bytes(inout command, in runtime);
     if mode != LINK_MODE_UNIX {
         arg_bytes(inout command, in LINK_ICONV.as_bytes());
@@ -1220,6 +1227,7 @@ fn pulse_unix_inputs(inout command: ProcCommand, in runtime: Slice[u8], mode: u6
         arg_bytes(inout command, in LINK_LIBM.as_bytes());
         arg_bytes(inout command, in LINK_DL.as_bytes());
     }
+    command
 }
 
 fn link_pulse_session(
@@ -1243,7 +1251,7 @@ fn link_pulse_session(
         }
         at = end +% 1;
     }
-    pulse_unix_inputs(inout command, in runtime, mode);
+    let mut command = pulse_unix_inputs(sink command, in runtime, mode);
     arg_bytes(inout command, in LINK_OUTPUT_FLAG.as_bytes());
     arg_bytes(inout command, in path);
     stdio(inout command, stdout_stream(), capture());
@@ -1273,7 +1281,7 @@ fn link_pulse_session(
     }
 }
 
-fn pulse_windows_inputs(inout command: ProcCommand, in runtime: Slice[u8]) {
+fn pulse_windows_inputs(sink command: ProcCommand, in runtime: Slice[u8]) -> ProcCommand {
     arg_bytes(inout command, in WIN_SYS_ADVAPI32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_CFGMGR32.as_bytes());
     arg_bytes(inout command, in WIN_SYS_KERNEL32.as_bytes());
@@ -1287,6 +1295,7 @@ fn pulse_windows_inputs(inout command: ProcCommand, in runtime: Slice[u8]) {
     arg_bytes(inout command, in WIN_SYS_DBGHELP.as_bytes());
     arg_bytes(inout command, in WIN_SYS_SYNCHRONIZATION.as_bytes());
     arg_bytes(inout command, in runtime);
+    command
 }
 
 fn link_pulse_session_windows(
@@ -1324,7 +1333,7 @@ fn link_pulse_session_windows(
     } else {
         command
     };
-    pulse_windows_inputs(inout command, in runtime);
+    let mut command = pulse_windows_inputs(sink command, in runtime);
     stdio(inout command, stdout_stream(), capture());
     stdio(inout command, stderr_stream(), capture());
     let mut child = match spawn(sink command) {
@@ -1888,15 +1897,16 @@ fn link(
         arg_bytes(inout command, in FRAMEWORK_FLAG.as_bytes());
         arg_bytes(inout command, in CORE_FOUNDATION.as_bytes());
     }
-    if !workers.is_empty() {
-        pulse_unix_inputs(inout command, in workers, mode);
+    let command = if !workers.is_empty() {
+        pulse_unix_inputs(sink command, in workers, mode)
     } else {
         if libraries && !macos {
             arg_bytes(inout command, in LINK_PTHREAD.as_bytes());
             arg_bytes(inout command, in LINK_DL.as_bytes());
         }
         arg_bytes(inout command, in LINK_LIBM.as_bytes());
-    }
+        command
+    };
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
@@ -2222,9 +2232,11 @@ fn link_windows(
             Option::None => {},
         }
     }
-    if !workers.is_empty() {
-        pulse_windows_inputs(inout command, in workers);
-    }
+    let command = if !workers.is_empty() {
+        pulse_windows_inputs(sink command, in workers)
+    } else {
+        command
+    };
     let mut child = match spawn(sink command) {
         Result::Ok(child) => child,
         Result::Err(e) => {
@@ -2339,7 +2351,7 @@ fn declined_target(in o: Options, image: bool) -> ChunkSeq[u8] {
 }
 
 // `vesper build` with `args` (the command first). The exit status.
-pub fn run_build(in args: Args, schema: bool) -> u64
+pub fn run_build(in args: Args, schema: bool, in edits: Slice[SourceReplacement]) -> u64
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -2364,7 +2376,7 @@ pub fn run_build(in args: Args, schema: bool) -> u64
     build_progress(inout ui, Event::BuildVizStart);
     build_progress(inout ui, Event::BuildVizGraph);
     let (status, failed_io, kind, os) = handle Fail[IoError] in {
-        build_package(in o, schema, inout ui)
+        build_package(in o, schema, in edits, inout ui)
     } with {
         return v => (v, false, 0u32, 0u32),
         raise(error, _) => (EXIT_FAILED, true, error.kind, error.os),
@@ -2398,7 +2410,12 @@ fn warn_overrides(in input: Slice[u8]) eff [Ffi[StdFs], Fail[IoError]] {
     }
 }
 
-fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
+fn build_package(
+    in o: Options,
+    schema: bool,
+    in edits: Slice[SourceReplacement],
+    inout ui: BuildUi,
+) -> u64
     eff [
         Ffi[StdFs],
         NativeTerminal,
@@ -2411,7 +2428,7 @@ fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
     warn_overrides(in input.as_slice());
     if lib_mode(in o) {
         build_progress(inout ui, Event::BuildVizExport);
-        return build_lib(in o, inout ui);
+        return build_lib(in o, in edits, inout ui);
     }
     let target = value(in o, slot_target());
     if is_wasi_target(has(in o, slot_target()), in target.as_slice())
@@ -2422,7 +2439,12 @@ fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
         let mut path = value(in o, slot_input());
         path.extend(in MANIFEST.as_bytes());
         let manifest = read_path(in path.as_slice());
-        return wrapping_u64(build_wasm_package(in o, in input.as_slice(), in manifest.as_slice()));
+        return wrapping_u64(build_wasm_package(
+            in o,
+            in input.as_slice(),
+            in manifest.as_slice(),
+            in edits,
+        ));
     }
     let package = is_package(in input.as_slice());
     // A source that cannot be read is the failure, whatever the target.
@@ -2443,7 +2465,7 @@ fn build_package(in o: Options, schema: bool, inout ui: BuildUi) -> u64
         return not_yet_str(in NOT_YET_FILE);
     }
     build_progress(inout ui, Event::BuildVizCheck);
-    build_executable(in o, in input.as_slice(), schema, true, in "".as_bytes(), inout ui)
+    build_executable(in o, in input.as_slice(), schema, true, in "".as_bytes(), in edits, inout ui)
 }
 
 // `vesper build` and `vesper emit` refuse to write over a source: the exit
@@ -2573,7 +2595,16 @@ pub fn build_single(
         Option::Some(r) => r,
         Option::None => return not_yet_str(in NOT_YET_FILE),
     };
-    let status = build_executable(in o, in root.as_slice(), false, false, in source, inout ui);
+    let edits = ChunkSeq::new[SourceReplacement]();
+    let status = build_executable(
+        in o,
+        in root.as_slice(),
+        false,
+        false,
+        in source,
+        in edits.as_slice(),
+        inout ui,
+    );
     package_remove(in root.as_slice());
     status
 }
@@ -2585,16 +2616,18 @@ fn region_object(
     in root: Slice[u8],
     in object: Slice[u8],
     target: u8,
+    in edits: Slice[SourceReplacement],
     inout sequence_runtime: bool,
 ) -> Built eff [Ffi[StdFs]] {
     let mut bytes = ChunkSeq::new[u8]();
     if let Option::Some(dir) = String::from_utf8(in root) {
         if let Option::Some(path) = String::from_utf8(in object) {
-            let (code, size) = entry_linkable(
+            let (code, size) = entry_linkable_edited(
                 in dir.as_str(),
                 in path.as_str(),
                 in ENTRY,
                 target,
+                in edits,
                 inout bytes,
                 inout sequence_runtime,
             );
@@ -2658,6 +2691,7 @@ fn build_executable(
     schema: bool,
     package: bool,
     in single_source: Slice[u8],
+    in edits: Slice[SourceReplacement],
     inout ui: BuildUi,
 ) -> u64
     eff [
@@ -2753,13 +2787,14 @@ fn build_executable(
             in policy.as_slice(),
         )
     } else {
-        park_request_verified(
+        park_edited_request(
             in root,
             in triple.as_slice(),
             in object.as_slice(),
             optimized,
             o.verifiers,
             in policy.as_slice(),
+            in edits,
             inout region_entry,
         )
     };
@@ -2841,6 +2876,7 @@ fn build_executable(
                 in root,
                 in object.as_slice(),
                 target,
+                in edits,
                 inout sequence_runtime,
             );
             (regional, ChunkSeq::new[u8]())
@@ -3328,7 +3364,7 @@ fn directory_contract(in o: Options, in input: Slice[u8]) -> Option[ChunkSeq[u8]
 }
 
 // `vesper build --lib` with the parsed options `o`. The exit status.
-fn build_lib(in o: Options, inout ui: BuildUi) -> u64
+fn build_lib(in o: Options, in edits: Slice[SourceReplacement], inout ui: BuildUi) -> u64
     eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
     // The input is loaded before the library flags are checked.
     let input = value(in o, slot_input());
@@ -3359,6 +3395,7 @@ fn build_lib(in o: Options, inout ui: BuildUi) -> u64
         in input.as_slice(),
         in NO_TENSOR_SOURCE.as_bytes(),
         in "".as_bytes(),
+        in edits,
         inout ui,
     )
 }
@@ -3526,6 +3563,7 @@ fn build_lib_single_with(
         Option::None => return not_yet_str(in NOT_YET_LIB_FILE),
     };
     let input = value(in o, slot_input());
+    let edits = ChunkSeq::new[SourceReplacement]();
     let status = build_lib_at(
         in o,
         in contract,
@@ -3533,6 +3571,7 @@ fn build_lib_single_with(
         in input.as_slice(),
         in tensor_source,
         in source,
+        in edits.as_slice(),
         inout ui,
     );
     package_remove(in root.as_slice());
@@ -3548,6 +3587,7 @@ fn build_lib_at(
     in named: Slice[u8],
     in tensor_source: Slice[u8],
     in single_source: Slice[u8],
+    in edits: Slice[SourceReplacement],
     inout ui: BuildUi,
 ) -> u64 eff [Ffi[StdFs], NativeTerminal, Ffi[CodegenProgress], Fail[IoError]] {
     let triple = if has(in o, slot_target()) {
@@ -3596,6 +3636,11 @@ fn build_lib_at(
     // the object's path.
     let graph_mark = stage2_heap_mark();
     let discovery = mounted_discovery(discover_package_graph(in input), in triple.as_slice());
+    let discovery = with_expanded_sources(sink discovery, in input, in edits);
+    if !edits.is_empty() && graph_missing(in discovery) {
+        remove_lib_outputs(in partials);
+        return lib_error(in CONTRACT_FAILED.as_bytes());
+    }
     // `--no-opt` turns both optimizers off (`optimize` and `ast_optimize`).
     let optimized = o.optimize && o.ast_optimize;
     let mut reuse = export_reuse(true);

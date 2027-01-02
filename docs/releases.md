@@ -13,9 +13,15 @@ with one archive per host and `SHA256SUMS`.
 An archive holds one folder with `vesper`, the `vesper-<tool>` programs it
 runs, the receipt checker with its runtime, and the standard library's sources
 under `share/vesper`. Unpack it and run `vesper` from that folder, or put the
-folder on `PATH`. `vesper build` needs the host C
-toolchain: GCC or Clang on Linux and macOS, the MSVC build tools on Windows.
-`vesper-anvil`, `vesper-fetch` and `vesper-registry` do not build for Windows.
+folder on `PATH`. A native build needs GCC or Clang on Linux and macOS and
+the MSVC build tools on Windows. The Windows archive omits `vesper-anvil`,
+`vesper-fetch` and `vesper-registry`.
+
+The [SQL checker](../packages/vesper-sql/README.md)
+uses `vesper-loom-step` and `vesper-quarry-sql.wasm` beside the compiler.
+The archive includes the query runtime under `share/vesper/packages/vesper-sql`.
+Run `vesper run share/vesper/examples/quarry-sql` from the unpacked directory
+to check a query against the bundled migration. The example returns zero.
 
 These releases are separate from the `bootstrap-vesper-N` prereleases, which
 [pin the compiler the build boots from](../bootstrap/README.md#host-compilers).
@@ -30,7 +36,8 @@ The [`Release` workflow](../.github/workflows/release.yml) runs on a push to
 - Linux builds the object of `packages/vesper-cli` for macOS and Windows. Each
   of those hosts links it and builds the tools with the linked compiler.
 - Each host keeps its archive only if the unpacked `vesper` builds and runs
-  [`examples/fibonacci.ves`](../examples/fibonacci.ves). Linux and macOS also
+  [`examples/fibonacci.ves`](../examples/fibonacci.ves). A toolchain with the
+  Loom host also runs the packaged SQL example. Linux and macOS also
   run [a script that imports a standard package](../tests/fixtures/release/std_script.ves.in).
 - The release is published when the Linux archive exists. A host that fails
   leaves its archive out, a tool that does not build is left out of its

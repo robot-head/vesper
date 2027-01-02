@@ -1,0 +1,116 @@
+//! SourceMapSegment rows in expanded byte order. Each row is five
+//! little-endian u32s. Both files and every offset fit in a u32 under
+//! the step's input and output limits.
+use self::{MAX_ORIGINS, MAX_OUTPUT, MAX_SOURCE};
+
+pub const WORD: u64 = 4;
+const NEW_START: u64 = 0;
+const NEW_END: u64 = NEW_START + WORD;
+const OLD_START: u64 = NEW_END + WORD;
+const OLD_END: u64 = OLD_START + WORD;
+const COPIED: u64 = OLD_END + WORD;
+pub const ROW: u64 = COPIED + WORD;
+const UTF8_CONTINUATION_MASK: u8 = 0xc0;
+const UTF8_CONTINUATION_TAG: u8 = 0x80;
+
+pub fn write_row(
+    inout row: Slice[u8],
+    start: u64,
+    end: u64,
+    original: u64,
+    stop: u64,
+    copied: bool,
+) -> bool {
+    row.len() == ROW
+        && start <= end
+        && end <= MAX_OUTPUT
+        && original <= stop
+        && stop <= MAX_SOURCE
+        && row.try_write_u32_le(NEW_START, wrapping_u32(start))
+        && row.try_write_u32_le(NEW_END, wrapping_u32(end))
+        && row.try_write_u32_le(OLD_START, wrapping_u32(original))
+        && row.try_write_u32_le(OLD_END, wrapping_u32(stop))
+        && row.try_write_u32_le(COPIED, if copied { 1 } else { 0 })
+}
+
+pub fn utf8_continuation(byte: u8) -> bool {
+    (byte & UTF8_CONTINUATION_MASK) == UTF8_CONTINUATION_TAG
+}
+
+fn boundary(in text: Slice[u8], index: u64) -> bool {
+    !utf8_continuation(text.try_get(index).unwrap_or(0))
+}
+
+// Never project a diagnostic through an untrusted offset. The map covers
+// both byte streams exactly, including zero-length insertions and deletions.
+// A copied interval must still contain the exact bytes of the snapshot.
+pub fn valid(in map: Slice[u8], in original: Slice[u8], in expanded: Slice[u8]) -> bool {
+    if map.is_empty()
+        || map.len() > MAX_ORIGINS
+        || map.len() % ROW != 0
+        || original.len() > MAX_SOURCE
+        || expanded.len() > MAX_OUTPUT
+    {
+        return false;
+    }
+    let mut old: u64 = 0;
+    let mut new_at: u64 = 0;
+    for i in 0..(map.len() / ROW) {
+        let base = i *% ROW;
+        let start = widen_u64(map.try_read_u32_le(base +% NEW_START).unwrap_or(0));
+        let end = widen_u64(map.try_read_u32_le(base +% NEW_END).unwrap_or(0));
+        let from = widen_u64(map.try_read_u32_le(base +% OLD_START).unwrap_or(0));
+        let stop = widen_u64(map.try_read_u32_le(base +% OLD_END).unwrap_or(0));
+        let copied = map.try_read_u32_le(base +% COPIED).unwrap_or(0);
+        if start != new_at
+            || end < start
+            || end > expanded.len()
+            || from != old
+            || stop < from
+            || stop > original.len()
+            || !boundary(in original, stop)
+            || !boundary(in expanded, end)
+            || (from == stop && start == end)
+            || copied > 1
+        {
+            return false;
+        }
+        if copied == 1 && !original[from..stop].eq(in expanded[start..end]) {
+            return false;
+        }
+        old = stop;
+        new_at = end;
+    }
+    old == original.len() && new_at == expanded.len()
+}
+
+test {
+    fn test_map_cannot_split_a_character() -> bool {
+        let mut data: [u8; 40] = [0; 40];
+        let word = "café".as_bytes();
+        let ascii = "cafes".as_bytes();
+        write_row(inout data[0..ROW], 0, 4, 0, 4, false)
+            && write_row(inout data[ROW..(ROW *% 2)], 4, 5, 4, 5, false)
+            && valid(in data[0..(ROW *% 2)], in ascii, in ascii)
+            && !valid(in data[0..(ROW *% 2)], in ascii, in word)
+            && !valid(in data[0..(ROW *% 2)], in word, in ascii)
+            && write_row(inout data[0..ROW], 0, 3, 0, 3, true)
+            && write_row(inout data[ROW..(ROW *% 2)], 3, 5, 3, 5, false)
+            && valid(in data[0..(ROW *% 2)], in ascii, in word)
+    }
+
+    fn test_map_conserves_both_files() -> bool {
+        let mut bytes: [u8; 60] = [0; 60];
+        let before = "ab!cd".as_bytes();
+        let after = "ab1234cd".as_bytes();
+        write_row(inout bytes[0..ROW], 0, 2, 0, 2, true)
+            && write_row(inout bytes[ROW..(ROW *% 2)], 2, 6, 2, 3, false)
+            && write_row(inout bytes[(ROW *% 2)..(ROW *% 3)], 6, 8, 3, 5, true)
+            && valid(in bytes[0..(ROW *% 3)], in before, in after)
+            && !valid(in bytes[0..(ROW *% 3)], in before, in "ab1234ce".as_bytes())
+            && !valid(in bytes[1..(ROW *% 3)], in before, in after)
+            && !valid(in bytes[0..(ROW *% 2)], in before, in after)
+            && write_row(inout bytes[ROW..(ROW *% 2)], 2, 6, 1, 3, false)
+            && !valid(in bytes[0..(ROW *% 3)], in before, in after)
+    }
+}

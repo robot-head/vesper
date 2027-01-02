@@ -68,7 +68,15 @@ use @vesper/stage2::{
 };
 use @vesper/stage2::ffi::{jit_calls_checked, jit_imports, object_cpu_refusal};
 use @vesper/stage2::fip::caller_destinations;
-use @vesper/stage2::loader::{PackageGraph, WASM_IMPORT_ON_NATIVE, wasm_imports_refused};
+use @vesper/stage2::loader::{
+    PackageGraph,
+    SourceReplacement,
+    WASM_IMPORT_ON_NATIVE,
+    discover_package_graph,
+    graph_missing,
+    wasm_imports_refused,
+    with_expanded_sources,
+};
 use @vesper/stage2::region_flow::builtin_region;
 use @vesper/stage2::typecheck::sort_spans;
 use self::{
@@ -537,6 +545,45 @@ pub fn stage2_verified_entry_calls_input(
     requested: u64,
     in policy: Slice[u8],
 ) -> CallsInput eff [Ffi[StdFs]] {
+    let edits = ChunkSeq::new[SourceReplacement]();
+    stage2_edited_entry_calls_input(
+        in root_dir,
+        in os,
+        in triple,
+        in entry,
+        optimize,
+        profile,
+        in verifier_path,
+        requested,
+        in policy,
+        in edits.as_slice(),
+    )
+}
+
+pub fn stage2_edited_entry_calls_input(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    in entry: Slice[u8],
+    optimize: bool,
+    profile: bool,
+    in verifier_path: Slice[u8],
+    requested: u64,
+    in policy: Slice[u8],
+    in edits: Slice[SourceReplacement],
+) -> CallsInput eff [Ffi[StdFs]] {
+    let mut discovery: Option[PackageGraph] = Option::None;
+    if !edits.is_empty() {
+        let mounted = self::mounted_discovery(discover_package_graph(in root_dir), in triple);
+        if !graph_missing(in mounted) {
+            discovery = with_expanded_sources(sink mounted, in root_dir, in edits);
+        }
+        if graph_missing(in discovery) {
+            let mut err = ChunkSeq::new[u8]();
+            err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
+            return front_end_refusal(sink err);
+        }
+    }
     // An object build: unoptimized, Rust emits a stateful handler through
     // its AST walk (#6391), which the body hook does not follow. The handler
     // is lowered flat instead, as in an optimized build, so the object is
@@ -557,7 +604,7 @@ pub fn stage2_verified_entry_calls_input(
         false,
         profile,
         false,
-        Option::None,
+        sink discovery,
         true,
     )
 }
@@ -582,6 +629,33 @@ pub fn stage2_lower_jit_entry(
     inout bindings: Imports,
     inout err: ChunkSeq[u8],
 ) -> Option[Lowered] eff [Ffi[StdFs]] {
+    let edits = ChunkSeq::new[SourceReplacement]();
+    stage2_lower_edited_jit_entry(
+        in root_dir,
+        in os,
+        in triple,
+        ast_optimize,
+        in edits.as_slice(),
+        inout effects,
+        inout libraries,
+        inout assembly,
+        inout bindings,
+        inout err,
+    )
+}
+
+pub fn stage2_lower_edited_jit_entry(
+    in root_dir: Slice[u8],
+    in os: Slice[u8],
+    in triple: Slice[u8],
+    ast_optimize: bool,
+    in edits: Slice[SourceReplacement],
+    inout effects: ChunkSeq[u32],
+    inout libraries: ChunkSeq[u64],
+    inout assembly: ChunkSeq[ChunkSeq[u8]],
+    inout bindings: Imports,
+    inout err: ChunkSeq[u8],
+) -> Option[Lowered] eff [Ffi[StdFs]] {
     let mut graph: Option[PackageGraph] = Option::None;
     let sources = match foreign_inputs_with_discovery(in root_dir, in os, in triple, inout graph) {
         Option::Some(found) => found,
@@ -592,6 +666,11 @@ pub fn stage2_lower_jit_entry(
     };
     if graph_refuses_imports(in graph, in triple) {
         err.extend(in WASM_IMPORT_ON_NATIVE.as_bytes());
+        return Option::None;
+    }
+    let graph = with_expanded_sources(sink graph, in root_dir, in edits);
+    if !edits.is_empty() && graph_missing(in graph) {
+        err.extend(in FOREIGN_INPUT_FAILED.as_bytes());
         return Option::None;
     }
     let mut lw = stage2_lower_dir_for_evaluation(

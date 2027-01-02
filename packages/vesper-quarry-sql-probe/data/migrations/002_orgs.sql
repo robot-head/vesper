@@ -1,0 +1,1 @@
+CREATE TABLE orgs (id U64 NOT NULL, label TEXT);

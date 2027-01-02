@@ -1,0 +1,306 @@
+//! Two independent, pinned Quarry tables. Only the projected variable
+//! columns must fit InlineStr and InlineBytes. The first table's unused
+//! name is longer than a tile cell.
+use @vesper/sql::{DbError, InlineBytes, InlineStr, compare_text, empty_text, sql_text};
+use @vesper/quarry::store_pages_seal;
+use @vesper/quarry-tree::entries::{Entries, entries_new};
+use @vesper/quarry-tree::leaf::{COL_FIXED, COL_NULL, COL_VAR, type_tag};
+use @vesper/quarry-tree::pages::{leaf_build, new_page};
+use @vesper/quarry::compile::{SQL_BOOL, SQL_BYTES, SQL_F64, SQL_I64, SQL_TEXT, SQL_U64};
+use @vesper/sql-pax::{
+    BufferPool,
+    Snapshot,
+    add_leaf,
+    begin_table,
+    fix_count,
+    pin_count,
+    snapshot,
+    with_buffer_pool,
+};
+
+const SNAPSHOT: u64 = 5;
+const VERSION: u64 = 3;
+const SAMPLES: u64 = 2;
+const ORGS: u64 = 3;
+const LEAF_ROWS: u64 = 16;
+const LARGE: Str = "more than thirty-two bytes of text";
+const SAMPLE_COLUMNS: Str = "id,total_cents,rating,visible,name,payload";
+const ORG_COLUMNS: Str = "id,label";
+const LABEL: Str = "ready";
+
+copy enum Scenario {
+    Joined,
+    MissingTable,
+    Reordered,
+    BadTag,
+    UnexpectedNull,
+    LongLabel,
+    BadChecksum,
+}
+
+tiled(16) copy struct Item {
+    hot id: u64,
+    hot score: f64,
+    cold total_cents: Option[i64],
+    cold tenant: Option[u64],
+    cold label: Option[InlineStr],
+    cold payload: InlineBytes,
+}
+
+fn query[P: IsaProfile](floor: f64) -> Result[(i64, u64), DbError] eff [BufferPool, Isa[P]] {
+    Region::scoped(64 .kib(), |cap arena| {
+        let mut rows = TiledSeq::with_region[Item](in arena, LEAF_ROWS);
+        let sum = @sql(
+            r#"SELECT s.id, s.rating AS score, s.total_cents,
+                      o.id AS tenant, o.label, s.payload
+               FROM samples s LEFT JOIN orgs o ON s.id = o.id
+               WHERE s.visible AND s.rating >= :floor"#
+        ).fetch_into_tiles[P](in arena, inout rows)?;
+        let mut ok = rows.len() == 3;
+        for i in 0..rows.len() {
+            let row = rows.get(i);
+            if row.payload.byte(0) != Option::Some(255)
+                || row.payload.byte(1) != Option::Some(0)
+                || row.score < floor
+            {
+                ok = false;
+            }
+            if i < 2 {
+                if row.id != 1
+                    || row.tenant != Option::Some(1)
+                    || row.total_cents != Option::Some(-3)
+                {
+                    ok = false;
+                }
+            } else if row.id != 2 || row.tenant.is_some() || row.total_cents.is_some() {
+                ok = false;
+            }
+            if i == 0 {
+                if compare_text(
+                    row.label.unwrap_or(empty_text()),
+                    sql_text(in LABEL).unwrap_or(empty_text()),
+                )
+                    != 0
+                {
+                    ok = false;
+                }
+            } else if row.label.is_some() {
+                ok = false;
+            }
+        }
+        if ok {
+            Result::Ok((sum, rows.len()))
+        } else {
+            Result::Err(DbError::SqlInvalidColumns)
+        }
+    })
+}
+
+fn header(inout entries: Entries, key: u64) {
+    entries.flat.push(key);
+    entries.flat.push(~VERSION);
+    entries.flat.push(0);
+    entries.n = entries.n +% 1;
+}
+
+fn put(inout entries: Entries, kind: u64, word: u64, length: u64) {
+    entries.flat.push(kind);
+    entries.flat.push(word);
+    entries.flat.push(length);
+}
+
+fn text(inout entries: Entries, in value: Str) {
+    let offset = entries.pool.len();
+    put(inout entries, COL_VAR, offset, value.len());
+    entries.pool.extend(in value.as_bytes());
+}
+
+fn attach(
+    inout pool: Snapshot,
+    page: u64,
+    in kinds: Slice[u64],
+    in entries: Entries,
+    damage: bool,
+) -> Result[Unit, DbError] {
+    let mut tags = ChunkSeq::new[u8]();
+    for kind in kinds {
+        tags.push(wrapping_u8(type_tag(kind)));
+    }
+    let mut bytes = new_page();
+    if !leaf_build(
+        inout bytes.as_slice_mut(),
+        page,
+        in tags.as_slice(),
+        in entries,
+        0,
+        entries.n,
+        LEAF_ROWS,
+    ) {
+        return Result::Err(DbError::SqlInvalidColumns);
+    }
+    store_pages_seal(inout bytes.as_slice_mut());
+    if damage {
+        bytes.try_set(0, 1);
+    }
+    add_leaf(inout pool, sink bytes)
+}
+
+fn database(scenario: Scenario) -> Result[Snapshot, DbError] {
+    let mut pool = snapshot(SNAPSHOT);
+    begin_table(inout pool, in "samples", in SAMPLE_COLUMNS)?;
+    let tags = [SQL_U64, SQL_I64, SQL_F64, SQL_BOOL, SQL_TEXT, SQL_BYTES];
+    let mut samples = entries_new(6);
+    for id in 1..=4 {
+        header(inout samples, id);
+        put(inout samples, COL_FIXED, id, 0);
+        if id == 2 {
+            put(inout samples, COL_NULL, 0, 0);
+        } else {
+            put(inout samples, COL_FIXED, wrapping_u64(-3i64), 0);
+        }
+        let score = if id == 4 { 0.25 } else { 0.5 };
+        put(inout samples, COL_FIXED, to_bits_f64(score), 0);
+        put(inout samples, COL_FIXED, if id == 3 { 0 } else { 1 }, 0);
+        text(inout samples, in LARGE);
+        let offset = samples.pool.len();
+        put(inout samples, COL_VAR, offset, 2);
+        samples.pool.push(255);
+        samples.pool.push(0);
+    }
+    attach(inout pool, SAMPLES, in tags[0..6], in samples, false)?;
+    if scenario == Scenario::MissingTable {
+        return Result::Ok(pool);
+    }
+    if scenario == Scenario::Reordered {
+        begin_table(inout pool, in "orgs", in "label,id")?;
+    } else {
+        begin_table(inout pool, in "orgs", in ORG_COLUMNS)?;
+    }
+    let mut orgs = entries_new(2);
+    header(inout orgs, 1);
+    put(inout orgs, COL_FIXED, 1, 0);
+    if scenario == Scenario::LongLabel {
+        text(inout orgs, in LARGE);
+    } else {
+        text(inout orgs, in LABEL);
+    }
+    header(inout orgs, 2);
+    if scenario == Scenario::UnexpectedNull {
+        put(inout orgs, COL_NULL, 0, 0);
+    } else {
+        put(inout orgs, COL_FIXED, 1, 0);
+    }
+    put(inout orgs, COL_NULL, 0, 0);
+    let key = if scenario == Scenario::BadTag {
+        SQL_I64
+    } else {
+        SQL_U64
+    };
+    let right = [key, SQL_TEXT];
+    attach(inout pool, ORGS, in right[0..2], in orgs, scenario == Scenario::BadChecksum)?;
+    Result::Ok(pool)
+}
+
+// The aliases share one immutable leaf. The right-hand projection needs
+// rating, the left filter needs visible, and each scan has its own mask.
+tiled(16) copy struct Pair {
+    hot id: u64,
+    hot other_id: u64,
+    hot score: f64,
+}
+
+fn pairs[P: IsaProfile](first: u64) -> Result[bool, DbError] eff [BufferPool, Isa[P]] {
+    Region::scoped(16 .kib(), |cap arena| {
+        let mut rows = TiledSeq::with_region[Pair](in arena, LEAF_ROWS);
+        let count = @sql(
+            r#"SELECT a.id, b.id AS other_id, b.rating AS score
+               FROM samples a JOIN samples b ON a.id < b.id
+               WHERE a.visible AND b.id >= :first"#
+        ).fetch_into_tiles[P](in arena, inout rows)?;
+        let mut ok = count == 4 && rows.len() == 4;
+        for i in 0..rows.len() {
+            let pair = rows.get(i);
+            let rating = if i % 2 == 0 { 0.5 } else { 0.25 };
+            if pair.id != 1 +% i / 2 || pair.other_id != 3 +% i % 2 || pair.score != rating {
+                ok = false;
+            }
+        }
+        Result::Ok(ok)
+    })
+}
+
+fn shared_read() -> bool {
+    let Result::Ok(pool) = database(Scenario::MissingTable) else {
+        return false;
+    };
+    let (answer, done) = with_buffer_pool(
+        sink pool,
+        || {
+            if Isa::supported[Baseline128]() {
+                pairs[Baseline128](3)
+            } else {
+                Result::Err(DbError::SqlUnsupportedIsa)
+            }
+        },
+    );
+    pin_count(in done) == 0 && fix_count(in done) == 1 && answer == Result::Ok(true)
+}
+
+fn check(scenario: Scenario) -> bool {
+    let Result::Ok(pool) = database(scenario) else {
+        return false;
+    };
+    let (answer, done) = with_buffer_pool(
+        sink pool,
+        || {
+            if Isa::supported[Baseline128]() {
+                query[Baseline128](0.5)
+            } else {
+                Result::Err(DbError::SqlUnsupportedIsa)
+            }
+        },
+    );
+    let expected = match scenario {
+        Scenario::Joined => Result::Ok((0i64 -% 6, 3u64)),
+        Scenario::MissingTable => Result::Err(DbError::SqlPageUnavailable),
+        Scenario::LongLabel => Result::Err(DbError::SqlInlineOverflow),
+        Scenario::BadChecksum => Result::Err(DbError::SqlCorruptPage),
+        _ => Result::Err(DbError::SqlInvalidColumns),
+    };
+    let visits = if scenario == Scenario::MissingTable || scenario == Scenario::Reordered {
+        1u64
+    } else {
+        2u64
+    };
+    pin_count(in done) == 0 && fix_count(in done) == visits && answer == expected
+}
+
+pub fn smoke() -> u64 {
+    if check(Scenario::Joined) && check(Scenario::LongLabel) && shared_read() {
+        0
+    } else {
+        1
+    }
+}
+
+pub fn main() -> u64 {
+    if smoke() != 0 {
+        return 1;
+    }
+    if !check(Scenario::MissingTable) {
+        return 2;
+    }
+    if !check(Scenario::Reordered) {
+        return 3;
+    }
+    if !check(Scenario::BadTag) {
+        return 4;
+    }
+    if !check(Scenario::UnexpectedNull) {
+        return 5;
+    }
+    if !check(Scenario::BadChecksum) {
+        return 6;
+    }
+    0
+}

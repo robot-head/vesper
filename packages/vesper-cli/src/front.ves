@@ -1,7 +1,9 @@
 use @vesper-std/sugar::guard;
+use @vesper/stage2::loader::{SourceReplacement, graph_missing, with_expanded_sources};
 use super::frontmatter::contains;
 use super::hosted::{emit_hosted_entry, names_verified_effect};
 use super::jit::{jit_package, run_stream_source};
+use super::sql_build::{SqlSources, prepare_sql};
 use super::verified_emit::park_emit_request;
 use super::vsys::TARGET_OPTION;
 // `vesper check`, `vesper run`, `vesper jit`, `vesper emit` and `vesper
@@ -92,6 +94,7 @@ use @vesper/driver-front::host::{
     dh_report_checked_package,
     dh_retry_session,
     dh_set_diagnostic_dawn,
+    dh_set_expanded,
     dh_set_overlays,
     dh_set_silent_success,
     dh_typer_accepts,
@@ -291,8 +294,16 @@ fn emit_native_from_root(
     in triple: Slice[u8],
     in request_path: Slice[u8],
     clif: bool,
+    in edits: Slice[SourceReplacement],
 ) -> i64 eff [Ffi[StdFs], Ffi[CodegenProgress]] {
-    let reason = match park_emit_request(in o, in root, in triple, in request_path, clif) {
+    let reason = match park_emit_request(
+        in o,
+        in root,
+        in triple,
+        in request_path,
+        clif,
+        in edits,
+    ) {
         Result::Ok(reason) => reason,
         Result::Err(problem) => return error(in problem.as_slice()),
     };
@@ -366,7 +377,15 @@ fn emit_module_object(
     let plan_path = beside(in request_path, in LINK_SUFFIX);
     remove_file_quietly(in plan_path.as_slice());
     let mut status: Option[i64] = Option::None;
-    match park_emit_request(in o, in root.as_slice(), in triple, in request_path, false) {
+    let edits = ChunkSeq::new[SourceReplacement]();
+    match park_emit_request(
+        in o,
+        in root.as_slice(),
+        in triple,
+        in request_path,
+        false,
+        in edits.as_slice(),
+    ) {
         Result::Ok(reason) => {
             if reason == OBJECT_BUILT && apply_target_features(in o, in triple, in request_path) {
                 let built = object_from_request(in request_path);
@@ -403,6 +422,7 @@ fn emit_native_checked(
     in source: Slice[u8],
     held: bool,
     clif: bool,
+    in edits: Slice[SourceReplacement],
     inout ui: BuildUi,
 ) -> i64 eff [Ffi[StdFs], NativeTerminal, Ffi[StdEnv], Ffi[CodegenProgress]] {
     if !clif && !has(in o, slot_output()) {
@@ -437,6 +457,7 @@ fn emit_native_checked(
             in triple.as_slice(),
             in request_path.as_slice(),
             clif,
+            in edits,
         );
     }
     if !clif && held && is(in o, slot_entry(), in BUILD_ENTRY) {
@@ -501,6 +522,7 @@ fn emit_native_checked(
         in triple.as_slice(),
         in request_path.as_slice(),
         clif,
+        in edits,
     );
     package_remove(in root.as_slice());
     status
@@ -710,6 +732,7 @@ fn checked_command(
     in source: Slice[u8],
     in proofs: Slice[u8],
     held: bool,
+    in edits: Slice[SourceReplacement],
     inout ui: BuildUi,
 ) -> i64
     eff [
@@ -743,7 +766,7 @@ fn checked_command(
     // holds one module and no library.
     let calls_libraries = dh_has_vsys(in s) && is_dir_path(in input.as_slice());
     if o.command == cmd_run() && !calls_libraries {
-        return run_on_evaluator(inout s, in o);
+        return run_on_evaluator(inout s, in o, in edits);
     }
     if o.command == cmd_run() || o.command == cmd_jit() {
         if o.include_tests {
@@ -769,7 +792,7 @@ fn checked_command(
             if worker_module(in source) {
                 return jit_typed_source(in s, in o);
             }
-            return run_on_evaluator(inout s, in o);
+            return run_on_evaluator(inout s, in o, in edits);
         }
         let triple = emit_host_triple();
         if triple.is_empty() {
@@ -784,8 +807,15 @@ fn checked_command(
             o.ast_optimize,
             o.optimize,
             in o,
+            in edits,
             inout unlowered,
         );
+        // The evaluator can run a checked tiled module even when the
+        // package JIT skips a generic SIMD body. A verifier refusal or a
+        // foreign call must still go through the package path.
+        if unlowered && !edits.is_empty() && !calls_libraries {
+            return run_on_evaluator(inout s, in o, in edits);
+        }
         return evaluation_result(ok, sink text);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in "hir") {
@@ -815,10 +845,10 @@ fn checked_command(
         return emit_lean_notations(inout s, in o);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_OBJECT) {
-        return emit_native_checked(inout s, in o, in source, held, false, inout ui);
+        return emit_native_checked(inout s, in o, in source, held, false, in edits, inout ui);
     }
     if o.command == cmd_emit() && is(in o, slot_format(), in FORMAT_CLIF) {
-        return emit_native_checked(inout s, in o, in source, held, true, inout ui);
+        return emit_native_checked(inout s, in o, in source, held, true, in edits, inout ui);
     }
     error(in BACKEND_NOT_YET.as_bytes())
 }
@@ -851,11 +881,12 @@ fn retry_package_check(
     in o: Options,
     code: i64,
     base: Option[u64],
+    in edits: Slice[SourceReplacement],
     inout errors: bool,
 ) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
-    // The Stage 2 front reads the package from disk, so it cannot answer for
-    // buffers that stand in for its files.
-    if !dh_overlays(in s).is_empty() {
+    // Stage 2 can replay the checked macro substitutions over the exact
+    // original bytes. It cannot re-open an editor's unsaved buffers.
+    if !dh_overlays(in s).is_empty() && edits.is_empty() {
         return pass_failed(in s, code);
     }
     // The first pass left gigabytes of dead tables above `base`, and the
@@ -869,7 +900,7 @@ fn retry_package_check(
         },
         Option::None => above,
     };
-    retry_loaded_package(in session, in o, code, inout errors)
+    retry_loaded_package(in session, in o, code, in edits, inout errors)
 }
 
 // What the Stage 2 front answers about a package.
@@ -889,6 +920,7 @@ fn stage2_front(
     in os: Slice[u8],
     in target: Slice[u8],
     libraries: bool,
+    in edits: Slice[SourceReplacement],
 ) -> Stage2Front eff [Ffi[StdFs]] {
     let mut graph: Option[PackageGraph] = Option::None;
     // Without `--target`, `.vsys` files are read for the host's architecture.
@@ -909,6 +941,10 @@ fn stage2_front(
     if libraries && sources.is_empty() {
         return Stage2Front::Stage2Declined;
     }
+    let graph = with_expanded_sources(sink graph, in path, in edits);
+    if !edits.is_empty() && graph_missing(in graph) {
+        return Stage2Front::Stage2Declined;
+    }
     let mut why = ChunkSeq::new[u8]();
     let lowered = stage2_lower_dir_for_evaluation(
         in path,
@@ -927,10 +963,15 @@ fn stage2_front(
     }
 }
 
-fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout errors: bool) -> i64
-    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
+fn retry_loaded_package(
+    in s: HostSession,
+    in o: Options,
+    code: i64,
+    in edits: Slice[SourceReplacement],
+    inout errors: bool,
+) -> i64 eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let path = value(in o, slot_input());
-    let typed = typer_accepts(in s, in o, in path.as_slice(), code, inout errors);
+    let typed = typer_accepts(in s, in o, in path.as_slice(), code, in edits, inout errors);
     if typed != 0 {
         return typed;
     }
@@ -939,7 +980,7 @@ fn retry_loaded_package(in s: HostSession, in o: Options, code: i64, inout error
     }
     // A `run` the typer accepts runs on the package compiler.
     if o.command == cmd_run() {
-        return run_objects(in s, in o);
+        return run_objects(in s, in o, in edits);
     }
     if dh_report_checked_package(in s, in path.as_slice()) {
         0
@@ -979,18 +1020,27 @@ fn typer_accepts_source(in s: HostSession, in o: Options, code: i64) -> i64
         return pass_failed(in s, code);
     };
     let mut errors = false;
-    let typed = typer_accepts(in s, in o, in root.as_slice(), code, inout errors);
+    let edits = ChunkSeq::new[SourceReplacement]();
+    let typed = typer_accepts(
+        in s,
+        in o,
+        in root.as_slice(),
+        code,
+        in edits.as_slice(),
+        inout errors,
+    );
     package_remove(in root.as_slice());
     typed
 }
 
 // The typer's answer for the input of an interface export: a package as a
 // whole, or a source file as the one module of a scratch package.
-fn typed_input(in s: HostSession, in o: Options) -> i64 eff [Ffi[StdFs], Ffi[StdEnv]] {
+fn typed_input(in s: HostSession, in o: Options, in edits: Slice[SourceReplacement]) -> i64
+    eff [Ffi[StdFs], Ffi[StdEnv]] {
     if dh_packaged(in s) {
         let input = value(in o, slot_input());
         let mut errors = false;
-        typer_accepts(in s, in o, in input.as_slice(), fail_code(), inout errors)
+        typer_accepts(in s, in o, in input.as_slice(), fail_code(), in edits, inout errors)
     } else {
         typer_accepts_source(in s, in o, fail_code())
     }
@@ -1009,6 +1059,7 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
     };
     let entry = value(in o, slot_entry());
     let mut unlowered = false;
+    let edits = ChunkSeq::new[SourceReplacement]();
     let (ok, text) = jit_package(
         in root.as_slice(),
         in triple.as_slice(),
@@ -1016,6 +1067,7 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
         o.ast_optimize,
         o.optimize,
         in o,
+        in edits.as_slice(),
         inout unlowered,
     );
     let located = in_input(in o, in root.as_slice(), in text.as_slice());
@@ -1025,14 +1077,14 @@ fn jit_typed_source(in s: HostSession, in o: Options) -> i64
 
 // The session's `step_run`, then `run_objects` for a program with `dyn`
 // objects, or a source file with a generator, that it declines.
-fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
+fn run_on_evaluator(inout s: HostSession, in o: Options, in edits: Slice[SourceReplacement]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let r = step(inout s, step_run());
     if !is_failure(r) {
         return 0;
     }
     if dh_declined_objects(in s) || dh_declined_generator(in s) {
-        return run_objects(in s, in o);
+        return run_objects(in s, in o, in edits);
     }
     pass_failed(in s, r)
 }
@@ -1041,7 +1093,7 @@ fn run_on_evaluator(inout s: HostSession, in o: Options) -> i64
 // file as the one module of a scratch package) with the options of `run`,
 // since the Stage 2 compiler's lowering has the objects' vtables. A program it
 // cannot lower keeps the session's decline.
-fn run_objects(in s: HostSession, in o: Options) -> i64
+fn run_objects(in s: HostSession, in o: Options, in edits: Slice[SourceReplacement]) -> i64
     eff [Ffi[StdFs], Ffi[StdEnv], Ffi[RunHost], Ffi[CodegenProgress]] {
     let triple = emit_host_triple();
     if triple.is_empty() {
@@ -1066,6 +1118,7 @@ fn run_objects(in s: HostSession, in o: Options) -> i64
         o.ast_optimize,
         o.optimize,
         in o,
+        in edits,
         inout unlowered,
     );
     if !is_package {
@@ -1087,6 +1140,7 @@ fn typer_accepts(
     in o: Options,
     in path: Slice[u8],
     code: i64,
+    in edits: Slice[SourceReplacement],
     inout errors: bool,
 ) -> i64 eff [Ffi[StdFs]] {
     // The typer loads the package by its `path` dependencies, so
@@ -1098,7 +1152,13 @@ fn typer_accepts(
     guard let Option::Some(os) = source_os(has(in o, slot_target()), in target.as_slice()) else {
         return pass_failed(in s, code);
     };
-    match stage2_front(in path, in os.as_slice(), in target.as_slice(), dh_has_vsys(in s)) {
+    match stage2_front(
+        in path,
+        in os.as_slice(),
+        in target.as_slice(),
+        dh_has_vsys(in s),
+        in edits,
+    ) {
         Stage2Front::Stage2Errors(why) => {
             errors = true;
             error(in why.as_slice())
@@ -1119,6 +1179,7 @@ pub fn check_package_with_typer(
     libraries: bool,
     may_go_unchecked: bool,
     accepts: bool,
+    in edits: Slice[SourceReplacement],
 ) -> Option[i64] eff [Ffi[StdFs]] {
     let p = parse(in args);
     if p.status != parsed_ok() {
@@ -1136,6 +1197,7 @@ pub fn check_package_with_typer(
         in os.as_slice(),
         in target.as_slice(),
         libraries,
+        in edits,
     ) {
         Stage2Front::Stage2Errors(errors) => Option::Some(error(in errors.as_slice())),
         Stage2Front::Stage2Declined => if may_go_unchecked {
@@ -1155,7 +1217,7 @@ pub fn check_package_with_typer(
 }
 
 // The exit code of a compile command, through the front.
-pub fn front_command() -> u64
+pub fn front_command(sink sources: SqlSources) -> u64
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -1170,14 +1232,28 @@ pub fn front_command() -> u64
         Opened::OpenedDone(code) => wrapping_u64(code),
         Opened::OpenedSession(s0, o) => {
             let mut declined = false;
-            wrapping_u64(compile_session(sink s0, sink o, inout declined))
+            let mut session = s0;
+            if !sources.overlays.records.is_empty() {
+                dh_set_expanded(inout session, sink sources.overlays);
+            }
+            wrapping_u64(compile_session(
+                sink session,
+                sink o,
+                in sources.edits.as_slice(),
+                inout declined,
+            ))
         },
     }
 }
 
 // A compile command's run over its opened session: the exit code. `declined`
 // is set when it fails because the checker cannot answer for the program.
-fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) -> i64
+fn compile_session(
+    sink s0: HostSession,
+    sink o: Options,
+    in edits: Slice[SourceReplacement],
+    inout declined: bool,
+) -> i64
     eff [
         Ffi[StdFs],
         Ffi[StdEnv],
@@ -1251,7 +1327,7 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
         },
         FrontEnd::FrontPackageCheck(c) => {
             let mut errors = false;
-            let answer = retry_package_check(in s, in o, c, front_base, inout errors);
+            let answer = retry_package_check(in s, in o, c, front_base, in edits, inout errors);
             declined = answer != 0 && !errors;
             answer
         },
@@ -1283,11 +1359,12 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
                 in source.as_slice(),
                 in stats.proofs.as_slice(),
                 held,
+                in edits,
                 inout ui,
             )
         },
         FrontEnd::FrontTypedInterface(package) => {
-            let typed = typed_input(in s, in o);
+            let typed = typed_input(in s, in o, in edits);
             if typed != 0 {
                 typed
             } else {
@@ -1318,6 +1395,7 @@ fn compile_session(sink s0: HostSession, sink o: Options, inout declined: bool) 
                     in source.as_slice(),
                     in stats.proofs.as_slice(),
                     held,
+                    in edits,
                     inout ui,
                 )
             }
@@ -1373,7 +1451,15 @@ pub fn check_target(in dir: Slice[u8], in target: Slice[u8]) -> TargetCheck
     let mut declined = false;
     let code = if s.open(in rec.as_slice()) && dh_open_args(inout s, in args) {
         dh_set_silent_success(inout s);
-        compile_session(sink s, sink o, inout declined)
+        match prepare_sql(in args) {
+            Result::Ok(sources) => {
+                if !sources.overlays.records.is_empty() {
+                    dh_set_expanded(inout s, sink sources.overlays);
+                }
+                compile_session(sink s, sink o, in sources.edits.as_slice(), inout declined)
+            },
+            Result::Err(_) => fail_code(),
+        }
     } else {
         fail_code()
     };

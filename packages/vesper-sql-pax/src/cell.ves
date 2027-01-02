@@ -1,0 +1,89 @@
+//! Only projected columns and predicate inputs are decoded. The PAX
+//! validator has checked offsets, heap ranges, boolean tags, finite floats
+//! and UTF-8. The public result owns all its bytes.
+use @vesper/quarry::compile::{SQL_BOOL, SQL_BYTES, SQL_F64, SQL_I64, SQL_TEXT, SQL_U64};
+use @vesper/quarry-tree::page_format::{BITMAP_SHIFT, COL_TRIPLE};
+use @vesper/sql::{DbError, InlineBytes, InlineStr, sql_bytes, validated_text};
+use self::{PagePin, SharedPin, tag};
+
+const IN_BYTE: u64 = 7;
+const VAR_LENGTH: u64 = 2;
+const DATA: u64 = 1;
+const WIDTH: u64 = 2;
+
+pub copy enum Cell {
+    Absent,
+    Unsigned(u64),
+    Signed(i64),
+    Float(f64),
+    Boolean(bool),
+    Text(InlineStr),
+    Bytes(InlineBytes),
+    Invalid(DbError),
+}
+
+pub fn read(in pin: PagePin[SharedPin], column: u64, row: u64) -> Cell {
+    if !pin.checksum_ok {
+        return Cell::Invalid(DbError::SqlCorruptPage);
+    }
+    let Option::Some(slot) = pin.data.slots.try_get(row) else {
+        return Cell::Invalid(DbError::SqlInvalidColumns);
+    };
+    let kind = tag(in pin, column);
+    if kind == 0 {
+        return Cell::Invalid(DbError::SqlInvalidColumns);
+    }
+    let i = column *% COL_TRIPLE;
+    let nulls = pin.data.columns.try_get(i).unwrap_or(0);
+    let data = pin.data.columns.try_get(i +% DATA).unwrap_or(0);
+    let width = pin.data.columns.try_get(i +% WIDTH).unwrap_or(0);
+    let offset = data +% slot *% width;
+    let mut value = Cell::Invalid(DbError::SqlCorruptPage);
+    with_cell_bytes(in pin, inout value, |in bytes, inout result| {
+        result = decode(in bytes.as_slice(), kind, slot, nulls, offset);
+    });
+    value
+}
+
+// Use an explicit output for a cell, which can hold a full inline value.
+// The callback borrows the page and can write only the caller's scalar.
+fn with_cell_bytes(
+    in pin: PagePin[SharedPin],
+    inout cell: Cell,
+    f: fn(in ChunkSeq[u8], inout Cell) -> Unit,
+) {
+    f(in pin.data.bytes, inout cell)
+}
+
+// Only the owned scalar leaves the pin's scoped borrow.
+fn decode(in b: Slice[u8], kind: u64, slot: u64, nulls: u64, offset: u64) -> Cell {
+    let mask = widen_u64(b.try_get(nulls +% (slot >> BITMAP_SHIFT)).unwrap_or(0));
+    if (mask & wrapping_shl_u64(1, wrapping_u32(slot & IN_BYTE))) != 0 {
+        return Cell::Absent;
+    }
+    let ty = kind -% 1;
+    if ty == SQL_U64 {
+        return Cell::Unsigned(b.try_read_u64_le(offset).unwrap_or(0));
+    }
+    if ty == SQL_I64 {
+        return Cell::Signed(wrapping_i64(b.try_read_u64_le(offset).unwrap_or(0)));
+    }
+    if ty == SQL_F64 {
+        return Cell::Float(from_bits_f64(b.try_read_u64_le(offset).unwrap_or(0)));
+    }
+    if ty == SQL_BOOL {
+        return Cell::Boolean(b.try_get(offset) == Option::Some(1));
+    }
+    let start = widen_u64(b.try_read_u16_le(offset).unwrap_or(0));
+    let size = widen_u64(b.try_read_u16_le(offset +% VAR_LENGTH).unwrap_or(0));
+    if ty == SQL_TEXT {
+        if let Option::Some(value) = validated_text(in b[start..start +% size]) {
+            return Cell::Text(value);
+        }
+    } else if ty == SQL_BYTES {
+        if let Option::Some(value) = sql_bytes(in b[start..start +% size]) {
+            return Cell::Bytes(value);
+        }
+    }
+    Cell::Invalid(DbError::SqlInlineOverflow)
+}

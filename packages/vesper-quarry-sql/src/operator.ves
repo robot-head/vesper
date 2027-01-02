@@ -1,0 +1,86 @@
+//! Select into a bounded lexical tile reservation. Validate all column
+//! lengths, intermediate budgets and the full result size before the
+//! first push. No error path leaves the destination partially populated.
+use @vesper/quarry::compile::SQL_I64;
+use self::expr::value;
+use self::join::{joins, tuples};
+use self::scan::{inputs, rows, scan};
+use self::source::Source;
+use self::writer::{Context, Writer};
+
+const TOTAL: Str = "total_cents";
+
+pub fn project(inout w: Writer, in file: Source, in ctx: Context) {
+    let mut amount: Option[u64] = Option::None;
+    for output in ctx.query.outputs.as_slice() {
+        value(inout w, in ctx, output.expr);
+        let s = output.field.name;
+        if output.field.ty == SQL_I64 && ctx.query.pool[s.start..s.end].eq(in TOTAL.as_bytes()) {
+            amount = Option::Some(output.expr);
+        }
+    }
+    w.token(in file, ctx.call.dest);
+    w.put(in ".push(");
+    w.token(in file, ctx.dest.name);
+    w.put(in " {\n");
+    for output in ctx.query.outputs.as_slice() {
+        w.symbol(in ctx, output.field.name);
+        w.template(in ": $v#,\n", output.expr);
+    }
+    w.text(in "});\n$sum = $sum +% ");
+    if let Option::Some(id) = amount {
+        w.id(in "v", id);
+        if self::expr::read(in ctx, id).nullable {
+            w.put(in ".unwrap_or(0i64)");
+        }
+    } else {
+        w.put(in "1i64");
+    }
+    w.put(in ";\n");
+}
+
+pub fn check_capacity(inout w: Writer) {
+    w.text(
+        in "if $error.is_none() && ($occupied > $capacity || $count > $capacity -% $occupied) { "
+    );
+    w.runtime_error(in "SqlOutputFull");
+    w.put(in "}\n");
+}
+
+pub fn emit(inout w: Writer, in file: Source, in ctx: Context) {
+    w.text(
+        in "{\nlet mut $error: Option[@vesper/sql::DbError] = Option::None;\nlet mut $count = 0u64;\nlet mut $sum = 0i64;\nlet $capacity: u64 = "
+    );
+    w.token(in file, ctx.dest.capacity);
+    w.text(in ";\nlet $occupied = ");
+    w.token(in file, ctx.call.dest);
+    w.put(in ".len();\n");
+    let n = ctx.query.relations.len();
+    let pinned = self::layout::pooled(in file, ctx.call.at);
+    inputs(inout w, in file, in ctx, pinned);
+    // A single pinned scan projects its selected lanes while the current
+    // morsel is live. Joins need positions in more than one relation.
+    if !pinned || n > 1 {
+        for i in 0..n {
+            if let Option::Some(rel) = ctx.query.relations.try_get(i) {
+                scan(inout w, in file, in ctx, i, rel);
+            }
+        }
+        joins(inout w, in file, in ctx);
+        check_capacity(inout w);
+        w.text(in "if $error.is_none() {\n");
+        if n == 1 {
+            rows(inout w, 0, false);
+        } else {
+            tuples(inout w, in ctx, n -% 1);
+        }
+        project(inout w, in file, in ctx);
+        w.put(in "}\n}\n");
+        if n == 1 {
+            w.put(in "}\n");
+        }
+    }
+    w.text(
+        in "match $error {\nOption::Some($failure) => Result::Err[i64, @vesper/sql::DbError]($failure),\nOption::None => Result::Ok[i64, @vesper/sql::DbError]($sum),\n}\n}"
+    );
+}

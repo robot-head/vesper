@@ -19,7 +19,14 @@ use @vesper/stage2::{
     lint_generic_bodies,
     Lowered,
 };
-use @vesper-std/fs::{IoError, arch, arch_x86_64, canonicalize_path, is_file_path};
+use @vesper-std/fs::{
+    IoError,
+    arch,
+    arch_x86_64,
+    canonicalize_path,
+    is_file_path,
+    read_nofollow_limit,
+};
 use @vesper/cli-commands::fmt::lint_candidate_formats;
 use @vesper/driver-front::source_overlays;
 use @vesper/driver-front::assemble::assembled_words_from;
@@ -127,9 +134,13 @@ use @vesper/lsp-session::{
 };
 use @vesper/stage2::loader::{
     PackageGraph,
+    SourceReplacement,
+    copy_package_graph,
+    graph_missing,
     lint_derived_source,
     lint_has_descriptors,
     standalone_lint_graph,
+    with_expanded_sources,
 };
 use self::lint_transaction::PackageEdit;
 
@@ -1386,7 +1397,7 @@ fn generated_modules(in records: Slice[u8]) -> Option[ChunkSeq[GeneratedModule]]
     let mut modules = ChunkSeq::new[GeneratedModule]();
     for overlay in source_overlays(in records) {
         let path = overlay.path.as_slice();
-        if path.len() <= width {
+        if path.len() <= width || !path[0..width].eq(in GENERATED_OVERLAY_PREFIX.as_bytes()) {
             return Option::None;
         }
         let name = String::from_utf8(in path[width..path.len()])?;
@@ -1405,8 +1416,35 @@ fn generated_modules(in records: Slice[u8]) -> Option[ChunkSeq[GeneratedModule]]
     Option::Some(modules)
 }
 
-// The package as the compiler loads it, with the generated modules that
-// `mounted` mounts.
+// These are the compiler's absolute overlay paths. Graph assembly checks
+// each replacement against the files in the resolved package graph.
+fn expanded_sources(in mounted: Slice[u8]) -> Option[ChunkSeq[SourceReplacement]] eff [Ffi[StdFs]] {
+    let mut overlays = source_overlays(in mounted);
+    let mut edits = ChunkSeq::new[SourceReplacement]();
+    while let Option::Some(overlay) = overlays.pop() {
+        let opened = handle Fail[IoError] in {
+            Option::Some(read_nofollow_limit(in overlay.path.as_slice(), MAX_SOURCE_BYTES +% 1))
+        } with {
+            return v => v,
+            raise(_, _) => Option::None,
+        };
+        let input = opened?;
+        if !input.id.regular
+            || input.id.size > MAX_SOURCE_BYTES
+            || input.id.size != input.bytes.len()
+        {
+            return Option::None;
+        }
+        edits.push(sink SourceReplacement {
+            path: overlay.path,
+            original: input.bytes,
+            replacement: overlay.text,
+        });
+    }
+    Option::Some(edits)
+}
+
+// A manifest can declare either generated modules or source expansions.
 fn load_compiler_graph(
     in root: Slice[u8],
     in os: Slice[u8],
@@ -1416,8 +1454,19 @@ fn load_compiler_graph(
     if mounted.is_empty() {
         return load_lint_graph_compact(in root, in os, in discovered);
     }
-    let built = generated_modules(in mounted)?;
-    load_lint_graph_generated(in root, in os, in discovered, in built)
+    if let Option::Some(built) = generated_modules(in mounted) {
+        return load_lint_graph_generated(in root, in os, in discovered, in built);
+    }
+    let edits = expanded_sources(in mounted)?;
+    let copy = match discovered {
+        Option::Some(graph) => Option::Some(copy_package_graph(in graph)),
+        Option::None => Option::None,
+    };
+    let graph = with_expanded_sources(sink copy, in root, in edits.as_slice());
+    if graph_missing(in graph) {
+        return Option::None;
+    }
+    load_lint_graph_compact(in root, in os, in graph)
 }
 
 pub fn compiler_paths(

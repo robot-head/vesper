@@ -1,0 +1,271 @@
+//! Read-only snapshot provider for @sql. Admission validates the leaf
+//! structure and builds a directory of visible slots. A shared pin moves
+//! the frame descriptor into the reader. The page bytes stay in place.
+// Use the total page routine inside the linear handler. Its nibble
+// lookups need no Bounds operation while the resumption is live.
+use @vesper/quarry::page::page_crc32c;
+use @vesper/quarry-tree::page_format::{FSM_PAGE, HDR_PAGE_ID};
+use @vesper/quarry-tree::pages::checked_layout;
+use @vesper/sql::{DbError, label_word};
+use self::visibility::{Cursor, at_snapshot, initial};
+
+pub use self::cell::{Cell, read};
+
+const CHECKSUM: u64 = 16;
+
+struct Payload {
+    bytes: ChunkSeq[u8],
+    slots: ChunkSeq[u64],
+    columns: ChunkSeq[u64],
+    tags: ChunkSeq[u8],
+}
+
+struct Frame {
+    id: u64,
+    data: Option[Payload],
+}
+
+pub copy struct Table {
+    id: u64,
+    pub name_len: u64,
+    pub fields_len: u64,
+    first: u64,
+    pub pages: u64,
+    pub rows: u64,
+    // Maximum visible slots in one leaf. A single-table scan reuses
+    // the same column scratch for the entire run.
+    pub leaf_rows: u64,
+}
+
+copy struct Binding {
+    start: u64,
+    fields: u64,
+    end: u64,
+    table: Table,
+    cursor: Cursor,
+}
+
+pub affine struct Snapshot {
+    timestamp: u64,
+    names: ChunkSeq[u8],
+    tables: ChunkSeq[Binding],
+    frames: ChunkSeq[Frame],
+    pinned: u64,
+    fixes: u64,
+}
+
+pub fn snapshot(timestamp: u64) -> Snapshot {
+    Snapshot {
+        timestamp,
+        names: ChunkSeq::new[u8](),
+        tables: ChunkSeq::new[Binding](),
+        frames: ChunkSeq::new[Frame](),
+        pinned: 0,
+        fixes: 0,
+    }
+}
+
+pub fn pin_count(in pool: Snapshot) -> u64 {
+    pool.pinned
+}
+
+pub fn fix_count(in pool: Snapshot) -> u64 {
+    pool.fixes
+}
+
+// The physical page header has type tags, but no names. Bind the
+// catalog's column names explicitly in physical order.
+pub fn begin_table(
+    inout pool.{frames, names, pinned, tables}: Snapshot,
+    in name: Str,
+    in fields: Str,
+) -> Result[Unit, DbError] {
+    if name.is_empty() || fields.is_empty() || pool.pinned != 0 {
+        return Result::Err(DbError::SqlInvalidColumns);
+    }
+    for b in pool.tables.as_slice() {
+        if pool.names[b.start..b.fields].eq(in name.as_bytes()) {
+            return Result::Err(DbError::SqlInvalidColumns);
+        }
+    }
+    let start = pool.names.len();
+    pool.names.extend(in name.as_bytes());
+    let split = pool.names.len();
+    pool.names.extend(in fields.as_bytes());
+    pool.tables.push(Binding {
+        start,
+        fields: split,
+        end: pool.names.len(),
+        table: Table {
+            id: pool.tables.len(),
+            name_len: name.len(),
+            fields_len: fields.len(),
+            first: pool.frames.len(),
+            pages: 0,
+            rows: 0,
+            leaf_rows: 0,
+        },
+        cursor: initial(),
+    });
+    Result::Ok(())
+}
+
+// Attach structurally valid pages in leaf key order. CRC is checked while
+// pinned, before any value can enter a query. A rejected attachment makes
+// no change to the table's visibility cursor or row count.
+pub fn add_leaf(
+    inout pool.{frames, pinned, tables, timestamp}: Snapshot,
+    sink bytes: ChunkSeq[u8],
+) -> Result[Unit, DbError] {
+    let index = pool.tables.len() -% 1;
+    let Option::Some(current) = pool.tables.try_get(index) else {
+        return Result::Err(DbError::SqlInvalidColumns);
+    };
+    let mut b = current;
+    let id = bytes.as_slice().try_read_u64_le(HDR_PAGE_ID).unwrap_or(0);
+    if id <= FSM_PAGE || pool.pinned != 0 {
+        return Result::Err(DbError::SqlCorruptPage);
+    }
+    for frame in pool.frames {
+        if frame.id == id {
+            return Result::Err(DbError::SqlCorruptPage);
+        }
+    }
+    let Result::Ok(lay) = checked_layout(in bytes.as_slice()) else {
+        return Result::Err(DbError::SqlCorruptPage);
+    };
+    let slots = at_snapshot(in bytes.as_slice(), in lay, pool.timestamp, inout b.cursor)?;
+    if b.table.leaf_rows < slots.len() {
+        b.table.leaf_rows = slots.len();
+    }
+    b.table.rows = b.table.rows +% slots.len();
+    b.table.pages = b.table.pages +% 1;
+    let data = Payload { bytes, slots, columns: lay.cols, tags: lay.tags };
+    pool.frames.push(sink Frame { id, data: Option::Some(data) });
+    pool.tables.try_set(index, b);
+    Result::Ok(())
+}
+
+pub copy struct SharedPin {}
+
+pub linear struct PagePin[A: mod copy] {
+    access: A,
+    index: u64,
+    checksum_ok: bool,
+    data: Payload,
+}
+
+pub linear effect BufferPool {
+    fn binding(index: u64) -> Option[Table];
+    fn label(index: u64, fields: bool, offset: u64) -> u64;
+    fn fix_shared(table: Table, page: u64) -> Result[PagePin[SharedPin], DbError];
+    fn unpin_clean(sink pin: PagePin[SharedPin]);
+}
+
+// Effect payloads carry owned values. Compare exact name bytes in words,
+// with no temporary String or Slice escaping through an operation.
+fn binding_at(in pool: Snapshot, index: u64) -> Option[Table] {
+    let entry = pool.tables.try_get(index)?;
+    Option::Some(entry.table)
+}
+
+fn table_word(in pool: Snapshot, index: u64, fields: bool, offset: u64) -> u64 {
+    let Option::Some(b) = pool.tables.try_get(index) else {
+        return 0;
+    };
+    if fields {
+        label_word(in pool.names[b.fields..b.end], offset)
+    } else {
+        label_word(in pool.names[b.start..b.fields], offset)
+    }
+}
+
+fn acquire(
+    inout pool.{fixes, frames, pinned, tables}: Snapshot,
+    table: Table,
+    page: u64,
+) -> Result[PagePin[SharedPin], DbError] {
+    let Option::Some(entry) = pool.tables.try_get(table.id) else {
+        return Result::Err(DbError::SqlPageUnavailable);
+    };
+    if entry.table != table || page >= table.pages {
+        return Result::Err(DbError::SqlPageUnavailable);
+    }
+    let index = table.first +% page;
+    let mut held: Option[Payload] = Option::None;
+    if let Option::Some(frame) = pool.frames.try_get_mut(index) {
+        swap(inout frame.data, inout held);
+    }
+    let Option::Some(data) = held else {
+        return Result::Err(DbError::SqlPageUnavailable);
+    };
+    pool.pinned = pool.pinned +% 1;
+    pool.fixes = pool.fixes +% 1;
+    let checksum_ok = checksum(in data.bytes.as_slice());
+    Result::Ok(PagePin { access: SharedPin {}, index, checksum_ok, data })
+}
+
+fn release(inout pool.{frames, pinned}: Snapshot, sink pin: PagePin[SharedPin]) {
+    let PagePin { access: _, index, checksum_ok: _, data } = pin;
+    // A descriptor cannot be constructed outside this module. Frames
+    // never change position during a query.
+    if let Option::Some(frame) = pool.frames.try_get_mut(index) {
+        frame.data = Option::Some(data);
+        pool.pinned = pool.pinned -% 1;
+    }
+}
+
+fn checksum(in b: Slice[u8]) -> bool {
+    let crc = page_crc32c(in b);
+    b.try_read_u32_le(CHECKSUM) == Option::Some(wrapping_u32(crc))
+}
+
+pub fn valid(in pin: PagePin[SharedPin]) -> bool {
+    pin.checksum_ok
+}
+
+pub fn rows(in pin: PagePin[SharedPin]) -> u64 {
+    pin.data.slots.len()
+}
+
+pub fn columns(in pin: PagePin[SharedPin]) -> u64 {
+    pin.data.tags.len()
+}
+
+pub fn tag(in pin: PagePin[SharedPin], at: u64) -> u64 {
+    widen_u64(pin.data.tags.try_get(at).unwrap_or(0))
+}
+
+pub fn with_page_bytes[R: mod copy, e: eff](
+    in pin: PagePin[SharedPin],
+    f: fn(in ChunkSeq[u8]) -> R eff [e],
+) -> R eff [e] {
+    f(in pin.data.bytes)
+}
+
+pub fn with_buffer_pool[T: mod affine, e: eff](
+    sink pool: Snapshot,
+    inout task: fn() -> T eff [BufferPool, e],
+) -> (T, Snapshot) eff [e] {
+    handle BufferPool state st = pool in {
+        task()
+    } with {
+        return (value, st) => (value, st),
+        binding(index, st, resume) => {
+            resume(binding_at(in st, index), sink st)
+        },
+        label(index, fields, offset, st, resume) => {
+            resume(table_word(in st, index, fields, offset), sink st)
+        },
+        fix_shared(table, page, st, resume) => {
+            let mut next = st;
+            let result = acquire(inout next, table, page);
+            resume(sink result, sink next)
+        },
+        unpin_clean(pin, st, resume) => {
+            let mut next = st;
+            release(inout next, sink pin);
+            resume((), sink next)
+        },
+    }
+}

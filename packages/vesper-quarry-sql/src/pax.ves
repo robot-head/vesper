@@ -1,0 +1,252 @@
+//! Read projected columns from the caller's BufferPool snapshot. Fill
+//! region buffers in leaf order. Never exit a page body with a live pin.
+use @vesper/quarry::compile::{Field, Relation, SQL_BOOL, SQL_F64, SQL_I64, SQL_TEXT, SQL_U64};
+use @vesper/quarry::sql::sql_default_limits;
+use @vesper/sql::{WORD_BYTES, label_word};
+use self::layout::Scalar;
+use self::source::Source;
+use self::writer::{Context, Writer};
+
+const POOL: Str = "@vesper/sql-pax::BufferPool::";
+const SEPARATOR: Str = ",";
+
+// Vesper effect requests cannot carry a borrowed string. Emit each
+// static label as a checked length and an exact series of packed words.
+fn identity(inout w: Writer, in name: Slice[u8], fields: bool) {
+    if fields {
+        w.text(in "$entry.fields_len == ");
+    } else {
+        w.text(in "$entry.name_len == ");
+    }
+    w.number(name.len());
+    let mut i: u64 = 0;
+    while i < name.len() {
+        w.put(in "\n && ");
+        w.put(in POOL);
+        w.text(in "label($index, ");
+        if fields {
+            w.put(in "true, ");
+        } else {
+            w.put(in "false, ");
+        }
+        w.number(i);
+        w.put(in ") == ");
+        w.number(label_word(in name, i));
+        w.put(in "u64");
+        i = i +% WORD_BYTES;
+    }
+}
+
+fn lookup(inout w: Writer, in ctx: Context, rel: Relation) {
+    let mut columns = ChunkSeq::new[u8]();
+    for slot in rel.fields.start..rel.fields.end {
+        if let Option::Some(f) = ctx.query.fields.try_get(slot) {
+            if !columns.is_empty() {
+                columns.extend(in SEPARATOR.as_bytes());
+            }
+            columns.extend(in ctx.query.pool[f.name.start..f.name.end]);
+        }
+    }
+    w.put(in "// PAX table ");
+    w.symbol(in ctx, rel.table);
+    w.text(
+        in "\nlet mut $location: Option[@vesper/sql-pax::Table] = Option::None;\nlet mut $index = 0u64;\nwhile let Option::Some($entry) = "
+    );
+    w.put(in POOL);
+    w.text(in "binding($index) {\nif ");
+    identity(inout w, in ctx.query.pool[rel.table.start..rel.table.end], false);
+    w.put(in " {\nif ");
+    identity(inout w, in columns.as_slice(), true);
+    w.text(in " { $location = Option::Some($entry); } else { ");
+    w.runtime_error(in "SqlInvalidColumns");
+    w.text(in "}\nbreak;\n}\n$index = $index +% 1;\n}\n");
+}
+
+fn kind(inout w.{code, problem}: Writer, ty: u64) {
+    if ty == SQL_U64 {
+        w.put(in "Unsigned");
+    } else if ty == SQL_I64 {
+        w.put(in "Signed");
+    } else if ty == SQL_F64 {
+        w.put(in "Float");
+    } else if ty == SQL_BOOL {
+        w.put(in "Boolean");
+    } else if ty == SQL_TEXT {
+        w.put(in "Text");
+    } else {
+        w.put(in "Bytes");
+    }
+}
+
+fn read(inout w: Writer, slot: u64, index: u64, f: Field) {
+    w.text(in "match @vesper/sql-pax::read(in $pin, ");
+    w.number(index);
+    w.text(in ", $at) {\n@vesper/sql-pax::Cell::");
+    kind(inout w, f.ty);
+    w.template(in "($cell) => $input#.push(", slot);
+    if f.nullable {
+        w.template(
+            in "Option::Some($cell)),\n@vesper/sql-pax::Cell::Absent => $input#.push(Option::None),\n",
+            slot,
+        );
+    } else {
+        w.text(in "$cell),\n");
+    }
+    w.text(
+        in "@vesper/sql-pax::Cell::Invalid($reason) => { $error = Option::Some($reason); break; },\n_ => { "
+    );
+    w.runtime_error(in "SqlInvalidColumns");
+    w.put(in "break; },\n}\n");
+}
+
+fn views(inout w: Writer, rel: Relation, in used: Slice[bool]) {
+    for slot in rel.fields.start..rel.fields.end {
+        if used.try_get(slot) == Option::Some(true) {
+            w.template(in "let $col# = $input#.as_slice();\n", slot);
+        }
+    }
+}
+
+// Preflight the immutable run for data errors and count all matches
+// before touching the destination. The second pass reuses the same
+// region storage for every leaf, including short page tails.
+fn stream_leaf(
+    inout w: Writer,
+    in file: Source,
+    in ctx: Context,
+    rel: Relation,
+    in used: Slice[bool],
+) {
+    w.text(in "if $error.is_none() {\n");
+    views(inout w, rel, in used);
+    w.text(
+        in "let mut $base0 = 0u64;\nwhile $base0 < $length && $error.is_none() {\nlet $end0 = @vesper/sql::tile_end($length, $base0);\n"
+    );
+    self::scan::filter_tile(inout w, in file, in ctx, 0, rel);
+    w.text(
+        in "let $passing = widen_u64(count_ones_u64($bits));\nif !$writing { $count = $count +% $passing; } else if $passing > $count { "
+    );
+    w.runtime_error(in "SqlInvalidColumns");
+    w.text(in "} else {\n$count = $count -% $passing;\n");
+    self::scan::selected(inout w, 0);
+    self::operator::project(inout w, in file, in ctx);
+    w.text(in "}\n}\n$base0 = $end0;\n}\n}\n");
+}
+
+// Pin and checksum once per page and pass. Even on a malformed cell the
+// only exit from this block goes through the common unpin below.
+fn decode(inout w: Writer, in ctx: Context, rel: Relation, in used: Slice[bool]) {
+    w.text(in "if !@vesper/sql-pax::valid(in $pin) { ");
+    w.runtime_error(in "SqlCorruptPage");
+    w.text(in "} else if @vesper/sql-pax::columns(in $pin) != ");
+    w.number(rel.fields.end -% rel.fields.start);
+    for slot in rel.fields.start..rel.fields.end {
+        let Option::Some(f) = ctx.query.fields.try_get(slot) else {
+            continue;
+        };
+        w.text(in "\n || @vesper/sql-pax::tag(in $pin, ");
+        w.number(slot -% rel.fields.start);
+        w.put(in ") != ");
+        w.number(f.ty +% 1);
+    }
+    w.put(in " { ");
+    w.runtime_error(in "SqlInvalidColumns");
+    w.text(
+        in "} else {\n$length = @vesper/sql-pax::rows(in $pin);\nif $length > $reserve || $length > $table.rows -% $loaded { "
+    );
+    w.runtime_error(in "SqlInvalidColumns");
+    w.text(in "} else {\n$loaded = $loaded +% $length;\nfor $at in 0..$length {\n");
+    for slot in rel.fields.start..rel.fields.end {
+        if used.try_get(slot) == Option::Some(true) {
+            if let Option::Some(f) = ctx.query.fields.try_get(slot) {
+                read(inout w, slot, slot -% rel.fields.start, f);
+            }
+        }
+    }
+    w.put(in "}\n}\n}\n");
+}
+
+pub fn load(
+    inout w: Writer,
+    in file: Source,
+    in ctx: Context,
+    i: u64,
+    rel: Relation,
+    in used: Slice[bool],
+) {
+    let streaming = ctx.query.relations.len() == 1;
+    if !streaming {
+        w.template(in "let mut $size# = 0u64;\n", i);
+    }
+    for slot in rel.fields.start..rel.fields.end {
+        if used.try_get(slot) == Option::Some(true) {
+            let Option::Some(f) = ctx.query.fields.try_get(slot) else {
+                continue;
+            };
+            w.template(in "let mut $input# = ", slot);
+            w.token(in file, ctx.call.arena);
+            w.put(in ".seq[");
+            w.scalar(Scalar { ty: f.ty, nullable: f.nullable });
+            w.put(in "]();\n");
+        }
+    }
+    w.text(in "if $error.is_none() {\n");
+    lookup(inout w, in ctx, rel);
+    w.text(in "match $location {\nOption::None => { if $error.is_none() { ");
+    w.runtime_error(in "SqlPageUnavailable");
+    w.text(in "} },\nOption::Some($table) => {\nif $table.rows > ");
+    w.number(sql_default_limits().input_rows);
+    w.text(in " || $table.pages > ");
+    w.number(sql_default_limits().input_rows);
+    w.put(in " { ");
+    w.runtime_error(in "SqlWorkLimit");
+    if streaming {
+        w.text(in "} else {\nlet $reserve = $table.leaf_rows;\n");
+    } else {
+        w.template(in "} else {\n$size# = $table.rows;\nlet $reserve = $table.rows;\n", i);
+    }
+    for slot in rel.fields.start..rel.fields.end {
+        if used.try_get(slot) == Option::Some(true) {
+            w.template(in "if $error.is_none() && !$input#.try_reserve_exact($reserve) { ", slot);
+            w.runtime_error(in "SqlScratchFull");
+            w.put(in "}\n");
+        }
+    }
+    if streaming {
+        w.text(in "let mut $writing = false;\nwhile $error.is_none() {\n");
+    }
+    w.text(in "let mut $loaded = 0u64;\nlet mut $page = 0u64;\n");
+    w.text(in "while $error.is_none() && $page < $table.pages {\nlet mut $length = 0u64;\n");
+    if streaming {
+        for slot in rel.fields.start..rel.fields.end {
+            if used.try_get(slot) == Option::Some(true) {
+                w.template(in "$input#.clear();\n", slot);
+            }
+        }
+    }
+    w.put(in "match ");
+    w.put(in POOL);
+    w.text(
+        in "fix_shared($table, $page) {\nResult::Err($reason) => { $error = Option::Some($reason); },\nResult::Ok($pin) => {\n"
+    );
+    decode(inout w, in ctx, rel, in used);
+    w.put(in POOL);
+    w.text(in "unpin_clean(sink $pin);\n},\n}\n$page = $page +% 1;\n");
+    if streaming {
+        stream_leaf(inout w, in file, in ctx, rel, in used);
+    }
+    w.text(in "}\nif $error.is_none() && $loaded != $table.rows { ");
+    w.runtime_error(in "SqlInvalidColumns");
+    w.put(in "}\n");
+    if streaming {
+        w.text(in "if $writing {\nif $error.is_none() && $count != 0 { ");
+        w.runtime_error(in "SqlInvalidColumns");
+        w.text(in "}\nbreak;\n}\n");
+        self::operator::check_capacity(inout w);
+        w.text(in "if $count == 0 { break; }\n$writing = true;\n}\n");
+    }
+    w.put(in "}\n},\n}\n}\n");
+    if !streaming {
+        views(inout w, rel, in used);
+    }
+}

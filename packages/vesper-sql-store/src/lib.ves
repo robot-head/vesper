@@ -1,0 +1,153 @@
+//! Attach a read-only image of selected Quarry tables to the @sql
+//! BufferPool. The exclusive store loan covers the whole capture. Every
+//! table uses the same visible timestamp, even if a frame eviction makes
+//! pending commits durable while traversing another table.
+use @vesper/quarry::store_pages_seal;
+use @vesper/quarry-catalog::{
+    Meta,
+    meta_column_count,
+    meta_column_name,
+    meta_table_name,
+    meta_table_root,
+};
+use @vesper/quarry-error::{StoreError, StoreErrorKind, corrupt, store_error};
+use @vesper/quarry-store::{
+    Store,
+    check_structure,
+    check_usable,
+    core_copy,
+    poison_on,
+    refresh_visible,
+};
+use @vesper/quarry-store::ops::find_table_idx;
+use @vesper/quarry-tree::page_format::{FSM_PAGE, HDR_PAGE_ID, KIND_INTERNAL, KIND_LEAF};
+use @vesper/quarry-tree::pages::{count, internal_child, kind, level, sibling};
+use @vesper/quarry-tree::steps::{pages_limit_exceeded, tree_depth_exceeded};
+use @vesper/sql-pax::{Snapshot, add_leaf, begin_table, snapshot};
+
+const INVALID_TREE: Str = "invalid @sql table tree";
+const INVALID_LEAF: Str = "invalid @sql table leaf";
+const INVALID_CATALOG: Str = "invalid @sql catalog name";
+const INVALID_TABLES: Str = "a snapshot requires distinct table names";
+const SEPARATOR: u8 = 44;
+
+struct Capture {
+    pool: Snapshot,
+    pages: u64,
+    next: Option[u64],
+}
+
+// Walk children in key order and check that the sibling chain describes
+// the very same leaves. A broken link must not silently omit a tenant.
+fn visit(
+    inout store: Store,
+    inout image: Capture,
+    page: u64,
+    expected: Option[u64],
+    depth: u64,
+) -> Result[bool, StoreError] eff [Ffi[QuarryOs]] {
+    if page <= FSM_PAGE
+        || image.pages >= store.core.page_count
+        || tree_depth_exceeded(depth)
+        || pages_limit_exceeded(image.pages)
+    {
+        return Result::Err(corrupt(in INVALID_TREE));
+    }
+    image.pages = image.pages +% 1;
+    let mut bytes = core_copy(inout store.core, page)?;
+    let height = level(in bytes.as_slice());
+    if bytes.as_slice().try_read_u64_le(HDR_PAGE_ID) != Option::Some(page)
+        || (expected.is_some() && expected != Option::Some(height))
+    {
+        return Result::Err(corrupt(in INVALID_TREE));
+    }
+    let ty = kind(in bytes.as_slice());
+    if ty == KIND_INTERNAL {
+        if height == 0 {
+            return Result::Err(corrupt(in INVALID_TREE));
+        }
+        check_structure(in bytes.as_slice(), page)?;
+        for i in 0..=count(in bytes.as_slice()) {
+            let id = internal_child(in bytes.as_slice(), i);
+            visit(inout store, inout image, id, Option::Some(height -% 1), depth +% 1)?;
+        }
+        return Result::Ok(true);
+    }
+    if ty != KIND_LEAF
+        || height != 0
+        || (image.next.is_some() && image.next != Option::Some(page))
+    {
+        return Result::Err(corrupt(in INVALID_LEAF));
+    }
+    image.next = Option::Some(sibling(in bytes.as_slice()));
+    // core_copy verifies disk pages on load. Resident frames carry their
+    // in-memory LSN and are sealed only at writeback. Seal our own copy,
+    // leaving the store's frame and its dirty status untouched.
+    store_pages_seal(inout bytes.as_slice_mut());
+    match add_leaf(inout image.pool, sink bytes) {
+        Result::Ok(_) => Result::Ok(true),
+        Result::Err(_) => Result::Err(corrupt(in INVALID_LEAF)),
+    }
+}
+
+fn columns(in meta: Meta, table: u64) -> Result[String, StoreError] {
+    let mut fields = ChunkSeq::new[u8]();
+    for i in 0..meta_column_count(in meta, table) {
+        let name = meta_column_name(in meta, table, i);
+        if i != 0 {
+            fields.push(SEPARATOR);
+        }
+        fields.extend(in name.as_slice());
+    }
+    match String::from_utf8(in fields.as_slice()) {
+        Option::Some(text) => Result::Ok(text),
+        Option::None => Result::Err(corrupt(in INVALID_CATALOG)),
+    }
+}
+
+fn attach(inout store: Store, inout image: Capture, in name: Str) -> Result[bool, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let table = find_table_idx(in store.meta, in name)?;
+    let raw = meta_table_name(in store.meta, table);
+    let Option::Some(key) = String::from_utf8(in raw.as_slice()) else {
+        return Result::Err(corrupt(in INVALID_CATALOG));
+    };
+    let fields = columns(in store.meta, table)?;
+    if let Result::Err(_) = begin_table(inout image.pool, in key.as_str(), in fields.as_str()) {
+        return Result::Err(store_error(StoreErrorKind::State, in INVALID_TABLES));
+    }
+    image.next = Option::None;
+    let root = meta_table_root(in store.meta, table);
+    visit(inout store, inout image, root, Option::None, 0)?;
+    if image.next != Option::Some(0) {
+        return Result::Err(corrupt(in INVALID_TREE));
+    }
+    Result::Ok(true)
+}
+
+// Captures the committed state visible at entry. No transaction is
+// started, no caller's buffered writes are included, and the returned
+// snapshot remains usable after later commits or a store close.
+pub fn from_store(inout store: Store, in tables: Slice[String]) -> Result[Snapshot, StoreError]
+    eff [Ffi[QuarryOs]] {
+    check_usable(in store)?;
+    if tables.is_empty() {
+        return Result::Err(store_error(StoreErrorKind::State, in INVALID_TABLES));
+    }
+    refresh_visible(inout store);
+    let mut image = Capture { pool: snapshot(store.txns.visible_ts), pages: 0, next: Option::None };
+    for name in tables {
+        let result = attach(inout store, inout image, in name.as_str());
+        poison_on(inout store, sink result)?;
+    }
+    Result::Ok(image.pool)
+}
+
+pub fn from_table(inout store: Store, in name: Str) -> Result[Snapshot, StoreError]
+    eff [Ffi[QuarryOs]] {
+    let mut text = String::new();
+    text.push_str(in name);
+    let mut names = ChunkSeq::new[String]();
+    names.push(sink text);
+    from_store(inout store, in names.as_slice())
+}

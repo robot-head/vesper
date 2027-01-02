@@ -1,0 +1,116 @@
+//! Trusted host for Quarry's SQL expression macro.
+use @vesper-std/fs::{IoError, canonicalize_path, exists, is_dir_path, read_path_limit};
+use self::manifest::{Path, plan};
+use self::sandbox::{expand, path};
+
+const MANIFEST: Str = "Loom.toml";
+const MAX_MANIFEST: u64 = 1048576;
+const ROOT_LIB: Str = "src/lib.ves";
+const ROOT_MAIN: Str = "src/main.ves";
+pub const MAX_EXPANSIONS: u64 = 8388608;
+
+pub struct Expansion {
+    pub file: String,
+    pub name: String,
+    pub original: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+    pub spans: ChunkSeq[u64],
+}
+
+pub struct Problem {
+    pub file: String,
+    pub start: u64,
+    pub end: u64,
+    pub message: ChunkSeq[u8],
+}
+
+pub fn package(in root: Slice[u8], in scratch: Slice[u8]) -> Result[ChunkSeq[Expansion], Problem]
+    eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let none = ChunkSeq::new[Expansion]();
+    if !is_dir_path(in root) {
+        return Result::Ok(none);
+    }
+    let Option::Some(dir) = String::from_utf8(in root) else {
+        return Result::Ok(none);
+    };
+    let manifest = path(in dir.as_str(), in MANIFEST);
+    let bytes = handle Fail[IoError] in {
+        read_path_limit(in manifest.as_bytes(), MAX_MANIFEST +% 1)
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    let settings = match plan(in bytes.as_slice()) {
+        Result::Ok(settings) => settings,
+        Result::Err(err) => {
+            let mut issue = err;
+            issue.file = manifest;
+            return Result::Err(issue);
+        },
+    };
+    let Option::Some(found) = settings else {
+        return Result::Ok(none);
+    };
+    if bytes.len() > MAX_MANIFEST {
+        return Result::Err(problem(in "manifest byte limit"));
+    }
+    let base = handle Fail[IoError] in {
+        let canonical = canonicalize_path(in root);
+        String::from_utf8(in canonical.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(directory) = base else {
+        return Result::Err(problem(in "cannot resolve SQL package directory"));
+    };
+    let mut config = found;
+    if config.sources.is_empty() {
+        let lib = path(in directory.as_str(), in ROOT_LIB);
+        let start = config.text.len();
+        if exists(in lib.as_str()) {
+            config.text.extend(in ROOT_LIB.as_bytes());
+        } else {
+            config.text.extend(in ROOT_MAIN.as_bytes());
+        }
+        config.sources.push(Path { start, end: config.text.len() });
+    }
+    expand(in directory.as_str(), in config, in scratch)
+}
+
+// A library's queries use its own catalog, even if the application has
+// a table of the same name. Publish edits only after all checks pass.
+pub fn graph(
+    in root: Slice[u8],
+    in dependencies: Slice[ChunkSeq[u8]],
+    in scratch: Slice[u8],
+) -> Result[ChunkSeq[Expansion], Problem] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let mut files = package(in root, in scratch)?;
+    let mut total: u64 = 0;
+    for i in 0..files.len() {
+        if let Option::Some(file) = files.try_get(i) {
+            total = total +% file.replacement.len();
+        }
+    }
+    for dir in dependencies {
+        let mut edits = package(in dir.as_slice(), in scratch)?;
+        if edits.is_empty() {
+            return Result::Err(problem(in "dependency inputs changed during expansion"));
+        }
+        while let Option::Some(file) = edits.pop() {
+            total = total +% file.replacement.len();
+            if total > MAX_EXPANSIONS {
+                return Result::Err(problem(in "expanded package graph byte limit"));
+            }
+            files.push(sink file);
+        }
+    }
+    Result::Ok(files)
+}
+
+pub fn problem(in text: Str) -> Problem {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in "@sql: ".as_bytes());
+    bytes.extend(in text.as_bytes());
+    Problem { file: String::new(), start: 0, end: 0, message: bytes }
+}

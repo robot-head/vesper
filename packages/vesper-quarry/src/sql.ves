@@ -6,9 +6,10 @@
 // assembles the executors' input and returns their output.
 use self::{CCol, CTab, Q};
 use self::check::ex_end;
+use self::ddl::ddl_apply_q;
 use self::entry::execute_q;
-use self::plan::{decode_plan, optimize_q, prepare_q};
-use self::util::{cw, hard, new_q, order};
+use self::plan::{UNUSED_PARAMETER, decode_plan, optimize_q, prepare_q};
+use self::util::{ccol, ctab, cw, find_table, hard, new_q, order};
 use self::vector::{MODE_ROWS, vexecute_q};
 
 // Sizes in bytes of a value and of a row, as the byte limits count them.
@@ -30,7 +31,10 @@ const LIMIT_INTERMEDIATE_ROWS: u64 = 10;
 const LIMIT_INTERMEDIATE_BYTES: u64 = 11;
 const LIMIT_OUTPUT_ROWS: u64 = 12;
 const LIMIT_OUTPUT_BYTES: u64 = 13;
-// The error code of `ErrorKind::Limit`: one above its index.
+// Error codes are one above the corresponding ErrorKind index.
+const ERR_UNKNOWN_CODE: u64 = 2;
+const ERR_DUPLICATE_CODE: u64 = 3;
+const ERR_AMBIGUOUS_CODE: u64 = 4;
 const ERR_LIMIT_CODE: u64 = 6;
 // Words of a parameter declaration (name offset and length, type,
 // nullability), of a binding (name offset and length, value) and of a bound
@@ -152,6 +156,81 @@ pub fn sql_catalog(tables: u64) -> SqlCatalog {
     let mut words = ChunkSeq::new[u64]();
     words.push(tables);
     SqlCatalog { words, text: ChunkSeq::new[u8]() }
+}
+
+// The executor reports a separate ErrorKind and subject. Preserve both
+// in APIs which return just a message, so "table orders" distinguishes
+// an unknown table from a duplicate declaration.
+pub fn sql_failure(code: u64, sink message: ChunkSeq[u8]) -> ChunkSeq[u8] {
+    let prefix = if code == ERR_UNKNOWN_CODE
+        && !message.as_slice().eq(in UNUSED_PARAMETER.as_bytes())
+    {
+        "unknown "
+    } else if code == ERR_DUPLICATE_CODE {
+        "duplicate "
+    } else if code == ERR_AMBIGUOUS_CODE {
+        "ambiguous "
+    } else {
+        return message;
+    };
+    let mut reason = ChunkSeq::new[u8]();
+    reason.extend(in prefix.as_bytes());
+    reason.extend(in message.as_slice());
+    reason
+}
+
+// Apply one complete migration atomically. Only the names of live tables
+// and columns survive in the compact catalog, in the same order as a store
+// snapshot. The caller advances its revision only on success.
+pub fn sql_migrate(
+    inout catalog: SqlCatalog,
+    revision: u64,
+    in sql: Slice[u8],
+    limits: SqlLimits,
+) -> Result[u64, ChunkSeq[u8]] {
+    let words = sql_limit_words(limits);
+    let q = ddl_apply_q(
+        in catalog.words.as_slice(),
+        in catalog.text.as_slice(),
+        revision,
+        in sql,
+        in words.as_slice(),
+    );
+    if q.err != 0 {
+        return Result::Err(sql_failure(q.err, sink q.msg));
+    }
+    let mut names = ChunkSeq::new[u64]();
+    for t in q.tabs.as_slice() {
+        if t.nlen != 0 {
+            add_table(inout names, in q.pool, t.noff, t.nlen);
+        }
+    }
+    let count = names.len() / PAIR_WORDS;
+    let mut next = sql_catalog(count);
+    for i in 0..count {
+        let start = pair_offset(in names, i);
+        let len = pair_length(in names, i);
+        let Option::Some(index) = find_table(in q, start, len) else {
+            let mut reason = ChunkSeq::new[u8]();
+            reason.extend(in "migration lost table ".as_bytes());
+            reason.extend(in q.pool[start..(start +% len)]);
+            return Result::Err(reason);
+        };
+        let table = ctab(in q, index);
+        sql_catalog_table(inout next, in q.pool[start..(start +% len)], table.n);
+        for j in 0..table.n {
+            let column = ccol(in q, table.start +% j);
+            sql_catalog_column(
+                inout next,
+                in q.pool[column.noff..(column.noff +% column.nlen)],
+                column.ty,
+                column.nullable,
+            );
+        }
+    }
+    catalog = next;
+    // ddl_apply_q checked every increment, including at u64::MAX.
+    Result::Ok(revision +% cw(in q.words, 0))
 }
 
 fn push_name(inout words: ChunkSeq[u64], inout text: ChunkSeq[u8], in name: Slice[u8]) {
@@ -422,13 +501,13 @@ fn assemble(
     }
 }
 
-// Prepares and optimizes `sql` against `catalog`.
-pub fn sql_prepare(
+// Both execution and compile-time expansion share the same checker.
+pub fn sql_check(
     in catalog: SqlCatalog,
     in sql: Slice[u8],
     in params: SqlParams,
     limits: SqlLimits,
-) -> SqlStatement {
+) -> Q {
     let lim = sql_limit_words(limits);
     let mut tabs = ChunkSeq::new[CTab]();
     let mut cols = ChunkSeq::new[CCol]();
@@ -448,14 +527,24 @@ pub fn sql_prepare(
         meta.push(cw(in params.decls, at +% TYPE_WORD));
         meta.push(cw(in params.decls, at +% NULLABLE_WORD));
     }
-    let ready = prepare_q(
+    prepare_q(
         in tabs.as_slice(),
         in cols.as_slice(),
         in meta.as_slice(),
         in text.as_slice(),
         in sql,
         in lim.as_slice(),
-    );
+    )
+}
+
+// Prepares and optimizes `sql` against `catalog`.
+pub fn sql_prepare(
+    in catalog: SqlCatalog,
+    in sql: Slice[u8],
+    in params: SqlParams,
+    limits: SqlLimits,
+) -> SqlStatement {
+    let ready = sql_check(in catalog, in sql, in params, limits);
     let mut s = statement();
     if ready.err != 0 {
         s.err = ready.err;
@@ -465,7 +554,7 @@ pub fn sql_prepare(
     let optimized = optimize_q(in ready.words.as_slice());
     s.input_rows = limits.input_rows;
     s.input_bytes = limits.input_bytes;
-    s.prog.extend(in lim.as_slice());
+    s.prog.extend(in ready.lim.as_slice());
     assemble(inout s, in ready, in optimized, in catalog, in params);
     s
 }
@@ -534,7 +623,21 @@ fn over(inout s.{err, msg}: SqlStatement, in what: Str) -> bool {
 
 // Ends a table: applies the row and byte limits to the table and
 // on all tables so far. False when one is exceeded (`err` is set).
-pub fn sql_data_end(inout s: SqlStatement) -> bool {
+pub fn sql_data_end(
+    inout s.{
+        added,
+        count_at,
+        err,
+        input_bytes,
+        input_rows,
+        msg,
+        prog,
+        table_rows,
+        table_size,
+        total_rows,
+        total_size
+    }: SqlStatement
+) -> bool {
     let rows = s.table_rows;
     s.prog.try_set(s.count_at, rows);
     s.total_rows = s.total_rows +% rows;

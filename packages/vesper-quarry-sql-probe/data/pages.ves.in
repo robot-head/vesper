@@ -1,0 +1,220 @@
+use @vesper/sql::{DbError, InlineStr, compare_text, empty_text, sql_text};
+use @vesper/sql-pax::{
+    BufferPool, Snapshot, add_leaf, begin_table, fix_count, pin_count, snapshot, with_buffer_pool,
+};
+use @vesper/quarry::compile::{SQL_I64, SQL_TEXT, SQL_U64};
+use @vesper/quarry::store_pages_seal;
+use @vesper/quarry-tree::entries::{Entries, entries_new};
+use @vesper/quarry-tree::leaf::{COL_FIXED, COL_NULL, COL_VAR, type_tag};
+use @vesper/quarry-tree::pages::{leaf_build, new_page};
+
+const COLUMNS: Str = "order_id,org_id,total_cents,created_epoch_s,customer_ref";
+const WIDTH: u64 = 5;
+const LEAF_CAPACITY: u64 = 64;
+const FULL_PAGES: u64 = 16;
+const RESERVATION: u64 = LEAF_CAPACITY * FULL_PAGES;
+const FIRST_PAGE: u64 = 2;
+const SECOND_PAGE: u64 = 3;
+const TENANT: u64 = 7;
+const FOREIGN: u64 = 9;
+const AT: u64 = 5;
+const EPOCH: u64 = 1700000000;
+const BUYER: Str = "buyer";
+
+copy struct OrgReadCap {
+    org_id: u64,
+}
+
+tiled(16) copy struct TenantOrderSummary {
+    hot order_id: u64,
+    hot org_id: u64,
+    hot total_cents: i64,
+    hot created_epoch_s: u64,
+    cold customer_ref: InlineStr[32],
+}
+
+fn fetch_org_revenue[P: IsaProfile](
+    org_grant: OrgReadCap,
+    min_cents: i64,
+) -> Result[(i64, u32), DbError] eff [BufferPool, Isa[P], Fail[DbError]] {
+    Region::scoped(128.kib(), |cap q_arena| {
+        let mut rows = TiledSeq::with_region[TenantOrderSummary](in q_arena, 1024);
+        let sum = @sql(
+            "SELECT order_id, org_id, total_cents, created_epoch_s, customer_ref\n             FROM orders\n             WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents"
+        ).fetch_into_tiles[P](in q_arena, inout rows)?;
+        Ok((sum, rows.len()))
+    })
+}
+
+fn verify_orders[P: IsaProfile](
+    org_grant: OrgReadCap,
+    min_cents: i64,
+) -> Result[(i64, u64), DbError] eff [BufferPool, Isa[P]] {
+    Region::scoped(128 .kib(), |cap q_arena| {
+        let mut rows = TiledSeq::with_region[TenantOrderSummary](in q_arena, 1024);
+        let sum = @sql(
+            "SELECT order_id, org_id, total_cents, created_epoch_s, customer_ref\n             FROM orders\n             WHERE org_id = :org_grant.org_id AND total_cents >= :min_cents"
+        ).fetch_into_tiles[P](in q_arena, inout rows)?;
+        let mut ok = true;
+        for i in 0..rows.len() {
+            let row = rows.get(i);
+            let expected = if i == 0 { 1u64 } else { 5u64 };
+            if row.order_id != expected || row.org_id != TENANT || row.created_epoch_s != EPOCH
+                || compare_text(row.customer_ref, sql_text(in BUYER).unwrap_or(empty_text())) != 0 {
+                ok = false;
+            }
+        }
+        if ok { Result::Ok((sum, rows.len())) } else { Result::Err(DbError::SqlInvalidColumns) }
+    })
+}
+
+fn fixed(inout e: Entries, value: u64) {
+    e.flat.push(COL_FIXED);
+    e.flat.push(value);
+    e.flat.push(0);
+}
+
+fn version(inout e: Entries, id: u64, ts: u64, org: u64, amount: u64, tomb: bool) {
+    e.flat.push(id);
+    e.flat.push(~ts);
+    e.flat.push(if tomb { 1 } else { 0 });
+    if tomb {
+        for _ in 0..WIDTH {
+            e.flat.push(COL_NULL);
+            e.flat.push(0);
+            e.flat.push(0);
+        }
+    } else {
+        fixed(inout e, id);
+        fixed(inout e, org);
+        fixed(inout e, amount);
+        fixed(inout e, EPOCH);
+        e.flat.push(COL_VAR);
+        e.flat.push(e.pool.len());
+        e.flat.push(BUYER.len());
+        e.pool.extend(in BUYER.as_bytes());
+    }
+    e.n = e.n +% 1;
+}
+
+fn attach(inout pool: Snapshot, id: u64, in e: Entries, corrupt: bool) -> Result[Unit, DbError] {
+    let mut tags = ChunkSeq::new[u8]();
+    tags.push(wrapping_u8(type_tag(SQL_U64)));
+    tags.push(wrapping_u8(type_tag(SQL_U64)));
+    tags.push(wrapping_u8(type_tag(SQL_I64)));
+    tags.push(wrapping_u8(type_tag(SQL_U64)));
+    tags.push(wrapping_u8(type_tag(SQL_TEXT)));
+    let mut bytes = new_page();
+    if !leaf_build(inout bytes.as_slice_mut(), id, in tags.as_slice(), in e, 0, e.n, LEAF_CAPACITY) {
+        return Result::Err(DbError::SqlInvalidColumns);
+    }
+    store_pages_seal(inout bytes.as_slice_mut());
+    if corrupt {
+        // Change a page LSN byte. All structural invariants still hold.
+        bytes.try_set(0, 1);
+    }
+    add_leaf(inout pool, sink bytes)
+}
+
+fn database(corrupt: bool) -> Result[Snapshot, DbError] {
+    let mut pool = snapshot(AT);
+    begin_table(inout pool, in "orders", in COLUMNS)?;
+    let mut a = entries_new(WIDTH);
+    version(inout a, 1, 7, TENANT, 800, false);
+    version(inout a, 1, 4, TENANT, 10, false);
+    version(inout a, 2, 5, FOREIGN, 30, false);
+    version(inout a, 3, 4, TENANT, 100, true);
+    attach(inout pool, FIRST_PAGE, in a, false)?;
+    let mut b = entries_new(WIDTH);
+    // An older version in a different leaf cannot revive the tombstone.
+    version(inout b, 3, 3, TENANT, 200, false);
+    version(inout b, 4, 3, TENANT, 9, false);
+    version(inout b, 5, 2, TENANT, 20, false);
+    attach(inout pool, SECOND_PAGE, in b, corrupt)?;
+    Result::Ok(pool)
+}
+
+pub fn query(sink pool: Snapshot) -> (Result[(i64, u32), DbError], Snapshot) {
+    with_buffer_pool(sink pool, || {
+        if Isa::supported[Baseline128]() {
+            handle Fail[DbError] in {
+                fetch_org_revenue[Baseline128](OrgReadCap { org_id: TENANT }, 10)
+            } with {
+                return value => value,
+                raise(err, _) => Result::Err(err),
+            }
+        } else {
+            Result::Err(DbError::SqlUnsupportedIsa)
+        }
+    })
+}
+
+fn inspect(sink pool: Snapshot) -> (Result[(i64, u64), DbError], Snapshot) {
+    with_buffer_pool(sink pool, || {
+        if Isa::supported[Baseline128]() {
+            verify_orders[Baseline128](OrgReadCap { org_id: TENANT }, 10)
+        } else {
+            Result::Err(DbError::SqlUnsupportedIsa)
+        }
+    })
+}
+
+fn exercise(corrupt: bool) -> bool {
+    let Result::Ok(pool) = database(corrupt) else { return false; };
+    let (answer, next) = query(sink pool);
+    let visits = if corrupt { 2u64 } else { 4u64 };
+    if pin_count(in next) != 0 || fix_count(in next) != visits { return false; }
+    let (again, final_pool) = inspect(sink next);
+    if pin_count(in final_pool) != 0 || fix_count(in final_pool) != visits *% 2 {
+        return false;
+    }
+    if corrupt {
+        answer == Result::Err(DbError::SqlCorruptPage)
+            && again == Result::Err(DbError::SqlCorruptPage)
+    } else {
+        answer == Result::Ok((30, 2)) && again == Result::Ok((30, 2))
+    }
+}
+
+pub fn smoke() -> u64 {
+    if !exercise(false) { return 1; }
+    if !exercise(true) { return 2; }
+    0
+}
+
+pub fn full_table(extra: bool, corrupt: bool) -> Result[Snapshot, DbError] {
+    let mut pool = snapshot(AT);
+    begin_table(inout pool, in "orders", in COLUMNS)?;
+    for page in 0..FULL_PAGES {
+        let mut leaf = entries_new(WIDTH);
+        for i in 0..LEAF_CAPACITY {
+            version(inout leaf, page *% LEAF_CAPACITY +% i, 1, TENANT, 10, false);
+        }
+        let bad = corrupt && page +% 1 == FULL_PAGES;
+        attach(inout pool, page +% FIRST_PAGE, in leaf, bad)?;
+    }
+    if extra {
+        let mut leaf = entries_new(WIDTH);
+        version(inout leaf, RESERVATION, 1, TENANT, 10, false);
+        attach(inout pool, FULL_PAGES +% FIRST_PAGE, in leaf, false)?;
+    }
+    Result::Ok(pool)
+}
+
+// Native entry. The evaluator uses the two-page cross-version cases.
+pub fn main() -> u64 {
+    if smoke() != 0 { return 7; }
+    let Result::Ok(exact) = full_table(false, false) else { return 1; };
+    let (answer, done) = query(sink exact);
+    if pin_count(in done) != 0 || fix_count(in done) != FULL_PAGES *% 2
+        || answer != Result::Ok((10240, 1024)) { return 2; }
+    let Result::Ok(extra) = full_table(true, false) else { return 3; };
+    let (overflow, after_extra) = query(sink extra);
+    if pin_count(in after_extra) != 0 || fix_count(in after_extra) != FULL_PAGES +% 1
+        || overflow != Result::Err(DbError::SqlOutputFull) { return 4; }
+    let Result::Ok(bad) = full_table(false, true) else { return 5; };
+    let (corrupt, after_bad) = query(sink bad);
+    if pin_count(in after_bad) != 0 || fix_count(in after_bad) != FULL_PAGES
+        || corrupt != Result::Err(DbError::SqlCorruptPage) { return 6; }
+    0
+}

@@ -135,7 +135,7 @@ use @vesper/ffi-rewrite::{
     error_code,
     error_kind_name,
 };
-use @vesper/sugar::driver::{ForgeRange, ForgeRegion};
+use @vesper/sugar::driver::{ForgeRange, ForgeRegion, original_span_words};
 use @vesper/sugar::reverse_tail::graph_expansions_equivalent;
 use @vesper/vasm::bindings::{Imports as AssemblyImports, no_imports};
 use @vesper/vsys::{mounted_descriptor, mounted_domains};
@@ -143,6 +143,7 @@ use @vesper/vsys::facts::descriptor_facts;
 use @vesper/vsys::module_memory::DOMAIN_DIRECTIVE;
 use self::lint_sugar::MAX_LINT_GRAPH_BYTES;
 use self::load::{standalone_vsys_target, target_triple};
+use self::overlays::{Overlays, SourceExpansion, find, unmapped};
 pub use @vesper/check-data::util::{stage2_heap_mark, stage2_heap_reset};
 use @vesper-std/arena::Arena;
 use @vesper-std/intern::symbol_from_id;
@@ -395,7 +396,7 @@ pub struct HostSession {
     // that holds it is gone (`dh_retry_session`).
     package_name: ChunkSeq[u8],
     // Buffers that stand in for source files of the package (`dh_set_overlays`).
-    overlays: ChunkSeq[u8],
+    overlays: Overlays,
 }
 
 // An empty session.
@@ -444,7 +445,7 @@ pub fn host_session_new() -> HostSession {
         observed_interrupted: false,
         observed_truncated: false,
         package_name: ChunkSeq::new[u8](),
-        overlays: ChunkSeq::new[u8](),
+        overlays: self::overlays::empty(),
     }
 }
 
@@ -452,12 +453,16 @@ pub fn host_session_new() -> HostSession {
 // canonical path and its text, each a little-endian word of length and the
 // bytes.
 pub fn dh_set_overlays(inout s.{overlays}: HostSession, sink records: ChunkSeq[u8]) {
-    s.overlays = records;
+    s.overlays = unmapped(sink records);
+}
+
+pub fn dh_set_expanded(inout s.{overlays}: HostSession, sink files: Overlays) {
+    s.overlays = files;
 }
 
 pub fn dh_overlays(in s: HostSession) -> ChunkSeq[u8] {
     let mut records = ChunkSeq::new[u8]();
-    records.extend(in s.overlays.as_slice());
+    records.extend(in s.overlays.records.as_slice());
     records
 }
 
@@ -851,6 +856,7 @@ pub fn dh_uses_declined_traits(in s: HostSession) -> bool {
 // count.
 fn check_report(
     inout s.{
+        overlays.origins,
         count,
         diagnostic_dawn,
         explain,
@@ -3616,7 +3622,14 @@ fn graph_text_for(
             return root;
         }
         let row = module_file *% GRAPH_FILE_ROW;
-        if kind == GraphText::CompilerModules && module_file < files && package < packages {
+        if kind == GraphText::CompilerModules && module_file < files {
+            // A private root module is generated. A private dependency
+            // module can be a source override. Use its package index for
+            // the name lookup and still require the exact override path.
+            let owner = module_package_index(package);
+            if package == PACKAGE_PRIVATE_MODULE || owner >= packages {
+                continue;
+            }
             let lo = table.try_get(row).unwrap_or(0);
             let hi = table.try_get(row +% 1).unwrap_or(0);
             if input[lo..hi].eq(in GENERATED_PRELUDE_FILE.as_bytes())
@@ -3624,8 +3637,8 @@ fn graph_text_for(
             {
                 continue;
             }
-            if package != 0 {
-                let key = package *% GRAPH_NAME_RANGE;
+            if owner != ROOT_PACKAGE_INDEX {
+                let key = owner *% GRAPH_NAME_RANGE;
                 let a = names.try_get(key).unwrap_or(0);
                 let z = names.try_get(key +% 1).unwrap_or(0);
                 if !compiler_override(in input[lo..hi], in override_dir, in input[a..z]) {
@@ -3947,7 +3960,7 @@ fn check_package(
     let capped = capped_ranges(in s.graph.as_slice());
     let answer = check_joined_package(inout s, in joined.as_slice(), in capped);
     if answer == PASS_DONE && s.count == 0 {
-        check_package_rules(inout s, sink joined);
+        check_package_rules(inout s, in joined.as_slice());
     }
     answer
 }
@@ -3956,14 +3969,14 @@ fn check_package(
 // clean: where an implementation may stand, and what a sugar may do at its use.
 fn check_package_rules(
     inout s.{count, fields, merged, graph, sugar}: HostSession,
-    sink joined: ChunkSeq[u8],
+    in joined: Slice[u8],
 ) {
     let found = match s.merged.try_get(0) {
         Option::Some(merged) => package_rule_errors(
             in merged,
             in s.graph.as_slice(),
             in s.sugar.as_slice(),
-            sink joined,
+            in joined,
         ),
         Option::None => Option::None,
     };
@@ -3978,7 +3991,7 @@ fn package_rule_errors(
     in merged: Ast,
     in graph: Slice[u8],
     in sugar: Slice[u8],
-    sink joined: ChunkSeq[u8],
+    in joined: Slice[u8],
 ) -> Option[(u64, ChunkSeq[u8])] {
     let files = graph_package_files(in graph);
     if let Option::Some(orphan) = first_orphan(in merged, in files) {
@@ -3995,7 +4008,7 @@ fn package_rule_errors(
     if sugar.is_empty() {
         return Option::None;
     }
-    let text = String::from_utf8(in joined.as_slice())?;
+    let text = String::from_utf8(in joined)?;
     let (regions, rows) = package_regions(in sugar);
     let timer = match timer_declaration(in merged) {
         Option::Some(at) => module_texts(in graph, at),
@@ -4131,16 +4144,7 @@ fn graph_package_files(in graph: Slice[u8]) -> PackageFiles {
 }
 
 fn check_joined_package(
-    inout s.{
-        count,
-        explain,
-        fields,
-        text,
-        merged,
-        graph,
-        retry_package_check,
-        typer_check
-    }: HostSession,
+    inout s.{count, explain, fields, text, merged, retry_package_check, typer_check}: HostSession,
     in joined: Slice[u8],
     in capped: ChunkSeq[u64],
 ) -> i64 {
@@ -4830,6 +4834,7 @@ fn library_lowering(in s: HostSession) -> Lowering {
 // is `NOT_YET`.
 fn vsys_run(
     inout s.{
+        overlays.origins,
         refused,
         as_published,
         retry_package_check,
@@ -4881,6 +4886,7 @@ fn vsys_run(
 // It takes the merged module out of the session unless `keep` is set.
 fn check_libraries(
     inout s.{
+        overlays.origins,
         refused,
         retry_package_check,
         typer_check,
@@ -5049,6 +5055,7 @@ fn push_domains(in body: Slice[u8], inout domains: ChunkSeq[ChunkSeq[u8]]) {
 // `check_libraries` for `vesper build`.
 pub fn dh_check_libraries(
     inout s.{
+        overlays.origins,
         refused,
         retry_package_check,
         typer_check,
@@ -5113,11 +5120,85 @@ fn checked_package_fields(in text: Str, in merged: Ast) -> Option[(u64, ChunkSeq
     }
 }
 
+// Diagnostic fields are length-prefixed without the padding used by the
+// assembly stream. Update the two span words in place. Related labels
+// are in the same file after localization and use the same mapping.
+fn diagnostic_span(
+    inout stream: ChunkSeq[u8],
+    inout at: u64,
+    in origins: Slice[SourceExpansion],
+    index: Option[u64],
+) {
+    let pos = at;
+    let start = read_word(in stream.as_slice(), inout at);
+    let end = read_word(in stream.as_slice(), inout at);
+    if let Option::Some(i) = index {
+        if let Option::Some(origin) = origins.try_get(i) {
+            let (a, b) = original_span_words(in origin.spans, start, end);
+            let _ = stream.try_write_u64_le(pos, a);
+            let _ = stream.try_write_u64_le(pos +% WORD_BYTES, b);
+        }
+    }
+}
+
+fn skip_label(in stream: Slice[u8], inout at: u64) {
+    let len = read_word(in stream, inout at);
+    at = at +% len;
+}
+
+fn original_diagnostics(
+    in origins: Slice[SourceExpansion],
+    in files: Slice[u8],
+    inout stream: ChunkSeq[u8],
+) -> ChunkSeq[Option[u64]] eff [Ffi[StdFs]] {
+    let mut mapped = ChunkSeq::new[Option[u64]]();
+    if origins.is_empty() {
+        return mapped;
+    }
+    let mut at: u64 = 0;
+    let count = read_word(in stream.as_slice(), inout at);
+    for _ in 0..count {
+        let len = read_word(in stream.as_slice(), inout at);
+        let index = {
+            let display = stream[at..at +% len];
+            match graph_text_of(in files, in display) {
+                Option::Some(text) => find(in origins, in display, in text.as_bytes()),
+                Option::None => Option::None,
+            }
+        };
+        mapped.push(index);
+        at = at +% len;
+        skip_label(in stream.as_slice(), inout at);
+        skip_label(in stream.as_slice(), inout at);
+        diagnostic_span(inout stream, inout at, in origins, index);
+        let related = read_word(in stream.as_slice(), inout at);
+        for _ in 0..related {
+            diagnostic_span(inout stream, inout at, in origins, index);
+            skip_label(in stream.as_slice(), inout at);
+        }
+        if read_word(in stream.as_slice(), inout at) == HELP_PRESENT {
+            skip_label(in stream.as_slice(), inout at);
+        }
+    }
+    mapped
+}
+
 // `CheckReport` of a package graph: the checker's diagnostics mapped to
 // their files (`localize_diagnostics_stream`) and printed as
 // `package_diagnostics` prints them, as JSON or against each file's text.
 fn package_report(
-    inout s.{explain, text, count, diagnostic_dawn, fields, graph, json, pairs, quiet}: HostSession
+    inout s.{
+        explain,
+        text,
+        count,
+        diagnostic_dawn,
+        fields,
+        graph,
+        json,
+        pairs,
+        quiet,
+        overlays.origins
+    }: HostSession
 ) -> i64 eff [Ffi[StdFs]] {
     if s.count == 0 {
         return PASS_DONE;
@@ -5126,10 +5207,15 @@ fn package_report(
         return wrapping_i64(s.count);
     }
     let files = graph_text(in s.graph.as_slice(), GraphText::DiagnosticFiles);
-    let localized = localize_diagnostics_stream(
+    let mut localized = localize_diagnostics_stream(
         in files.as_slice(),
         in s.pairs.as_slice(),
         in s.fields.as_slice(),
+    );
+    let mapped = original_diagnostics(
+        in s.overlays.origins.as_slice(),
+        in files.as_slice(),
+        inout localized,
     );
     s.text.clear();
     if s.json {
@@ -5142,7 +5228,7 @@ fn package_report(
     let mut at: u64 = 0;
     let count = read_word(in stream, inout at);
     let mut terminal: ChunkSeq[u8] = ChunkSeq::new[u8]();
-    for _ in 0..count {
+    for diagnostic in 0..count {
         let display_len = read_word(in stream, inout at);
         let display = stream[at..at +% display_len];
         at = at +% display_len;
@@ -5170,7 +5256,15 @@ fn package_report(
             terminal.extend(in format_unlocated_error(in code, in message).as_slice());
             continue;
         }
-        let text = match graph_text_of(in files.as_slice(), in display) {
+        let source = if let Option::Some(Option::Some(i)) = mapped.try_get(diagnostic) {
+            match s.overlays.origins.try_get(i) {
+                Option::Some(item) => String::from_utf8(in item.original.as_slice()),
+                Option::None => Option::None,
+            }
+        } else {
+            graph_text_of(in files.as_slice(), in display)
+        };
+        let text = match source {
             Option::Some(t) => t,
             Option::None => return declined(inout s, WHY_REPORT_FILE_NOT_UTF8),
         };
@@ -5301,6 +5395,7 @@ test {
 impl HostSession {
     pub fn assembled(
         inout self.{
+            overlays.origins,
             explain,
             fields,
             first,
@@ -5416,10 +5511,26 @@ impl HostSession {
                 self.first.extend(in ": ".as_bytes());
                 self.first.extend(in message.as_slice());
             }
-            let located = graph_file(in self.graph.as_slice(), file);
+            let mut located = graph_file(in self.graph.as_slice(), file);
             if !located.found {
                 return declined(inout self, WHY_ASSEMBLED_FILE_MISSING);
             }
+            let map = find(
+                in self.overlays.origins.as_slice(),
+                in located.display.as_slice(),
+                in located.text.as_slice(),
+            );
+            let (start, end) = if let Option::Some(i) = map {
+                if let Option::Some(item) = self.overlays.origins.try_get(i) {
+                    located.text.clear();
+                    located.text.extend(in item.original.as_slice());
+                    original_span_words(in item.spans, start, end)
+                } else {
+                    (start, end)
+                }
+            } else {
+                (start, end)
+            };
             let fields = diagnostic_fields(
                 in code.as_slice(),
                 in message.as_slice(),
@@ -5532,7 +5643,7 @@ test {
             put_u64(inout graph, 0);
             put_u64(inout graph, 0);
         }
-        put_u64(inout graph, 4);
+        put_u64(inout graph, 5);
         graph_test_bytes(inout graph, in "app/src/main.ves");
         put_u64(inout graph, 0);
         graph_test_bytes(inout graph, in "dep/src/lib.ves");
@@ -5541,14 +5652,16 @@ test {
         put_u64(inout graph, 2);
         graph_test_bytes(inout graph, in "app/stage2-override/@d/a/host.ves");
         put_u64(inout graph, 3);
+        graph_test_bytes(inout graph, in "app/generated.ves");
         put_u64(inout graph, 4);
-        for i in 0..4 {
+        put_u64(inout graph, 5);
+        for i in 0..5 {
             // A pure root and a private override still belong to their
-            // packages when the lint driver selects files to inspect.
+            // packages. The root's private generated module stays hidden.
             let flags = NO_ALLOC_MODULE
                 | @vesper/check-names-packages::load::module_owner(
-                    if i == 0 { 0 } else { 1 },
-                    i == 3,
+                    if i == 0 || i == 4 { 0 } else { 1 },
+                    i == 3 || i == 4,
                     i == 0,
                 );
             put_u64(inout graph, flags);

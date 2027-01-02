@@ -1,0 +1,247 @@
+test {
+    use self::{
+        BufferPool,
+        Cell,
+        Snapshot,
+        add_leaf,
+        begin_table,
+        fix_count,
+        pin_count,
+        read,
+        rows,
+        snapshot,
+        valid,
+        with_buffer_pool,
+        with_page_bytes,
+    };
+    use @vesper/sql::{DbError, empty_bytes, empty_text, sql_bytes, sql_text};
+    use @vesper/quarry::store_pages_seal;
+    use @vesper/quarry::compile::{SQL_BOOL, SQL_BYTES, SQL_F64, SQL_I64, SQL_TEXT, SQL_U64};
+    use @vesper/quarry-tree::PAGE_SIZE;
+    use @vesper/quarry-tree::entries::{Entries, entries_new};
+    use @vesper/quarry-tree::leaf::{COL_FIXED, COL_NULL, COL_VAR, type_tag};
+    use @vesper/quarry-tree::pages::{leaf_build, new_page};
+
+    const SAMPLE_WIDTH: u64 = 6;
+    const SAMPLE_ID: u64 = 4;
+    const SAMPLE_COLUMNS: Str = "id,quantity,score,enabled,name,content";
+    const SAMPLE: Str = "samples";
+    const AT: u64 = 10;
+    const CONTENT: Str = "a\0b";
+
+    fn fixed(inout values.{flat}: Entries, n: u64) {
+        values.flat.push(COL_FIXED);
+        values.flat.push(n);
+        values.flat.push(0);
+    }
+
+    fn variable(inout values.{flat, pool}: Entries, in text: Str) {
+        values.flat.push(COL_VAR);
+        values.flat.push(values.pool.len());
+        values.flat.push(text.len());
+        values.pool.extend(in text.as_bytes());
+    }
+
+    fn sample_page(in name: Str, page_id: u64, first: u64) -> ChunkSeq[u8] {
+        let mut tags = ChunkSeq::new[u8]();
+        tags.push(wrapping_u8(type_tag(SQL_U64)));
+        tags.push(wrapping_u8(type_tag(SQL_I64)));
+        tags.push(wrapping_u8(type_tag(SQL_F64)));
+        tags.push(wrapping_u8(type_tag(SQL_BOOL)));
+        tags.push(wrapping_u8(type_tag(SQL_TEXT)));
+        tags.push(wrapping_u8(type_tag(SQL_BYTES)));
+        let mut rows = entries_new(SAMPLE_WIDTH);
+        rows.n = 2;
+        rows.flat.push(first);
+        rows.flat.push(~AT);
+        rows.flat.push(0);
+        fixed(inout rows, 7);
+        fixed(inout rows, wrapping_u64(-9i64));
+        fixed(inout rows, to_bits_f64(1.5));
+        fixed(inout rows, 1);
+        variable(inout rows, in name);
+        variable(inout rows, in CONTENT);
+        rows.flat.push(first +% 1);
+        rows.flat.push(~AT);
+        rows.flat.push(0);
+        for _ in 0..SAMPLE_WIDTH {
+            rows.flat.push(COL_NULL);
+            rows.flat.push(0);
+            rows.flat.push(0);
+        }
+        let mut page = new_page();
+        if !leaf_build(inout page.as_slice_mut(), page_id, in tags.as_slice(), in rows, 0, 2, 8) {
+            return ChunkSeq::new[u8]();
+        }
+        store_pages_seal(inout page.as_slice_mut());
+        page
+    }
+
+    fn sample(in name: Str) -> ChunkSeq[u8] {
+        sample_page(in name, SAMPLE_ID, 1)
+    }
+
+    fn pool_with(in name: Str) -> Result[Snapshot, DbError] {
+        let mut pool = snapshot(AT);
+        begin_table(inout pool, in SAMPLE, in SAMPLE_COLUMNS)?;
+        let bytes = sample(in name);
+        add_leaf(inout pool, sink bytes)?;
+        Result::Ok(pool)
+    }
+
+    fn inspect() -> bool eff [BufferPool] {
+        let Option::Some(table) = BufferPool::binding(0) else {
+            return false;
+        };
+        match BufferPool::fix_shared(table, 0) {
+            Result::Err(_) => false,
+            Result::Ok(pin) => {
+                let text = sql_text(in "café").unwrap_or(empty_text());
+                let bytes = sql_bytes(in CONTENT.as_bytes()).unwrap_or(empty_bytes());
+                let mut ok = valid(in pin)
+                    && rows(in pin) == 2
+                    && read(in pin, 0, 0) == Cell::Unsigned(7)
+                    && read(in pin, 1, 0) == Cell::Signed(-9)
+                    && read(in pin, 2, 0) == Cell::Float(1.5)
+                    && read(in pin, 3, 0) == Cell::Boolean(true)
+                    && read(in pin, 4, 0) == Cell::Text(text)
+                    && read(in pin, 5, 0) == Cell::Bytes(bytes)
+                    && read(in pin, 0, 2) == Cell::Invalid(DbError::SqlInvalidColumns)
+                    && read(in pin, 6, 0) == Cell::Invalid(DbError::SqlInvalidColumns);
+                for column in 0..SAMPLE_WIDTH {
+                    if read(in pin, column, 1) != Cell::Absent {
+                        ok = false;
+                    }
+                }
+                let full = with_page_bytes(in pin, |in b| {
+                    b.len() == PAGE_SIZE
+                });
+                BufferPool::unpin_clean(sink pin);
+                ok && full
+            },
+        }
+    }
+
+    fn test_pax_scalars() -> bool {
+        let Result::Ok(pool) = pool_with(in "café") else {
+            return false;
+        };
+        let (ok, next) = with_buffer_pool(sink pool, inspect);
+        ok && pin_count(in next) == 0 && fix_count(in next) == 1
+    }
+
+    fn unavailable(page: u64) -> bool eff [BufferPool] {
+        let Option::Some(table) = BufferPool::binding(0) else {
+            return false;
+        };
+        match BufferPool::fix_shared(table, page) {
+            Result::Err(reason) => reason == DbError::SqlPageUnavailable,
+            Result::Ok(pin) => {
+                BufferPool::unpin_clean(sink pin);
+                false
+            },
+        }
+    }
+
+    fn hold_page() -> bool eff [BufferPool] {
+        let Option::Some(table) = BufferPool::binding(0) else {
+            return false;
+        };
+        match BufferPool::fix_shared(table, 0) {
+            Result::Err(_) => false,
+            Result::Ok(pin) => {
+                let ok = unavailable(0)
+                    && unavailable(table.pages)
+                    && read(in pin, 0, 0) == Cell::Unsigned(7);
+                BufferPool::unpin_clean(sink pin);
+                ok
+            },
+        }
+    }
+
+    fn test_failed_fix_preserves_the_held_frame() -> bool {
+        let Result::Ok(pool) = pool_with(in "café") else {
+            return false;
+        };
+        let (held, after) = with_buffer_pool(sink pool, hold_page);
+        if !held || pin_count(in after) != 0 || fix_count(in after) != 1 {
+            return false;
+        }
+        let (ok, next) = with_buffer_pool(sink after, inspect);
+        ok && pin_count(in next) == 0 && fix_count(in next) == 2
+    }
+
+    fn read_next_page() -> bool eff [BufferPool] {
+        let Option::Some(table) = BufferPool::binding(0) else {
+            return false;
+        };
+        match BufferPool::fix_shared(table, 1) {
+            Result::Err(_) => false,
+            Result::Ok(pin) => {
+                let expected = sql_text(in "next").unwrap_or(empty_text());
+                let ok = table.pages == 2
+                    && table.rows == 4
+                    && rows(in pin) == 2
+                    && read(in pin, 4, 0) == Cell::Text(expected);
+                BufferPool::unpin_clean(sink pin);
+                ok
+            },
+        }
+    }
+
+    fn test_rejected_overlapping_leaf_does_not_advance_the_run() -> bool {
+        let Result::Ok(pool) = pool_with(in "first") else {
+            return false;
+        };
+        let mut run = pool;
+        let overlap = sample_page(in "overlap", SAMPLE_ID +% 1, 2);
+        if add_leaf(inout run, sink overlap) != Result::Err(DbError::SqlCorruptPage) {
+            return false;
+        }
+        let next = sample_page(in "next", SAMPLE_ID +% 1, 3);
+        if add_leaf(inout run, sink next) != Result::Ok(()) {
+            return false;
+        }
+        let (ok, after) = with_buffer_pool(sink run, read_next_page);
+        ok && pin_count(in after) == 0 && fix_count(in after) == 1
+    }
+
+    fn oversized() -> bool eff [BufferPool] {
+        let Option::Some(table) = BufferPool::binding(0) else {
+            return false;
+        };
+        match BufferPool::fix_shared(table, 0) {
+            Result::Err(_) => false,
+            Result::Ok(pin) => {
+                let ok = read(in pin, 4, 0) == Cell::Invalid(DbError::SqlInlineOverflow);
+                BufferPool::unpin_clean(sink pin);
+                ok
+            },
+        }
+    }
+
+    fn test_oversized_text_releases_pin() -> bool {
+        let Result::Ok(pool) = pool_with(in "123456789012345678901234567890123") else {
+            return false;
+        };
+        let (ok, next) = with_buffer_pool(sink pool, oversized);
+        ok && pin_count(in next) == 0 && fix_count(in next) == 1
+    }
+
+    fn test_invalid_and_repeated_pages() -> bool {
+        let mut pool = snapshot(AT);
+        let empty = ChunkSeq::new[u8]();
+        if begin_table(inout pool, in SAMPLE, in SAMPLE_COLUMNS) != Result::Ok(())
+            || begin_table(inout pool, in SAMPLE, in SAMPLE_COLUMNS)
+                != Result::Err(DbError::SqlInvalidColumns)
+            || add_leaf(inout pool, sink empty) != Result::Err(DbError::SqlCorruptPage)
+        {
+            return false;
+        }
+        let a = sample(in "a");
+        let b = sample(in "b");
+        add_leaf(inout pool, sink a) == Result::Ok(())
+            && add_leaf(inout pool, sink b) == Result::Err(DbError::SqlCorruptPage)
+            && pin_count(in pool) == 0
+    }
+}

@@ -1,0 +1,549 @@
+//! Resolve the Vesper declarations needed to specialize a single call.
+//! The ordinary compiler checks the expanded module again, including the
+//! generated typed captures and the actual region and ISA capabilities.
+use @vesper/front::kinds::{
+    k_arrow,
+    k_colon,
+    k_colon_colon,
+    k_comma,
+    k_copy,
+    k_dot,
+    k_eff,
+    k_eq,
+    k_false,
+    k_float,
+    k_fn,
+    k_in,
+    k_inout,
+    k_int,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_let,
+    k_lower,
+    k_minus,
+    k_question,
+    k_r_bracket,
+    k_r_paren,
+    k_semi,
+    k_struct,
+    k_suffixed_float,
+    k_suffixed_int,
+    k_true,
+    k_upper,
+};
+use @vesper-std/fmt::parse_u64;
+use @vesper/quarry::compile::{
+    Field,
+    Query,
+    SQL_BOOL,
+    SQL_BYTES,
+    SQL_F64,
+    SQL_I64,
+    SQL_TEXT,
+    SQL_U64,
+    Span,
+};
+use @vesper/sql::INLINE_BYTES;
+use self::{TILE_WIDTH, error, named};
+use self::source::{Call, ROOT, Source};
+
+const MUT: Str = "mut";
+const CONSTANT: Str = "const";
+const HOT: Str = "hot";
+const COLD: Str = "cold";
+const TILED: Str = "tiled";
+const SEQ: Str = "TiledSeq";
+const REGION_CTOR: Str = "with_region";
+const BUFFER_POOL: Str = "BufferPool";
+const OPTION: Str = "Option";
+const RESULT: Str = "Result";
+const OK: Str = "Ok";
+const LENGTH: Str = "len";
+const U32_NAME: Str = "u32";
+const MAX_U32: u64 = 4294967295;
+pub const DOT: u8 = 46;
+pub const U64_NAME: Str = "u64";
+pub const I64_NAME: Str = "i64";
+pub const F64_NAME: Str = "f64";
+pub const BOOL_NAME: Str = "bool";
+pub const TEXT_NAME: Str = "InlineStr";
+pub const BYTES_NAME: Str = "InlineBytes";
+
+pub fn scalar_name(ty: u64) -> Str {
+    if ty == SQL_U64 {
+        U64_NAME
+    } else if ty == SQL_I64 {
+        I64_NAME
+    } else if ty == SQL_F64 {
+        F64_NAME
+    } else if ty == SQL_BOOL {
+        BOOL_NAME
+    } else if ty == SQL_TEXT {
+        TEXT_NAME
+    } else {
+        BYTES_NAME
+    }
+}
+
+pub fn describe(inout message: ChunkSeq[u8], value: Scalar) {
+    if value.nullable {
+        message.extend(in "Option[".as_bytes());
+    }
+    message.extend(in scalar_name(value.ty).as_bytes());
+    if value.nullable {
+        message.extend(in "]".as_bytes());
+    }
+}
+
+pub copy struct Scalar {
+    pub ty: u64,
+    pub nullable: bool,
+}
+
+pub copy struct Capture {
+    pub place: Span,
+    pub scalar: Scalar,
+}
+
+pub copy struct Destination {
+    pub name: u64,
+    pub capacity: u64,
+}
+
+// The caller opts into the pinned-page path with its explicit effect row.
+// Ignore similarly named locals, comments and unrelated function signatures.
+pub fn pooled(in f: Source, at: u64) -> bool {
+    let mut body = f.at(at).parent;
+    while body != ROOT {
+        if f.kind(body) == k_l_brace() && f.kind(body -% 1) == k_r_bracket() {
+            let open = f.at(body -% 1).mate;
+            if f.kind(open -% 1) == k_eff() {
+                for i in (open +% 1)..(body -% 1) {
+                    if f.at(i).parent == open && f.word(i, in BUFFER_POOL) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+        }
+        body = f.at(body).parent;
+    }
+    false
+}
+
+fn integer(in f: Source, i: u64) -> Option[u64] {
+    if f.kind(i) != k_int() {
+        return Option::None;
+    }
+    let s = f.at(i).span;
+    match parse_u64(in f.text.as_bytes()[s.start..s.end]) {
+        Result::Ok(n) => Option::Some(n),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// The region's direct success result may pair the aggregate with a u32
+// row count. TiledSeq.len() returns u64. Permit the narrowing only for
+// this tail expression, with a reservation that proves the count fits.
+// Every other expression retains the ordinary Vesper len() type.
+pub fn summary_count(in f: Source, c: Call, dest: Destination, name: u64) -> Option[u64] {
+    let mut ok = c.end +% 2;
+    if f.word(ok, in RESULT) && f.kind(ok +% 1) == k_colon_colon() {
+        ok = ok +% 2;
+    }
+    if !f.word(ok, in OK)
+        || f.kind(ok +% 1) != k_l_paren()
+        || f.kind(ok +% 2) != k_l_paren()
+        || !f.same(ok +% 3, name)
+        || f.kind(ok +% 4) != k_comma()
+    {
+        return Option::None;
+    }
+    let count = ok +% 5;
+    let region = f.at(c.at).parent;
+    if !f.same(count, c.dest)
+        || f.kind(count +% 1) != k_dot()
+        || !f.word(count +% 2, in LENGTH)
+        || f.kind(count +% 3) != k_l_paren()
+        || f.kind(count +% 4) != k_r_paren()
+        || f.kind(count +% 5) != k_r_paren()
+        || f.kind(count +% 6) != k_r_paren()
+        || f.at(region).mate != count +% 7
+        || integer(in f, dest.capacity)? > MAX_U32
+    {
+        return Option::None;
+    }
+    let group = f.at(region).parent;
+    let scoped = f.kind(group) == k_l_paren();
+    let body = if scoped { f.at(group).parent } else { group };
+    let tail = if scoped {
+        f.at(group).mate
+    } else {
+        f.at(region).mate
+    };
+    if f.kind(body) != k_l_brace() || f.at(body).mate != tail +% 1 {
+        return Option::None;
+    }
+    let mut sig = body -% 1;
+    if f.kind(sig) == k_r_bracket() && f.kind(f.at(sig).mate -% 1) == k_eff() {
+        sig = f.at(sig).mate -% 2;
+    }
+    let args = f.at(sig).mate;
+    if f.kind(sig) == k_r_bracket()
+        && f.kind(args -% 2) == k_arrow()
+        && f.word(args -% 1, in RESULT)
+        && f.kind(args +% 1) == k_l_paren()
+        && f.word(args +% 2, in I64_NAME)
+        && f.kind(args +% 3) == k_comma()
+        && f.word(args +% 4, in U32_NAME)
+        && f.kind(args +% 5) == k_r_paren()
+    {
+        return Option::Some(count);
+    }
+    Option::None
+}
+
+fn struct_body(in f: Source, name: u64) -> Option[u64] {
+    for i in 0..f.tokens.len() {
+        if f.kind(i) == k_struct() && f.at(i).parent == ROOT && f.same(i +% 1, name) {
+            let body = i +% 2;
+            if f.kind(body) == k_l_brace() {
+                return Option::Some(body);
+            }
+        }
+    }
+    Option::None
+}
+
+fn field(in f: Source, body: u64, in name: Slice[u8]) -> Option[u64] {
+    let mut i = body +% 1;
+    let end = f.at(body).mate;
+    while i < end {
+        if f.kind(i +% 1) == k_colon() && f.spells(i, in name) {
+            return Option::Some(i +% 2);
+        }
+        i = f.skip(i);
+    }
+    Option::None
+}
+
+// A new local is not in scope in its own initializer. Ignore semicolons
+// inside nested expressions, which can precede the call in that initializer.
+fn initialized(in f: Source, name: u64, at: u64) -> bool {
+    let mut i = name +% 1;
+    while i < at {
+        if f.kind(i) == k_semi() {
+            return true;
+        }
+        i = f.skip(i);
+    }
+    false
+}
+
+// Search the current block backwards, skipping complete groups. Locals
+// and formal parameters shadow module constants even if the local type
+// is unsupported. Constants can also be declared after the function.
+fn binding(in f: Source, at: u64, in name: Slice[u8]) -> Option[u64] {
+    let mut i = at;
+    while i > 0 {
+        i = i -% 1;
+        let t = f.at(i);
+        if t.mate < i {
+            i = t.mate;
+            continue;
+        }
+        if t.kind == k_let() {
+            let mut j = i +% 1;
+            if f.word(j, in MUT) {
+                j = j +% 1;
+            }
+            if f.spells(j, in name) && initialized(in f, j, at) {
+                return Option::Some(j);
+            }
+        }
+        if t.kind == k_fn() {
+            let mut args = i +% 2;
+            if f.kind(args) == k_l_bracket() {
+                args = f.skip(args);
+            }
+            if f.kind(args) == k_l_paren() {
+                if let Option::Some(ty) = field(in f, args, in name) {
+                    return Option::Some(ty -% 2);
+                }
+            }
+            break;
+        }
+    }
+    i = 0;
+    while i < f.tokens.len() {
+        if f.word(i, in CONSTANT) && f.spells(i +% 1, in name) && f.kind(i +% 2) == k_colon() {
+            return Option::Some(i +% 1);
+        }
+        i = f.skip(i);
+    }
+    Option::None
+}
+
+fn type_token(in f: Source, index: u64) -> Option[u64] {
+    let sep = f.kind(index +% 1);
+    if sep == k_colon() {
+        return Option::Some(index +% 2);
+    }
+    if sep == k_eq() {
+        let mut ty = index +% 2;
+        if f.kind(ty) == k_minus() {
+            ty = ty +% 1;
+        }
+        return Option::Some(ty);
+    }
+    Option::None
+}
+
+fn ends(in f: Source, i: u64, in text: Str) -> bool {
+    let s = f.at(i).span;
+    s.end -% s.start >= text.len()
+        && f.text.as_bytes()[(s.end -% text.len())..s.end].eq(in text.as_bytes())
+}
+
+// Vesper has no numeric type arguments for user types. The two inline
+// cells have a fixed capacity. Only erase the matching width on an
+// actual SQL type, never on an unrelated use elsewhere in the file.
+fn scalar(in f: Source, index: u64, inout widths: ChunkSeq[bool]) -> Option[Scalar] {
+    let nullable = f.word(index, in OPTION) && f.kind(index +% 1) == k_l_bracket();
+    let i = if nullable { index +% 2 } else { index };
+    let k = f.kind(i);
+    let ty = if f.word(i, in U64_NAME) || (k == k_suffixed_int() && ends(in f, i, in U64_NAME)) {
+        SQL_U64
+    } else if f.word(i, in I64_NAME) || (k == k_suffixed_int() && ends(in f, i, in I64_NAME)) {
+        SQL_I64
+    } else if f.word(i, in BOOL_NAME) || k == k_true() || k == k_false() {
+        SQL_BOOL
+    } else if f.word(i, in F64_NAME)
+        || k == k_float()
+        || (k == k_suffixed_float() && ends(in f, i, in F64_NAME))
+    {
+        SQL_F64
+    } else if f.word(i, in TEXT_NAME) {
+        SQL_TEXT
+    } else if f.word(i, in BYTES_NAME) {
+        SQL_BYTES
+    } else {
+        return Option::None;
+    };
+    if (ty == SQL_TEXT || ty == SQL_BYTES) && f.kind(i +% 1) == k_l_bracket() {
+        if integer(in f, i +% 2) != Option::Some(INLINE_BYTES) || f.at(i +% 1).mate != i +% 3 {
+            return Option::None;
+        }
+        widths.try_set(i +% 1, true);
+    }
+    Option::Some(Scalar { ty, nullable })
+}
+
+fn place_type(
+    in f: Source,
+    at: u64,
+    in path: Slice[u8],
+    inout widths: ChunkSeq[bool],
+) -> Option[Scalar] {
+    let mut pos: u64 = 0;
+    let mut index = ROOT;
+    for i in 0..=path.len() {
+        if i != path.len() && path.try_get(i) != Option::Some(DOT) {
+            continue;
+        }
+        if pos == 0 {
+            let local = binding(in f, at, in path[pos..i])?;
+            index = type_token(in f, local)?;
+        } else {
+            let body = struct_body(in f, index)?;
+            index = field(in f, body, in path[pos..i])?;
+        }
+        pos = i +% 1;
+    }
+    // A prior fetch can supply a bind to the next one. Only the direct
+    // success value has scalar type. Without ? the binding holds a Result.
+    if f.kind(index -% 1) == k_eq() && f.is_sql(index) {
+        let Result::Ok(first) = self::source::call(in f, index) else {
+            return Option::None;
+        };
+        if f.kind(first.end) == k_question() && f.kind(first.end +% 1) == k_semi() {
+            return Option::Some(Scalar { ty: SQL_I64, nullable: false });
+        }
+        return Option::None;
+    }
+    scalar(in f, index, inout widths)
+}
+
+pub fn captures(
+    in f: Source,
+    at: u64,
+    in sql: Slice[u8],
+    in places: Slice[Span],
+    inout widths: ChunkSeq[bool],
+) -> Result[ChunkSeq[Capture], ChunkSeq[u8]] {
+    let mut values = ChunkSeq::with_capacity[Capture](places.len());
+    for place in places {
+        let path = sql[place.start..place.end];
+        let Option::Some(ty) = place_type(in f, at, in path, inout widths) else {
+            return Result::Err(named(in "missing or untyped bind :", in path));
+        };
+        values.push(Capture { place, scalar: ty });
+    }
+    Result::Ok(values)
+}
+
+// TiledSeq exposes its length but not its reservation. A re-assignment
+// or an exclusive loan of the whole owner could replace the allocation.
+// Another checked fetch only appends. Check the whole enclosing scope,
+// since a loop can reach the same call again after a later statement.
+fn stable(in f: Source, local: u64, from: u64) -> bool {
+    let span = f.identifier(local);
+    let end = f.at(f.at(local).parent).mate;
+    let mut i = from;
+    while i < end && i < f.tokens.len() {
+        if f.is_sql(i) {
+            if let Result::Ok(other) = self::source::call(in f, i) {
+                i = other.end;
+                continue;
+            }
+        }
+        if ((f.kind(i +% 1) == k_eq() && f.kind(i -% 1) != k_dot())
+            || (f.kind(i -% 1) == k_inout() && f.kind(i +% 1) != k_dot()))
+            && f.same(i, local)
+            && binding(in f, i, in f.text.as_bytes()[span.start..span.end]) == Option::Some(local)
+        {
+            return false;
+        }
+        i = i +% 1;
+    }
+    true
+}
+
+fn allocation(in f: Source, call: Call) -> Option[Destination] {
+    let dest = f.identifier(call.dest);
+    let local = binding(in f, call.at, in f.text.as_bytes()[dest.start..dest.end])?;
+    if !f.word(local -% 1, in MUT) {
+        return Option::None;
+    }
+    let mut i = local +% 1;
+    if f.kind(i) == k_colon() {
+        i = i +% 1;
+        while i < call.at && f.kind(i) != k_eq() && f.kind(i) != k_semi() {
+            i = f.skip(i);
+        }
+    }
+    if f.kind(i) != k_eq() {
+        return Option::None;
+    }
+    i = i +% 1;
+    if !f.word(i, in SEQ) || f.kind(i +% 1) != k_colon_colon() || !f.word(i +% 2, in REGION_CTOR) {
+        return Option::None;
+    }
+    let args = i +% 3;
+    let name = args +% 1;
+    if f.kind(args) != k_l_bracket() || f.kind(name) != k_upper() || f.at(args).mate != name +% 1 {
+        return Option::None;
+    }
+    let ctor = f.skip(args);
+    if f.kind(ctor) != k_l_paren()
+        || f.kind(ctor +% 1) != k_in()
+        || !f.same(ctor +% 2, call.arena)
+        || f.kind(ctor +% 3) != k_comma()
+    {
+        return Option::None;
+    }
+    let capacity = ctor +% 4;
+    if !integer(in f, capacity).is_some() && f.kind(capacity) != k_upper() {
+        return Option::None;
+    }
+    let mut end = capacity +% 1;
+    if f.kind(end) == k_comma() {
+        end = end +% 1;
+    }
+    if f.kind(end) != k_r_paren() || f.kind(end +% 1) != k_semi() {
+        return Option::None;
+    }
+    if !stable(in f, local, end +% 2) {
+        return Option::None;
+    }
+    Option::Some(Destination { name, capacity })
+}
+
+fn field_matches(
+    in f: Source,
+    i: u64,
+    in query: Query,
+    expected: Field,
+    inout widths: ChunkSeq[bool],
+) -> bool {
+    let name = expected.name;
+    if !f.spells(i, in query.pool[name.start..name.end]) || f.kind(i +% 1) != k_colon() {
+        return false;
+    }
+    let Option::Some(declared) = scalar(in f, i +% 2, inout widths) else {
+        return false;
+    };
+    declared.ty == expected.ty && declared.nullable == expected.nullable
+}
+
+pub fn destination(
+    in f: Source,
+    call: Call,
+    in query: Query,
+    inout widths: ChunkSeq[bool],
+) -> Result[Destination, ChunkSeq[u8]] {
+    let Option::Some(dest) = allocation(in f, call) else {
+        return Result::Err(error(
+            in "expected mutable TiledSeq::with_region[Row] in the fetch arena with a fixed reservation"
+        ));
+    };
+    let Option::Some(body) = struct_body(in f, dest.name) else {
+        return Result::Err(error(in "expected a local output row declaration"));
+    };
+    let decl = body -% 2;
+    if f.kind(decl -% 1) != k_copy()
+        || f.kind(decl -% 2) != k_r_paren()
+        || integer(in f, decl -% 3) != Option::Some(TILE_WIDTH)
+        || f.kind(decl -% 4) != k_l_paren()
+        || !f.word(decl -% 5, in TILED)
+    {
+        return Result::Err(error(in "output must be a tiled(16) copy struct"));
+    }
+    let mut i = body +% 1;
+    let end = f.at(body).mate;
+    let mut has_hot = false;
+    for output in query.outputs.as_slice() {
+        if f.word(i, in "pub") {
+            i = i +% 1;
+        }
+        let hot = f.word(i, in HOT);
+        let fld = output.field;
+        if (!hot && !f.word(i, in COLD))
+            || (hot && (fld.nullable || fld.ty >= SQL_TEXT))
+            || !field_matches(in f, i +% 1, in query, fld, inout widths)
+        {
+            let mut message = error(in "output name, type or storage mismatch, expected ");
+            if fld.nullable || fld.ty >= SQL_TEXT {
+                message.extend(in "cold ".as_bytes());
+            }
+            message.extend(in query.pool[fld.name.start..fld.name.end]);
+            message.extend(in ": ".as_bytes());
+            describe(inout message, Scalar { ty: fld.ty, nullable: fld.nullable });
+            return Result::Err(message);
+        }
+        has_hot = has_hot || hot;
+        while i < end && f.kind(i) != k_comma() {
+            i = f.skip(i);
+        }
+        if f.kind(i) == k_comma() {
+            i = i +% 1;
+        }
+    }
+    if i != end || !has_hot {
+        return Result::Err(error(
+            in "output requires exactly the selected fields and at least one hot scalar"
+        ));
+    }
+    Result::Ok(dest)
+}

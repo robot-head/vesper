@@ -1,0 +1,243 @@
+//! Source spans in a mixed Forge module. The compiler lexer owns string,
+//! comment and delimiter recognition. Keep only significant tokens and
+//! their enclosing groups so lookups cannot cross sibling scopes.
+use @vesper/front::diag::diags_new;
+use @vesper/front::kinds::{
+    k_at,
+    k_comma,
+    k_dot,
+    k_eof,
+    k_error,
+    k_in,
+    k_inout,
+    k_l_brace,
+    k_l_bracket,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_r_bracket,
+    k_r_paren,
+    k_string,
+    k_upper,
+};
+use @vesper/front::lex::{lex_raw, token_count, token_end, token_kind, token_start, trivia_kind};
+use @vesper/quarry::compile::Span;
+use self::{MAX_SOURCE, diagnostic, error};
+
+pub const ROOT: u64 = 18446744073709551615;
+pub const RAW_IDENT: Str = "r#";
+const SQL: Str = "sql";
+const FETCH: Str = "fetch_into_tiles";
+const CALL_ERROR: Str = "expected @sql(string literal).fetch_into_tiles[P](in arena, inout rows)";
+const UNBALANCED: Str = "unbalanced source delimiters";
+const MAX_TOKENS: u64 = 65536;
+
+pub copy struct Token {
+    pub kind: u8,
+    pub span: Span,
+    pub parent: u64,
+    pub mate: u64,
+}
+
+pub struct Source {
+    pub text: String,
+    pub tokens: ChunkSeq[Token],
+    // Most scans only inspect the kind. Keep those reads contiguous and
+    // avoid copying spans and delimiter links for every token in a file.
+    kinds: ChunkSeq[u8],
+}
+
+pub fn opens(k: u8) -> bool {
+    k == k_l_brace() || k == k_l_bracket() || k == k_l_paren()
+}
+
+fn closes(k: u8) -> bool {
+    k == k_r_brace() || k == k_r_bracket() || k == k_r_paren()
+}
+
+fn balanced(k: u8, end: u8) -> bool {
+    (k == k_l_brace() && end == k_r_brace())
+        || (k == k_l_bracket() && end == k_r_bracket())
+        || (k == k_l_paren() && end == k_r_paren())
+}
+
+pub fn tokenize(sink text: String) -> Result[Source, ChunkSeq[u8]] {
+    if text.len() > MAX_SOURCE {
+        return Result::Err(error(in "source byte limit"));
+    }
+    let mut diags = diags_new();
+    let tokens = lex_raw(in text.as_bytes(), inout diags);
+    let size = token_count(in tokens);
+    let capacity = if size > MAX_TOKENS { MAX_TOKENS } else { size };
+    let mut items = ChunkSeq::with_capacity[Token](capacity);
+    let mut kinds = ChunkSeq::with_capacity[u8](capacity);
+    let mut parent = ROOT;
+    for i in 0..size {
+        let kind = token_kind(in tokens, i);
+        if trivia_kind(kind) || kind == k_eof() {
+            continue;
+        }
+        let start = token_start(in tokens, i);
+        if kind == k_error() {
+            return Result::Err(diagnostic(
+                in text.as_bytes(),
+                start,
+                in "invalid source token".as_bytes(),
+            ));
+        }
+        if items.len() == MAX_TOKENS {
+            return Result::Err(error(in "source token limit"));
+        }
+        let index = items.len();
+        let span = Span { start, end: token_end(in tokens, i) };
+        let mut mate = ROOT;
+        if closes(kind) {
+            let Option::Some(open) = items.try_get(parent) else {
+                return Result::Err(diagnostic(in text.as_bytes(), start, in UNBALANCED.as_bytes()));
+            };
+            if !balanced(open.kind, kind) {
+                return Result::Err(diagnostic(in text.as_bytes(), start, in UNBALANCED.as_bytes()));
+            }
+            mate = parent;
+            items.try_set(
+                parent,
+                Token { kind: open.kind, span: open.span, parent: open.parent, mate: index },
+            );
+            parent = open.parent;
+        }
+        items.push(Token { kind, span, parent, mate });
+        kinds.push(kind);
+        if opens(kind) {
+            parent = index;
+        }
+    }
+    if parent != ROOT {
+        return Result::Err(error(in UNBALANCED));
+    }
+    Result::Ok(Source { text, tokens: items, kinds })
+}
+
+impl Source {
+    pub fn at(in self, i: u64) -> Token {
+        if let Option::Some(t) = self.tokens.try_get(i) {
+            return t;
+        }
+        let end = self.text.len();
+        Token { kind: k_eof(), span: Span { start: end, end }, parent: ROOT, mate: ROOT }
+    }
+
+    pub fn kind(in self, i: u64) -> u8 {
+        match self.kinds.try_get(i) {
+            Option::Some(k) => k,
+            Option::None => k_eof(),
+        }
+    }
+
+    pub fn word(in self, i: u64, in target: Str) -> bool {
+        let s = self.at(i).span;
+        self.text.as_bytes()[s.start..s.end].eq(in target.as_bytes())
+    }
+
+    // The lexer includes r# in the source span but not in the name
+    // interned by the compiler. Match SQL and shadowing by that name.
+    pub fn identifier(in self, i: u64) -> Span {
+        let t = self.at(i);
+        let s = t.span;
+        if t.kind == k_lower()
+            && s.end -% s.start > RAW_IDENT.len()
+            && self.text.as_bytes()[s.start..s.start +% RAW_IDENT.len()].eq(in RAW_IDENT.as_bytes())
+        {
+            return Span { start: s.start +% RAW_IDENT.len(), end: s.end };
+        }
+        s
+    }
+
+    pub fn spells(in self, i: u64, in name: Slice[u8]) -> bool {
+        let s = self.identifier(i);
+        self.text.as_bytes()[s.start..s.end].eq(in name)
+    }
+
+    pub fn same(in self, i: u64, j: u64) -> bool {
+        let s = self.identifier(j);
+        self.spells(i, in self.text.as_bytes()[s.start..s.end])
+    }
+
+    pub fn append(in self, i: u64, inout dest: ChunkSeq[u8]) {
+        let s = self.at(i).span;
+        dest.extend(in self.text.as_bytes()[s.start..s.end]);
+    }
+
+    pub fn skip(in self, i: u64) -> u64 {
+        let t = self.at(i);
+        if opens(t.kind) { t.mate +% 1 } else { i +% 1 }
+    }
+
+    pub fn is_sql(in self, i: u64) -> bool {
+        self.kind(i) == k_at() && self.word(i +% 1, in SQL) && self.kind(i +% 2) == k_l_paren()
+    }
+}
+
+pub copy struct Call {
+    pub at: u64,
+    pub literal: Span,
+    pub profile: u64,
+    pub arena: u64,
+    pub dest: u64,
+    pub end: u64,
+}
+
+fn eat(in file: Source, inout i: u64, k: u8) -> bool {
+    if file.kind(i) != k {
+        return false;
+    }
+    i = i +% 1;
+    true
+}
+
+pub fn call(in file: Source, at: u64) -> Result[Call, ChunkSeq[u8]] {
+    let mut i = at +% 1;
+    if !file.word(i, in SQL) {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    i = i +% 1;
+    if !eat(in file, inout i, k_l_paren()) || file.kind(i) != k_string() {
+        return Result::Err(error(in "expected one SQL string literal"));
+    }
+    let literal = file.at(i).span;
+    i = i +% 1;
+    eat(in file, inout i, k_comma());
+    if !eat(in file, inout i, k_r_paren())
+        || !eat(in file, inout i, k_dot())
+        || !file.word(i, in FETCH)
+    {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    i = i +% 1;
+    if !eat(in file, inout i, k_l_bracket()) {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    let profile = i;
+    if !eat(in file, inout i, k_upper())
+        || !eat(in file, inout i, k_r_bracket())
+        || !eat(in file, inout i, k_l_paren())
+        || !eat(in file, inout i, k_in())
+    {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    let arena = i;
+    if !eat(in file, inout i, k_lower())
+        || !eat(in file, inout i, k_comma())
+        || !eat(in file, inout i, k_inout())
+    {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    let dest = i;
+    if !eat(in file, inout i, k_lower()) {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    eat(in file, inout i, k_comma());
+    if !eat(in file, inout i, k_r_paren()) {
+        return Result::Err(error(in CALL_ERROR));
+    }
+    Result::Ok(Call { at, literal, profile, arena, dest, end: i })
+}

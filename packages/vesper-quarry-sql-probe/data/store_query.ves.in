@@ -1,0 +1,52 @@
+//! A query over an immutable Quarry snapshot. The store interaction stays
+//! in the caller, outside this region and the BufferPool handler.
+use @vesper/sql::{DbError, InlineStr, compare_text, empty_text, sql_text};
+use @vesper/sql-pax::{BufferPool, Snapshot, fix_count, pin_count, with_buffer_pool};
+
+pub const TENANT: u64 = 7;
+pub const BUYER: Str = "buyer";
+pub const ROWS: u64 = 30;
+
+tiled(16) copy struct Revenue {
+    hot order_id: u64,
+    hot total_cents: i64,
+    cold label: Option[InlineStr[32]],
+}
+
+fn revenue[P: IsaProfile](who: u64, minimum: i64) -> Result[(i64, u64), DbError]
+    eff [BufferPool, Isa[P]] {
+    Region::scoped(128 .kib(), |cap arena| {
+        let mut rows = TiledSeq::with_region[Revenue](in arena, ROWS);
+        let sum = @sql(
+            r#"SELECT o.order_id, o.total_cents, a.label
+                 FROM orders o INNER JOIN orgs a ON o.org_id = a.id
+                WHERE o.org_id = :who AND o.total_cents >= :minimum"#
+        ).fetch_into_tiles[P](in arena, inout rows)?;
+        let mut valid = true;
+        for i in 0..rows.len() {
+            let row = rows.get(i);
+            if row.order_id % 2 != 0 || row.total_cents < minimum
+                || compare_text(row.label.unwrap_or(empty_text()), sql_text(in BUYER).unwrap_or(empty_text())) != 0
+            {
+                valid = false;
+            }
+        }
+        if valid { Ok((sum, rows.len())) } else { Result::Err(DbError::SqlInvalidColumns) }
+    })
+}
+
+pub fn query(sink pool: Snapshot) -> (Result[(i64, u64), DbError], Snapshot) {
+    with_buffer_pool(sink pool, || {
+        if Isa::supported[Baseline128]() {
+            revenue[Baseline128](TENANT, 10)
+        } else {
+            Result::Err(DbError::SqlUnsupportedIsa)
+        }
+    })
+}
+
+pub fn check_rows(sink pool: Snapshot, sum: i64, count: u64) -> bool {
+    let (answer, frames) = query(sink pool);
+    answer == Result::Ok((sum, count)) && pin_count(in frames) == 0
+        && (count == 0 || fix_count(in frames) > 2)
+}

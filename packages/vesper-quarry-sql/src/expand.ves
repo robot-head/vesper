@@ -1,0 +1,532 @@
+//! Expansion is atomic for a source module. An error discards all edits.
+use @vesper/ast::text::try_decode_string;
+use @vesper/front::kinds::{
+    k_colon,
+    k_eq,
+    k_l_brace,
+    k_l_paren,
+    k_let,
+    k_lower,
+    k_pipe,
+    k_question,
+    k_r_brace,
+    k_r_paren,
+    k_semi,
+};
+use @vesper/quarry::compile::{compile_sql, sql_parameters};
+use @vesper/quarry::sql::{SqlCatalog, sql_declare, sql_default_limits, sql_params};
+use @vesper/sql-contract::MAX_ORIGINS;
+use @vesper/sql-contract::origins::{ROW, write_row};
+use self::{MAX_OUTPUT, diagnostic, error};
+use self::layout::{I64_NAME, captures, destination, summary_count};
+use self::operator::emit;
+use self::source::{Call, Source, call, tokenize};
+use self::writer::{Context, writer};
+
+const MAX_CALLS: u64 = 64;
+const REGION: Str = "region";
+const REGION_TYPE: Str = "Region";
+const SCOPED: Str = "scoped";
+const CAP: Str = "cap";
+
+// Check one invocation against the tokenized module and offline catalog.
+// The width edits accumulate across calls sharing a declaration.
+pub fn check_call(
+    in file: Source,
+    at: u64,
+    in catalog: SqlCatalog,
+    inout widths: ChunkSeq[bool],
+) -> Result[Context, ChunkSeq[u8]] {
+    if !file.is_sql(at) {
+        return Result::Err(error(in "expected @sql invocation"));
+    }
+    let c = call(in file, at)?;
+    widths.resize(file.tokens.len(), false);
+    let limits = sql_default_limits();
+    let mut sql = String::new();
+    if !try_decode_string(in file.text, c.literal.start, c.literal.end, inout sql) {
+        return Result::Err(error(in "invalid SQL string literal"));
+    }
+    let names = sql_parameters(in sql.as_bytes(), limits)?;
+    let binds = captures(in file, c.at, in sql.as_bytes(), in names.as_slice(), inout widths)?;
+    let mut params = sql_params();
+    for bind in binds.as_slice() {
+        let place = bind.place;
+        sql_declare(
+            inout params,
+            in sql.as_bytes()[place.start..place.end],
+            bind.scalar.ty,
+            bind.scalar.nullable,
+        );
+    }
+    let query = match compile_sql(in catalog, in sql.as_bytes(), in params, limits) {
+        Result::Ok(query) => query,
+        Result::Err(reason) => {
+            let mut message = reason;
+            let mut first = true;
+            for bind in binds.as_slice() {
+                if first {
+                    message.extend(in " (binds ".as_bytes());
+                    first = false;
+                } else {
+                    message.extend(in ", ".as_bytes());
+                }
+                message.extend(in ":".as_bytes());
+                message.extend(in sql.as_bytes()[bind.place.start..bind.place.end]);
+                message.extend(in " as ".as_bytes());
+                self::layout::describe(inout message, bind.scalar);
+            }
+            if !binds.is_empty() {
+                message.extend(in ")".as_bytes());
+            }
+            return Result::Err(message);
+        },
+    };
+    let dest = destination(in file, c, in query, inout widths)?;
+    for relation in query.relations.as_slice() {
+        let s = relation.table;
+        if file.spells(c.dest, in query.pool[s.start..s.end]) {
+            return Result::Err(error(in "input and output must be distinct"));
+        }
+    }
+    let order = self::schedule::join_order(in query);
+    let (used, sources) = self::schedule::project_scans(in query);
+    Result::Ok(Context { call: c, dest, sql, binds, query, order, used, sources })
+}
+
+fn region_body(in file: Source, c: Call) -> bool {
+    let body = file.at(c.at).parent;
+    if file.kind(body) != k_l_brace() {
+        return false;
+    }
+    if file.kind(body -% 1) == k_r_paren() {
+        let args = file.at(body -% 1).mate;
+        return file.word(args -% 2, in REGION) && file.same(args -% 1, c.arena);
+    }
+    let args = file.at(body).parent;
+    file.kind(body -% 1) == k_pipe()
+        && file.same(body -% 2, c.arena)
+        && file.word(body -% 3, in CAP)
+        && file.kind(body -% 4) == k_pipe()
+        && file.kind(args) == k_l_paren()
+        && file.word(args -% 1, in SCOPED)
+        && file.word(args -% 3, in REGION_TYPE)
+}
+
+// A question mark cannot return through a Vesper region. When the
+// manuscript's let-binding is the whole statement, propagate an error
+// as the value of the enclosing region instead. The success arm owns
+// precisely the lexical tail of that block.
+fn try_binding(in file: Source, c: Call) -> Option[u64] {
+    if file.kind(c.end) != k_question()
+        || file.kind(c.end +% 1) != k_semi()
+        || file.kind(c.at -% 1) != k_eq()
+        || !region_body(in file, c)
+    {
+        return Option::None;
+    }
+    let mut name = c.at -% 2;
+    if file.word(name, in I64_NAME) && file.kind(name -% 1) == k_colon() {
+        name = name -% 2;
+    }
+    if file.kind(name) == k_lower() && file.kind(name -% 1) == k_let() {
+        Option::Some(name)
+    } else {
+        Option::None
+    }
+}
+
+// Token-index edits leave all other source bytes untouched. Resolve every
+// call before emitting the file, since its row declaration can appear on
+// either side of the call or be shared by several calls.
+struct Edit {
+    start: u64,
+    end: u64,
+    code: ChunkSeq[u8],
+}
+
+pub struct Expansion {
+    pub code: ChunkSeq[u8],
+    pub origins: ChunkSeq[u8],
+}
+
+// Record the source of every byte as it is emitted. A width annotation
+// removes bytes. The closing arms of a propagated error insert bytes
+// without consuming any of the caller's closing brace.
+fn piece(
+    inout result: Expansion,
+    start: u64,
+    end: u64,
+    in text: Slice[u8],
+    copied: bool,
+) -> Result[Unit, ChunkSeq[u8]] {
+    if start == end && text.is_empty() {
+        return Result::Ok(());
+    }
+    let at = result.origins.len();
+    let next = at +% ROW;
+    if next > MAX_ORIGINS || result.code.len() +% text.len() > MAX_OUTPUT {
+        return Result::Err(error(in "expansion byte limit"));
+    }
+    result.origins.resize(next, 0);
+    let offset = result.code.len();
+    result.code.extend(in text);
+    if !write_row(inout result.origins[at..next], offset, result.code.len(), start, end, copied) {
+        return Result::Err(error(in "invalid expansion span"));
+    }
+    Result::Ok(())
+}
+
+fn apply(
+    in file: Source,
+    in edits: Slice[Edit],
+    in widths: Slice[bool],
+) -> Result[Expansion, ChunkSeq[u8]] {
+    let mut size = file.text.len();
+    for edit in edits {
+        size = size +% edit.code.len();
+    }
+    let mut result = Expansion {
+        code: ChunkSeq::with_capacity[u8](size),
+        origins: ChunkSeq::new[u8](),
+    };
+    let mut start: u64 = 0;
+    let mut i: u64 = 0;
+    for edit in edits {
+        while i < edit.start {
+            if widths.try_get(i) == Option::Some(true) {
+                let open = file.at(i).span.start;
+                let end = file.at(file.at(i).mate).span.end;
+                piece(inout result, start, open, in file.text.as_bytes()[start..open], true)?;
+                piece(inout result, open, end, in "".as_bytes(), false)?;
+                start = end;
+            }
+            i = i +% 1;
+        }
+        let pos = file.at(edit.start).span.start;
+        piece(inout result, start, pos, in file.text.as_bytes()[start..pos], true)?;
+        start = if edit.start == edit.end {
+            pos
+        } else {
+            file.at(edit.end -% 1).span.end
+        };
+        piece(inout result, pos, start, in edit.code.as_slice(), false)?;
+        i = edit.end;
+    }
+    Result::Ok(result)
+}
+
+pub fn expand(sink text: String, in catalog: SqlCatalog) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+    let result = expand_mapped(sink text, in catalog)?;
+    Result::Ok(result.code)
+}
+
+pub fn expand_mapped(sink text: String, in catalog: SqlCatalog) -> Result[Expansion, ChunkSeq[u8]] {
+    let file = tokenize(sink text)?;
+    let mut edits = ChunkSeq::new[Edit]();
+    let mut widths = ChunkSeq::new[bool]();
+    let mut close = ChunkSeq::new[u64]();
+    let mut total: u64 = 0;
+    let mut count: u64 = 0;
+    let mut i: u64 = 0;
+    while i < file.tokens.len() {
+        if !close.is_empty() && file.kind(i) == k_r_brace() {
+            while !close.is_empty() && close.try_get(close.len() -% 1) == Option::Some(i) {
+                let mut close_arms = ChunkSeq::new[u8]();
+                close_arms.extend(in "\n}\n}\n".as_bytes());
+                edits.push(sink Edit { start: i, end: i, code: close_arms });
+                close.pop();
+            }
+        }
+        if !file.is_sql(i) {
+            i = i +% 1;
+            continue;
+        }
+        count = count +% 1;
+        if count > MAX_CALLS {
+            return Result::Err(error(in "SQL call limit"));
+        }
+        let pos = file.at(i).span.start;
+        let ctx = match check_call(in file, i, in catalog, inout widths) {
+            Result::Ok(ctx) => ctx,
+            Result::Err(msg) =>
+                return Result::Err(diagnostic(in file.text.as_bytes(), pos, in msg.as_slice())),
+        };
+        let c = ctx.call;
+        let mut w = writer(in file, in ctx);
+        let binding = try_binding(in file, c);
+        let mut start = i;
+        if let Option::Some(name) = binding {
+            start = name -% 1;
+            w.text(in "let $result = ");
+        }
+        emit(inout w, in file, in ctx);
+        if !w.problem.is_empty() {
+            return Result::Err(diagnostic(in file.text.as_bytes(), pos, in w.problem.as_slice()));
+        }
+        i = c.end;
+        if let Option::Some(name) = binding {
+            w.text(
+                in ";\nmatch $result {\nResult::Err($reason) => Result::Err($reason),\nResult::Ok("
+            );
+            w.token(in file, name);
+            w.put(in ") => {\n");
+            close.push(file.at(file.at(c.at).parent).mate);
+            i = i +% 2;
+        }
+        total = total +% w.code.len();
+        if total > MAX_OUTPUT {
+            return Result::Err(error(in "expansion byte limit"));
+        }
+        edits.push(sink Edit { start, end: i, code: w.code });
+        if let Option::Some(name) = binding {
+            if let Option::Some(at) = summary_count(in file, c, ctx.dest, name) {
+                let mut code = ChunkSeq::new[u8]();
+                code.extend(in "wrapping_u32(".as_bytes());
+                let end = file.skip(at +% 3);
+                code.extend(
+                    in file.text.as_bytes()[file.at(at).span.start..file.at(end -% 1).span.end]
+                );
+                code.extend(in ")".as_bytes());
+                edits.push(sink Edit { start: at, end, code });
+                i = end;
+            }
+        }
+    }
+    if count == 0 {
+        return Result::Err(error(in "source has no @sql invocation"));
+    }
+    edits.push(sink Edit { start: i, end: i, code: ChunkSeq::new[u8]() });
+    if !close.is_empty() {
+        return Result::Err(error(in "unclosed expansion"));
+    }
+    apply(in file, in edits.as_slice(), in widths.as_slice())
+}
+
+test {
+    fn compile_example(
+        in fields: Str,
+        in statement: Str,
+        in setup: Str,
+    ) -> Result[ChunkSeq[u8], ChunkSeq[u8]] {
+        let mut catalog = @vesper/quarry::sql::sql_catalog(0);
+        let ddl = "CREATE TABLE t(id U64 NOT NULL, n I64, note TEXT, ok BOOL NOT NULL)";
+        @vesper/quarry::sql::sql_migrate(
+            inout catalog,
+            0,
+            in ddl.as_bytes(),
+            sql_default_limits(),
+        )?;
+        let mut source = String::new();
+        source.push_str(in "struct Grant { id: u64 }\nstruct Auth { grant: Grant }\n");
+        source.push_str(in "struct Other { s: InlineStr[32] }\n");
+        source.push_str(in "fn scan[P: IsaProfile](auth: Auth, cutoff: i64) {\n");
+        source.push_str(
+            in "region r(4096) { let mut rows = TiledSeq::with_region[Row](in r, 16);\n"
+        );
+        source.push_str(in setup);
+        source.push_str(in "let hits = @sql(\"");
+        source.push_str(in statement);
+        source.push_str(in "\").fetch_into_tiles[P](in r, inout rows)?; Result::Ok(hits) } }\n");
+        source.push_str(in "tiled(16) copy struct Row { ");
+        source.push_str(in fields);
+        source.push_str(in " }\nconst LOWEST: u64 = 1;\n");
+        expand(sink source, in catalog)
+    }
+
+    fn has(in text: Slice[u8], in part: Str) -> bool {
+        if text.len() < part.len() {
+            return false;
+        }
+        for i in 0..=(text.len() -% part.len()) {
+            if text[i..(i +% part.len())].eq(in part.as_bytes()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn test_compound_mask() -> bool {
+        let sql = "SELECT id FROM t WHERE NOT (id < :auth.grant.id OR (id > :auth.grant.id AND id = id))";
+        let Result::Ok(code) = compile_example(in "hot id: u64", in sql, in "") else {
+            return false;
+        };
+        let text = code.as_slice();
+        has(in text, in ".simd_lt(")
+            && has(in text, in ".simd_gt(")
+            && has(in text, in ".simd_eq(")
+            && has(in text, in "_bits ^ ")
+            && has(in text, in " | qsql")
+            && !has(in text, in "_kept")
+    }
+
+    fn test_shared_projection() -> bool {
+        let sql = "SELECT a.id, b.note FROM t a LEFT JOIN t b ON a.id = b.id WHERE a.ok";
+        let fields = "hot id: u64, cold note: Option[InlineStr[32]]";
+        let Result::Ok(code) = compile_example(in fields, in sql, in "") else {
+            return false;
+        };
+        let text = code.as_slice();
+        has(in text, in "t.id.as_slice()")
+            && has(in text, in "t.note.as_slice()")
+            && has(in text, in "t.ok.as_slice()")
+            && !has(in text, in "t.n.as_slice()")
+            && has(in text, in "_size1 = qsql")
+            && !has(in text, in "_col4")
+            && !has(in text, in "_col6")
+    }
+
+    fn test_error_location() -> bool {
+        let before = "// statement\n/* π */ ";
+        let text = diagnostic(in before.as_bytes(), before.len(), in "bad query".as_bytes());
+        has(in text.as_slice(), in "(line 2, column 9): bad query")
+    }
+
+    fn test_explains_types() -> bool {
+        let Result::Err(param) = compile_example(
+            in "hot id: u64",
+            in "SELECT id FROM t WHERE id = :cutoff",
+            in "",
+        ) else {
+            return false;
+        };
+        let Result::Err(row) = compile_example(
+            in "hot id: u64, cold n: i64",
+            in "SELECT id, n FROM t",
+            in "",
+        ) else {
+            return false;
+        };
+        has(in param.as_slice(), in ":cutoff as i64")
+            && has(in row.as_slice(), in "expected cold n: Option[i64]")
+    }
+
+    fn test_mixed_filters_and_pruning() -> bool {
+        let fields = "hot id: u64, cold note: Option[InlineStr[32]]";
+        let sql = "SELECT id, note FROM t WHERE id = :auth.grant.id AND (n >= :cutoff OR n IS NULL)";
+        let setup = "// @sql(\"SELECT hidden FROM missing\")\nlet s = \"@sql(ignored)\";\n";
+        let Result::Ok(code) = compile_example(in fields, in sql, in setup) else {
+            return false;
+        };
+        let text = code.as_slice();
+        has(in text, in "VVec::load_masked(")
+            && has(in text, in ".simd_eq(")
+            && has(in text, in "@vesper/sql::sql_or(")
+            && has(in text, in " = auth.grant.id;")
+            && has(in text, in "Result::Ok(hits) => {")
+            && has(in text, in "cold note: Option[InlineStr]")
+            && has(in text, in "Other { s: InlineStr[32]")
+            && has(in text, in "@sql(ignored)")
+            && has(in text, in "// @sql(")
+            && !has(in text, in "t.ok")
+            && !has(in text, in "ChunkSeq::")
+    }
+
+    // @case bad_sql("hot id: u64", "SELECT FROM t")
+    // @case unknown_column("hot id: u64", "SELECT other AS id FROM t")
+    // @case missing_bind("hot id: u64", "SELECT id FROM t WHERE id = :absent")
+    // @case unknown_field("hot id: u64", "SELECT id FROM t WHERE id = :auth.grant.wrong")
+    // @case wrong_bind("hot id: u64", "SELECT id FROM t WHERE id = :cutoff")
+    // @case wrong_constant("hot id: u64", "SELECT id FROM t WHERE n = :LOWEST")
+    // @case wrong_name("hot key: u64", "SELECT id FROM t")
+    // @case wrong_type("hot id: i64", "SELECT id FROM t")
+    // @case wrong_order("hot ok: bool, hot id: u64", "SELECT id, ok FROM t")
+    // @case extra_column("hot id: u64, hot ok: bool", "SELECT id FROM t")
+    // @case missing_column("hot id: u64", "SELECT id, ok FROM t")
+    // @case outer_null("hot id: u64, hot x: u64", "SELECT a.id, b.id AS x FROM t a LEFT JOIN t b ON a.id = b.id")
+    // @case nullable_hot("hot id: u64, hot n: Option[i64]", "SELECT id, n FROM t")
+    // @case narrow("hot id: u64, cold note: Option[InlineStr[8]]", "SELECT id, note FROM t")
+    // @case no_hot("cold id: u64", "SELECT id FROM t")
+    // @case wide_text("hot id: u64, cold s: InlineStr", "SELECT id, '123456789012345678901234567890123' AS s FROM t")
+    fn test_invalid_sql(in fields: Str, in sql: Str) -> bool {
+        match compile_example(in fields, in sql, in "") {
+            Result::Err(message) => has(in message.as_slice(), in "@sql at byte"),
+            Result::Ok(_) => false,
+        }
+    }
+
+    fn test_constant_and_initializer() -> bool {
+        let sql = "SELECT id FROM t WHERE id >= :LOWEST AND id >= :hits";
+        let Result::Ok(code) = compile_example(
+            in "hot id: u64",
+            in sql,
+            in "let hits = 2u64;\n",
+        ) else {
+            return false;
+        };
+        has(in code.as_slice(), in " = LOWEST;") && has(in code.as_slice(), in " = hits;")
+    }
+
+    fn test_only_a_successful_fetch_is_a_scalar_bind() -> bool {
+        let fields = "hot id: u64";
+        let sql = "SELECT id FROM t WHERE :previous > 0";
+        let value = "let previous = @sql(\"SELECT id FROM t\").fetch_into_tiles[P](in r, inout rows)?;";
+        let result = "let previous = @sql(\"SELECT id FROM t\").fetch_into_tiles[P](in r, inout rows);";
+        let Result::Ok(code) = compile_example(in fields, in sql, in value) else {
+            return false;
+        };
+        let Result::Err(why) = compile_example(in fields, in sql, in result) else {
+            return false;
+        };
+        has(in code.as_slice(), in " = previous;")
+            && has(in why.as_slice(), in "missing or untyped bind :previous")
+    }
+
+    fn test_bind_shadowing() -> bool {
+        let sql = "SELECT id FROM t WHERE id = :cutoff";
+        let fields = "hot id: u64";
+        let outer = compile_example(in fields, in sql, in "{ let cutoff = 1u64; }\n");
+        let local = compile_example(in fields, in sql, in "let cutoff = 1u64;\n");
+        match outer {
+            Result::Err(_) => match local {
+                Result::Ok(_) => true,
+                Result::Err(_) => false,
+            },
+            Result::Ok(_) => false,
+        }
+    }
+
+    // @case replace("rows = TiledSeq::with_region[Row](in r, 1);")
+    // @case raw_replace("r#rows = TiledSeq::with_region[Row](in r, 1);")
+    // @case swap("swap(inout rows, inout spare);")
+    // @case lent("replace_rows(inout rows);")
+    fn test_replaced_owner(in setup: Str) -> bool {
+        match compile_example(in "hot id: u64", in "SELECT id FROM t", in setup) {
+            Result::Err(reason) => has(in reason.as_slice(), in "fixed reservation"),
+            Result::Ok(_) => false,
+        }
+    }
+
+    // @case fits("u32", "1024", true)
+    // @case too_many("u32", "4294967296", false)
+    // @case unproven("u32", "RESERVATION", false)
+    // @case native_length("u64", "1024", false)
+    fn test_bounded_count(in ty: Str, in size: Str, narrow: bool) -> bool {
+        let mut catalog = @vesper/quarry::sql::sql_catalog(0);
+        let ddl = "CREATE TABLE t(id U64 NOT NULL)";
+        let Result::Ok(_) = @vesper/quarry::sql::sql_migrate(
+            inout catalog,
+            0,
+            in ddl.as_bytes(),
+            sql_default_limits(),
+        ) else {
+            return false;
+        };
+        let mut source = String::new();
+        source.push_str(in "tiled(16) copy struct R { hot id: u64 }\n");
+        source.push_str(in "fn run[P: IsaProfile]() -> Result[(i64, ");
+        source.push_str(in ty);
+        source.push_str(in "), DbError] eff [Isa[P]] { Region::scoped(128.kib(), |cap r| {\n");
+        source.push_str(in "let mut rows = TiledSeq::with_region[R](in r, ");
+        source.push_str(in size);
+        source.push_str(
+            in "); let n = @sql(\"SELECT id FROM t\").fetch_into_tiles[P](in r, inout rows)?;\n"
+        );
+        source.push_str(in "Ok((n, rows.len())) }) }");
+        let Result::Ok(code) = expand(sink source, in catalog) else {
+            return false;
+        };
+        has(in code.as_slice(), in "Ok((n, wrapping_u32(rows.len())))") == narrow
+            && has(in code.as_slice(), in "Ok((n, rows.len()))") != narrow
+    }
+}

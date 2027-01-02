@@ -1,0 +1,148 @@
+//! Left-deep joins store positions only. The unmatched marker is outside
+//! every valid column. Each ON runs before null extension. WHERE filters
+//! run afterwards and cannot turn a matched row back into an unmatched one.
+use @vesper/quarry::compile::{JOIN_FULL, JOIN_LEFT, JOIN_RIGHT, Relation};
+use @vesper/quarry::sql::sql_default_limits;
+use self::expr::guard;
+use self::scan::rows;
+use self::source::Source;
+use self::writer::{Context, Writer};
+
+const MISSING: u64 = 18446744073709551615;
+
+fn absent(inout w: Writer, i: u64) {
+    w.template(in "let $row#: u64 = ", i);
+    w.number(MISSING);
+    w.put(in ";\n");
+}
+
+// Opens one loop per previously matched tuple. The caller closes it.
+pub fn tuples(inout w: Writer, in ctx: Context, stage: u64) {
+    let stride = stage +% 1;
+    w.template(in "let mut $offset# = 0u64;\nwhile $offset# < $positions#.len() {\n", stage);
+    for i in 0..stride {
+        w.template(in "let $row# = ", ctx.order.try_get(i).unwrap_or(i));
+        w.template(in "$positions#.try_get($offset# +% ", stage);
+        w.number(i);
+        w.put(in ").unwrap_or(");
+        w.number(MISSING);
+        w.put(in ");\n");
+    }
+    // Advance before a residual predicate can skip this tuple.
+    w.template(in "$offset# = $offset# +% ", stage);
+    w.number(stride);
+    w.put(in ";\n");
+}
+
+fn append(inout w: Writer, in ctx: Context, stage: u64, rel: Relation) {
+    for j in rel.filters.start..rel.filters.end {
+        guard(inout w, in ctx, ctx.query.conditions.try_get(j).unwrap_or(0));
+    }
+    let stride = stage +% 1;
+    w.template(in "if $positions#.len() >= ", stage);
+    w.number(sql_default_limits().intermediate_rows *% stride);
+    w.put(in " { ");
+    w.runtime_error(in "SqlWorkLimit");
+    w.put(in "break; }\n");
+    w.template(in "if !$positions#.try_reserve_exact(", stage);
+    w.number(stride);
+    w.put(in ") { ");
+    w.runtime_error(in "SqlScratchFull");
+    w.put(in "break; }\n");
+    for j in 0..stride {
+        w.template(in "$positions#.push(", stage);
+        w.template(in "$row#);\n", ctx.order.try_get(j).unwrap_or(j));
+    }
+}
+
+fn record_match(inout w: Writer, stage: u64) {
+    w.template(in "let $old = $seen#.try_get($tile#).unwrap_or(0);\n", stage);
+    w.template(in "$seen#.try_set($tile#, $old | ", stage);
+    w.bit(stage);
+    w.put(in ");\n");
+}
+
+fn join(inout w: Writer, in file: Source, in ctx: Context, i: u64, rel: Relation) {
+    let Option::Some(on) = rel.on else {
+        w.fail(in "missing join condition");
+        return;
+    };
+    let left = rel.kind == JOIN_LEFT || rel.kind == JOIN_FULL;
+    let right = rel.kind == JOIN_RIGHT || rel.kind == JOIN_FULL;
+    w.template(in "let mut $positions# = ", i);
+    w.token(in file, ctx.call.arena);
+    w.put(in ".seq[u64]();\n");
+    if right {
+        w.template(in "let mut $seen# = ", i);
+        w.token(in file, ctx.call.arena);
+        w.put(in ".seq[u64]();\n");
+        w.template(in "if $error.is_none() && !$seen#.try_reserve_exact($masks#.len()) { ", i);
+        w.runtime_error(in "SqlScratchFull");
+        w.put(in "}\n");
+    }
+    w.text(in "if $error.is_none() {\n");
+    if right {
+        w.template(in "for _ in 0..$masks#.len() { $seen#.push(0); }\n", i);
+    }
+    if i == 1 {
+        rows(inout w, 0, false);
+    } else {
+        tuples(inout w, in ctx, i -% 1);
+    }
+    w.text(in "if $error.is_some() { break; }\n");
+    if left {
+        w.text(in "let mut $matched = false;\n");
+    }
+    rows(inout w, ctx.order.try_get(i).unwrap_or(i), false);
+    w.text(in "if $error.is_some() { break; }\nif $budget == 0 { ");
+    w.runtime_error(in "SqlWorkLimit");
+    w.text(in "break; }\n$budget = $budget -% 1;\n");
+    guard(inout w, in ctx, on);
+    if left {
+        w.text(in "$matched = true;\n");
+    }
+    if right {
+        record_match(inout w, i);
+    }
+    append(inout w, in ctx, i, rel);
+    w.put(in "}\n}\n");
+    if left {
+        w.text(in "if !$matched && $error.is_none() {\n");
+        absent(inout w, i);
+        append(inout w, in ctx, i, rel);
+        w.put(in "}\n");
+    }
+    w.put(in "}\n");
+    if i == 1 {
+        w.put(in "}\n");
+    }
+    if right {
+        rows(inout w, i, true);
+        w.text(in "if $error.is_some() { break; }\n");
+        for j in 0..i {
+            absent(inout w, j);
+        }
+        append(inout w, in ctx, i, rel);
+        w.put(in "}\n}\n");
+    }
+    w.put(in "}\n");
+}
+
+pub fn joins(inout w: Writer, in file: Source, in ctx: Context) {
+    let n = ctx.query.relations.len();
+    if n == 1 {
+        return;
+    }
+    w.text(in "let mut $budget = ");
+    w.number(sql_default_limits().work);
+    w.put(in "u64;\n");
+    for i in 1..n {
+        let binding = ctx.order.try_get(i).unwrap_or(i);
+        if let Option::Some(rel) = ctx.query.relations.try_get(binding) {
+            join(inout w, in file, in ctx, i, rel);
+        }
+    }
+    w.template(in "$count = $positions#.len() / ", n -% 1);
+    w.number(n);
+    w.put(in ";\n");
+}

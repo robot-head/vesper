@@ -69,7 +69,13 @@ use @vesper/loom-sources::{
     selected_release,
     source_tree,
 };
-use @vesper/loom-sources::manifest::{HEAP_CAPABILITY, NativeCode, ceiling_lists, native_code};
+use @vesper/loom-sources::manifest::{
+    HEAP_CAPABILITY,
+    NativeCode,
+    SQL_KEY,
+    ceiling_lists,
+    native_code,
+};
 use @vesper/preludes::{
     append_buffer_source,
     atomic_box_source,
@@ -545,6 +551,7 @@ const FLOAT_SUFFIX_ONES: u64 = 3;
 
 struct Manifest {
     capped: bool,
+    sql: bool,
     name: ChunkSeq[u8],
     deps: ChunkSeq[DepSpec],
     dependency_names: ChunkSeq[ChunkSeq[u8]],
@@ -824,6 +831,7 @@ fn parse_manifest(in text: Slice[u8]) -> Option[Manifest] {
     let root = doc.root_id()?;
     let mut manifest = Manifest {
         capped: ceiling_lists(in text, in HEAP_CAPABILITY) == Option::Some(false),
+        sql: doc.field(root, in SQL_KEY).is_some(),
         name: ChunkSeq::new[u8](),
         deps: ChunkSeq::new[DepSpec](),
         dependency_names: ChunkSeq::new[ChunkSeq[u8]](),
@@ -994,6 +1002,51 @@ pub struct PackageGraph {
     root: ChunkSeq[u8],
     packages: ChunkSeq[PkgNode],
     mounted: ChunkSeq[MountedModule],
+    replacements: ChunkSeq[SourceReplacement],
+}
+
+// An expression macro rewrites a module before the front end assembles
+// the graph. Match the file's canonical identity and original bytes so a
+// dependency cannot replace a namesake module or reuse a stale edit.
+pub struct SourceReplacement {
+    pub path: ChunkSeq[u8],
+    pub original: ChunkSeq[u8],
+    pub replacement: ChunkSeq[u8],
+}
+
+// Borrow an affine graph while checking that discovery or expansion
+// succeeded. A caller with edits must never retry on the unexpanded tree.
+pub fn graph_missing(in graph: Option[PackageGraph]) -> bool {
+    match graph {
+        Option::None => true,
+        Option::Some(_) => false,
+    }
+}
+
+pub fn with_expanded_sources(
+    sink discovery: Option[PackageGraph],
+    in root: Slice[u8],
+    in edits: Slice[SourceReplacement],
+) -> Option[PackageGraph] eff [Ffi[StdFs]] {
+    if edits.is_empty() {
+        return discovery;
+    }
+    let mut graph = match discovery {
+        Option::Some(graph) => graph,
+        Option::None => discover_package_graph(in root)?,
+    };
+    for edit in edits {
+        let path = real_dir(in edit.path.as_slice());
+        if path.is_empty() {
+            return Option::None;
+        }
+        graph.replacements.push(sink SourceReplacement {
+            path,
+            original: copy_bytes_seq(in edit.original),
+            replacement: copy_bytes_seq(in edit.replacement),
+        });
+    }
+    Option::Some(graph)
 }
 
 // Indexed like assembly_module_packages, independently of the module order.
@@ -1018,6 +1071,7 @@ pub fn discover_package_graph(in root_dir: Slice[u8]) -> Option[PackageGraph] ef
             root: normalize_dir(in ".".as_bytes(), in root_dir),
             packages,
             mounted: ChunkSeq::new[MountedModule](),
+            replacements: ChunkSeq::new[SourceReplacement](),
         }),
         Option::None => Option::None,
     }
@@ -1255,7 +1309,15 @@ pub fn copy_package_graph(in graph: PackageGraph) -> PackageGraph {
             },
         );
     }
-    PackageGraph { root: copy_bytes_seq(in graph.root), packages, mounted }
+    let mut replacements = ChunkSeq::new[SourceReplacement]();
+    for edit in graph.replacements.as_slice() {
+        replacements.push(sink SourceReplacement {
+            path: copy_bytes_seq(in edit.path),
+            original: copy_bytes_seq(in edit.original),
+            replacement: copy_bytes_seq(in edit.replacement),
+        });
+    }
+    PackageGraph { root: copy_bytes_seq(in graph.root), packages, mounted, replacements }
 }
 
 // `path` with `@TARGET@`, `@OS@` and `@ARCH@` replaced for wasm32-wasip2,
@@ -1483,6 +1545,10 @@ struct PackageKeys {
     root: ChunkSeq[u8],
     lock_read: bool,
     locked: ChunkSeq[Pinned],
+    // A macro discovery pass needs the resolved dependency directories
+    // only. It must use the same aliases and locked releases as a build.
+    probing: bool,
+    sql: ChunkSeq[ChunkSeq[u8]],
 }
 
 fn package_keys() -> PackageKeys {
@@ -1493,7 +1559,17 @@ fn package_keys() -> PackageKeys {
         root: ChunkSeq::new[u8](),
         lock_read: false,
         locked: ChunkSeq::new[Pinned](),
+        probing: false,
+        sql: ChunkSeq::new[ChunkSeq[u8]](),
     }
+}
+
+pub fn sql_dependency_roots(in root: Slice[u8]) -> ChunkSeq[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    let mut keys = package_keys();
+    keys.probing = true;
+    let mut packages = ChunkSeq::new[PkgNode]();
+    let _ = load_pkg_graph(in root, false, inout keys, inout packages);
+    keys.sql
 }
 
 fn record_package(
@@ -1691,10 +1767,17 @@ fn load_pkg_graph(
     if pkgs.is_empty() {
         keys.root.clear();
         keys.root.extend(in norm.as_slice());
+    } else if keys.probing && manifest.sql {
+        keys.sql.push(copy_bytes_seq(in norm));
     }
     let mut vsys_paths = ChunkSeq::new[ChunkSeq[u8]]();
     let mut vsys_types = ChunkSeq::new[ChunkSeq[u8]]();
-    for vi in 0..manifest.vsys.len() {
+    let libraries = if keys.probing {
+        0u64
+    } else {
+        manifest.vsys.len()
+    };
+    for vi in 0..libraries {
         match manifest.vsys.try_get(vi) {
             Option::Some(v) => {
                 vsys_paths.push(join_path(in norm.as_slice(), in v.as_slice()));
@@ -1831,10 +1914,18 @@ struct ModuleKeys {
     paths: GraphKeys,
     modules: GraphKeys,
     key: ChunkSeq[u8],
+    replacements: ChunkSeq[SourceReplacement],
+    replaced: u64,
 }
 
 fn module_keys() -> ModuleKeys {
-    ModuleKeys { paths: graph_keys(), modules: graph_keys(), key: ChunkSeq::new[u8]() }
+    ModuleKeys {
+        paths: graph_keys(),
+        modules: graph_keys(),
+        key: ChunkSeq::new[u8](),
+        replacements: ChunkSeq::new[SourceReplacement](),
+        replaced: 0,
+    }
 }
 
 fn module_key(inout index.{key}: ModuleKeys, pkg: u64, in segs: ChunkSeq[ChunkSeq[u8]]) {
@@ -2136,6 +2227,24 @@ fn collect_mod_files(
     // The successful miss above left the full module key in scratch.
     index.paths.index_row(in fpath, files.len());
     index.modules.index_row(in index.key.as_slice(), mods.len());
+    // Match the bytes the macro actually read, before include_str,
+    // source-map offsets and module discovery.
+    let mut text = text;
+    if index.replaced < index.replacements.len() {
+        let identity = real_dir(in fpath);
+        for i in 0..index.replacements.len() {
+            if let Option::Some(edit) = index.replacements.try_get_mut(i) {
+                if edit.path.as_slice().eq(in identity.as_slice())
+                    && edit.original.as_slice().eq(in text.as_slice())
+                {
+                    swap(inout text, inout edit.replacement);
+                    edit.path.clear();
+                    index.replaced = index.replaced +% 1;
+                    break;
+                }
+            }
+        }
+    }
     let expanded = expand_includes(in pkg_dir, in text.as_slice());
     let text = match expanded {
         Option::Some(t) => t,
@@ -4878,7 +4987,9 @@ fn encode_graph_with_overlays(
     inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let mut index = module_keys();
-    let mut pkgs = copy_package_graph(in graph).packages;
+    let snapshot = copy_package_graph(in graph);
+    let mut pkgs = snapshot.packages;
+    index.replacements = snapshot.replacements;
     let mut keys = package_keys();
     for i in 0..pkgs.len() {
         if let Option::Some(pkg) = pkgs.try_get(i) {
@@ -5047,6 +5158,12 @@ fn encode_graph_with_overlays(
             }
         }
         pi = pi +% 1;
+    }
+    if index.replaced != index.replacements.len() {
+        detail.extend(
+            in "a macro input changed or is not a source of the selected packages".as_bytes()
+        );
+        return Option::None;
     }
     if next_edit != edits.len() {
         return Option::None;
@@ -7945,6 +8062,13 @@ test {
         }
     }
 
+    fn needs_full_parser(in source: ChunkSeq[u8]) -> bool {
+        match private_sugar_imports(in source) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
     fn test_private_import_probe_keeps_public_and_late_uses_on_parser() -> bool {
         let ordinary = fixture_bytes(
             in "/* use */ use @fixture/dep::{foo, bar as baz}; // use\nuse self::other; fn f() -> Str { \"use\" }",
@@ -7961,16 +8085,16 @@ test {
             return false;
         };
         if prefix.imports.len() != 1
-            || private_sugar_imports(in declared).is_some()
-            || private_sugar_imports(in unbalanced).is_some()
+            || !needs_full_parser(in declared)
+            || !needs_full_parser(in unbalanced)
         {
             return false;
         }
         if let Option::Some(surface) = private_sugar_imports(in ordinary) {
             return surface.imports.len() == 2
-                && private_sugar_imports(in exported).is_none()
-                && private_sugar_imports(in late).is_none()
-                && private_sugar_imports(in model).is_none();
+                && needs_full_parser(in exported)
+                && needs_full_parser(in late)
+                && needs_full_parser(in model);
         }
         false
     }

@@ -1,0 +1,220 @@
+//! Exercise the same B+Tree and WAL on simulated and file devices.
+//! The optional argument is an empty directory reserved for this test.
+use @vesper-std/env::arg;
+use @vesper/quarry-device::{
+    Device,
+    DirectMode,
+    device_close,
+    device_of_fs,
+    device_of_sim,
+    open_with,
+    sim_new,
+};
+use @vesper/quarry-error::StoreError;
+use @vesper/quarry-store::{
+    Store,
+    StoreLimits,
+    limits_default,
+    store_begin,
+    store_close,
+    store_commit,
+    store_commit_deferred,
+    store_delete,
+    store_execute_ddl,
+    store_flush,
+    store_insert,
+    store_into_device,
+    store_open,
+    store_stats,
+    store_update,
+};
+use @vesper/quarry-txn::{Cell, TAG_I64, TAG_TEXT, TAG_U64};
+use @vesper/sql::DbError;
+use @vesper/sql-pax::pin_count;
+use @vesper/sql-store::{from_store, from_table};
+use self::read::{BUYER, ROWS, TENANT, check_rows, query};
+
+const STORE_ID: u64 = 41;
+const FANOUT: u64 = 4;
+const MAX_VERSIONS: u64 = 4;
+const ORDERS: Str = "orders";
+const ORGS: Str = "orgs";
+const OTHER: u64 = 12;
+const EPOCH: u64 = 1700000000;
+const REMOVED: u64 = 10;
+const UPDATED: u64 = 12;
+const REVISED_CENTS: u64 = 512;
+
+fn number(tag: u64, n: u64) -> Cell {
+    Cell { tag, word: n, off: 0, len: 0 }
+}
+
+fn buyer() -> Cell {
+    Cell { tag: TAG_TEXT, word: 0, off: 0, len: BUYER.len() }
+}
+
+fn order(id: u64, cents: u64) -> ChunkSeq[Cell] {
+    let mut fields = ChunkSeq::new[Cell]();
+    fields.push(number(TAG_U64, id));
+    fields.push(number(TAG_U64, if id % 2 == 0 { TENANT } else { OTHER }));
+    fields.push(number(TAG_I64, cents));
+    fields.push(number(TAG_U64, EPOCH +% id));
+    fields.push(buyer());
+    fields
+}
+
+fn name(in text: Str) -> String {
+    let mut value = String::new();
+    value.push_str(in text);
+    value
+}
+
+fn exercise(inout store: Store) -> Result[u64, StoreError] eff [Ffi[QuarryOs]] {
+    let orders = include_str("migrations/001_orders.sql");
+    let orgs = include_str("migrations/002_orgs.sql");
+    store_execute_ddl(inout store, in orders.as_bytes())?;
+    store_execute_ddl(inout store, in orgs.as_bytes())?;
+    let mut tables = sources();
+    let mut insert = store_begin(inout store)?;
+    let mut org = ChunkSeq::new[Cell]();
+    org.push(number(TAG_U64, TENANT));
+    org.push(buyer());
+    store_insert(inout store, in insert, in ORGS, in org.as_slice(), in BUYER.as_bytes())?;
+    let mut remove: u64 = 0;
+    let mut update: u64 = 0;
+    for i in 1..=ROWS {
+        let fields = order(i, i);
+        let id = store_insert(
+            inout store,
+            in insert,
+            in ORDERS,
+            in fields.as_slice(),
+            in BUYER.as_bytes(),
+        )?;
+        if i == REMOVED {
+            remove = id;
+        }
+        if i == UPDATED {
+            update = id;
+        }
+    }
+    let empty = from_store(inout store, in tables.as_slice())?;
+    store_commit(inout store, inout insert)?;
+    let old = from_store(inout store, in tables.as_slice())?;
+    let mut change = store_begin(inout store)?;
+    store_delete(inout store, in change, in ORDERS, remove)?;
+    let fields = order(UPDATED, REVISED_CENTS);
+    store_update(
+        inout store,
+        in change,
+        in ORDERS,
+        update,
+        in fields.as_slice(),
+        in BUYER.as_bytes(),
+    )?;
+    store_commit_deferred(inout store, inout change)?;
+    let pending = from_store(inout store, in tables.as_slice())?;
+    store_flush(inout store)?;
+    let latest = from_store(inout store, in tables.as_slice())?;
+    let one = from_table(inout store, in ORDERS)?;
+    tables.push(name(in "Orders"));
+    if let Result::Ok(_) = from_store(inout store, in tables.as_slice()) {
+        return Result::Ok(2);
+    }
+    if let Result::Ok(_) = from_table(inout store, in "missing") {
+        return Result::Ok(3);
+    }
+    if store_stats(in store).active_txns != 0 {
+        return Result::Ok(4);
+    }
+    store_close(inout store)?;
+    if !check_rows(sink empty, 0, 0) {
+        return Result::Ok(5);
+    }
+    if !check_rows(sink old, 220, 11) {
+        return Result::Ok(6);
+    }
+    if !check_rows(sink pending, 220, 11) {
+        return Result::Ok(7);
+    }
+    if !check_rows(sink latest, 710, 10) {
+        return Result::Ok(8);
+    }
+    let (missing, frames) = query(sink one);
+    if missing != Result::Err(DbError::SqlPageUnavailable) || pin_count(in frames) != 0 {
+        return Result::Ok(9);
+    }
+    Result::Ok(0)
+}
+
+fn sources() -> ChunkSeq[String] {
+    let mut tables = ChunkSeq::new[String]();
+    tables.push(name(in ORDERS));
+    tables.push(name(in "ORGS"));
+    tables
+}
+
+fn settings() -> StoreLimits {
+    let mut limits = limits_default();
+    limits.btree_fanout = FANOUT;
+    limits.leaf_max_versions = MAX_VERSIONS;
+    limits
+}
+
+fn populate(sink device: Device) -> u64 eff [Ffi[QuarryOs]] {
+    let mut opened = store_open(sink device, settings(), STORE_ID);
+    let result = if opened.ok {
+        match exercise(inout opened.store) {
+            Result::Ok(n) => n,
+            Result::Err(_) => 10,
+        }
+    } else {
+        1
+    };
+    device_close(sink store_into_device(sink opened.store));
+    result
+}
+
+fn reopen(sink device: Device) -> bool eff [Ffi[QuarryOs]] {
+    let mut opened = store_open(sink device, settings(), STORE_ID);
+    if !opened.ok {
+        device_close(sink store_into_device(sink opened.store));
+        return false;
+    }
+    let tables = sources();
+    let restored = from_store(inout opened.store, in tables.as_slice());
+    let closed = store_close(inout opened.store);
+    device_close(sink store_into_device(sink opened.store));
+    let Result::Ok(_) = closed else {
+        return false;
+    };
+    match restored {
+        Result::Ok(snapshot) => check_rows(sink snapshot, 710, 10),
+        Result::Err(_) => false,
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[QuarryOs], Ffi[StdEnv]] {
+    let status = populate(sink device_of_sim(sink sim_new()));
+    if status != 0 {
+        return status;
+    }
+    let Option::Some(dir) = arg(1) else {
+        return 0;
+    };
+    let Result::Ok(files) = open_with(in dir.as_bytes(), DirectMode::Prefer) else {
+        return 11;
+    };
+    let first = populate(sink device_of_fs(sink files));
+    if first != 0 {
+        return first;
+    }
+    let Result::Ok(recovered) = open_with(in dir.as_bytes(), DirectMode::Prefer) else {
+        return 12;
+    };
+    if reopen(sink device_of_fs(sink recovered)) {
+        0
+    } else {
+        13
+    }
+}

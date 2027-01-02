@@ -1,0 +1,273 @@
+//! Emit only fixed templates, numbers, checked identifiers and quoted text.
+//! The fresh prefix covers both the Vesper source and the decoded SQL, so
+//! even an escaped spelling of a bind cannot capture a generated local.
+use @vesper-std/fmt::write_u64;
+use @vesper/front::kinds::k_lower;
+use @vesper/front::util::word_at;
+use @vesper/front::words::keyword;
+use @vesper/quarry::compile::{Query, SQL_BOOL, SQL_F64, SQL_I64, SQL_TEXT, SQL_U64, Span};
+use self::MAX_OUTPUT;
+use self::layout::{Capture, DOT, Destination, Scalar, scalar_name};
+use self::source::{Call, RAW_IDENT, Source};
+
+const PREFIX: Str = "qsql";
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const CASE_OFFSET: u8 = 32;
+const LOCAL_PREFIX: u8 = 36;
+const INDEX: u8 = 35;
+const INITIAL_CODE_BYTES: u64 = 4096;
+
+pub struct Context {
+    pub call: Call,
+    pub dest: Destination,
+    pub sql: String,
+    pub binds: ChunkSeq[Capture],
+    pub query: Query,
+    pub order: ChunkSeq[u64],
+    pub used: ChunkSeq[bool],
+    pub sources: ChunkSeq[u64],
+}
+
+impl Context {
+    // Read a shared buffer at the position belonging to this alias.
+    pub fn physical_slot(in self, binding: u64, slot: u64) -> u64 {
+        let source = self.sources.try_get(binding).unwrap_or(binding);
+        if source != binding {
+            if let Option::Some(first) = self.query.relations.try_get(source) {
+                if let Option::Some(current) = self.query.relations.try_get(binding) {
+                    return first.fields.start +% (slot -% current.fields.start);
+                }
+            }
+        }
+        slot
+    }
+}
+
+pub struct Writer {
+    pub code: ChunkSeq[u8],
+    pub prefix: ChunkSeq[u8],
+    pub problem: ChunkSeq[u8],
+}
+
+fn folded(b: u8) -> u8 {
+    if b >= UPPER_A && b <= UPPER_Z {
+        b +% CASE_OFFSET
+    } else {
+        b
+    }
+}
+
+pub fn matches(in original: Slice[u8], in lower: Slice[u8]) -> bool {
+    if original.len() != lower.len() {
+        return false;
+    }
+    for i in 0..original.len() {
+        if folded(original.try_get(i).unwrap_or(0)) != lower.try_get(i).unwrap_or(0) {
+            return false;
+        }
+    }
+    true
+}
+
+fn contains(in source: Slice[u8], in prefix: Slice[u8]) -> bool {
+    if source.len() < prefix.len() {
+        return false;
+    }
+    let first = prefix.try_get(0).unwrap_or(0);
+    let capital = first -% CASE_OFFSET;
+    let end = source.len() -% prefix.len() +% 1;
+    let mut i: u64 = 0;
+    for b in source[0..end] {
+        if (b == first || b == capital) && matches(in source[i..(i +% prefix.len())], in prefix) {
+            return true;
+        }
+        i = i +% 1;
+    }
+    false
+}
+
+pub fn writer(in file: Source, in ctx: Context) -> Writer {
+    let mut prefix = ChunkSeq::new[u8]();
+    let mut number = ctx.call.at;
+    loop {
+        prefix.clear();
+        prefix.extend(in PREFIX.as_bytes());
+        write_u64(inout prefix, number);
+        prefix.extend(in "_".as_bytes());
+        if !contains(in file.text.as_bytes(), in prefix.as_slice())
+            && !contains(in ctx.sql.as_bytes(), in prefix.as_slice())
+        {
+            break;
+        }
+        number = number +% 1;
+    }
+    Writer {
+        code: ChunkSeq::with_capacity[u8](INITIAL_CODE_BYTES),
+        prefix,
+        problem: ChunkSeq::new[u8](),
+    }
+}
+
+impl Writer {
+    pub fn fail(inout self.{problem}, in message: Str) {
+        if self.problem.is_empty() {
+            self.problem.extend(in message.as_bytes());
+        }
+    }
+
+    pub fn put(inout self.{code, problem}, in s: Str) {
+        if self.code.len() +% s.len() <= MAX_OUTPUT {
+            self.code.extend(in s.as_bytes());
+        } else {
+            self.fail(in "expansion byte limit");
+        }
+    }
+
+    pub fn number(inout self.{code}, value: u64) {
+        write_u64(inout self.code, value);
+    }
+
+    // In a fixed template, $ introduces a fresh local and # stands for
+    // its index. Never interpret an identifier or SQL literal as a template.
+    pub fn template(inout self.{code, prefix, problem}, in text: Str, index: u64) {
+        let bytes = text.as_bytes();
+        let mut start: u64 = 0;
+        let mut i: u64 = 0;
+        for b in bytes {
+            if b == LOCAL_PREFIX || b == INDEX {
+                self.code.extend(in bytes[start..i]);
+                if b == LOCAL_PREFIX {
+                    self.code.extend(in self.prefix.as_slice());
+                } else {
+                    self.number(index);
+                }
+                start = i +% 1;
+            }
+            i = i +% 1;
+        }
+        self.code.extend(in bytes[start..bytes.len()]);
+        if self.code.len() > MAX_OUTPUT {
+            self.fail(in "expansion byte limit");
+        }
+    }
+
+    pub fn text(inout self.{code, prefix, problem}, in pattern: Str) {
+        self.template(in pattern, 0);
+    }
+
+    pub fn runtime_error(inout self.{code, prefix, problem}, in variant: Str) {
+        self.local(in "error");
+        self.put(in " = Option::Some(@vesper/sql::DbError::");
+        self.put(in variant);
+        self.put(in ");\n");
+    }
+
+    pub fn valid(inout self.{code, prefix, problem}) {
+        self.local(in "error");
+        self.put(in ".is_none()");
+    }
+
+    pub fn bit(inout self.{code, prefix, problem}, relation: u64) {
+        self.put(in "wrapping_shl_u64(1u64, wrapping_u32(");
+        self.id(in "row", relation);
+        self.put(in " -% ");
+        self.id(in "base", relation);
+        self.put(in "))");
+    }
+
+    pub fn local(inout self.{code, prefix, problem}, in name: Str) {
+        self.code.extend(in self.prefix.as_slice());
+        self.put(in name);
+    }
+
+    pub fn id(inout self.{code, prefix, problem}, in name: Str, index: u64) {
+        self.local(in name);
+        self.number(index);
+    }
+
+    pub fn token(inout self.{code}, in file: Source, index: u64) {
+        file.append(index, inout self.code);
+    }
+
+    fn identifier(inout self.{code}, in name: Slice[u8]) {
+        if keyword(name.len(), word_at(in name, 0, name.len())) != k_lower() {
+            self.code.extend(in RAW_IDENT.as_bytes());
+        }
+        self.code.extend(in name);
+    }
+
+    pub fn place(inout self.{code}, in path: Slice[u8]) {
+        let mut start: u64 = 0;
+        for i in 0..path.len() {
+            if path.try_get(i) == Option::Some(DOT) {
+                self.identifier(in path[start..i]);
+                self.code.push(DOT);
+                start = i +% 1;
+            }
+        }
+        self.identifier(in path[start..path.len()]);
+    }
+
+    pub fn symbol(inout self.{code}, in ctx: Context, s: Span) {
+        self.identifier(in ctx.query.pool[s.start..s.end]);
+    }
+
+    pub fn column(inout self.{code, problem}, in ctx: Context, binding: u64, slot: u64) {
+        let Option::Some(relation) = ctx.query.relations.try_get(binding) else {
+            self.fail(in "invalid table index in checked SQL");
+            return;
+        };
+        let Option::Some(field) = ctx.query.fields.try_get(slot) else {
+            self.fail(in "invalid column index in checked SQL");
+            return;
+        };
+        self.symbol(in ctx, relation.table);
+        self.put(in ".");
+        self.symbol(in ctx, field.name);
+    }
+
+    pub fn scalar(inout self.{code, problem}, t: Scalar) {
+        if t.nullable {
+            self.put(in "Option[");
+        }
+        if t.ty >= SQL_TEXT {
+            self.put(in "@vesper/sql::");
+        }
+        self.put(in scalar_name(t.ty));
+        if t.nullable {
+            self.put(in "]");
+        }
+    }
+
+    pub fn fallback(inout self.{code, problem}, ty: u64) {
+        if ty == SQL_U64 {
+            self.put(in "0u64");
+        } else if ty == SQL_I64 {
+            self.put(in "0i64");
+        } else if ty == SQL_F64 {
+            self.put(in "0.0");
+        } else if ty == SQL_BOOL {
+            self.put(in "false");
+        } else if ty == SQL_TEXT {
+            self.put(in "@vesper/sql::empty_text()");
+        } else {
+            self.put(in "@vesper/sql::empty_bytes()");
+        }
+    }
+
+    pub fn capture(inout self.{code, prefix, problem}, in ctx: Context, name: Span) {
+        for i in 0..ctx.binds.len() {
+            if let Option::Some(bind) = ctx.binds.try_get(i) {
+                if matches(
+                    in ctx.sql.as_bytes()[bind.place.start..bind.place.end],
+                    in ctx.query.pool[name.start..name.end],
+                ) {
+                    self.id(in "bind", i);
+                    return;
+                }
+            }
+        }
+        self.fail(in "unresolved parameter in checked SQL");
+    }
+}

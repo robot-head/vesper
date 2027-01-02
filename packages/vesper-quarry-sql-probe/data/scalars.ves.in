@@ -1,0 +1,87 @@
+use @vesper/sql::{DbError, InlineStr, InlineBytes, compare_text, empty_bytes, empty_text, sql_bytes, sql_text};
+
+struct Samples {
+    id: ChunkSeq[u64],
+    total_cents: ChunkSeq[Option[i64]],
+    rating: ChunkSeq[f64],
+    visible: ChunkSeq[bool],
+    name: ChunkSeq[Option[InlineStr]],
+    payload: ChunkSeq[InlineBytes],
+}
+
+tiled(16) copy struct Hit {
+    hot r#match: u64,
+    cold total_cents: Option[i64],
+    cold equal: Option[bool],
+    cold label: InlineStr[32],
+    cold payload: InlineBytes[32],
+}
+
+const NOT_FINITE: u64 = 0x7ff0000000000000;
+
+fn scan[P: IsaProfile](
+    in samples: Samples,
+    name: Option[InlineStr],
+    r#if: f64,
+    bound: InlineBytes,
+) -> bool eff [Isa[P]] {
+    region r(32768) {
+        let mut rows = TiledSeq::with_region[Hit](in r, 16);
+        let result = @sql(r#"SELECT id AS match, total_cents, name = :name AS equal,
+                'O''Neil :not.a.bind' AS label, payload
+             FROM samples
+             WHERE rating >= :if AND visible AND payload < :bound
+                AND (name IS NULL OR NOT (name <> :name))
+                AND (total_cents IS NULL OR total_cents >= -2)"#)
+            .fetch_into_tiles[P](in r, inout rows);
+        if r#if > 100.0 {
+            result == Result::Err(DbError::SqlNonFinite) && rows.len() == 0
+        } else if samples.name.len() != samples.id.len() {
+            result == Result::Err(DbError::SqlInvalidColumns) && rows.len() == 0
+        } else {
+            result == Result::Ok(-2) && rows.len() == 2
+                && rows.get(0).r#match == 1 && rows.get(0).total_cents == Option::Some(-2)
+                && rows.get(0).equal == Option::Some(true)
+                && rows.get(1).r#match == 2 && rows.get(1).total_cents.is_none()
+                && rows.get(1).equal.is_none()
+                && rows.get(1).payload.byte(1) == Option::Some(0)
+                && compare_text(rows.get(1).label, sql_text(in "O'Neil :not.a.bind").unwrap_or(empty_text())) == 0
+        }
+    }
+}
+
+fn main() -> u64 {
+    let mut samples = Samples {
+        id: ChunkSeq::new[u64](),
+        total_cents: ChunkSeq::new[Option[i64]](),
+        rating: ChunkSeq::new[f64](),
+        visible: ChunkSeq::new[bool](),
+        name: ChunkSeq::new[Option[InlineStr]](),
+        payload: ChunkSeq::new[InlineBytes](),
+    };
+    let matching = sql_text(in "red");
+    let lo = [1u8, 0];
+    let hi = [1u8, 1];
+    let low = sql_bytes(in lo[0..2]).unwrap_or(empty_bytes());
+    let high = sql_bytes(in hi[0..2]).unwrap_or(empty_bytes());
+    for i in 0..7 {
+        samples.id.push(i);
+        samples.name.push(if i == 2 { Option::None } else if i == 3 { sql_text(in "Red") } else { matching });
+        samples.total_cents.push(if i == 2 { Option::None } else if i == 4 { Option::Some(-3) } else { Option::Some(-2) });
+        samples.rating.push(if i == 0 { 0.25 } else { 0.5 });
+        samples.visible.push(i != 5);
+        samples.payload.push(if i == 6 { high } else { low });
+    }
+    if Isa::supported[Baseline128]() {
+        if !scan[Baseline128](in samples, matching, 0.5, high) {
+            return 1;
+        }
+        if !scan[Baseline128](in samples, matching, from_bits_f64(NOT_FINITE), high) {
+            return 2;
+        }
+        samples.name.pop();
+        if scan[Baseline128](in samples, matching, 0.5, high) { 0 } else { 3 }
+    } else {
+        4
+    }
+}

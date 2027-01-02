@@ -1,0 +1,395 @@
+//! A private snapshot under a freshly created directory. Only the input
+//! subdirectory is visible to the guest. The package has no control over
+//! either executable path, the component, or the resource limits.
+use @vesper-std/env::{current_exe_bytes, os, os_windows, var};
+use @vesper-std/fmt::write_u64;
+use @vesper-std/fs::{
+    IoError,
+    canonicalize_path,
+    create_dir_mode,
+    create_staged,
+    kind_dir,
+    kind_file,
+    process_id,
+    read_nofollow_limit,
+    remove_dir_all,
+    remove_staged,
+    symlink_metadata_path,
+};
+use @vesper-std/process::{arg, arg_bytes, command_path, output, success};
+use @vesper/sql-contract::{
+    ENTRY,
+    INVOCATION,
+    LF,
+    LIST,
+    LIST_ARG,
+    MAX_DDL,
+    MAX_MIGRATION,
+    MAX_ORIGINS,
+    MAX_OUTPUT,
+    MAX_PUBLISHED,
+    MAX_SOURCE,
+    MIGRATIONS,
+    MOUNT,
+    ORIGINS,
+    OUTPUT,
+    SLASH,
+    SOURCE,
+    SOURCE_ARG,
+    call_offset,
+    migration_index,
+};
+use @vesper/sql-contract::origins::{WORD, valid};
+use self::{Expansion, MAX_EXPANSIONS, Problem, problem};
+use self::manifest::Plan;
+
+const RUNNER: Str = "vesper-loom-step";
+const COMPONENT: Str = "vesper-quarry-sql.wasm";
+const TOOL_DIR: Str = "VESPER_SQL_TOOL_DIR";
+const TOOLS_MISSING: Str = "install vesper-loom-step and vesper-quarry-sql.wasm beside vesper or set an absolute VESPER_SQL_TOOL_DIR";
+const INPUTS: Str = "input";
+const OUTPUT_PREFIX: Str = "out-";
+const WORK_PREFIX: Str = "vesper-sql-";
+const SCRATCH_ERROR: Str = "cannot create a private SQL workspace";
+const SNAPSHOT_ERROR: Str = "cannot stage the SQL input snapshot";
+const SOURCE_ERROR: Str = "invalid, linked or oversized SQL input ";
+const CLEANUP_ERROR: Str = "cannot remove the private SQL workspace";
+const RUNNER_ERROR: Str = "Loom rejected the SQL expansion";
+const OUTPUT_ERROR: Str = "missing, invalid or oversized SQL expansion";
+const ORIGIN_ERROR: Str = "invalid SQL source map";
+const PRIVATE_DIRECTORY: u32 = 448;
+const PRIVATE_FILE: u32 = 384;
+const ATTEMPTS: u64 = 64;
+const MAX_DIAGNOSTIC: u64 = 65536;
+const FUEL: u64 = 250000000;
+const BACKSLASH: u8 = 92;
+const DRIVE_SEPARATOR: u8 = 58;
+
+pub fn path(in base: Str, in name: Str) -> String {
+    let mut result = String::new();
+    result.push_str(in base);
+    result.push_str(in "/");
+    result.push_str(in name);
+    result
+}
+
+fn decimal(n: u64) -> ChunkSeq[u8] {
+    let mut digits = ChunkSeq::new[u8]();
+    write_u64(inout digits, n);
+    digits
+}
+
+fn numbered(in prefix: Str, n: u64) -> String {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.extend(in prefix.as_bytes());
+    write_u64(inout bytes, n);
+    match String::from_utf8(in bytes.as_slice()) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+fn absolute(in dir: Slice[u8]) -> bool {
+    if os() == os_windows() {
+        return dir.try_get(1) == Option::Some(DRIVE_SEPARATOR)
+            && (dir.try_get(2) == Option::Some(SLASH) || dir.try_get(2) == Option::Some(BACKSLASH));
+    }
+    dir.try_get(0) == Option::Some(SLASH)
+}
+
+fn tools() -> Option[String] eff [Ffi[StdEnv]] {
+    if let Option::Some(dir) = var(in TOOL_DIR) {
+        if !absolute(in dir.as_bytes()) {
+            return Option::None;
+        }
+        return Option::Some(dir);
+    }
+    let executable = handle Fail[IoError] in {
+        current_exe_bytes()
+    } with {
+        return v => v,
+        raise(_, _) => ChunkSeq::new[u8](),
+    };
+    if !absolute(in executable.as_slice()) {
+        return Option::None;
+    }
+    let mut i = executable.len();
+    while i > 0 {
+        i = i -% 1;
+        let c = executable.try_get(i).unwrap_or(0);
+        if c == SLASH || (c == BACKSLASH && os() == os_windows()) {
+            return String::from_utf8(in executable[0..i]);
+        }
+    }
+    Option::None
+}
+
+fn directory(in name: Str) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        create_dir_mode(in name, PRIVATE_DIRECTORY);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+fn workspace(in scratch: Slice[u8]) -> Option[String] eff [Ffi[StdFs]] {
+    let root = handle Fail[IoError] in {
+        let canonical = canonicalize_path(in scratch);
+        String::from_utf8(in canonical.as_slice())
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let base = root?;
+    let mut prefix = numbered(in WORK_PREFIX, widen_u64(process_id()));
+    prefix.push_str(in "-");
+    for i in 0..ATTEMPTS {
+        let leaf = numbered(in prefix.as_str(), i);
+        let dir = path(in base.as_str(), in leaf.as_str());
+        if directory(in dir.as_str()) {
+            return Option::Some(dir);
+        }
+    }
+    Option::None
+}
+
+fn stage(in dir: Str, in name: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    let target = path(in dir, in name);
+    handle Fail[IoError] in {
+        create_staged(in target.as_bytes(), in data, PRIVATE_FILE);
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    }
+}
+
+// Check every directory component, including src/ or migrations/.
+// read_nofollow_limit also checks the final file at open.
+fn read_file(in root: Str, in name: Str, limit: u64) -> Option[ChunkSeq[u8]]
+    eff [Ffi[StdFs], Fail[IoError]] {
+    let file = path(in root, in name);
+    let bytes = file.as_bytes();
+    for i in (root.len() +% 1)..bytes.len() {
+        if bytes.try_get(i) == Option::Some(SLASH) {
+            let parent = symlink_metadata_path(in bytes[0..i]);
+            if parent.kind != kind_dir() {
+                return Option::None;
+            }
+        }
+    }
+    let meta = symlink_metadata_path(in bytes);
+    if meta.kind != kind_file() || meta.size > limit {
+        return Option::None;
+    }
+    let opened = read_nofollow_limit(in bytes, limit +% 1);
+    if !opened.id.regular || opened.id.size > limit || opened.id.size != opened.bytes.len() {
+        return Option::None;
+    }
+    Option::Some(opened.bytes)
+}
+
+fn read(in root: Str, in name: Str, limit: u64) -> Result[ChunkSeq[u8], Problem] eff [Ffi[StdFs]] {
+    let file = handle Fail[IoError] in {
+        read_file(in root, in name, limit)
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    match file {
+        Option::Some(bytes) => Result::Ok(bytes),
+        Option::None => {
+            let mut issue = problem(in SOURCE_ERROR);
+            issue.message.extend(in name.as_bytes());
+            issue.file = path(in root, in name);
+            Result::Err(issue)
+        },
+    }
+}
+
+fn migrations(in root: Str, in plan: Plan, in inputs: Str) -> Result[Unit, Problem]
+    eff [Ffi[StdFs]] {
+    let dir = path(in inputs, in MIGRATIONS);
+    if !directory(in inputs) || !directory(in dir.as_str()) {
+        return Result::Err(problem(in SNAPSHOT_ERROR));
+    }
+    let mut list = ChunkSeq::new[u8]();
+    let mut total: u64 = 0;
+    for item in plan.migrations.as_slice() {
+        let Option::Some(name) = String::from_utf8(in plan.text[item.start..item.end]) else {
+            return Result::Err(problem(in SNAPSHOT_ERROR));
+        };
+        let ddl = read(in root, in name.as_str(), MAX_MIGRATION)?;
+        total = total +% ddl.len();
+        if total > MAX_DDL || !stage(in inputs, in name.as_str(), in ddl.as_slice()) {
+            return Result::Err(problem(in SNAPSHOT_ERROR));
+        }
+        list.extend(in name.as_bytes());
+        list.push(LF);
+    }
+    if !stage(in inputs, in LIST, in list.as_slice()) {
+        return Result::Err(problem(in SNAPSHOT_ERROR));
+    }
+    Result::Ok(())
+}
+
+fn run_step(in bin: Str, in inputs: Str, in dest: Str) -> Result[Unit, Problem]
+    eff [Ffi[StdProcess]] {
+    let mut runner = path(in bin, in RUNNER);
+    if os() == os_windows() {
+        runner.push_str(in ".exe");
+    }
+    let wasm = path(in bin, in COMPONENT);
+    let mut mount = String::new();
+    mount.push_str(in MOUNT);
+    mount.push_str(in "=");
+    mount.push_str(in inputs);
+    let fuel = decimal(FUEL);
+    let bytes = decimal(MAX_PUBLISHED);
+    let ran = handle Fail[IoError] in {
+        let mut cmd = command_path(in runner.as_bytes());
+        arg(inout cmd, in "--component");
+        arg(inout cmd, in wasm.as_str());
+        arg(inout cmd, in "--proc-macro");
+        arg(inout cmd, in "--entry");
+        arg(inout cmd, in ENTRY);
+        arg(inout cmd, in "--out");
+        arg(inout cmd, in dest);
+        arg(inout cmd, in "--input");
+        arg(inout cmd, in mount.as_str());
+        arg(inout cmd, in "--fuel");
+        arg_bytes(inout cmd, in fuel.as_slice());
+        arg(inout cmd, in "--max-output-bytes");
+        arg_bytes(inout cmd, in bytes.as_slice());
+        arg(inout cmd, in "--");
+        arg(inout cmd, in SOURCE_ARG);
+        arg(inout cmd, in LIST_ARG);
+        cmd.capture_limit(MAX_DIAGNOSTIC);
+        Option::Some(output(sink cmd))
+    } with {
+        return v => v,
+        raise(_, _) => Option::None,
+    };
+    let Option::Some(report) = ran else {
+        return Result::Err(problem(in TOOLS_MISSING));
+    };
+    if !success(report.status) {
+        let mut reason = problem(in RUNNER_ERROR);
+        if !report.stderr.is_empty() {
+            reason.message.extend(in "\n".as_bytes());
+            reason.message.extend(in report.stderr.as_slice());
+        }
+        return Result::Err(reason);
+    }
+    Result::Ok(())
+}
+
+// Convert the bounded, validated wire records to the driver's source map
+// words. Only the launcher supplies a path and the authored source bytes.
+fn origins(
+    in dest: Str,
+    in original: Slice[u8],
+    in expanded: Slice[u8],
+) -> Result[ChunkSeq[u64], Problem] eff [Ffi[StdFs]] {
+    let data = read(in dest, in ORIGINS, MAX_ORIGINS)?;
+    if !valid(in data.as_slice(), in original, in expanded) {
+        return Result::Err(problem(in ORIGIN_ERROR));
+    }
+    let mut words = ChunkSeq::with_capacity[u64](data.len() / WORD);
+    for i in 0..(data.len() / WORD) {
+        words.push(widen_u64(data.as_slice().try_read_u32_le(i *% WORD).unwrap_or(0)));
+    }
+    Result::Ok(words)
+}
+
+fn generate(
+    in root: Str,
+    in plan: Plan,
+    in work: Str,
+    in bin: Str,
+) -> Result[ChunkSeq[Expansion], Problem] eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let inputs = path(in work, in INPUTS);
+    migrations(in root, in plan, in inputs.as_str())?;
+    let mut edits = ChunkSeq::new[Expansion]();
+    let mut total: u64 = 0;
+    for item in plan.sources.as_slice() {
+        let Option::Some(name) = String::from_utf8(in plan.text[item.start..item.end]) else {
+            return Result::Err(problem(in SNAPSHOT_ERROR));
+        };
+        let mut file = path(in root, in name.as_str());
+        let original = read(in root, in name.as_str(), MAX_SOURCE)?;
+        if !stage(in inputs.as_str(), in SOURCE, in original.as_slice()) {
+            return Result::Err(problem(in SNAPSHOT_ERROR));
+        }
+        let leaf = numbered(in OUTPUT_PREFIX, edits.len());
+        let dest = path(in work, in leaf.as_str());
+        if let Result::Err(why) = run_step(in bin, in inputs.as_str(), in dest.as_str()) {
+            let mut start = 0u64;
+            let mut end = 0u64;
+            if let Option::Some(at) = call_offset(in why.message.as_slice(), original.len()) {
+                start = at;
+                end = at +% 1;
+                let stop = at +% INVOCATION.len();
+                if stop <= original.len() && original[at..stop].eq(in INVOCATION.as_bytes()) {
+                    end = stop;
+                }
+            } else if let Option::Some(i) = migration_index(
+                in why.message.as_slice(),
+                plan.migrations.len(),
+            ) {
+                if let Option::Some(ddl) = plan.migrations.try_get(i) {
+                    if let Option::Some(input) = String::from_utf8(
+                        in plan.text[ddl.start..ddl.end]
+                    ) {
+                        file = path(in root, in input.as_str());
+                    }
+                }
+            }
+            let mut message = ChunkSeq::new[u8]();
+            message.extend(in file.as_bytes());
+            message.extend(in ": ".as_bytes());
+            message.extend(in why.message.as_slice());
+            return Result::Err(Problem { file, start, end, message });
+        }
+        let staged = path(in inputs.as_str(), in SOURCE);
+        remove_staged(in staged.as_bytes());
+        let replacement = read(in dest.as_str(), in OUTPUT, MAX_OUTPUT)?;
+        total = total +% replacement.len();
+        if replacement.is_empty() || total > MAX_EXPANSIONS {
+            return Result::Err(problem(in OUTPUT_ERROR));
+        }
+        let spans = origins(in dest.as_str(), in original.as_slice(), in replacement.as_slice())?;
+        edits.push(sink Expansion { file, name, original, replacement, spans });
+    }
+    Result::Ok(edits)
+}
+
+pub fn expand(
+    in root: Str,
+    in plan: Plan,
+    in scratch: Slice[u8],
+) -> Result[ChunkSeq[Expansion], Problem] eff [Ffi[StdFs], Ffi[StdEnv], Ffi[StdProcess]] {
+    let Option::Some(bin) = tools() else {
+        return Result::Err(problem(in TOOLS_MISSING));
+    };
+    let Option::Some(dir) = workspace(in scratch) else {
+        return Result::Err(problem(in SCRATCH_ERROR));
+    };
+    let result = generate(in root, in plan, in dir.as_str(), in bin.as_str());
+    let cleaned = handle Fail[IoError] in {
+        remove_dir_all(in dir.as_str());
+        true
+    } with {
+        return v => v,
+        raise(_, _) => false,
+    };
+    if !cleaned {
+        let mut issue = problem(in CLEANUP_ERROR);
+        issue.message.extend(in " ".as_bytes());
+        issue.message.extend(in dir.as_bytes());
+        return Result::Err(issue);
+    }
+    result
+}

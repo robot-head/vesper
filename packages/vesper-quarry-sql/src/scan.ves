@@ -1,0 +1,319 @@
+//! PAX columns are borrowed as checked slices. Predicates consume 16-row
+//! morsels, strip-mined by the selected profile's actual lane count. Each
+//! morsel retains a single selection word, never an intermediate row.
+use @vesper/quarry::compile::{
+    CMP_EQ,
+    CMP_GE,
+    CMP_GT,
+    CMP_LE,
+    CMP_LT,
+    CMP_NE,
+    Expression,
+    Relation,
+    SQL_F64,
+    Term,
+};
+use @vesper/quarry::sql::sql_default_limits;
+use self::TILE_WIDTH;
+use self::expr::{guard, literal, read};
+use self::layout::Scalar;
+use self::source::Source;
+use self::writer::{Context, Writer};
+
+fn check_float(inout w: Writer, in name: Str, id: u64, nullable: bool) {
+    w.put(in "if !@vesper/sql::finite(");
+    w.id(in name, id);
+    if nullable {
+        w.put(in ".unwrap_or(0.0)");
+    }
+    w.put(in ") { ");
+    w.runtime_error(in "SqlNonFinite");
+    w.put(in "}\n");
+}
+
+fn length(inout w.{code, problem}: Writer, in ctx: Context, table: u64, slot: u64) {
+    let Option::Some(f) = ctx.query.fields.try_get(slot) else {
+        w.fail(in "missing column for table cardinality");
+        return;
+    };
+    w.put(in "@vesper/sql::column_len[");
+    w.scalar(Scalar { ty: f.ty, nullable: f.nullable });
+    w.put(in "](in ");
+    w.column(in ctx, table, slot);
+    w.put(in ")");
+}
+
+// Prepare a typed local for each distinct bind. This is also where the
+// compiler verifies the actual lexical places in the expanded source.
+pub fn inputs(inout w: Writer, in file: Source, in ctx: Context, pinned: bool) {
+    for i in 0..ctx.binds.len() {
+        if let Option::Some(bind) = ctx.binds.try_get(i) {
+            w.template(in "let $bind#: ", i);
+            w.scalar(bind.scalar);
+            w.put(in " = ");
+            w.place(in ctx.sql.as_bytes()[bind.place.start..bind.place.end]);
+            w.put(in ";\n");
+            if bind.scalar.ty == SQL_F64 {
+                check_float(inout w, in "bind", i, bind.scalar.nullable);
+            }
+        }
+    }
+    let used = ctx.used.as_slice();
+    for i in 0..ctx.query.relations.len() {
+        let Option::Some(rel) = ctx.query.relations.try_get(i) else {
+            continue;
+        };
+        let base = ctx.sources.try_get(i).unwrap_or(i);
+        if base != i {
+            w.template(in "let $size# = ", i);
+            w.template(in "$size#;\n", base);
+            continue;
+        }
+        if pinned {
+            self::pax::load(inout w, in file, in ctx, i, rel, in used);
+            continue;
+        }
+        let mut first = true;
+        for slot in rel.fields.start..rel.fields.end {
+            if !used.try_get(slot).unwrap_or(false) {
+                continue;
+            }
+            let Option::Some(f) = ctx.query.fields.try_get(slot) else {
+                continue;
+            };
+            w.template(in "let $col#: Slice[", slot);
+            w.scalar(Scalar { ty: f.ty, nullable: f.nullable });
+            w.put(in "] = ");
+            w.column(in ctx, i, slot);
+            w.put(in ".as_slice();\n");
+            if first {
+                first = false;
+                w.template(in "let $size# = ", i);
+                length(inout w, in ctx, i, slot);
+                w.put(in ";\n");
+            } else {
+                w.put(in "if ");
+                length(inout w, in ctx, i, slot);
+                w.template(in " != $size# { ", i);
+                w.runtime_error(in "SqlInvalidColumns");
+                w.put(in "}\n");
+            }
+            if f.ty == SQL_F64 {
+                w.template(in "if $error.is_none() && $col#.len() <= ", slot);
+                w.number(sql_default_limits().input_rows);
+                w.template(in " {\nfor $x# in $col# { ", slot);
+                check_float(inout w, in "x", slot, f.nullable);
+                w.put(in "}\n}\n");
+            }
+        }
+        if first {
+            // SELECT a constant still needs a cardinality.
+            w.template(in "let $size# = ", i);
+            length(inout w, in ctx, i, rel.fields.start);
+            w.put(in ";\n");
+        }
+        w.template(in "if $size# > ", i);
+        w.number(sql_default_limits().input_rows);
+        w.put(in " { ");
+        w.runtime_error(in "SqlWorkLimit");
+        w.put(in "}\n");
+    }
+}
+
+fn numeric_leaf(e: Expression) -> bool {
+    if e.ty > SQL_F64 || e.nullable {
+        return false;
+    }
+    match e.term {
+        Term::SqlParameter(_) | Term::SqlColumn(_, _) | Term::SqlScalar(_) => true,
+        _ => false,
+    }
+}
+
+fn vectorized(in ctx: Context, id: u64) -> bool {
+    let e = read(in ctx, id);
+    if e.nullable {
+        return false;
+    }
+    match e.term {
+        Term::SqlCompare(_, a, b) => numeric_leaf(read(in ctx, a)) && numeric_leaf(read(in ctx, b)),
+        Term::SqlAnd(a, b) | Term::SqlOr(a, b) => vectorized(in ctx, a) && vectorized(in ctx, b),
+        Term::SqlNot(a) => vectorized(in ctx, a),
+        _ => false,
+    }
+}
+
+fn vector_operand(inout w: Writer, in file: Source, in ctx: Context, id: u64) {
+    let e = read(in ctx, id);
+    if let Term::SqlColumn(binding, slot) = e.term {
+        w.template(
+            in "VVec::load_masked(in $col#, $cursor, $active, ",
+            ctx.physical_slot(binding, slot),
+        );
+        w.fallback(e.ty);
+        w.put(in ")");
+    } else {
+        w.put(in "VVec::splat[");
+        w.token(in file, ctx.call.profile);
+        w.put(in ", ");
+        w.scalar(Scalar { ty: e.ty, nullable: false });
+        w.put(in "](");
+        match e.term {
+            Term::SqlParameter(name) => w.capture(in ctx, name),
+            Term::SqlScalar(v) => literal(inout w, e.ty, v),
+            _ => w.fail(in "invalid vector operand"),
+        }
+        w.put(in ")");
+    }
+}
+
+fn vector_compare(inout w: Writer, in file: Source, in ctx: Context, rel: u64, id: u64) {
+    let Term::SqlCompare(op, a, b) = read(in ctx, id).term else {
+        return;
+    };
+    let ty = Scalar { ty: read(in ctx, a).ty, nullable: false };
+    w.template(
+        in "let mut $cursor = $base#;\nlet mut $hits = 0u64;\nwhile $cursor < $end# {\nlet $active = ",
+        rel,
+    );
+    w.token(in file, ctx.call.profile);
+    w.put(in "::active_mask[");
+    w.scalar(ty);
+    w.template(in "]($cursor, $end#);\nlet $lanes = ", rel);
+    vector_operand(inout w, in file, in ctx, a);
+    if op == CMP_EQ {
+        w.put(in ".simd_eq(");
+    } else if op == CMP_NE {
+        w.put(in ".simd_ne(");
+    } else if op == CMP_LT {
+        w.put(in ".simd_lt(");
+    } else if op == CMP_LE {
+        w.put(in ".simd_le(");
+    } else if op == CMP_GT {
+        w.put(in ".simd_gt(");
+    } else if op == CMP_GE {
+        w.put(in ".simd_ge(");
+    }
+    vector_operand(inout w, in file, in ctx, b);
+    w.text(
+        in ").and($active).to_bitmask64();\n$hits = $hits | wrapping_shl_u64($lanes, wrapping_u32($cursor -% "
+    );
+    w.template(in "$base#));\n$cursor = $cursor +% ", rel);
+    w.token(in file, ctx.call.profile);
+    w.put(in "::lanes[");
+    w.scalar(ty);
+    w.text(in "]($active);\n}\n");
+}
+
+// Combine complete two-valued subtrees in selection words. Complement
+// only the current candidate lanes. The final intersection discards all
+// other lanes, including inactive positions in a partial tile. Nullable
+// subtrees go through guard() to preserve UNKNOWN under NOT and OR.
+fn vector_mask(inout w: Writer, in file: Source, in ctx: Context, rel: u64, id: u64) {
+    let e = read(in ctx, id);
+    match e.term {
+        Term::SqlCompare(_, _, _) => {
+            vector_compare(inout w, in file, in ctx, rel, id);
+            w.template(in "let $pred# = $hits;\n", id);
+        },
+        Term::SqlAnd(a, b) | Term::SqlOr(a, b) => {
+            vector_mask(inout w, in file, in ctx, rel, a);
+            vector_mask(inout w, in file, in ctx, rel, b);
+            w.template(in "let $pred# = ", id);
+            w.id(in "pred", a);
+            if let Term::SqlAnd(_, _) = e.term {
+                w.put(in " & ");
+            } else {
+                w.put(in " | ");
+            }
+            w.template(in "$pred#;\n", b);
+        },
+        Term::SqlNot(a) => {
+            vector_mask(inout w, in file, in ctx, rel, a);
+            w.template(in "let $pred# = $bits ^ ", id);
+            w.template(in "$pred#;\n", a);
+        },
+        _ => w.fail(in "expected a two-valued numeric predicate"),
+    }
+}
+
+fn start_tile(inout w: Writer, i: u64) {
+    w.template(in "let $base# = $tile# *% ", i);
+    w.number(TILE_WIDTH);
+    w.template(in ";\nlet $end# = @vesper/sql::tile_end($size#, $base#);\n", i);
+}
+
+// Drop the lowest bit before running a predicate which may continue.
+// Empty tiles cost a single load even inside a nested loop join.
+pub fn selected(inout w: Writer, i: u64) {
+    w.text(in "let mut $remaining = $bits;\nwhile $remaining != 0 {\n");
+    w.template(in "let $row# = $base# +% widen_u64(trailing_zeros_u64($remaining));\n", i);
+    w.text(in "$remaining = $remaining & ($remaining -% 1);\n");
+}
+
+// Opens the tile and selected-lane loops. The caller supplies the body.
+pub fn rows(inout w: Writer, i: u64, unmatched: bool) {
+    w.template(
+        in "let mut $next# = 0u64;\nwhile $next# < $masks#.len() && $error.is_none() {\n",
+        i,
+    );
+    w.template(in "let $tile# = $next#;\n$next# = $next# +% 1;\nlet $base# = $tile# *% ", i);
+    w.number(TILE_WIDTH);
+    w.template(in ";\nlet $bits = $masks#.try_get($tile#).unwrap_or(0)", i);
+    if unmatched {
+        w.template(in " & ~$seen#.try_get($tile#).unwrap_or(0)", i);
+    }
+    w.put(in ";\n");
+    selected(inout w, i);
+}
+
+pub fn filter_tile(inout w: Writer, in file: Source, in ctx: Context, i: u64, rel: Relation) {
+    w.template(
+        in "let mut $bits = wrapping_shl_u64(1u64, wrapping_u32($end# -% $base#)) -% 1;\n",
+        i,
+    );
+    let mut scalar = false;
+    for j in rel.predicates.start..rel.predicates.end {
+        let id = ctx.query.conditions.try_get(j).unwrap_or(0);
+        if vectorized(in ctx, id) {
+            vector_mask(inout w, in file, in ctx, i, id);
+            w.template(in "$bits = $bits & $pred#;\n", id);
+        } else {
+            scalar = true;
+        }
+    }
+    if scalar {
+        w.text(in "let mut $kept = 0u64;\n");
+        selected(inout w, i);
+        for j in rel.predicates.start..rel.predicates.end {
+            let id = ctx.query.conditions.try_get(j).unwrap_or(0);
+            if !vectorized(in ctx, id) {
+                guard(inout w, in ctx, id);
+            }
+        }
+        w.text(in "$kept = $kept | ");
+        w.bit(i);
+        w.text(in ";\n}\n$bits = $kept;\n");
+    }
+}
+
+pub fn scan(inout w: Writer, in file: Source, in ctx: Context, i: u64, rel: Relation) {
+    w.template(in "let mut $masks# = ", i);
+    w.token(in file, ctx.call.arena);
+    w.template(in ".seq[u64]();\nlet $tiles# = ($size# +% ", i);
+    w.number(TILE_WIDTH -% 1);
+    w.put(in ") / ");
+    w.number(TILE_WIDTH);
+    w.put(in ";\nif ");
+    w.valid();
+    w.template(in " {\nif !$masks#.try_reserve_exact($tiles#) { ", i);
+    w.runtime_error(in "SqlScratchFull");
+    w.template(in "} else {\nfor $tile# in 0..$tiles# {\n", i);
+    start_tile(inout w, i);
+    filter_tile(inout w, in file, in ctx, i, rel);
+    w.template(in "$masks#.push($bits);\n", i);
+    if ctx.query.relations.len() == 1 {
+        w.text(in "$count = $count +% widen_u64(count_ones_u64($bits));\n");
+    }
+    w.put(in "}\n}\n}\n");
+}

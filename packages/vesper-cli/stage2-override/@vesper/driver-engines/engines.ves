@@ -45,6 +45,7 @@ use @vesper/cli-commands::{
     utf8,
 };
 use @vesper/cli-commands::fmt::{lint_candidate_formats, lint_candidate_stable};
+use @vesper/driver::SourceExpansion;
 use @vesper/driver-front::{editor_sys_triple, lint_verified_source};
 use @vesper/driver-front::host::{HostSession, LintGraphCheck, stage2_heap_mark, stage2_heap_reset};
 use @vesper/driver-front::includes::{IncludeText, expand_includes_mapped};
@@ -55,6 +56,7 @@ use @vesper/lint-engine::{
     MAX_SOURCE_BYTES,
     ModuleRules,
     PolicyOrigin,
+    ReportSource,
     SOURCE_LIMIT,
     anonymous_policy,
     extend_located,
@@ -159,7 +161,7 @@ use @vesper/lsp-session::{
 use @vesper/lsp-session::actions::checked_lexical_sugar;
 use @vesper/lsp::uri::{LOCAL_URI, local_uri_path, push_local_uri};
 use @vesper/stage2::{lint_override_dir, lint_override_fragment};
-use @vesper/test-engine::run_unit_tests;
+use @vesper/test-engine::run_unit_tests_expanded;
 use @vesper/vsys::module_parse::reads_as_sys_module;
 use self::lint_package::{
     BATCH_REPORT_BYTES,
@@ -196,9 +198,9 @@ use self::lint_transaction::{PackageEdit, publish_lint_batch};
 // `vesper test` runs the unit tests of a standalone file in Vesper
 // (@vesper/test-engine); what that engine does not run is refused.
 // A report that cannot be written ends the engine with its error text.
-pub fn test_run(in packed: Slice[u8]) -> ChunkSeq[u8]
+pub fn test_run(in packed: Slice[u8], in expanded: ChunkSeq[SourceExpansion]) -> ChunkSeq[u8]
     eff [Ffi[StdFs], Ffi[RunHost], Ffi[CodegenProgress], Ffi[StdEnv], Ffi[StdProcess]] {
-    let run = run_unit_tests(in packed);
+    let run = run_unit_tests_expanded(in packed, in expanded);
     if run.declined {
         let mut err = refused(in "test");
         // The engine's reason, which it gives only when asked.
@@ -236,8 +238,8 @@ fn failed_print() -> ChunkSeq[u8] {
 // package transaction, which rechecks each edited file in the graph and
 // never enters the standalone replacement path. `types_unchecked` reports a
 // package's files as partial.
-// `mounted` holds the records that mount the modules a package's
-// `[[codegen]]` steps generated, for a report over that package.
+// The loader sees the same mounted bytes as the build. Replacements of
+// existing files also carry the source and map for presenting findings.
 pub fn lint_run(
     has_path: bool,
     in path: Slice[u8],
@@ -250,11 +252,20 @@ pub fn lint_run(
     in config: Slice[u8],
     types_unchecked: bool,
     in mounted: Slice[u8],
+    in expansions: Slice[SourceExpansion],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     if semver_safe && !fix {
         return lint_invalid(json, in "--semver-safe requires --fix", has_config, in config);
     }
     let batch = !has_path || is_dir_path(in path);
+    if fix && !expansions.is_empty() {
+        return lint_invalid(
+            json,
+            in "lint --fix cannot edit expanded @sql sources",
+            has_config,
+            in config,
+        );
+    }
     if isolated && (batch || fix || !target.is_empty()) {
         return lint_invalid(
             json,
@@ -456,6 +467,7 @@ pub fn lint_run(
             semver_safe,
             types_unchecked,
             in mounted,
+            in expansions,
         );
     }
     let report_only = !fix;
@@ -565,6 +577,7 @@ pub fn lint_run(
             false,
             types_unchecked,
             in mounted,
+            in expansions,
         );
     }
     let provenance = if fix {
@@ -784,6 +797,7 @@ fn read_batch_report(
     in target: Slice[u8],
     windows: bool,
     in mounted: Slice[u8],
+    in expansions: Slice[SourceExpansion],
     in path: Slice[u8],
     json: bool,
     in config: Str,
@@ -802,12 +816,43 @@ fn read_batch_report(
         Result::Ok(value) => value,
         Result::Err(message) => return Result::Err(message),
     };
-    let source = original.bytes.as_slice();
+    // A read-only report needs the same bytes as the checked graph.
+    // Virtual codegen modules have no matching file in this walk.
+    let mut bytes = original.bytes;
+    let mut locations: Option[ReportSource] = Option::None;
+    if !expansions.is_empty() {
+        let canonical = handle Fail[IoError] in {
+            canonicalize_path(in path)
+        } with {
+            return v => v,
+            raise(_, _) => ChunkSeq::new[u8](),
+        };
+        if canonical.is_empty() {
+            return Result::Err(lint_message(in "cannot resolve lint input"));
+        }
+        for file in expansions {
+            if !same(in canonical.as_slice(), in file.path.as_slice()) {
+                continue;
+            }
+            if !same(in bytes.as_slice(), in file.original.as_slice()) {
+                return Result::Err(lint_message(in "lint input changed during source expansion"));
+            }
+            let mut text = ChunkSeq::new[u8]();
+            text.extend(in file.expanded.as_slice());
+            swap(inout text, inout bytes);
+            let mut spans = ChunkSeq::new[u64]();
+            spans.extend(in file.spans.as_slice());
+            locations = Option::Some(ReportSource { text, spans });
+            break;
+        }
+    }
+    let source = bytes.as_slice();
     let refusal = lint_preflight_refusal(in source, in path);
     if refusal.found {
         return Result::Err(refusal.error);
     }
-    let origin = file_origin(in parent_policy, rules, in root, windows, in path, in source);
+    let mut origin = file_origin(in parent_policy, rules, in root, windows, in path, in source);
+    origin.locations = locations;
     let mut requested = false;
     // A read-only report plans no rewrite.
     let mut rewrites = false;
@@ -1002,6 +1047,7 @@ fn lint_report_rounds(
     in target: Slice[u8],
     windows: bool,
     in mounted: Slice[u8],
+    in expansions: Slice[SourceExpansion],
     in path: Slice[u8],
     json: bool,
     in config_text: Str,
@@ -1024,6 +1070,7 @@ fn lint_report_rounds(
             in target,
             windows,
             in mounted,
+            in expansions,
             in path,
             json,
             in config_text,
@@ -1405,6 +1452,7 @@ fn lint_batch(
     semver_safe: bool,
     types_unchecked: bool,
     in mounted: Slice[u8],
+    in expansions: Slice[SourceExpansion],
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
     let mut retry_compiler = false;
     let output = lint_batch_pass(
@@ -1421,6 +1469,7 @@ fn lint_batch(
         semver_safe,
         types_unchecked,
         in mounted,
+        in expansions,
         false,
         inout retry_compiler,
     );
@@ -1441,6 +1490,7 @@ fn lint_batch(
         semver_safe,
         types_unchecked,
         in mounted,
+        in expansions,
         true,
         inout retry_compiler,
     )
@@ -1460,6 +1510,7 @@ fn lint_batch_pass(
     semver_safe: bool,
     types_unchecked: bool,
     in mounted: Slice[u8],
+    in expansions: Slice[SourceExpansion],
     compiler_only: bool,
     inout retry_compiler: bool,
 ) -> ChunkSeq[u8] eff [Ffi[StdFs], Fail[IoError]] {
@@ -1731,6 +1782,7 @@ fn lint_batch_pass(
                 in target,
                 windows,
                 in mounted,
+                in expansions,
                 in path,
                 json,
                 in config_text,
@@ -3013,7 +3065,7 @@ fn repository_sources(
 // to the rename, which refuses when one uses the item or cannot be searched.
 fn search_repository(
     in job: PackageRename,
-    inout found: RenameFound,
+    inout found.{refusal}: RenameFound,
     in top: Slice[u8],
     in shown: Slice[u8],
     in sources: Slice[u8],

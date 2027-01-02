@@ -223,6 +223,7 @@ use self::ffi::{
 };
 use self::loader::{
     PackageGraph,
+    SourceReplacement,
     WASM_IMPORT_ON_NATIVE,
     codegen_package_budgets,
     copy_package_graph,
@@ -234,6 +235,7 @@ use self::loader::{
     mounted_imports,
     standalone_lint_graph,
     wasm_imports_refused,
+    with_expanded_sources,
 };
 pub use self::loader::{
     GeneratedModule,
@@ -736,9 +738,11 @@ const MODULE_MOUNT_FAILED: Str = "a `[vsys.<name>]` module does not read for thi
 fn mounted_graph_bytes(
     in root_dir: Slice[u8],
     in triple: Slice[u8],
+    in edits: Slice[SourceReplacement],
     inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
-    let mut graph = discover_package_graph(in root_dir)?;
+    let found = discover_package_graph(in root_dir)?;
+    let mut graph = with_expanded_sources(Option::Some(found), in root_dir, in edits)?;
     if !mount_sys_modules(inout graph, in triple) {
         detail.extend(in MODULE_MOUNT_FAILED.as_bytes());
         return Option::None;
@@ -804,13 +808,14 @@ fn add_wasm_imports(
 fn load_mounted_graph_compact(
     in root_dir: Slice[u8],
     in triple: Slice[u8],
+    in edits: Slice[SourceReplacement],
     inout detail: ChunkSeq[u8],
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     let scratch = reserve_heap_slab(LOAD_KEEP_BYTES);
     if scratch == 0 {
-        return mounted_graph_bytes(in root_dir, in triple, inout detail);
+        return mounted_graph_bytes(in root_dir, in triple, in edits, inout detail);
     }
-    let encoded = mounted_graph_bytes(in root_dir, in triple, inout detail)?;
+    let encoded = mounted_graph_bytes(in root_dir, in triple, in edits, inout detail)?;
     keep_encoded_graph(sink encoded, scratch)
 }
 
@@ -3729,6 +3734,33 @@ pub fn stage2_lower_entry(
     inout pairs: ChunkSeq[Pair],
     inout fault: (u64, u64),
 ) -> Option[L] eff [Ffi[StdFs]] {
+    let edits = ChunkSeq::new[SourceReplacement]();
+    stage2_lower_edited_entry(
+        in root_dir,
+        in out_wasm,
+        in entry_name,
+        want_syms,
+        in edits.as_slice(),
+        inout stage_log,
+        inout entry,
+        inout calls,
+        inout pairs,
+        inout fault,
+    )
+}
+
+pub fn stage2_lower_edited_entry(
+    in root_dir: Str,
+    in out_wasm: Str,
+    in entry_name: Str,
+    want_syms: bool,
+    in edits: Slice[SourceReplacement],
+    inout stage_log: ChunkSeq[u8],
+    inout entry: u32,
+    inout calls: ChunkSeq[CallRow],
+    inout pairs: ChunkSeq[Pair],
+    inout fault: (u64, u64),
+) -> Option[L] eff [Ffi[StdFs]] {
     stage2_lower_entry_impl(
         in root_dir,
         in out_wasm,
@@ -3739,6 +3771,7 @@ pub fn stage2_lower_entry(
         inout calls,
         inout pairs,
         LowerTarget::Native,
+        in edits,
         inout fault,
     )
 }
@@ -3772,6 +3805,7 @@ fn stage2_lower_entry_impl(
     inout calls: ChunkSeq[CallRow],
     inout pairs: ChunkSeq[Pair],
     target: u8,
+    in edits: Slice[SourceReplacement],
     inout fault: (u64, u64),
 ) -> Option[L] eff [Ffi[StdFs]] {
     write_stage(want_syms, in out_wasm, in "load_package_graph", inout stage_log);
@@ -3787,6 +3821,7 @@ fn stage2_lower_entry_impl(
     let encoded = match load_mounted_graph_compact(
         in root_dir.as_bytes(),
         in module_target.as_bytes(),
+        in edits,
         inout detail,
     ) {
         Option::Some(b) => b,
@@ -4135,6 +4170,7 @@ fn stage2_compile_dir_impl(
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let mut log = ChunkSeq::new[u8]();
     let ceiling = ChunkSeq::new[u8]();
+    let edits = ChunkSeq::new[SourceReplacement]();
     compile_package(
         in root_dir,
         in out_wasm,
@@ -4151,6 +4187,7 @@ fn stage2_compile_dir_impl(
         false,
         in ceiling,
         library,
+        in edits.as_slice(),
         inout log,
     )
 }
@@ -4164,22 +4201,55 @@ pub fn wasm_package(
     in ceiling: ChunkSeq[u8],
     inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
+    let edits = ChunkSeq::new[SourceReplacement]();
+    wasm_package_with_sources(
+        in root,
+        in entry,
+        wasip3,
+        in "",
+        in "",
+        in "",
+        false,
+        restricted,
+        in ceiling,
+        in edits.as_slice(),
+        inout output,
+    )
+}
+
+/// Lower the checked package with the same file identities and source
+/// substitutions as the native front end. The Loom step uses the same
+/// component encoder and WIT document here and in the bootstrap compiler.
+pub fn wasm_package_with_sources(
+    in root: Str,
+    in entry: Str,
+    wasip3: bool,
+    in sandbox_wit: Str,
+    in world_path: Str,
+    in imports_path: Str,
+    library: bool,
+    restricted: bool,
+    in ceiling: ChunkSeq[u8],
+    in edits: Slice[SourceReplacement],
+    inout output: ChunkSeq[u8],
+) -> bool eff [Ffi[StdFs]] {
     let (status, _) = compile_package(
         in root,
         in "",
         in entry,
         false,
-        false,
-        in "",
-        in "",
-        in "",
+        library,
+        in sandbox_wit,
+        in world_path,
+        in imports_path,
         DEFAULT_HEAP_PAGES,
         false,
         0,
         wasip3,
         restricted,
         in ceiling,
-        false,
+        library,
+        in edits,
         inout output,
     );
     status == 0
@@ -4196,25 +4266,20 @@ pub fn wasm_library_package(
     in ceiling: ChunkSeq[u8],
     inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    let (status, _) = compile_package(
+    let edits = ChunkSeq::new[SourceReplacement]();
+    wasm_package_with_sources(
         in root,
-        in "",
         in exports,
         false,
+        in "",
+        in "",
+        in "",
         true,
-        in "",
-        in "",
-        in "",
-        DEFAULT_HEAP_PAGES,
-        false,
-        0,
-        false,
         restricted,
         in ceiling,
-        true,
+        in edits.as_slice(),
         inout output,
-    );
-    status == 0
+    )
 }
 
 /// A component implementing the single-export world whose WIT is at
@@ -4229,25 +4294,20 @@ pub fn wasm_world_package(
     in ceiling: ChunkSeq[u8],
     inout output: ChunkSeq[u8],
 ) -> bool eff [Ffi[StdFs]] {
-    let (status, _) = compile_package(
+    let edits = ChunkSeq::new[SourceReplacement]();
+    wasm_package_with_sources(
         in root,
         in "",
-        in "",
-        false,
         false,
         in "",
         in world_path,
         in imports_path,
-        DEFAULT_HEAP_PAGES,
-        false,
-        0,
         false,
         restricted,
         in ceiling,
-        false,
+        in edits.as_slice(),
         inout output,
-    );
-    status == 0
+    )
 }
 
 // Check the resolved entry row. Library imports use Ffi$Library internally
@@ -4349,6 +4409,7 @@ fn compile_package(
     restricted: bool,
     in ceiling: ChunkSeq[u8],
     library: bool,
+    in edits: Slice[SourceReplacement],
     inout stage_log: ChunkSeq[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     // A threaded module imports its memory, which no component wraps.
@@ -4404,6 +4465,7 @@ fn compile_package(
         inout call_rows,
         inout call_pairs,
         LowerTarget::Wasm,
+        in edits,
         inout fault,
     ) {
         Option::Some(low) => low,
@@ -4691,6 +4753,7 @@ fn compile_package(
             in sandbox_wit_path,
             in wit.as_slice(),
             in core.as_slice(),
+            inout stage_log,
         );
     }
     let parsed_wit = parse_wit(in wit.as_slice());
@@ -4753,12 +4816,14 @@ fn write_sandbox_component(
     in path: Str,
     in command_wit: Slice[u8],
     in core: Slice[u8],
+    inout stage_log: ChunkSeq[u8],
 ) -> (u64, u64) eff [Ffi[StdFs]] {
     let source = match read_wit(in path) {
         Option::Some(value) => value,
         Option::None => {
-            write_err_header(
+            build_failure(
                 in out_wasm,
+                inout stage_log,
                 in "wit_component",
                 in "cannot read sandbox WIT".as_bytes(),
             );
@@ -4776,8 +4841,13 @@ fn write_sandbox_component(
         component.clear();
         component.extend(in "sandbox component packaging declined code ".as_bytes());
         push_dec(inout component, status);
-        write_err_header(in out_wasm, in "wit_component", in component.as_slice());
+        build_failure(in out_wasm, inout stage_log, in "wit_component", in component.as_slice());
         return (6, status);
+    }
+    if out_wasm.is_empty() {
+        let size = component.len();
+        stage_log = component;
+        return (0, size);
     }
     write_wasm(in out_wasm, in component.as_slice())
 }
