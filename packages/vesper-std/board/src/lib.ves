@@ -1,0 +1,176 @@
+//! The board under a bare-metal image: its serial console, its clock, its
+//! block device and its network device. `with_board` handles a service's
+//! `Stdio` and `Clock` effects, `with_disk` its `Storage` and `with_net` its
+//! `Net`.
+use @vesper-std/io::{IoError, Stdio};
+pub use @vesper-std/pulse::Clock;
+pub use self::disk::with_disk;
+pub use self::net::{Interface, user_network, with_net};
+pub use self::nic::{Nic, nic_is_packed, nic_reset_and_drain, open_nic, receive_frame, send_frame};
+pub use self::virtio::{
+    CompletedDesc,
+    NegotiatedFeatures,
+    RingState,
+    VIRTQ_DESC_F_AVAIL,
+    VIRTQ_DESC_F_USED,
+    VirtqDescLease,
+    VirtqPackedDescWire,
+    decode_packed_desc_wire,
+    encode_packed_desc_wire,
+    mint_desc_lease,
+    reclaim_desc_lease,
+    reset_device,
+    retire_desc_lease_on_reset,
+};
+pub use self::vsock::{
+    VSOCK_DEVICE_ID,
+    VSOCK_HEADER_BYTES,
+    VSOCK_HOST_CID,
+    VSOCK_OP_REQUEST,
+    VSOCK_OP_RESPONSE,
+    VSOCK_OP_RST,
+    VSOCK_OP_RW,
+    VSOCK_OP_SHUTDOWN,
+    VSOCK_TYPE_STREAM,
+    Vsock,
+    VsockHdr,
+    VsockPacket,
+    open_vsock,
+    vsock_decode_hdr,
+    vsock_encode_hdr,
+    vsock_recv_packet,
+    vsock_reset,
+    vsock_send_packet,
+};
+use self::sys::board::{
+    console_write,
+    vesper_board_aether_ctrl,
+    vesper_board_copy_in,
+    vesper_board_copy_out,
+    vesper_board_dma,
+    vesper_board_entropy64,
+    vesper_board_fence,
+    vesper_board_frequency,
+    vesper_board_load32,
+    vesper_board_load64,
+    vesper_board_store32,
+    vesper_board_store64,
+    vesper_board_ticks,
+    vesper_board_volatile_zero,
+};
+
+pub fn board_aether_ctrl() -> u64 eff [Ffi[VesperBoard]] {
+    vesper_board_aether_ctrl()
+}
+
+pub fn board_load32(address: u64) -> u64 eff [Ffi[VesperBoard]] {
+    vesper_board_load32(address)
+}
+
+pub fn board_store32(address: u64, value: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store32(address, value)
+}
+
+pub fn board_load64(address: u64) -> u64 eff [Ffi[VesperBoard]] {
+    vesper_board_load64(address)
+}
+
+pub fn board_store64(address: u64, value: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store64(address, value)
+}
+
+pub fn board_dma(bytes: u64) -> u64 eff [Ffi[VesperBoard]] {
+    vesper_board_dma(bytes)
+}
+
+pub fn board_copy_in(to: u64, in src: Slice[u8]) eff [Ffi[VesperBoard]] {
+    vesper_board_copy_in(to, in src)
+}
+
+pub fn board_copy_out(inout dst: Slice[u8], from: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_copy_out(inout dst, from)
+}
+
+pub fn board_fence() eff [Ffi[VesperBoard]] {
+    vesper_board_fence()
+}
+
+pub fn board_volatile_zero(address: u64, len: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_volatile_zero(address, len)
+}
+
+pub fn board_entropy64() -> u64 eff [Ffi[VesperBoard]] {
+    vesper_board_entropy64()
+}
+
+pub fn board_write_console(in bytes: Slice[u8]) eff [Ffi[VesperBoard]] {
+    let _ = console_write(STDOUT_FD, in bytes);
+}
+
+pub fn board_sleep_ns(duration_ns: u64) eff [Ffi[VesperBoard]] {
+    board_sleep(duration_ns, vesper_board_frequency());
+}
+
+const STDOUT_FD: usize = 1;
+const NANOS_PER_SECOND: u64 = 1_000_000_000;
+
+// `ticks` at `hz` ticks a second, in nanoseconds. Whole seconds and the rest
+// are converted apart, so the products stay in a word.
+pub fn nanoseconds(ticks: u64, hz: u64) -> u64 {
+    if hz == 0 {
+        return 0;
+    }
+    let whole = (ticks / hz) *% NANOS_PER_SECOND;
+    let rest = (ticks % hz) *% NANOS_PER_SECOND;
+    whole +% rest / hz
+}
+
+fn board_now(hz: u64) -> u64 eff [Ffi[VesperBoard]] {
+    nanoseconds(vesper_board_ticks(), hz)
+}
+
+// Waits on the counter: the image has one processor and no interrupts.
+fn board_sleep(duration_ns: u64, hz: u64) eff [Ffi[VesperBoard]] {
+    let started = board_now(hz);
+    loop {
+        if board_now(hz) -% started >= duration_ns {
+            break;
+        }
+    }
+}
+
+fn console(in bytes: Slice[u8]) -> Result[Unit, IoError] eff [Ffi[VesperBoard]] {
+    let _ = console_write(STDOUT_FD, in bytes);
+    Result::Ok(())
+}
+
+/// Runs `task` with its standard output and standard error on the serial
+/// console and its `Clock` on the board's counter. Standard input is at its
+/// end.
+pub fn with_board[T: mod affine, e: eff](
+    inout task: fn() -> T eff [Stdio, Clock, e],
+) -> T eff [Ffi[VesperBoard], e] {
+    let hz = vesper_board_frequency();
+    handle Clock in {
+        handle Stdio in {
+            task()
+        } with {
+            return v => v,
+            read_stdin(_, resume) => resume(Result::Ok(ChunkSeq::new[u8]())),
+            write_stdout(src, resume) => resume(console(in src.as_slice())),
+            write_stderr(src, resume) => resume(console(in src.as_slice())),
+            flush_stdout(resume) => resume(Result::Ok(())),
+            stdin_is_tty(resume) => resume(false),
+            stdout_is_tty(resume) => resume(false),
+            stderr_is_tty(resume) => resume(false),
+            stderr_accepts_ansi(resume) => resume(false),
+        }
+    } with {
+        return v => v,
+        now_ns(resume) => resume(board_now(hz)),
+        sleep_ns(duration_ns, resume) => {
+            board_sleep(duration_ns, hz);
+            resume(())
+        },
+    }
+}

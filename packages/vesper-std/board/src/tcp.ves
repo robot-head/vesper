@@ -1,0 +1,699 @@
+//! The connections behind `with_net`'s TCP operations, over the sans-I/O
+//! endpoint of `@vesper/warp-tcp`. A connection is a slot, which its token
+//! names. Segments go in with `tcp_segment` and come out with `tcp_poll`,
+//! which also runs the timers.
+use @vesper-std/io::{IoError, broken_pipe, connection_reset, io_error};
+use @vesper/warp-tcp::{
+    CcCmd,
+    Config,
+    Event,
+    Ips,
+    NewReno,
+    RtoConfig,
+    Tcb,
+    ack_bit,
+    has,
+    newreno_new,
+    newreno_on_event,
+    newreno_on_mss,
+    newreno_on_rtt_sample,
+    rst_bit,
+    segment_parse,
+    syn_bit,
+    tcb_close,
+    tcb_command,
+    tcb_command_count,
+    tcb_commit_edt,
+    tcb_listen,
+    tcb_new,
+    tcb_on_segment,
+    tcb_on_timeout,
+    tcb_poll_timeout,
+    tcb_poll_transmit,
+    tcb_recv_release,
+    tcb_take_event,
+    tcb_take_released,
+    tcb_write,
+};
+
+// The most bytes of a segment's payload an Ethernet frame carries.
+const SEGMENT_PAYLOAD: u16 = 1460;
+const SEGMENT_BYTES: u64 = 1600;
+// A connection's receive window, and what it holds of what the service wrote.
+const RECEIVE_BYTES: u32 = 32768;
+const SEND_LIMIT: u64 = 65536;
+// Connections the image holds at once, and those waiting to be accepted on
+// one listener.
+const CONNECTION_LIMIT: u64 = 16;
+const BACKLOG: u64 = 8;
+// The endpoint's timers and limits.
+const RTO_INITIAL_NS: u64 = 1_000_000_000;
+const RTO_MIN_NS: u64 = 200_000_000;
+const RTO_MAX_NS: u64 = 60_000_000_000;
+const RTO_GRANULARITY_NS: u64 = 1_000_000;
+const MAX_RETRANSMITS: u32 = 8;
+const TIME_WAIT_NS: u64 = 1_000_000_000;
+const MAX_IN_FLIGHT: u32 = 64;
+const MAX_OUT_OF_ORDER: u32 = 8;
+const CHALLENGE_ACKS: u32 = 10;
+const INITIAL_WINDOW: u32 = 10;
+
+// A segment to send to `ip`.
+pub struct Segment {
+    pub ip: u64,
+    pub bytes: ChunkSeq[u8],
+}
+
+struct Listener {
+    open: bool,
+    address: u64,
+    port: u64,
+}
+
+// One slot. It is free for a new connection once the service is done with it
+// and the endpoint is closed.
+struct Connection {
+    listener: u64,
+    accepted: bool,
+    released: bool,
+    local_ip: u64,
+    local_port: u64,
+    remote_ip: u64,
+    remote_port: u64,
+    tcb: Tcb,
+    congestion: NewReno,
+    ring: ChunkSeq[u8],
+    // Received bytes, from `read` on.
+    inbox: ChunkSeq[u8],
+    read: u64,
+    // Written bytes the peer has not acknowledged, whose first is at
+    // `send_base` of the stream.
+    send: ChunkSeq[u8],
+    send_base: u64,
+    established: bool,
+    peer_finished: bool,
+    ended: bool,
+    reset: bool,
+}
+
+pub struct Tcp {
+    listeners: ChunkSeq[Listener],
+    connections: ChunkSeq[Connection],
+    // Resets for segments no connection takes.
+    refusals: ChunkSeq[Segment],
+}
+
+pub fn tcp_new() -> Tcp {
+    Tcp {
+        listeners: ChunkSeq::new[Listener](),
+        connections: ChunkSeq::new[Connection](),
+        refusals: ChunkSeq::new[Segment](),
+    }
+}
+
+fn config(port: u64) -> Config {
+    Config {
+        local_port: wrapping_u16(port),
+        mss: SEGMENT_PAYLOAD,
+        recv_buffer: RECEIVE_BYTES,
+        window_scale: Option::None,
+        sack: true,
+        timestamps: false,
+        rto: RtoConfig {
+            initial_ns: RTO_INITIAL_NS,
+            min_ns: RTO_MIN_NS,
+            max_ns: RTO_MAX_NS,
+            granularity_ns: RTO_GRANULARITY_NS,
+        },
+        max_retransmits: MAX_RETRANSMITS,
+        time_wait_ns: TIME_WAIT_NS,
+        // Every segment is acknowledged at once: the timers run only while
+        // the service is in a network operation.
+        delayed_ack_ns: 0,
+        max_in_flight_segments: MAX_IN_FLIGHT,
+        max_ooo_ranges: MAX_OUT_OF_ORDER,
+        challenge_ack_limit: CHALLENGE_ACKS,
+        initial_window_segments: INITIAL_WINDOW,
+        nagle: false,
+    }
+}
+
+// The pseudo-header's addresses for a segment from `source` to `destination`.
+fn addresses(source: u64, destination: u64) -> Ips {
+    Ips::V4 { src: wrapping_u32(source), dst: wrapping_u32(destination) }
+}
+
+pub fn tcp_port_used(in tcp: Tcp, port: u64) -> bool {
+    for i in 0..tcp.listeners.len() {
+        if let Option::Some(listener) = tcp.listeners.try_get(i) {
+            if listener.open && listener.port == port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+// A new listener's number. The caller has found the port free.
+pub fn tcp_listen(inout tcp.{listeners}: Tcp, address: u64, port: u64) -> u64 {
+    let number = tcp.listeners.len();
+    tcp.listeners.push(Listener { open: true, address, port });
+    number
+}
+
+pub fn tcp_listening(in tcp: Tcp, number: u64) -> bool {
+    match tcp.listeners.try_get(number) {
+        Option::Some(listener) => listener.open,
+        Option::None => false,
+    }
+}
+
+pub fn tcp_listener_address(in tcp: Tcp, number: u64) -> Option[(u64, u64)] {
+    match tcp.listeners.try_get(number) {
+        Option::Some(listener) => if listener.open {
+            Option::Some((listener.address, listener.port))
+        } else {
+            Option::None
+        },
+        Option::None => Option::None,
+    }
+}
+
+// The listener on `port`.
+fn listener_of(in tcp: Tcp, port: u64) -> Option[u64] {
+    for i in 0..tcp.listeners.len() {
+        if let Option::Some(listener) = tcp.listeners.try_get(i) {
+            if listener.open && listener.port == port {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// The first connection of `listener` that is established and not accepted.
+pub fn tcp_pending(in tcp: Tcp, listener: u64) -> Option[u64] {
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(connection) = tcp.connections.try_get(i) {
+            if connection.listener == listener
+                && connection.established
+                && !connection.accepted
+                && !connection.released
+            {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn waiting(in tcp: Tcp, listener: u64) -> u64 {
+    let mut count: u64 = 0;
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(connection) = tcp.connections.try_get(i) {
+            if connection.listener == listener && !connection.accepted && !connection.ended {
+                count = count +% 1;
+            }
+        }
+    }
+    count
+}
+
+// The connection a segment from `remote_ip`'s `remote_port` to `local_port`
+// belongs to.
+fn connection_of(in tcp: Tcp, local_port: u64, remote_ip: u64, remote_port: u64) -> Option[u64] {
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(connection) = tcp.connections.try_get(i) {
+            if !connection.ended
+                && connection.local_port == local_port
+                && connection.remote_ip == remote_ip
+                && connection.remote_port == remote_port
+            {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn new_connection(
+    listener: u64,
+    local_ip: u64,
+    local_port: u64,
+    remote_ip: u64,
+    remote_port: u64,
+) -> Connection {
+    let mut ring = ChunkSeq::new[u8]();
+    ring.resize(widen_u64(RECEIVE_BYTES), 0);
+    Connection {
+        listener,
+        accepted: false,
+        released: false,
+        local_ip,
+        local_port,
+        remote_ip,
+        remote_port,
+        tcb: tcb_new(config(local_port)),
+        congestion: newreno_new(widen_u32(SEGMENT_PAYLOAD), INITIAL_WINDOW),
+        ring,
+        inbox: ChunkSeq::new[u8](),
+        read: 0,
+        send: ChunkSeq::new[u8](),
+        send_base: 0,
+        established: false,
+        peer_finished: false,
+        ended: false,
+        reset: false,
+    }
+}
+
+// Applies the controller calls the endpoint recorded, and takes its events.
+fn settle(
+    inout connection
+        .{congestion, ended, established, peer_finished, reset, send, send_base, tcb}: Connection
+) {
+    for i in 0..tcb_command_count(in connection.tcb) {
+        match tcb_command(in connection.tcb, i) {
+            Option::Some(command) => match command {
+                CcCmd::Mss(size) => newreno_on_mss(inout connection.congestion, size),
+                CcCmd::Rtt(sample) => newreno_on_rtt_sample(inout connection.congestion, sample),
+                CcCmd::Event { event, now } =>
+                    newreno_on_event(inout connection.congestion, event, now),
+            },
+            Option::None => {},
+        }
+    }
+    loop {
+        match tcb_take_event(inout connection.tcb) {
+            Option::Some(event) => match event {
+                Event::ConnectionOpened => {
+                    connection.established = true;
+                },
+                Event::PeerFinished => {
+                    connection.peer_finished = true;
+                },
+                Event::Closed(reason) => {
+                    connection.ended = true;
+                    if let Option::Some(_) = reason {
+                        connection.reset = true;
+                    }
+                },
+            },
+            Option::None => break,
+        }
+    }
+    // Lets go of what the peer has acknowledged.
+    if let Option::Some((_, end)) = tcb_take_released(inout connection.tcb) {
+        let count = end -% connection.send_base;
+        let mut rest = ChunkSeq::new[u8]();
+        if count < connection.send.len() {
+            let held = connection.send.as_slice();
+            rest.extend(in held[count..held.len()]);
+        }
+        connection.send = rest;
+        connection.send_base = end;
+    }
+}
+
+fn give(
+    inout connection
+        .{
+            congestion,
+            ended,
+            established,
+            inbox,
+            local_ip,
+            peer_finished,
+            reset,
+            ring,
+            send,
+            send_base,
+            tcb
+        }: Connection,
+    now: u64,
+    source: u64,
+    in segment: Slice[u8],
+) {
+    let ips = addresses(source, connection.local_ip);
+    let received = tcb_on_segment(
+        inout connection.tcb,
+        now,
+        ips,
+        in segment,
+        inout connection.ring.as_slice_mut(),
+    );
+    let Result::Ok(part) = received else {
+        return;
+    };
+    if part.seg_len > 0 {
+        let end = part.seg_start +% part.seg_len;
+        connection.inbox.extend(in segment[part.seg_start..end]);
+    }
+    if part.ring_len1 > 0 {
+        let end = part.ring_start +% part.ring_len1;
+        connection.inbox.extend(in connection.ring.as_slice()[part.ring_start..end]);
+    }
+    if part.ring_len2 > 0 {
+        connection.inbox.extend(in connection.ring.as_slice()[0..part.ring_len2]);
+    }
+    settle(inout connection);
+}
+
+// The bytes of the segment a connection wants sent now, if any.
+fn transmit(
+    inout tcb: Tcb,
+    now: u64,
+    window: u32,
+    send_base: u64,
+    in send: Slice[u8],
+) -> Option[ChunkSeq[u8]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(SEGMENT_BYTES, 0);
+    let sent = tcb_poll_transmit(
+        inout tcb,
+        now,
+        window,
+        send_base,
+        in send,
+        inout bytes.as_slice_mut(),
+    );
+    let Result::Ok(found) = sent else {
+        return Option::None;
+    };
+    let Option::Some(segment) = found else {
+        return Option::None;
+    };
+    if segment.entry {
+        tcb_commit_edt(inout tcb, now);
+    }
+    bytes.resize(segment.len, 0);
+    Option::Some(bytes)
+}
+
+// The reset that answers a segment no connection takes.
+fn refuse(
+    inout tcp.{refusals}: Tcp,
+    now: u64,
+    local_ip: u64,
+    local_port: u64,
+    remote_ip: u64,
+    in segment: Slice[u8],
+) {
+    let mut closed = new_connection(0, local_ip, local_port, remote_ip, 0);
+    give(inout closed, now, remote_ip, in segment);
+    let window = closed.congestion.cwnd;
+    let reply = transmit(
+        inout closed.tcb,
+        now,
+        window,
+        closed.send_base,
+        in closed.send.as_slice(),
+    );
+    match reply {
+        Option::Some(bytes) => tcp.refusals.push(Segment { ip: remote_ip, bytes }),
+        Option::None => {},
+    }
+}
+
+// A slot whose connection is over and that the service is done with.
+fn free_slot(in tcp: Tcp) -> Option[u64] {
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(held) = tcp.connections.try_get(i) {
+            if held.ended && (held.released || !held.accepted) {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+// Puts `connection` in a free slot, or drops it when every slot is taken.
+fn place(inout tcp: Tcp, sink connection: Connection) {
+    match free_slot(in tcp) {
+        Option::Some(i) => {
+            let _set = tcp.connections.try_set(i, sink connection);
+        },
+        Option::None => if tcp.connections.len() < CONNECTION_LIMIT {
+            tcp.connections.push(sink connection);
+        },
+    }
+}
+
+// Takes a segment from `remote_ip` to `local_ip`. `seed` starts the sequence
+// numbers of a connection it opens.
+pub fn tcp_segment(
+    inout tcp: Tcp,
+    now: u64,
+    seed: u64,
+    local_ip: u64,
+    remote_ip: u64,
+    in segment: Slice[u8],
+) {
+    let Result::Ok(header) = segment_parse(in segment) else {
+        return;
+    };
+    let local_port = widen_u64(header.dst_port);
+    let remote_port = widen_u64(header.src_port);
+    if let Option::Some(i) = connection_of(in tcp, local_port, remote_ip, remote_port) {
+        if let Option::Some(connection) = tcp.connections.try_get_mut(i) {
+            give(inout connection, now, remote_ip, in segment);
+        }
+        return;
+    }
+    if has(header.flags, rst_bit()) {
+        return;
+    }
+    let opens = has(header.flags, syn_bit()) && !has(header.flags, ack_bit());
+    match listener_of(in tcp, local_port) {
+        Option::Some(listener) => {
+            if opens {
+                if waiting(in tcp, listener) >= BACKLOG {
+                    return;
+                }
+                let mut connection = new_connection(
+                    listener,
+                    local_ip,
+                    local_port,
+                    remote_ip,
+                    remote_port,
+                );
+                if let Result::Err(_) = tcb_listen(inout connection.tcb, wrapping_u32(seed)) {
+                    return;
+                }
+                give(inout connection, now, remote_ip, in segment);
+                place(inout tcp, sink connection);
+                return;
+            }
+        },
+        Option::None => {},
+    }
+    refuse(inout tcp, now, local_ip, local_port, remote_ip, in segment);
+}
+
+// Runs the timers that are due and answers one segment to send.
+pub fn tcp_poll(inout tcp.{connections, refusals}: Tcp, now: u64) -> Option[Segment] {
+    match tcp.refusals.pop() {
+        Option::Some(refusal) => return Option::Some(sink refusal),
+        Option::None => {},
+    }
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(connection) = tcp.connections.try_get_mut(i) {
+            if connection.ended {
+                continue;
+            }
+            if let Option::Some(deadline) = tcb_poll_timeout(in connection.tcb) {
+                if now >= deadline {
+                    tcb_on_timeout(inout connection.tcb, now);
+                    settle(inout connection);
+                }
+            }
+            let window = connection.congestion.cwnd;
+            let next = transmit(
+                inout connection.tcb,
+                now,
+                window,
+                connection.send_base,
+                in connection.send.as_slice(),
+            );
+            match next {
+                Option::Some(bytes) => {
+                    return Option::Some(Segment { ip: connection.remote_ip, bytes });
+                },
+                Option::None => {},
+            }
+        }
+    }
+    Option::None
+}
+
+pub fn tcp_accept(inout tcp.{connections}: Tcp, number: u64) {
+    if let Option::Some(connection) = tcp.connections.try_get_mut(number) {
+        connection.accepted = true;
+    }
+}
+
+// The local and remote address and port of a connection.
+pub fn tcp_addresses(in tcp: Tcp, number: u64) -> Option[(u64, u64, u64, u64)] {
+    match tcp.connections.try_get(number) {
+        Option::Some(connection) => Option::Some(
+            (
+                connection.local_ip,
+                connection.local_port,
+                connection.remote_ip,
+                connection.remote_port,
+            )
+        ),
+        Option::None => Option::None,
+    }
+}
+
+// Whether a read would not wait.
+pub fn tcp_readable(in tcp: Tcp, number: u64) -> bool {
+    match tcp.connections.try_get(number) {
+        Option::Some(connection) =>
+            connection.read < connection.inbox.len()
+                || connection.peer_finished
+                || connection.ended,
+        Option::None => true,
+    }
+}
+
+fn read_from(
+    inout connection.{inbox, read, tcb, ended, peer_finished, reset}: Connection,
+    max: u64,
+) -> Option[Result[ChunkSeq[u8], IoError]] {
+    let mut bytes = ChunkSeq::new[u8]();
+    let held = connection.inbox.len() -% connection.read;
+    if held == 0 {
+        if connection.reset {
+            return Option::Some(Result::Err(io_error(connection_reset(), 0)));
+        }
+        if connection.peer_finished || connection.ended {
+            return Option::Some(Result::Ok(sink bytes));
+        }
+        return Option::None;
+    }
+    let count = if held < max { held } else { max };
+    let end = connection.read +% count;
+    bytes.extend(in connection.inbox.as_slice()[connection.read..end]);
+    connection.read = end;
+    if connection.read == connection.inbox.len() {
+        connection.inbox = ChunkSeq::new[u8]();
+        connection.read = 0;
+    }
+    if !connection.ended {
+        let _released = tcb_recv_release(inout connection.tcb, count);
+    }
+    Option::Some(Result::Ok(sink bytes))
+}
+
+// At most `max` received bytes, empty at the end of the stream, or `None`
+// while there is nothing yet.
+pub fn tcp_read(
+    inout tcp.{connections}: Tcp,
+    number: u64,
+    max: u64,
+) -> Option[Result[ChunkSeq[u8], IoError]] {
+    match tcp.connections.try_get_mut(number) {
+        Option::Some(connection) => read_from(inout connection, max),
+        Option::None => Option::Some(Result::Err(io_error(broken_pipe(), 0))),
+    }
+}
+
+// Whether a write would not wait.
+pub fn tcp_writable(in tcp: Tcp, number: u64) -> bool {
+    match tcp.connections.try_get(number) {
+        Option::Some(connection) => connection.send.len() < SEND_LIMIT || connection.ended,
+        Option::None => true,
+    }
+}
+
+// How many of `offered` bytes a connection holding `held` takes, its error,
+// or `None` while it takes none.
+fn taken(held: u64, ended: bool, reset: bool, offered: u64) -> Option[Result[u64, IoError]] {
+    if reset {
+        return Option::Some(Result::Err(io_error(connection_reset(), 0)));
+    }
+    if ended {
+        return Option::Some(Result::Err(io_error(broken_pipe(), 0)));
+    }
+    let room = SEND_LIMIT -% held;
+    let count = if offered < room { offered } else { room };
+    if count == 0 && offered > 0 {
+        return Option::None;
+    }
+    Option::Some(Result::Ok(count))
+}
+
+// Takes what fits of `src`, and answers how much, or `None` while nothing
+// fits.
+pub fn tcp_write(
+    inout tcp.{connections}: Tcp,
+    number: u64,
+    in src: Slice[u8],
+) -> Option[Result[u64, IoError]] {
+    match tcp.connections.try_get_mut(number) {
+        Option::Some(connection) => {
+            let room = taken(connection.send.len(), connection.ended, connection.reset, src.len());
+            if let Option::Some(Result::Ok(count)) = room {
+                if let Result::Err(_) = tcb_write(inout connection.tcb, count) {
+                    return Option::Some(Result::Err(io_error(broken_pipe(), 0)));
+                }
+                connection.send.extend(in src[0..count]);
+                return Option::Some(Result::Ok(count));
+            }
+            room
+        },
+        Option::None => Option::Some(Result::Err(io_error(broken_pipe(), 0))),
+    }
+}
+
+// Ends the stream this side writes: a FIN follows what was written.
+pub fn tcp_finish(inout tcp.{connections}: Tcp, number: u64) {
+    if let Option::Some(connection) = tcp.connections.try_get_mut(number) {
+        if !connection.ended {
+            let _closed = tcb_close(inout connection.tcb);
+        }
+    }
+}
+
+// The service is done with the connection. The endpoint goes on until the
+// peer has what was written.
+pub fn tcp_release(inout tcp.{connections}: Tcp, number: u64) {
+    tcp_finish(inout tcp, number);
+    if let Option::Some(connection) = tcp.connections.try_get_mut(number) {
+        connection.released = true;
+        connection.inbox = ChunkSeq::new[u8]();
+        connection.read = 0;
+    }
+}
+
+pub fn tcp_close_listener(inout tcp.{connections, listeners}: Tcp, number: u64) {
+    if let Option::Some(listener) = tcp.listeners.try_get_mut(number) {
+        listener.open = false;
+    }
+    for i in 0..tcp.connections.len() {
+        let waiting = match tcp.connections.try_get(i) {
+            Option::Some(connection) => connection.listener == number && !connection.accepted,
+            Option::None => false,
+        };
+        if waiting {
+            tcp_release(inout tcp, i);
+        }
+    }
+}
+
+// Whether a connection still has bytes or its FIN to get to the peer.
+pub fn tcp_unsettled(in tcp: Tcp) -> bool {
+    for i in 0..tcp.connections.len() {
+        if let Option::Some(connection) = tcp.connections.try_get(i) {
+            if !connection.ended
+                && connection.released
+                && (connection.send.len() > 0 || !connection.peer_finished)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}

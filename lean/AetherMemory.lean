@@ -298,6 +298,34 @@ theorem closeBatches_skipped_full (cur xs : List Bool) (hcur : ∀ b ∈ cur, b 
         · subst h; exact hbt
         · exact hcur y h) batch hb x hx
 
+/-! ## Big-endian Vault/guest snapshot-fork nonces (§29.3, §30.3)
+
+The freestanding Vault sealer partitions 96-bit nonces as
+`u32be(epoch) || u64be(seq)`, i.e. `epoch * 2^64 + seq` with `seq < 2^64`
+and `epoch < 2^32`. Distinct fork epochs produce disjoint nonces across all
+sequence counters without any cryptographic assumption. -/
+
+def seqSpace64 : Nat := 18446744073709551616
+
+def nonceBe (epoch seq : Nat) : Nat := epoch * seqSpace64 + seq
+
+theorem nonce_be_injective (e₁ s₁ e₂ s₂ : Nat)
+    (h₁ : s₁ < seqSpace64) (h₂ : s₂ < seqSpace64)
+    (eq : nonceBe e₁ s₁ = nonceBe e₂ s₂) : e₁ = e₂ ∧ s₁ = s₂ := by
+  unfold nonceBe seqSpace64 at *
+  omega
+
+theorem distinct_epochs_distinct_nonces_be (e₁ s₁ e₂ s₂ : Nat)
+    (h₁ : s₁ < seqSpace64) (h₂ : s₂ < seqSpace64) (ne : e₁ ≠ e₂) :
+    nonceBe e₁ s₁ ≠ nonceBe e₂ s₂ := by
+  intro eq
+  exact ne (nonce_be_injective e₁ s₁ e₂ s₂ h₁ h₂ eq).1
+
+theorem fork_clones_nonce_disjoint_be (start i j sᵢ sⱼ : Nat) (ne : i ≠ j)
+    (hᵢ : sᵢ < seqSpace64) (hⱼ : sⱼ < seqSpace64) :
+    nonceBe (start + i) sᵢ ≠ nonceBe (start + j) sⱼ :=
+  distinct_epochs_distinct_nonces_be _ _ _ _ hᵢ hⱼ (by omega)
+
 #print axioms checked_interval_sound
 #print axioms checked_endpoint_exact
 #print axioms separated_no_common_address
@@ -311,6 +339,9 @@ theorem closeBatches_skipped_full (cur xs : List Bool) (hcur : ∀ b ∈ cur, b 
 #print axioms distinct_epochs_distinct_nonces
 #print axioms issued_epochs_nodup
 #print axioms fork_clones_nonce_disjoint
+#print axioms nonce_be_injective
+#print axioms distinct_epochs_distinct_nonces_be
+#print axioms fork_clones_nonce_disjoint_be
 #print axioms cow_write_reads_back
 #print axioms cow_write_other_pages
 #print axioms scan_allows_iff_mem

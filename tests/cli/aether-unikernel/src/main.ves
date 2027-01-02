@@ -1,0 +1,981 @@
+//! Pure-Vesper host QEMU test driver for Chapter 29 freestanding unikernels.
+//! Boots x86_64 PVH and AArch64 direct-boot `aether-unikernel-worker` images,
+//! drives real AEAD-authenticated QUIC 1-RTT traffic across 2 snapshot-fork
+//! epochs (replaying stale Epoch-1 ciphertext in Epoch 2), then boots and
+//! verifies `aether-unikernel-net` UDP + TCP echo on both architectures.
+use @vesper-std/env::{arg_bytes, arg_count, var_bytes};
+use @vesper-std/fs::{IoError, read_path, remove_file, write_path, write_stderr, write_stdout};
+use @vesper-std/process::{
+    ProcChild,
+    ProcCommand,
+    arg,
+    arg_bytes as cmd_arg_bytes,
+    command_path,
+    kill_tree,
+    process_group,
+    release,
+    spawn_stdout_to,
+    success,
+    wait_timeout,
+};
+use @vesper-std/process::pause::pause_millis;
+use @vesper/tcp::{
+    NetError,
+    loopback,
+    socket_close_fd,
+    socket_connect,
+    socket_receive,
+    socket_transmit,
+};
+use @vesper/warp-udp::{
+    DatagramError,
+    UdpPeer,
+    udp_bind,
+    udp_close,
+    udp_descriptor,
+    udp_peer,
+    udp_receive,
+    udp_send_to,
+};
+use self::aead::{
+    AEAD_TAG_BYTES,
+    chacha20_poly1305_open,
+    chacha20_poly1305_seal,
+    derive_epoch_key,
+    encode_nonce_be,
+    key_fingerprint,
+};
+
+const ETH_HDR_BYTES: u64 = 14;
+const ETH_TYPE_OFF: u64 = 12;
+const ETH_TYPE_AETHER: u16 = 0x88b5;
+const QUIC_SHORT_HDR_BYTES: u64 = 16;
+const QUIC_FLAG_SHORT_1RTT: u8 = 0x40;
+const QUIC_FLAG_QUIESCE_REQ: u8 = 0x41;
+const SHORT_HDR_DCID_OFF: u64 = 1;
+const SHORT_HDR_LEN_OFF: u64 = 2;
+const SHORT_HDR_EPOCH_OFF: u64 = 4;
+const SHORT_HDR_SEQ_OFF: u64 = 8;
+const TEST_DCID_TAG: u8 = 0x07;
+const ROOT_KEY_BYTE: u8 = 0x42;
+
+const DISK_BYTES: u64 = 65536;
+const RX_BUF_BYTES: u64 = 2048;
+const POLL_INTERVAL_MS: u16 = 20;
+const READY_POLL_LIMIT: u64 = 750;
+const RX_POLL_LIMIT: u64 = 400;
+const STALE_SETTLE_MS: u16 = 120;
+const WAIT_EXIT_MS: u64 = 10000;
+const TCP_CONNECT_TIMEOUT_MS: i32 = 5000;
+const TCP_RECV_LIMIT: u64 = 256;
+const NET_RETRY_LIMIT: u64 = 100;
+
+const X86_WORKER_HOST_PORT: u16 = 19401;
+const X86_WORKER_GUEST_PORT: u16 = 19402;
+const A64_WORKER_HOST_PORT: u16 = 19403;
+const A64_WORKER_GUEST_PORT: u16 = 19404;
+
+const X86_NET_UDP_PORT: u16 = 19501;
+const X86_NET_TCP_PORT: u16 = 19502;
+const A64_NET_UDP_PORT: u16 = 19503;
+const A64_NET_TCP_PORT: u16 = 19504;
+
+const ASCII_DIGIT_0: u8 = 48;
+const ASCII_DIGIT_9: u8 = 57;
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_F: u8 = 102;
+const ASCII_UPPER_A: u8 = 65;
+const ASCII_UPPER_F: u8 = 70;
+const ASCII_SPACE: u8 = 32;
+const ASCII_LF: u8 = 10;
+const ASCII_CR: u8 = 13;
+const DECIMAL_BASE: u64 = 10;
+const HEX_SHIFT: u32 = 4;
+
+const EXIT_OK: u64 = 0;
+const EXIT_FAIL: u64 = 1;
+
+copy struct EpochReady {
+    epoch: u32,
+    gen_lo: u64,
+    gen_hi: u64,
+    ent: u64,
+    key_fp: u64,
+}
+
+fn log_out(in msg: Str) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in msg.as_bytes());
+    line.push(ASCII_LF);
+    handle Fail[IoError] in {
+        write_stdout(in line.as_slice());
+    } with {
+        return _ => {},
+        raise(_) => {},
+    }
+}
+
+fn log_err(in msg: Str) eff [Ffi[StdFs]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in msg.as_bytes());
+    line.push(ASCII_LF);
+    handle Fail[IoError] in {
+        write_stderr(in line.as_slice());
+    } with {
+        return _ => {},
+        raise(_) => {},
+    }
+}
+
+fn append_dec(inout buf: ChunkSeq[u8], v: u64) {
+    if v >= DECIMAL_BASE {
+        append_dec(inout buf, v / DECIMAL_BASE);
+    }
+    buf.push(ASCII_DIGIT_0 +% wrapping_u8(v % DECIMAL_BASE));
+}
+
+fn contains_bytes(in haystack: Slice[u8], in needle: Slice[u8]) -> bool {
+    let h = haystack.len();
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    if n > h {
+        return false;
+    }
+    let limit = h -% n +% 1;
+    for i in 0..limit {
+        let mut matched = true;
+        for j in 0..n {
+            if haystack.try_get(i +% j) != needle.try_get(j) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_bytes_from(in haystack: Slice[u8], start: u64, in needle: Slice[u8]) -> Option[u64] {
+    let h = haystack.len();
+    let n = needle.len();
+    if n == 0 {
+        return Option::Some(start);
+    }
+    if start +% n > h {
+        return Option::None;
+    }
+    let limit = h -% n +% 1;
+    let mut i = start;
+    while i < limit {
+        let mut matched = true;
+        for j in 0..n {
+            if haystack.try_get(i +% j) != needle.try_get(j) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            return Option::Some(i);
+        }
+        i = i +% 1;
+    }
+    Option::None
+}
+
+fn hex_val(b: u8) -> Option[u64] {
+    if b >= ASCII_DIGIT_0 && b <= ASCII_DIGIT_9 {
+        Option::Some(widen_u64(b -% ASCII_DIGIT_0))
+    } else if b >= ASCII_LOWER_A && b <= ASCII_LOWER_F {
+        Option::Some(widen_u64(b -% ASCII_LOWER_A +% 10))
+    } else if b >= ASCII_UPPER_A && b <= ASCII_UPPER_F {
+        Option::Some(widen_u64(b -% ASCII_UPPER_A +% 10))
+    } else {
+        Option::None
+    }
+}
+
+fn parse_hex_after(in line: Slice[u8], in marker: Str) -> Option[u64] {
+    let m = marker.as_bytes();
+    let pos = match find_bytes_from(in line, 0, in m) {
+        Option::Some(p) => p +% m.len(),
+        Option::None => return Option::None,
+    };
+    let mut acc: u64 = 0;
+    let mut digits: u64 = 0;
+    let mut i = pos;
+    while i < line.len() {
+        let b = line.try_get(i).unwrap_or(0);
+        match hex_val(b) {
+            Option::Some(d) => {
+                acc = (acc << HEX_SHIFT) | d;
+                digits = digits +% 1;
+                i = i +% 1;
+            },
+            Option::None => break,
+        }
+    }
+    if digits == 0 {
+        Option::None
+    } else {
+        Option::Some(acc)
+    }
+}
+
+fn parse_epoch_ready(in log: Slice[u8], target_epoch: u32) -> Option[EpochReady] {
+    let mut prefix = ChunkSeq::new[u8]();
+    prefix.extend(in "EPOCH_READY epoch=".as_bytes());
+    append_dec(inout prefix, widen_u64(target_epoch));
+    prefix.push(ASCII_SPACE);
+    let start = match find_bytes_from(in log, 0, in prefix.as_slice()) {
+        Option::Some(p) => p,
+        Option::None => return Option::None,
+    };
+    let mut end = start;
+    while end < log.len() {
+        let b = log.try_get(end).unwrap_or(0);
+        if b == ASCII_LF || b == ASCII_CR {
+            break;
+        }
+        end = end +% 1;
+    }
+    if end == log.len() {
+        return Option::None;
+    }
+    let line = log[start..end];
+    let gen_lo = match parse_hex_after(in line, in "gen_lo=") {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let gen_hi = match parse_hex_after(in line, in "gen_hi=") {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let ent = match parse_hex_after(in line, in "ent=") {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    let key_fp = match parse_hex_after(in line, in "key_fp=") {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    Option::Some(EpochReady { epoch: target_epoch, gen_lo, gen_hi, ent, key_fp })
+}
+
+fn read_log_safe(in path: Str) -> ChunkSeq[u8] eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        read_path(in path.as_bytes())
+    } with {
+        return v => v,
+        raise(_) => ChunkSeq::new[u8](),
+    }
+}
+
+fn write_file_safe(in path: Str, in data: Slice[u8]) -> bool eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        write_path(in path.as_bytes(), in data);
+        true
+    } with {
+        return v => v,
+        raise(_) => false,
+    }
+}
+
+fn remove_file_safe(in path: Str) eff [Ffi[StdFs]] {
+    handle Fail[IoError] in {
+        remove_file(in path);
+    } with {
+        return v => v,
+        raise(_) => {},
+    }
+}
+
+fn wait_for_marker(in log_path: Str, in marker: Str) -> bool eff [Ffi[StdFs], Ffi[StdProcess]] {
+    let needle = marker.as_bytes();
+    for _ in 0..READY_POLL_LIMIT {
+        let content = read_log_safe(in log_path);
+        if contains_bytes(in content.as_slice(), in needle) {
+            return true;
+        }
+        let _ = pause_millis(POLL_INTERVAL_MS);
+    }
+    false
+}
+
+fn wait_for_epoch_ready(in log_path: Str, target_epoch: u32) -> Option[EpochReady]
+    eff [Ffi[StdFs], Ffi[StdProcess]] {
+    for _ in 0..READY_POLL_LIMIT {
+        let content = read_log_safe(in log_path);
+        match parse_epoch_ready(in content.as_slice(), target_epoch) {
+            Option::Some(r) => return Option::Some(r),
+            Option::None => {},
+        }
+        let _ = pause_millis(POLL_INTERVAL_MS);
+    }
+    Option::None
+}
+
+fn wrap_eth_frame(in payload: Slice[u8]) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    frame.resize(ETH_HDR_BYTES, 0);
+    for i in 0..6 {
+        let _ = frame.try_set(i, 0xff);
+    }
+    let _ = frame.try_set(6, 0x02);
+    let _ = frame.try_set(11, 0x01);
+    let _ = frame.try_write_u16_be(ETH_TYPE_OFF, ETH_TYPE_AETHER);
+    frame.extend(in payload);
+    frame
+}
+
+fn unwrap_eth_frame(in frame: Slice[u8]) -> bool {
+    frame.len() >= ETH_HDR_BYTES
+        && frame.try_read_u16_be(ETH_TYPE_OFF) == Option::Some(ETH_TYPE_AETHER)
+}
+
+fn build_quic_aead_eth_frame(
+    in key: Slice[u8],
+    epoch: u32,
+    seq: u64,
+    in plaintext: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut hdr = ChunkSeq::new[u8]();
+    hdr.resize(QUIC_SHORT_HDR_BYTES, 0);
+    let _ = hdr.try_set(0, QUIC_FLAG_SHORT_1RTT);
+    let _ = hdr.try_set(SHORT_HDR_DCID_OFF, TEST_DCID_TAG);
+    let _ = hdr.try_write_u16_le(SHORT_HDR_LEN_OFF, wrapping_u16(plaintext.len()));
+    let _ = hdr.try_write_u32_be(SHORT_HDR_EPOCH_OFF, epoch);
+    let _ = hdr.try_write_u64_be(SHORT_HDR_SEQ_OFF, seq);
+
+    let mut body = ChunkSeq::new[u8]();
+    body.extend(in plaintext);
+    let nonce = encode_nonce_be(epoch, seq);
+    let tag = chacha20_poly1305_seal(
+        in key,
+        in nonce.as_slice(),
+        in hdr.as_slice(),
+        inout body.as_slice_mut(),
+    );
+    let mut pkt = ChunkSeq::new[u8]();
+    pkt.extend(in hdr.as_slice());
+    pkt.extend(in body.as_slice());
+    pkt.extend(in tag[0..AEAD_TAG_BYTES]);
+    wrap_eth_frame(in pkt.as_slice())
+}
+
+fn build_quiesce_eth_frame() -> ChunkSeq[u8] {
+    let mut hdr = ChunkSeq::new[u8]();
+    hdr.resize(QUIC_SHORT_HDR_BYTES, 0);
+    let _ = hdr.try_set(0, QUIC_FLAG_QUIESCE_REQ);
+    let _ = hdr.try_set(SHORT_HDR_DCID_OFF, TEST_DCID_TAG);
+    wrap_eth_frame(in hdr.as_slice())
+}
+
+fn loopback_peer(port: u16) -> Option[UdpPeer] {
+    let mut ip = ChunkSeq::new[u8]();
+    ip.push(127);
+    ip.push(0);
+    ip.push(0);
+    ip.push(1);
+    handle Fail[DatagramError] in {
+        Option::Some(udp_peer(in ip.as_slice(), port, 0))
+    } with {
+        return v => v,
+        raise(_) => Option::None,
+    }
+}
+
+fn try_udp_recv(fd: i32, inout buf: Slice[u8]) -> Option[u64] eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        Option::Some(udp_receive(fd, inout buf))
+    } with {
+        return v => v,
+        raise(_) => Option::None,
+    }
+}
+
+fn wait_udp_eth_reply(
+    fd: i32,
+    in key: Slice[u8],
+    expected_epoch: u32,
+    expected_seq: u64,
+    in expected_plain: Slice[u8],
+) -> bool eff [Ffi[WarpUdp], Ffi[StdProcess]] {
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(RX_BUF_BYTES, 0);
+    for _ in 0..RX_POLL_LIMIT {
+        match try_udp_recv(fd, inout buf.as_slice_mut()) {
+            Option::Some(n) => {
+                if !unwrap_eth_frame(in buf[0..n]) {
+                    continue;
+                }
+                let raw = buf[ETH_HDR_BYTES..n];
+                if raw.len() < QUIC_SHORT_HDR_BYTES +% AEAD_TAG_BYTES {
+                    return false;
+                }
+                if raw.try_get(0) != Option::Some(QUIC_FLAG_SHORT_1RTT) {
+                    return false;
+                }
+                let body_len = widen_u64(raw.try_read_u16_le(SHORT_HDR_LEN_OFF).unwrap_or(0));
+                let ep = raw.try_read_u32_be(SHORT_HDR_EPOCH_OFF).unwrap_or(0);
+                let sq = raw.try_read_u64_be(SHORT_HDR_SEQ_OFF).unwrap_or(0);
+                if ep != expected_epoch || sq != expected_seq {
+                    return false;
+                }
+                if raw.len() < QUIC_SHORT_HDR_BYTES +% body_len +% AEAD_TAG_BYTES {
+                    return false;
+                }
+                let aad = raw[0..QUIC_SHORT_HDR_BYTES];
+                let mut payload = ChunkSeq::new[u8]();
+                payload.extend(in raw[QUIC_SHORT_HDR_BYTES..QUIC_SHORT_HDR_BYTES +% body_len]);
+                let tag_at = QUIC_SHORT_HDR_BYTES +% body_len;
+                let tag = raw[tag_at..tag_at +% AEAD_TAG_BYTES];
+                let nonce = encode_nonce_be(ep, sq);
+                if !chacha20_poly1305_open(
+                    in key,
+                    in nonce.as_slice(),
+                    in aad,
+                    inout payload.as_slice_mut(),
+                    in tag,
+                ) {
+                    return false;
+                }
+                return payload.as_slice().eq(in expected_plain);
+            },
+            Option::None => {
+                let _ = pause_millis(POLL_INTERVAL_MS);
+            },
+        }
+    }
+    false
+}
+
+fn finish_child(sink child: ProcChild) -> bool eff [Ffi[StdProcess]] {
+    let mut ch = child;
+    let status = match wait_timeout(inout ch, WAIT_EXIT_MS) {
+        Result::Ok(Option::Some(s)) => Option::Some(s),
+        _ => {
+            let _ = kill_tree(inout ch);
+            Option::None
+        },
+    };
+    release(sink ch);
+    match status {
+        Option::Some(s) => success(in s),
+        Option::None => false,
+    }
+}
+
+fn append_qemu_base(inout cmd: ProcCommand, is_x86: bool, in elf_path: Str) {
+    if is_x86 {
+        arg(inout cmd, in "-machine");
+        arg(inout cmd, in "microvm");
+        arg(inout cmd, in "-cpu");
+        arg(inout cmd, in "qemu64,+ssse3,+sse4.1,+sse4.2");
+        arg(inout cmd, in "-device");
+        arg(inout cmd, in "isa-debug-exit,iobase=0xf4,iosize=4");
+    } else {
+        arg(inout cmd, in "-machine");
+        arg(inout cmd, in "virt");
+        arg(inout cmd, in "-cpu");
+        arg(inout cmd, in "cortex-a53");
+        arg(inout cmd, in "-semihosting-config");
+        arg(inout cmd, in "enable=on,target=native");
+    }
+    arg(inout cmd, in "-m");
+    arg(inout cmd, in "128M");
+    arg(inout cmd, in "-global");
+    arg(inout cmd, in "virtio-mmio.force-legacy=false");
+    arg(inout cmd, in "-nographic");
+    arg(inout cmd, in "-monitor");
+    arg(inout cmd, in "none");
+    arg(inout cmd, in "-serial");
+    arg(inout cmd, in "stdio");
+    arg(inout cmd, in "-no-reboot");
+    arg(inout cmd, in "-kernel");
+    arg(inout cmd, in elf_path);
+}
+
+fn format_worker_drive(in disk_path: Str) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend(in "id=d0,file=".as_bytes());
+    s.extend(in disk_path.as_bytes());
+    s.extend(in ",format=raw,if=none".as_bytes());
+    s
+}
+
+fn format_socket_netdev(host_port: u16, guest_port: u16) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend(in "socket,id=n0,udp=127.0.0.1:".as_bytes());
+    append_dec(inout s, widen_u64(host_port));
+    s.extend(in ",localaddr=127.0.0.1:".as_bytes());
+    append_dec(inout s, widen_u64(guest_port));
+    s
+}
+
+fn format_user_netdev(udp_port: u16, tcp_port: u16) -> ChunkSeq[u8] {
+    let mut s = ChunkSeq::new[u8]();
+    s.extend(in "user,id=n0,hostfwd=udp:127.0.0.1:".as_bytes());
+    append_dec(inout s, widen_u64(udp_port));
+    s.extend(in "-:5555,hostfwd=tcp:127.0.0.1:".as_bytes());
+    append_dec(inout s, widen_u64(tcp_port));
+    s.extend(in "-:5556".as_bytes());
+    s
+}
+
+fn send_udp_safe(fd: i32, peer: UdpPeer, in frame: Slice[u8]) -> bool eff [Ffi[WarpUdp]] {
+    handle Fail[DatagramError] in {
+        let _ = udp_send_to(fd, peer, in frame);
+        true
+    } with {
+        return v => v,
+        raise(_) => false,
+    }
+}
+
+fn run_worker_test(
+    in label: Str,
+    is_x86: bool,
+    in elf_path: Str,
+    in disk_path: Str,
+    in log_path: Str,
+    host_port: u16,
+    guest_port: u16,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[WarpUdp]] {
+    let mut disk_init = ChunkSeq::new[u8]();
+    disk_init.resize(DISK_BYTES, 0);
+    if !write_file_safe(in disk_path, in disk_init.as_slice()) {
+        log_err(in "failed to create temp disk");
+        return false;
+    }
+    let empty = ChunkSeq::new[u8]();
+    if !write_file_safe(in log_path, in empty.as_slice()) {
+        remove_file_safe(in disk_path);
+        log_err(in "failed to create temp log");
+        return false;
+    }
+    let host_addr = match loopback_peer(host_port) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let guest_addr = match loopback_peer(guest_port) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    let sock = handle Fail[DatagramError] in {
+        Option::Some(udp_bind(host_addr, true))
+    } with {
+        return v => v,
+        raise(_) => Option::None,
+    };
+    let sock = match sock {
+        Option::Some(s) => s,
+        Option::None => {
+            log_err(in "failed to bind host UDP socket");
+            return false;
+        },
+    };
+    let fd = udp_descriptor(in sock);
+
+    let qemu = if is_x86 {
+        "qemu-system-x86_64"
+    } else {
+        "qemu-system-aarch64"
+    };
+    let mut cmd = command_path(in qemu.as_bytes());
+    append_qemu_base(inout cmd, is_x86, in elf_path);
+    arg(inout cmd, in "-device");
+    arg(inout cmd, in "virtio-blk-device,drive=d0,packed=on");
+    arg(inout cmd, in "-drive");
+    let drive_arg = format_worker_drive(in disk_path);
+    cmd_arg_bytes(inout cmd, in drive_arg.as_slice());
+    arg(inout cmd, in "-device");
+    arg(inout cmd, in "virtio-net-device,netdev=n0,packed=on");
+    arg(inout cmd, in "-netdev");
+    let net_arg = format_socket_netdev(host_port, guest_port);
+    cmd_arg_bytes(inout cmd, in net_arg.as_slice());
+    process_group(inout cmd);
+
+    let child = match spawn_stdout_to(sink cmd, in log_path) {
+        Result::Ok(ch) => ch,
+        Result::Err(_) => {
+            udp_close(sink sock);
+            log_err(in "failed to spawn qemu worker");
+            return false;
+        },
+    };
+
+    let mut ch = child;
+    let mut ok = true;
+    let mut root_key = ChunkSeq::new[u8]();
+    root_key.resize(32, ROOT_KEY_BYTE);
+
+    let ep1 = match wait_for_epoch_ready(in log_path, 1) {
+        Option::Some(r) => r,
+        Option::None => {
+            ok = false;
+            log_err(in "timeout waiting for EPOCH_READY epoch=1");
+            EpochReady { epoch: 0, gen_lo: 0, gen_hi: 0, ent: 0, key_fp: 0 }
+        },
+    };
+    let mut stale_frame = ChunkSeq::new[u8]();
+    if ok {
+        let key1 = derive_epoch_key(in root_key.as_slice(), ep1.gen_lo, ep1.gen_hi, 1, ep1.ent);
+        if key_fingerprint(in key1.as_slice()) != ep1.key_fp {
+            ok = false;
+            log_err(in "epoch 1 key fingerprint mismatch");
+        } else {
+            let msg1 = "ping-epoch-1".as_bytes();
+            let pkt1 = build_quic_aead_eth_frame(in key1.as_slice(), 1, 0, in msg1);
+            stale_frame.extend(in pkt1.as_slice());
+            if !send_udp_safe(fd, guest_addr, in pkt1.as_slice()) {
+                ok = false;
+                log_err(in "epoch 1 send failed");
+            } else if !wait_udp_eth_reply(fd, in key1.as_slice(), 1, 0, in msg1) {
+                ok = false;
+                log_err(in "epoch 1 AEAD reply verification failed");
+            } else {
+                let quiesce = build_quiesce_eth_frame();
+                if !send_udp_safe(fd, guest_addr, in quiesce.as_slice()) {
+                    ok = false;
+                    log_err(in "epoch 1 quiesce send failed");
+                }
+            }
+        }
+    }
+
+    let ep2 = if ok {
+        match wait_for_epoch_ready(in log_path, 2) {
+            Option::Some(r) => r,
+            Option::None => {
+                ok = false;
+                log_err(in "timeout waiting for EPOCH_READY epoch=2");
+                EpochReady { epoch: 0, gen_lo: 0, gen_hi: 0, ent: 0, key_fp: 0 }
+            },
+        }
+    } else {
+        EpochReady { epoch: 0, gen_lo: 0, gen_hi: 0, ent: 0, key_fp: 0 }
+    };
+
+    if ok {
+        let gen_changed = ep2.gen_lo != ep1.gen_lo || ep2.gen_hi != ep1.gen_hi;
+        let fp_changed = ep2.key_fp != ep1.key_fp;
+        let key2 = derive_epoch_key(in root_key.as_slice(), ep2.gen_lo, ep2.gen_hi, 2, ep2.ent);
+        if !gen_changed || !fp_changed || key_fingerprint(in key2.as_slice()) != ep2.key_fp {
+            ok = false;
+            log_err(in "epoch 2 VMGenID or key did not rotate");
+        } else {
+            // Replay stale Epoch-1 ciphertext first; guest must reject it silently.
+            let _ = send_udp_safe(fd, guest_addr, in stale_frame.as_slice());
+            let _ = pause_millis(STALE_SETTLE_MS);
+            let mut unexpected = ChunkSeq::new[u8]();
+            unexpected.resize(RX_BUF_BYTES, 0);
+            match try_udp_recv(fd, inout unexpected.as_slice_mut()) {
+                Option::Some(_) => {
+                    ok = false;
+                    log_err(in "stale epoch 1 ciphertext unexpectedly drew a reply");
+                },
+                Option::None => {},
+            }
+            if ok {
+                let msg2 = "ping-epoch-2".as_bytes();
+                let pkt2 = build_quic_aead_eth_frame(in key2.as_slice(), 2, 0, in msg2);
+                if !send_udp_safe(fd, guest_addr, in pkt2.as_slice()) {
+                    ok = false;
+                    log_err(in "epoch 2 send failed");
+                } else if !wait_udp_eth_reply(fd, in key2.as_slice(), 2, 0, in msg2) {
+                    ok = false;
+                    log_err(in "epoch 2 AEAD reply verification failed");
+                } else {
+                    let quiesce = build_quiesce_eth_frame();
+                    let _ = send_udp_safe(fd, guest_addr, in quiesce.as_slice());
+                }
+            }
+        }
+    }
+
+    udp_close(sink sock);
+    if !ok {
+        let _ = kill_tree(inout ch);
+    }
+    let exited_ok = finish_child(sink ch);
+    let final_log = read_log_safe(in log_path);
+    let log_slice = final_log.as_slice();
+    let checks_ok = ok
+        && exited_ok
+        && contains_bytes(in log_slice, in "CLOCK_OK=true".as_bytes())
+        && contains_bytes(in log_slice, in "BLK_OK=true".as_bytes())
+        && contains_bytes(in log_slice, in "VSOCK_OK=true".as_bytes())
+        && contains_bytes(in log_slice, in "NIC_PACKED=true".as_bytes())
+        && contains_bytes(in log_slice, in "STALE_REJECTED=true".as_bytes())
+        && contains_bytes(in log_slice, in "AETHER_WORKER_OK".as_bytes())
+        && contains_bytes(
+            in log_slice,
+            in "EPOCH_DONE idx=1 epoch=2 served=1 rejected=1".as_bytes(),
+        );
+    remove_file_safe(in disk_path);
+    if checks_ok {
+        remove_file_safe(in log_path);
+        let mut msg = ChunkSeq::new[u8]();
+        msg.extend(in "PASS ".as_bytes());
+        msg.extend(in label.as_bytes());
+        if let Option::Some(s) = String::from_utf8(in msg.as_slice()) {
+            log_out(in s.as_str());
+        }
+    } else {
+        let mut msg = ChunkSeq::new[u8]();
+        msg.extend(in "FAIL ".as_bytes());
+        msg.extend(in label.as_bytes());
+        if let Option::Some(s) = String::from_utf8(in msg.as_slice()) {
+            log_err(in s.as_str());
+        }
+        log_err(in "worker guest log retained for inspection");
+    }
+    checks_ok
+}
+
+fn run_net_test(
+    in label: Str,
+    is_x86: bool,
+    in elf_path: Str,
+    in log_path: Str,
+    udp_port: u16,
+    tcp_port: u16,
+) -> bool eff [Ffi[StdFs], Ffi[StdProcess], Ffi[WarpUdp], Ffi[TcpNet]] {
+    let empty = ChunkSeq::new[u8]();
+    if !write_file_safe(in log_path, in empty.as_slice()) {
+        log_err(in "failed to create net temp log");
+        return false;
+    }
+    let qemu = if is_x86 {
+        "qemu-system-x86_64"
+    } else {
+        "qemu-system-aarch64"
+    };
+    let mut cmd = command_path(in qemu.as_bytes());
+    append_qemu_base(inout cmd, is_x86, in elf_path);
+    arg(inout cmd, in "-device");
+    arg(inout cmd, in "virtio-net-device,netdev=n0,packed=on");
+    arg(inout cmd, in "-netdev");
+    let net_arg = format_user_netdev(udp_port, tcp_port);
+    cmd_arg_bytes(inout cmd, in net_arg.as_slice());
+    process_group(inout cmd);
+
+    let child = match spawn_stdout_to(sink cmd, in log_path) {
+        Result::Ok(ch) => ch,
+        Result::Err(_) => {
+            log_err(in "failed to spawn qemu net");
+            return false;
+        },
+    };
+    let mut ch = child;
+    let mut ok = wait_for_marker(in log_path, in "NET_READY");
+    if ok {
+        let local_addr = match loopback_peer(0) {
+            Option::Some(p) => p,
+            Option::None => {
+                let _ = kill_tree(inout ch);
+                release(sink ch);
+                return false;
+            },
+        };
+        let target_addr = match loopback_peer(udp_port) {
+            Option::Some(p) => p,
+            Option::None => {
+                let _ = kill_tree(inout ch);
+                release(sink ch);
+                return false;
+            },
+        };
+        let sock = handle Fail[DatagramError] in {
+            Option::Some(udp_bind(local_addr, true))
+        } with {
+            return v => v,
+            raise(_) => Option::None,
+        };
+        match sock {
+            Option::Some(s) => {
+                let fd = udp_descriptor(in s);
+                let msg = "vesper-udp-echo".as_bytes();
+                let mut rx = ChunkSeq::new[u8]();
+                rx.resize(RX_BUF_BYTES, 0);
+                let mut got_udp = false;
+                for _ in 0..NET_RETRY_LIMIT {
+                    let _ = send_udp_safe(fd, target_addr, in msg);
+                    let _ = pause_millis(POLL_INTERVAL_MS);
+                    match try_udp_recv(fd, inout rx.as_slice_mut()) {
+                        Option::Some(n) => {
+                            if rx[0..n].eq(in msg) {
+                                got_udp = true;
+                                break;
+                            }
+                        },
+                        Option::None => {},
+                    }
+                }
+                udp_close(sink s);
+                if !got_udp {
+                    ok = false;
+                    log_err(in "UDP echo mismatch or timeout");
+                }
+            },
+            Option::None => {
+                ok = false;
+                log_err(in "failed to bind client UDP socket");
+            },
+        }
+    }
+    if ok {
+        ok = wait_for_marker(in log_path, in "UDP_ECHO_OK");
+    }
+    if ok {
+        let addr = loopback(tcp_port);
+        match socket_connect(in addr, TCP_CONNECT_TIMEOUT_MS) {
+            Result::Ok(tcp_fd) => {
+                let msg = "vesper-tcp-echo".as_bytes();
+                let mut sent: u64 = 0;
+                let tx_ok = match socket_transmit(tcp_fd, in msg, inout sent) {
+                    Result::Ok(()) => sent == msg.len(),
+                    Result::Err(_) => false,
+                };
+                let mut rx = ChunkSeq::new[u8]();
+                if tx_ok {
+                    for _ in 0..NET_RETRY_LIMIT {
+                        match socket_receive(tcp_fd, inout rx, TCP_RECV_LIMIT) {
+                            Result::Ok(()) => {
+                                if rx.len() >= msg.len() {
+                                    break;
+                                }
+                            },
+                            Result::Err(NetError::NetClosed) => break,
+                            Result::Err(_) => break,
+                        }
+                        let _ = pause_millis(POLL_INTERVAL_MS);
+                    }
+                }
+                socket_close_fd(tcp_fd);
+                if !tx_ok || !rx.as_slice().eq(in msg) {
+                    ok = false;
+                    log_err(in "TCP echo mismatch or timeout");
+                }
+            },
+            Result::Err(_) => {
+                ok = false;
+                log_err(in "TCP connect failed");
+            },
+        }
+    }
+
+    if !ok {
+        let _ = kill_tree(inout ch);
+    }
+    let exited_ok = finish_child(sink ch);
+    let final_log = read_log_safe(in log_path);
+    let log_slice = final_log.as_slice();
+    let checks_ok = ok
+        && exited_ok
+        && contains_bytes(in log_slice, in "UDP_ECHO_OK".as_bytes())
+        && contains_bytes(in log_slice, in "NET_UDP_TCP_OK".as_bytes());
+    if checks_ok {
+        remove_file_safe(in log_path);
+        let mut msg = ChunkSeq::new[u8]();
+        msg.extend(in "PASS ".as_bytes());
+        msg.extend(in label.as_bytes());
+        if let Option::Some(s) = String::from_utf8(in msg.as_slice()) {
+            log_out(in s.as_str());
+        }
+    } else {
+        let mut msg = ChunkSeq::new[u8]();
+        msg.extend(in "FAIL ".as_bytes());
+        msg.extend(in label.as_bytes());
+        if let Option::Some(s) = String::from_utf8(in msg.as_slice()) {
+            log_err(in s.as_str());
+        }
+    }
+    checks_ok
+}
+
+fn path_arg_or_env(index: u64, in env_key: Str, in fallback: Str) -> ChunkSeq[u8]
+    eff [Ffi[StdEnv]] {
+    if arg_count() > index {
+        match arg_bytes(index) {
+            Option::Some(b) => return b,
+            Option::None => {},
+        }
+    }
+    match var_bytes(in env_key) {
+        Option::Some(b) => return b,
+        Option::None => {},
+    }
+    let mut result = ChunkSeq::new[u8]();
+    result.extend(in fallback.as_bytes());
+    result
+}
+
+fn bytes_to_str_lossy(in bytes: Slice[u8]) -> String {
+    match String::from_utf8(in bytes) {
+        Option::Some(s) => s,
+        Option::None => String::new(),
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[StdEnv], Ffi[StdFs], Ffi[StdProcess], Ffi[WarpUdp], Ffi[TcpNet]] {
+    let w_x86_b = path_arg_or_env(1, in "AETHER_WORKER_X86_64", in "/tmp/aether-worker-x86_64.elf");
+    let w_a64_b = path_arg_or_env(
+        2,
+        in "AETHER_WORKER_AARCH64",
+        in "/tmp/aether-worker-aarch64.elf",
+    );
+    let n_x86_b = path_arg_or_env(3, in "AETHER_NET_X86_64", in "/tmp/aether-net-x86_64.elf");
+    let n_a64_b = path_arg_or_env(4, in "AETHER_NET_AARCH64", in "/tmp/aether-net-aarch64.elf");
+
+    let w_x86 = bytes_to_str_lossy(in w_x86_b.as_slice());
+    let w_a64 = bytes_to_str_lossy(in w_a64_b.as_slice());
+    let n_x86 = bytes_to_str_lossy(in n_x86_b.as_slice());
+    let n_a64 = bytes_to_str_lossy(in n_a64_b.as_slice());
+
+    let ok1 = run_worker_test(
+        in "x86_64-worker",
+        true,
+        in w_x86.as_str(),
+        in "/tmp/aether-disk-x86.img",
+        in "/tmp/aether-worker-x86.log",
+        X86_WORKER_HOST_PORT,
+        X86_WORKER_GUEST_PORT,
+    );
+    let ok2 = run_worker_test(
+        in "aarch64-worker",
+        false,
+        in w_a64.as_str(),
+        in "/tmp/aether-disk-a64.img",
+        in "/tmp/aether-worker-a64.log",
+        A64_WORKER_HOST_PORT,
+        A64_WORKER_GUEST_PORT,
+    );
+    let ok3 = run_net_test(
+        in "x86_64-net",
+        true,
+        in n_x86.as_str(),
+        in "/tmp/aether-net-x86.log",
+        X86_NET_UDP_PORT,
+        X86_NET_TCP_PORT,
+    );
+    let ok4 = run_net_test(
+        in "aarch64-net",
+        false,
+        in n_a64.as_str(),
+        in "/tmp/aether-net-a64.log",
+        A64_NET_UDP_PORT,
+        A64_NET_TCP_PORT,
+    );
+    if ok1 && ok2 && ok3 && ok4 {
+        log_out(in "ALL_AETHER_UNIKERNEL_TESTS_OK");
+        EXIT_OK
+    } else {
+        log_err(in "AETHER_UNIKERNEL_TESTS_FAILED");
+        EXIT_FAIL
+    }
+}

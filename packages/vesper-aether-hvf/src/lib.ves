@@ -1,0 +1,587 @@
+// @vesper/aether-hvf: macOS Hypervisor.framework (ARM64) host backend for
+// Vesper Aether microVMs. Validates IPA slots with `@vesper/aether-boot`,
+// exposes a VMGenID device-tree node through `@vesper/aether-devices`, and
+// handles PL011 UART, VirtIO MMIO routing, and the Aether Control/VMGenID
+// quiesce doorbell. Deterministic replay tests exercise the MMIO and snapshot
+// lifecycle on any host without Hypervisor.framework.
+use @vesper/aether-boot::{KvmHostLimits, PlannedRegion, SlotError, slot_plan_verify};
+use @vesper/aether-core::fork::{VmGenIdWire, fork_encode_vmgenid_wire};
+use @vesper/aether-core::vmgenid::vmgenid_valid_addr;
+use self::sys::hvf::{
+    hv_vcpu_create,
+    hv_vcpu_destroy,
+    hv_vcpu_get_reg,
+    hv_vcpu_run,
+    hv_vcpu_set_reg,
+    hv_vm_create,
+    hv_vm_destroy,
+    hv_vm_map,
+    hv_vm_unmap,
+};
+use self::sys::hvf_mem::{hvf_copy_in, hvf_load, hvf_mmap, hvf_munmap, hvf_store};
+
+// Guest physical address layout matching QEMU AArch64 `virt`.
+pub const HVF_RAM_BASE: u64 = 0x4000_0000;
+pub const HVF_IMAGE_BASE: u64 = 0x4008_0000;
+pub const HVF_PL011_GPA: u64 = 0x0900_0000;
+pub const HVF_PL011_WINDOW: u64 = 0x1000;
+pub const HVF_VIRTIO_BASE: u64 = 0x0a00_0000;
+pub const HVF_VIRTIO_STRIDE: u64 = 0x0200;
+pub const HVF_VIRTIO_SLOTS: u64 = 32;
+pub const HVF_VIRTIO_END: u64 = HVF_VIRTIO_BASE + HVF_VIRTIO_STRIDE * HVF_VIRTIO_SLOTS;
+pub const HVF_AETHER_CTRL_GPA: u64 = 0x0a00_4000;
+pub const HVF_AETHER_CTRL_WINDOW: u64 = 0x1000;
+pub const HVF_DEFAULT_IPA_BITS: u8 = 40;
+pub const HVF_DEFAULT_MAX_SLOTS: u32 = 32;
+pub const HVF_VMGENID_DT_BYTES: u64 = 16;
+
+// PL011 registers.
+const PL011_DR: u64 = 0x00;
+const PL011_FR: u64 = 0x18;
+const PL011_TX_READY: u64 = 0;
+
+// Aether Control / VMGenID MMIO register map ("ATHR").
+pub const AETHER_CTRL_MAGIC: u32 = 0x5248_5441;
+pub const AETHER_CTRL_VERSION: u32 = 1;
+pub const AETHER_CTRL_REG_MAGIC: u64 = 0x00;
+pub const AETHER_CTRL_REG_VERSION: u64 = 0x04;
+pub const AETHER_CTRL_REG_GEN_LO_L: u64 = 0x08;
+pub const AETHER_CTRL_REG_GEN_LO_H: u64 = 0x0c;
+pub const AETHER_CTRL_REG_GEN_HI_L: u64 = 0x10;
+pub const AETHER_CTRL_REG_GEN_HI_H: u64 = 0x14;
+pub const AETHER_CTRL_REG_TSC_KHZ: u64 = 0x18;
+pub const AETHER_CTRL_REG_VIRTIO_COUNT: u64 = 0x1c;
+pub const AETHER_CTRL_REG_DOORBELL: u64 = 0x20;
+pub const AETHER_CTRL_REG_EPOCH_SEQ: u64 = 0x24;
+pub const AETHER_CTRL_REG_STATUS: u64 = 0x28;
+const DOORBELL_QUIESCE: u32 = 1;
+const STATUS_RUNNING: u32 = 0;
+const STATUS_QUIESCED: u32 = 1;
+const VMGENID_WIRE_BYTES: u64 = 24;
+const WORD_SHIFT: u32 = 32;
+const WORD_MASK: u64 = 0xffff_ffff;
+const WORD_BYTES: u64 = 8;
+
+// macOS Hypervisor.framework constants (`Hypervisor/hv_vm.h`, `hv_vcpu.h`).
+const HV_SUCCESS: i32 = 0;
+const HV_MEMORY_READ: u64 = 1;
+const HV_MEMORY_WRITE: u64 = 2;
+const HV_MEMORY_EXEC: u64 = 4;
+const HV_MEMORY_RWX: u64 = HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC;
+const HV_REG_PC: u32 = 31;
+const HV_REG_CPSR: u32 = 32;
+const CPSR_EL1H_MASKED: u64 = 0x03c5;
+const HV_EXIT_REASON_EXCEPTION: u32 = 1;
+const ESR_EC_SHIFT: u32 = 26;
+const ESR_EC_MASK: u64 = 0x3f;
+const ESR_EC_DATA_ABORT_LOWER: u64 = 0x24;
+const ESR_EC_HVC: u64 = 0x16;
+const ESR_WNR_BIT: u64 = 1 << 6;
+const ARM64_INSN_BYTES: u64 = 4;
+const EXIT_REASON_OFFSET: u64 = 0;
+const EXIT_SYNDROME_OFFSET: u64 = 8;
+const EXIT_IPA_OFFSET: u64 = 24;
+const PAGE_BYTES: u64 = 4096;
+const PROT_RW: i32 = 3;
+const MAP_PRIVATE_ANON_DARWIN: i32 = 0x1002;
+const MAP_FAILED_ADDR: u64 = 0xffff_ffff_ffff_ffff;
+const NO_FD: i32 = -1;
+const SCRATCH_VCPU_OFFSET: u64 = 0;
+const SCRATCH_EXIT_PTR_OFFSET: u64 = 8;
+const SCRATCH_REG_OUT_OFFSET: u64 = 16;
+
+pub copy enum HvfVmGenIdError {
+    HvfVmGenIdBadAddress,
+}
+
+pub copy struct HvfVmGenIdDtNode {
+    pub reg_address: u64,
+    pub reg_size: u64,
+    pub interrupt: u32,
+}
+
+pub copy enum HvfCall {
+    VmCreate,
+    VmMap,
+    VcpuCreate,
+    VcpuSetReg,
+    VcpuGetReg,
+    VcpuRun,
+    Allocate,
+}
+
+pub copy enum HvfError {
+    ApiFailure {
+        op: HvfCall,
+        status: i32,
+    },
+    InvalidSlots(SlotError),
+    ImageTooLarge,
+    UnexpectedExit(u32),
+    ExitBudgetExhausted,
+    BadMmioAddress(u64),
+}
+
+pub copy struct HvfCtrlState {
+    pub gen_id: VmGenIdWire,
+    pub epoch_seq: u32,
+    pub status: u32,
+}
+
+pub copy enum HvfMmioOutcome {
+    ReadValue(u64),
+    Handled,
+    QuiescedForSnapshot,
+    VirtioSlot {
+        slot: u64,
+        offset: u64,
+    },
+    Unhandled(u64),
+}
+
+pub struct HvfGuestRun {
+    pub console: ChunkSeq[u8],
+    pub exits: u64,
+    pub quiesced: bool,
+    pub final_ctrl: HvfCtrlState,
+}
+
+pub copy struct HvfReplayStep {
+    pub ipa: u64,
+    pub is_write: bool,
+    pub write_value: u64,
+}
+
+pub fn hvf_ctrl_new(gen_id: VmGenIdWire, epoch_seq: u32) -> HvfCtrlState {
+    HvfCtrlState { gen_id, epoch_seq, status: STATUS_RUNNING }
+}
+
+pub fn hvf_ctrl_encode_wire(gen_id: VmGenIdWire) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(VMGENID_WIRE_BYTES, 0);
+    let _ = fork_encode_vmgenid_wire(gen_id, inout bytes.as_slice_mut());
+    bytes
+}
+
+pub fn hvf_ctrl_reseed(inout ctrl: HvfCtrlState, next_gen: VmGenIdWire) {
+    ctrl.gen_id = next_gen;
+    ctrl.epoch_seq = ctrl.epoch_seq +% 1;
+    ctrl.status = STATUS_RUNNING;
+}
+
+pub fn validate_arm64_slots(
+    in regions: Slice[PlannedRegion],
+    max_slots: u32,
+    ipa_bits: u8,
+) -> Option[SlotError] {
+    let limits = KvmHostLimits { max_slots, readonly_mem: true, guest_phys_bits: ipa_bits };
+    slot_plan_verify(in regions, limits)
+}
+
+pub fn hvf_vmgenid_dt_node(gpa: u64, interrupt: u32) -> Result[HvfVmGenIdDtNode, HvfVmGenIdError] {
+    if !vmgenid_valid_addr(gpa) {
+        return Result::Err(HvfVmGenIdError::HvfVmGenIdBadAddress);
+    }
+    Result::Ok(HvfVmGenIdDtNode { reg_address: gpa, reg_size: HVF_VMGENID_DT_BYTES, interrupt })
+}
+
+fn ctrl_read(in ctrl: HvfCtrlState, offset: u64) -> u64 {
+    if offset == AETHER_CTRL_REG_MAGIC {
+        widen_u64(AETHER_CTRL_MAGIC)
+    } else if offset == AETHER_CTRL_REG_VERSION {
+        widen_u64(AETHER_CTRL_VERSION)
+    } else if offset == AETHER_CTRL_REG_GEN_LO_L {
+        ctrl.gen_id.vm_gen_lo & WORD_MASK
+    } else if offset == AETHER_CTRL_REG_GEN_LO_H {
+        wrapping_shr_u64(ctrl.gen_id.vm_gen_lo, WORD_SHIFT)
+    } else if offset == AETHER_CTRL_REG_GEN_HI_L {
+        ctrl.gen_id.vm_gen_hi & WORD_MASK
+    } else if offset == AETHER_CTRL_REG_GEN_HI_H {
+        wrapping_shr_u64(ctrl.gen_id.vm_gen_hi, WORD_SHIFT)
+    } else if offset == AETHER_CTRL_REG_TSC_KHZ {
+        widen_u64(ctrl.gen_id.host_tsc_khz)
+    } else if offset == AETHER_CTRL_REG_VIRTIO_COUNT {
+        widen_u64(ctrl.gen_id.virtio_mmio_count)
+    } else if offset == AETHER_CTRL_REG_EPOCH_SEQ {
+        widen_u64(ctrl.epoch_seq)
+    } else if offset == AETHER_CTRL_REG_STATUS {
+        widen_u64(ctrl.status)
+    } else {
+        0
+    }
+}
+
+pub fn hvf_mmio_step(
+    inout ctrl: HvfCtrlState,
+    inout console: ChunkSeq[u8],
+    ipa: u64,
+    is_write: bool,
+    write_value: u64,
+) -> HvfMmioOutcome {
+    if ipa >= HVF_PL011_GPA && ipa < HVF_PL011_GPA +% HVF_PL011_WINDOW {
+        let offset = ipa -% HVF_PL011_GPA;
+        if is_write && offset == PL011_DR {
+            console.push(wrapping_u8(write_value));
+            return HvfMmioOutcome::Handled;
+        }
+        if !is_write && offset == PL011_FR {
+            return HvfMmioOutcome::ReadValue(PL011_TX_READY);
+        }
+        return HvfMmioOutcome::ReadValue(0);
+    }
+    if ipa >= HVF_AETHER_CTRL_GPA && ipa < HVF_AETHER_CTRL_GPA +% HVF_AETHER_CTRL_WINDOW {
+        let offset = ipa -% HVF_AETHER_CTRL_GPA;
+        if is_write {
+            if offset == AETHER_CTRL_REG_DOORBELL && wrapping_u32(write_value) == DOORBELL_QUIESCE {
+                ctrl.status = STATUS_QUIESCED;
+                return HvfMmioOutcome::QuiescedForSnapshot;
+            }
+            return HvfMmioOutcome::Handled;
+        }
+        return HvfMmioOutcome::ReadValue(ctrl_read(in ctrl, offset));
+    }
+    if ipa >= HVF_VIRTIO_BASE && ipa < HVF_VIRTIO_END {
+        let rel = ipa -% HVF_VIRTIO_BASE;
+        return HvfMmioOutcome::VirtioSlot {
+            slot: rel / HVF_VIRTIO_STRIDE,
+            offset: rel % HVF_VIRTIO_STRIDE,
+        };
+    }
+    HvfMmioOutcome::Unhandled(ipa)
+}
+
+fn check_status(op: HvfCall, status: i32) -> Result[(), HvfError] {
+    if status == HV_SUCCESS {
+        Result::Ok(())
+    } else {
+        Result::Err(HvfError::ApiFailure { op, status })
+    }
+}
+
+fn scratch_load(addr: u64) -> u64 eff [Ffi[HvfMem]] {
+    let mut value: u64 = 0;
+    let _ = hvf_load(inout value, addr, WORD_BYTES);
+    value
+}
+
+fn scratch_store(addr: u64, value: u64) eff [Ffi[HvfMem]] {
+    let _ = hvf_store(addr, in value, WORD_BYTES);
+}
+
+// Probes whether macOS Hypervisor.framework can create and destroy a VM.
+pub fn probe_hvf() -> Result[(), HvfError] eff [Ffi[Hvf]] {
+    match check_status(HvfCall::VmCreate, hv_vm_create(0)) {
+        Result::Err(err) => return Result::Err(err),
+        Result::Ok(()) => {},
+    }
+    let _ = hv_vm_destroy();
+    Result::Ok(())
+}
+
+// Runs a direct-boot ARM64 image under Hypervisor.framework, routing PL011 and
+// Aether Control/VMGenID MMIO exits until HVC halt, quiesce doorbell, or exit
+// budget exhaustion.
+pub fn run_hvf_guest(
+    in image: Slice[u8],
+    ram_bytes: u64,
+    gen_id: VmGenIdWire,
+    max_exits: u64,
+) -> Result[HvfGuestRun, HvfError] eff [Ffi[Hvf], Ffi[HvfMem]] {
+    let image_offset = HVF_IMAGE_BASE -% HVF_RAM_BASE;
+    if ram_bytes < image_offset || image.len() > ram_bytes -% image_offset {
+        return Result::Err(HvfError::ImageTooLarge);
+    }
+    let ram = hvf_mmap(0, ram_bytes, PROT_RW, MAP_PRIVATE_ANON_DARWIN, NO_FD, 0);
+    if ram == MAP_FAILED_ADDR {
+        return Result::Err(HvfError::ApiFailure { op: HvfCall::Allocate, status: -1 });
+    }
+    let scratch = hvf_mmap(0, PAGE_BYTES, PROT_RW, MAP_PRIVATE_ANON_DARWIN, NO_FD, 0);
+    if scratch == MAP_FAILED_ADDR {
+        let _ = hvf_munmap(ram, ram_bytes);
+        return Result::Err(HvfError::ApiFailure { op: HvfCall::Allocate, status: -1 });
+    }
+    let mut regions = ChunkSeq::new[PlannedRegion]();
+    regions.push(PlannedRegion {
+        slot: 0,
+        flags: 0,
+        guest_phys_addr: HVF_RAM_BASE,
+        memory_size: ram_bytes,
+        userspace_addr: ram,
+    });
+    match validate_arm64_slots(in regions.as_slice(), HVF_DEFAULT_MAX_SLOTS, HVF_DEFAULT_IPA_BITS) {
+        Option::Some(err) => {
+            let _ = hvf_munmap(scratch, PAGE_BYTES);
+            let _ = hvf_munmap(ram, ram_bytes);
+            return Result::Err(HvfError::InvalidSlots(err));
+        },
+        Option::None => {},
+    }
+    let _ = hvf_copy_in(ram +% image_offset, in image);
+    match check_status(HvfCall::VmCreate, hv_vm_create(0)) {
+        Result::Err(err) => {
+            let _ = hvf_munmap(scratch, PAGE_BYTES);
+            let _ = hvf_munmap(ram, ram_bytes);
+            return Result::Err(err);
+        },
+        Result::Ok(()) => {},
+    }
+    match check_status(HvfCall::VmMap, hv_vm_map(ram, HVF_RAM_BASE, ram_bytes, HV_MEMORY_RWX)) {
+        Result::Err(err) => {
+            let _ = hv_vm_destroy();
+            let _ = hvf_munmap(scratch, PAGE_BYTES);
+            let _ = hvf_munmap(ram, ram_bytes);
+            return Result::Err(err);
+        },
+        Result::Ok(()) => {},
+    }
+    scratch_store(scratch +% SCRATCH_VCPU_OFFSET, 0);
+    scratch_store(scratch +% SCRATCH_EXIT_PTR_OFFSET, 0);
+    let created = hv_vcpu_create(
+        scratch +% SCRATCH_VCPU_OFFSET,
+        scratch +% SCRATCH_EXIT_PTR_OFFSET,
+        0,
+    );
+    match check_status(HvfCall::VcpuCreate, created) {
+        Result::Err(err) => {
+            let _ = hv_vm_unmap(HVF_RAM_BASE, ram_bytes);
+            let _ = hv_vm_destroy();
+            let _ = hvf_munmap(scratch, PAGE_BYTES);
+            let _ = hvf_munmap(ram, ram_bytes);
+            return Result::Err(err);
+        },
+        Result::Ok(()) => {},
+    }
+    let vcpu = scratch_load(scratch +% SCRATCH_VCPU_OFFSET);
+    let exit_ptr = scratch_load(scratch +% SCRATCH_EXIT_PTR_OFFSET);
+    let set_pc = hv_vcpu_set_reg(vcpu, HV_REG_PC, HVF_IMAGE_BASE);
+    let set_pstate = hv_vcpu_set_reg(vcpu, HV_REG_CPSR, CPSR_EL1H_MASKED);
+    let mut ctrl = hvf_ctrl_new(gen_id, 1);
+    let mut console = ChunkSeq::new[u8]();
+    let mut exits: u64 = 0;
+    let mut done = false;
+    let mut quiesced = false;
+    let mut fail_err: HvfError = HvfError::ExitBudgetExhausted;
+    if set_pc != HV_SUCCESS {
+        fail_err = HvfError::ApiFailure { op: HvfCall::VcpuSetReg, status: set_pc };
+    } else if set_pstate != HV_SUCCESS {
+        fail_err = HvfError::ApiFailure { op: HvfCall::VcpuSetReg, status: set_pstate };
+    } else {
+        while exits < max_exits {
+            let ran = hv_vcpu_run(vcpu);
+            if ran != HV_SUCCESS {
+                fail_err = HvfError::ApiFailure { op: HvfCall::VcpuRun, status: ran };
+                break;
+            }
+            exits = exits +% 1;
+            let reason = wrapping_u32(scratch_load(exit_ptr +% EXIT_REASON_OFFSET));
+            if reason != HV_EXIT_REASON_EXCEPTION {
+                fail_err = HvfError::UnexpectedExit(reason);
+                break;
+            }
+            let syndrome = scratch_load(exit_ptr +% EXIT_SYNDROME_OFFSET);
+            let ec = wrapping_shr_u64(syndrome, ESR_EC_SHIFT) & ESR_EC_MASK;
+            if ec == ESR_EC_HVC {
+                done = true;
+                break;
+            }
+            if ec != ESR_EC_DATA_ABORT_LOWER {
+                fail_err = HvfError::UnexpectedExit(wrapping_u32(ec));
+                break;
+            }
+            let ipa = scratch_load(exit_ptr +% EXIT_IPA_OFFSET);
+            let is_write = (syndrome & ESR_WNR_BIT) != 0;
+            let step = hvf_mmio_step(inout ctrl, inout console, ipa, is_write, 0);
+            match step {
+                HvfMmioOutcome::QuiescedForSnapshot => {
+                    done = true;
+                    quiesced = true;
+                    break;
+                },
+                HvfMmioOutcome::Unhandled(bad) => {
+                    fail_err = HvfError::BadMmioAddress(bad);
+                    break;
+                },
+                _ => {
+                    let got = hv_vcpu_get_reg(vcpu, HV_REG_PC, scratch +% SCRATCH_REG_OUT_OFFSET);
+                    if got != HV_SUCCESS {
+                        fail_err = HvfError::ApiFailure { op: HvfCall::VcpuGetReg, status: got };
+                        break;
+                    }
+                    let pc = scratch_load(scratch +% SCRATCH_REG_OUT_OFFSET);
+                    let _ = hv_vcpu_set_reg(vcpu, HV_REG_PC, pc +% ARM64_INSN_BYTES);
+                },
+            }
+        }
+    }
+    let _ = hv_vcpu_destroy(vcpu);
+    let _ = hv_vm_unmap(HVF_RAM_BASE, ram_bytes);
+    let _ = hv_vm_destroy();
+    let _ = hvf_munmap(scratch, PAGE_BYTES);
+    let _ = hvf_munmap(ram, ram_bytes);
+    if done {
+        Result::Ok(HvfGuestRun { console, exits, quiesced, final_ctrl: ctrl })
+    } else {
+        Result::Err(fail_err)
+    }
+}
+
+// Replays a sequence of ARM64 MMIO accesses against the HVF dispatcher without
+// requiring Hypervisor.framework (runnable on Linux and Windows CI).
+pub fn replay_hvf_guest(
+    gen_id: VmGenIdWire,
+    in steps: Slice[HvfReplayStep],
+) -> Result[HvfGuestRun, HvfError] {
+    let mut ctrl = hvf_ctrl_new(gen_id, 1);
+    let mut console = ChunkSeq::new[u8]();
+    let mut exits: u64 = 0;
+    let mut quiesced = false;
+    for i in 0..steps.len() {
+        let step = match steps.try_get(i) {
+            Option::Some(s) => s,
+            Option::None => break,
+        };
+        exits = exits +% 1;
+        match hvf_mmio_step(inout ctrl, inout console, step.ipa, step.is_write, step.write_value) {
+            HvfMmioOutcome::QuiescedForSnapshot => {
+                quiesced = true;
+                break;
+            },
+            HvfMmioOutcome::Unhandled(bad) => return Result::Err(HvfError::BadMmioAddress(bad)),
+            _ => {},
+        }
+    }
+    Result::Ok(HvfGuestRun { console, exits, quiesced, final_ctrl: ctrl })
+}
+
+test {
+    fn test_hvf_slot_validation_and_dt_node() -> bool {
+        let mut ok_regions = ChunkSeq::new[PlannedRegion]();
+        ok_regions.push(PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: HVF_RAM_BASE,
+            memory_size: 0x0800_0000,
+            userspace_addr: 0x1000_0000,
+        });
+        if validate_arm64_slots(
+            in ok_regions.as_slice(),
+            HVF_DEFAULT_MAX_SLOTS,
+            HVF_DEFAULT_IPA_BITS,
+        )
+            != Option::None
+        {
+            return false;
+        }
+        let mut bad_regions = ChunkSeq::new[PlannedRegion]();
+        bad_regions.push(PlannedRegion {
+            slot: 0,
+            flags: 0,
+            guest_phys_addr: HVF_RAM_BASE,
+            memory_size: 0x2000,
+            userspace_addr: 0x1000_0000,
+        });
+        bad_regions.push(PlannedRegion {
+            slot: 1,
+            flags: 0,
+            guest_phys_addr: HVF_RAM_BASE +% 0x1000,
+            memory_size: 0x2000,
+            userspace_addr: 0x2000_0000,
+        });
+        match validate_arm64_slots(
+            in bad_regions.as_slice(),
+            HVF_DEFAULT_MAX_SLOTS,
+            HVF_DEFAULT_IPA_BITS,
+        ) {
+            Option::Some(_) => {},
+            Option::None => return false,
+        }
+        match hvf_vmgenid_dt_node(HVF_AETHER_CTRL_GPA, 42) {
+            Result::Ok(node) => node.reg_address == HVF_AETHER_CTRL_GPA && node.interrupt == 42,
+            Result::Err(_) => false,
+        }
+    }
+
+    fn test_hvf_replay_uart_and_quiesce_reseed() -> bool {
+        let gen1 = VmGenIdWire {
+            vm_gen_lo: 0x1122_3344_5566_7788,
+            vm_gen_hi: 0x99aa_bbcc_ddee_ff00,
+            host_tsc_khz: 24000,
+            virtio_mmio_count: 4,
+        };
+        let mut steps = ChunkSeq::new[HvfReplayStep]();
+        steps.push(HvfReplayStep {
+            ipa: HVF_PL011_GPA +% PL011_DR,
+            is_write: true,
+            write_value: 79,
+        });
+        steps.push(HvfReplayStep {
+            ipa: HVF_PL011_GPA +% PL011_DR,
+            is_write: true,
+            write_value: 75,
+        });
+        steps.push(HvfReplayStep {
+            ipa: HVF_AETHER_CTRL_GPA +% AETHER_CTRL_REG_MAGIC,
+            is_write: false,
+            write_value: 0,
+        });
+        steps.push(HvfReplayStep {
+            ipa: HVF_VIRTIO_BASE +% HVF_VIRTIO_STRIDE,
+            is_write: false,
+            write_value: 0,
+        });
+        steps.push(HvfReplayStep {
+            ipa: HVF_AETHER_CTRL_GPA +% AETHER_CTRL_REG_DOORBELL,
+            is_write: true,
+            write_value: 1,
+        });
+        let run = match replay_hvf_guest(gen1, in steps.as_slice()) {
+            Result::Ok(r) => r,
+            Result::Err(_) => return false,
+        };
+        if !run.quiesced
+            || run.exits != 5
+            || !run.console.as_slice().eq(in "OK".as_bytes())
+            || run.final_ctrl.status != STATUS_QUIESCED
+        {
+            return false;
+        }
+        let mut ctrl = run.final_ctrl;
+        let gen2 = VmGenIdWire {
+            vm_gen_lo: 0x0102_0304_0506_0708,
+            vm_gen_hi: 0x1112_1314_1516_1718,
+            host_tsc_khz: 24000,
+            virtio_mmio_count: 4,
+        };
+        hvf_ctrl_reseed(inout ctrl, gen2);
+        let mut unused_console = ChunkSeq::new[u8]();
+        let magic = hvf_mmio_step(
+            inout ctrl,
+            inout unused_console,
+            HVF_AETHER_CTRL_GPA +% AETHER_CTRL_REG_MAGIC,
+            false,
+            0,
+        );
+        let lo = hvf_mmio_step(
+            inout ctrl,
+            inout unused_console,
+            HVF_AETHER_CTRL_GPA +% AETHER_CTRL_REG_GEN_LO_L,
+            false,
+            0,
+        );
+        let epoch = hvf_mmio_step(
+            inout ctrl,
+            inout unused_console,
+            HVF_AETHER_CTRL_GPA +% AETHER_CTRL_REG_EPOCH_SEQ,
+            false,
+            0,
+        );
+        match (magic, lo, epoch) {
+            (
+                HvfMmioOutcome::ReadValue(m),
+                HvfMmioOutcome::ReadValue(l),
+                HvfMmioOutcome::ReadValue(e),
+            ) => m == widen_u64(AETHER_CTRL_MAGIC) && l == (gen2.vm_gen_lo & WORD_MASK) && e == 2,
+            _ => false,
+        }
+    }
+}

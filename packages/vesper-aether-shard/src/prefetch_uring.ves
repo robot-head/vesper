@@ -1,0 +1,200 @@
+//! 2 MiB batch proactive working-set prefetch over `@vesper/pulse-uring`
+//! (`BATCH_PAGES = 512`, `PREFETCH_BATCH_BYTES = 2 * 1024 * 1024`), falling
+//! back cleanly when `io_uring` is unavailable (e.g. `ENOSYS` / `EPERM`).
+use @vesper-std/sugar::guard;
+use @vesper/aether-hotset::{HOTSET_HEADER_BYTES, HOTSET_INDEX_BYTES, hotset_decode, hotset_runs};
+use @vesper/aether-kvm::{PAGE, UffdAction, prefetch_range};
+use @vesper/pulse-uring::{IoFail, uring_close, uring_open, uring_poll, uring_submit};
+
+pub const BATCH_PAGES: u64 = 512;
+pub const PREFETCH_BATCH_BYTES: u64 = BATCH_PAGES * PAGE;
+const DEFAULT_RING_ENTRIES: u32 = 32;
+const RUN_WORDS: u64 = 2;
+const ENOSYS_ERRNO: u32 = 38;
+const EPERM_ERRNO: u32 = 1;
+const EACCES_ERRNO: u32 = 13;
+const EINVAL_ERRNO: u32 = 22;
+const EOPNOTSUPP_ERRNO: u32 = 95;
+
+pub copy struct PrefetchPlan {
+    pub batch_count: u64,
+    pub total_pages: u64,
+    pub total_bytes: u64,
+}
+
+pub copy enum PrefetchOutcome {
+    SubmittedUring {
+        batches: u64,
+        pages: u64,
+        bytes: u64,
+    },
+    FallbackUnavailable {
+        errno: u32,
+        planned_pages: u64,
+    },
+    Failed {
+        errno: u32,
+    },
+}
+
+pub fn is_uring_unavailable_errno(errno: u32) -> bool {
+    errno == ENOSYS_ERRNO
+        || errno == EPERM_ERRNO
+        || errno == EACCES_ERRNO
+        || errno == EOPNOTSUPP_ERRNO
+}
+
+/// Partition sorted 4 KiB page indices into contiguous runs bounded by
+/// `BATCH_PAGES` (512 pages = 2 MiB per batch).
+pub fn plan_2mib_batches(in indices: Slice[u64]) -> Option[ChunkSeq[u64]] {
+    let mut runs = ChunkSeq::new[u64]();
+    runs.resize(indices.len() *% RUN_WORDS, 0);
+    match hotset_runs(in indices, BATCH_PAGES, inout runs.as_slice_mut()) {
+        Result::Err(_) => Option::None,
+        Result::Ok(n) => {
+            runs.truncate(n *% RUN_WORDS);
+            Option::Some(runs)
+        },
+    }
+}
+
+pub fn summarize_prefetch_runs(in runs: Slice[u64]) -> PrefetchPlan {
+    let batch_count = runs.len() / RUN_WORDS;
+    let mut total_pages: u64 = 0;
+    for i in 0..batch_count {
+        let count = runs.try_get(i *% RUN_WORDS +% 1).unwrap_or(0);
+        total_pages = total_pages +% count;
+    }
+    PrefetchPlan { batch_count, total_pages, total_bytes: total_pages *% PAGE }
+}
+
+pub fn decode_hotset_2mib(in bytes: Slice[u8], max_pages: u64) -> Option[ChunkSeq[u64]] {
+    if bytes.len() < HOTSET_HEADER_BYTES {
+        return Option::None;
+    }
+    let count = (bytes.len() -% HOTSET_HEADER_BYTES) / HOTSET_INDEX_BYTES;
+    let mut indices = ChunkSeq::new[u64]();
+    indices.resize(count, 0);
+    match hotset_decode(in bytes, max_pages, inout indices.as_slice_mut()) {
+        Result::Err(_) => Option::None,
+        Result::Ok(n) => {
+            indices.truncate(n);
+            plan_2mib_batches(in indices.as_slice())
+        },
+    }
+}
+
+/// Submit proactive reads for each contiguous <= 2 MiB run via `io_uring`,
+/// staging into `staging_buf` prior to `UFFDIO_COPY` / vCPU entry.
+pub fn prefetch_working_set_uring(
+    snapshot_fd: i32,
+    in runs: Slice[u64],
+    inout staging_buf: Slice[u8],
+) -> PrefetchOutcome eff [Ffi[PulseSys]] {
+    let summary = summarize_prefetch_runs(in runs);
+    let mut driver = match handle Fail[IoFail] in {
+        Result::Ok(uring_open(DEFAULT_RING_ENTRIES))
+    } with {
+        return v => v,
+        raise(err) => Result::Err(err),
+    }
+    {
+        Result::Ok(d) => d,
+        Result::Err(err) => {
+            if is_uring_unavailable_errno(err.errno) {
+                return PrefetchOutcome::FallbackUnavailable {
+                    errno: err.errno,
+                    planned_pages: summary.total_pages,
+                };
+            }
+            return PrefetchOutcome::Failed { errno: err.errno };
+        },
+    };
+    let mut submitted_pages: u64 = 0;
+    let mut submitted_batches: u64 = 0;
+    for i in 0..summary.batch_count {
+        let start_page = runs.try_get(i *% RUN_WORDS).unwrap_or(0);
+        let page_count = runs.try_get(i *% RUN_WORDS +% 1).unwrap_or(0);
+        if page_count == 0 || page_count > BATCH_PAGES {
+            continue;
+        }
+        let byte_len = page_count *% PAGE;
+        if byte_len > staging_buf.len() {
+            continue;
+        }
+        let offset = start_page *% PAGE;
+        let step = handle Fail[IoFail] in {
+            Result::Ok(uring_submit(
+                inout driver,
+                snapshot_fd,
+                false,
+                in staging_buf[0..byte_len],
+                offset,
+                i +% 1,
+            ))
+        } with {
+            return v => v,
+            raise(err) => Result::Err(err),
+        };
+        match step {
+            Result::Ok(_) => {
+                let _ = uring_poll(inout driver, true);
+                submitted_batches = submitted_batches +% 1;
+                submitted_pages = submitted_pages +% page_count;
+            },
+            Result::Err(err) => {
+                let _ = uring_close(inout driver);
+                if is_uring_unavailable_errno(err.errno) {
+                    return PrefetchOutcome::FallbackUnavailable {
+                        errno: err.errno,
+                        planned_pages: summary.total_pages,
+                    };
+                }
+                return PrefetchOutcome::Failed { errno: err.errno };
+            },
+        }
+    }
+    let _ = uring_close(inout driver);
+    PrefetchOutcome::SubmittedUring {
+        batches: submitted_batches,
+        pages: submitted_pages,
+        bytes: submitted_pages *% PAGE,
+    }
+}
+
+/// Apply staged 2 MiB batch pages into a registered `userfaultfd` mapping.
+pub fn resolve_staged_batch_uffd(
+    uffd_fd: i32,
+    guest_base: u64,
+    start_page: u64,
+    page_count: u64,
+    staging_ptr: u64,
+) -> Result[(u64, u64), u32] eff [Ffi[KvmHost]] {
+    if page_count == 0 || page_count > BATCH_PAGES {
+        return Result::Err(EINVAL_ERRNO);
+    }
+    let dst = guest_base +% start_page *% PAGE;
+    let len = page_count *% PAGE;
+    prefetch_range(uffd_fd, dst, len, PAGE, UffdAction::CopyFrom(staging_ptr))
+}
+
+test {
+    fn test_plan_2mib_batches_splits_at_512_pages() -> bool {
+        let mut indices = ChunkSeq::new[u64]();
+        for i in 0..600 {
+            indices.push(i);
+        }
+        guard let Option::Some(runs) = plan_2mib_batches(in indices.as_slice()) else {
+            return false;
+        };
+        let summary = summarize_prefetch_runs(in runs.as_slice());
+        summary.batch_count == 2
+            && summary.total_pages == 600
+            && summary.total_bytes == 600 *% PAGE
+            && runs.try_get(0) == Option::Some(0)
+            && runs.try_get(1) == Option::Some(BATCH_PAGES)
+            && runs.try_get(2) == Option::Some(BATCH_PAGES)
+            && runs.try_get(3) == Option::Some(88)
+            && PREFETCH_BATCH_BYTES == 2097152
+    }
+}

@@ -1,0 +1,364 @@
+//! The frames a service's traffic travels in: Ethernet, ARP (RFC 826), IPv4
+//! (RFC 791) and UDP (RFC 768), built from and read as bytes, with TCP
+//! segments carried as they are. Addresses and ports are words, their first
+//! byte on the wire the highest.
+
+const ETHERTYPE_IPV4: u64 = 0x0800;
+const ETHERTYPE_ARP: u64 = 0x0806;
+const ETHERNET_BYTES: u64 = 14;
+const ETHERNET_SOURCE_AT: u64 = 6;
+const ETHERNET_TYPE_AT: u64 = 12;
+pub const BROADCAST_MAC: u64 = 0xffff_ffff_ffff;
+// The bytes of a 16-bit field: a type, a length, a port or a checksum.
+const FIELD_BYTES: u64 = 2;
+
+// An ARP message for IPv4 over Ethernet, and where its fields are.
+const ARP_HARDWARE_ETHERNET: u64 = 1;
+const MAC_BYTES: u64 = 6;
+const IPV4_ADDRESS_BYTES: u64 = 4;
+const ARP_BYTES: u64 = 28;
+const ARP_PROTOCOL_AT: u64 = 2;
+const ARP_HARDWARE_LENGTH_AT: u64 = 4;
+const ARP_PROTOCOL_LENGTH_AT: u64 = 5;
+const ARP_OPERATION_AT: u64 = 6;
+const ARP_SENDER_MAC_AT: u64 = 8;
+const ARP_SENDER_IP_AT: u64 = 14;
+const ARP_TARGET_IP_AT: u64 = 24;
+pub const ARP_REQUEST: u64 = 1;
+pub const ARP_REPLY: u64 = 2;
+
+// An IPv4 header without options, and where its fields are.
+const IPV4_BYTES: u64 = 20;
+const IPV4_VERSION_AND_LENGTH: u64 = 0x45;
+const IPV4_VERSION: u64 = 4;
+const IPV4_VERSION_SHIFT: u32 = 4;
+const IPV4_LENGTH_MASK: u64 = 0x0f;
+const IPV4_TOTAL_AT: u64 = 2;
+const IPV4_FRAGMENT_AT: u64 = 6;
+const IPV4_PROTOCOL_AT: u64 = 9;
+const IPV4_CHECKSUM_AT: u64 = 10;
+const IPV4_SOURCE_AT: u64 = 12;
+const IPV4_DESTINATION_AT: u64 = 16;
+const IPV4_DO_NOT_FRAGMENT: u64 = 0x4000;
+// The flag of more fragments and the fragment's offset.
+const IPV4_FRAGMENTED: u64 = 0x3fff;
+const IPV4_TIME_TO_LIVE: u64 = 64;
+const PROTOCOL_TCP: u64 = 6;
+const PROTOCOL_UDP: u64 = 17;
+const WORD_BYTES: u64 = 4;
+
+const UDP_BYTES: u64 = 8;
+const UDP_DESTINATION_AT: u64 = 2;
+const UDP_LENGTH_AT: u64 = 4;
+const UDP_CHECKSUM_AT: u64 = 6;
+
+// The most bytes one datagram carries in an Ethernet frame.
+pub const PAYLOAD_LIMIT: u64 = 1500 - IPV4_BYTES - UDP_BYTES;
+
+// A checksum is the complement of the ones' complement sum of 16-bit words.
+const HALF_MASK: u64 = 0xffff;
+const HALF_SHIFT: u32 = 16;
+const BYTE_SHIFT: u32 = 8;
+const BYTE_MASK: u64 = 0xff;
+
+pub copy struct Arp {
+    pub operation: u64,
+    pub sender_mac: u64,
+    pub sender_ip: u64,
+    pub target_ip: u64,
+}
+
+// A TCP segment in a frame: who sent it, whom it is for, and where it is in
+// the frame.
+pub copy struct Segment {
+    pub source_mac: u64,
+    pub source_ip: u64,
+    pub destination_ip: u64,
+    pub start: u64,
+    pub length: u64,
+}
+
+// A datagram in a frame: who sent it, whom it is for, and where its payload
+// is in the frame.
+pub copy struct Udp {
+    pub source_mac: u64,
+    pub source_ip: u64,
+    pub destination_ip: u64,
+    pub source_port: u64,
+    pub destination_port: u64,
+    pub start: u64,
+    pub length: u64,
+}
+
+pub copy enum Parsed {
+    ArpMessage(Arp),
+    UdpMessage(Udp),
+    TcpMessage(Segment),
+    Ignored,
+}
+
+// The `count` bytes at `at`, the first the highest. Bytes past the end read
+// as zero.
+fn read(in bytes: Slice[u8], at: u64, count: u64) -> u64 {
+    let mut value: u64 = 0;
+    for i in 0..count {
+        value = (value << BYTE_SHIFT) | widen_u64(bytes.try_get(at +% i).unwrap_or(0));
+    }
+    value
+}
+
+// Appends the low `count` bytes of `value`, the highest first.
+fn push(inout bytes: ChunkSeq[u8], value: u64, count: u64) {
+    let mut left = count;
+    while left > 0 {
+        left = left -% 1;
+        let shift = wrapping_u32(left) *% BYTE_SHIFT;
+        bytes.push(wrapping_u8(wrapping_shr_u64(value, shift) & BYTE_MASK));
+    }
+}
+
+// `total` and the 16-bit words of `bytes`, an odd last byte padded with zero.
+fn add_words(in bytes: Slice[u8], total: u64) -> u64 {
+    let mut sum = total;
+    let mut at: u64 = 0;
+    while at < bytes.len() {
+        sum = sum +% read(in bytes, at, FIELD_BYTES);
+        at = at +% FIELD_BYTES;
+    }
+    sum
+}
+
+// The checksum of words whose sum is `total`: zero over a run of bytes that
+// holds its own.
+fn checksum(total: u64) -> u64 {
+    let mut sum = total;
+    while (sum >> HALF_SHIFT) != 0 {
+        sum = (sum & HALF_MASK) +% (sum >> HALF_SHIFT);
+    }
+    sum ^ HALF_MASK
+}
+
+// The sum of the words UDP's checksum takes from the IPv4 header.
+fn pseudo_header(source_ip: u64, destination_ip: u64, length: u64) -> u64 {
+    (source_ip >> HALF_SHIFT)
+        +% (source_ip & HALF_MASK)
+        +% (destination_ip >> HALF_SHIFT)
+        +% (destination_ip & HALF_MASK)
+        +% PROTOCOL_UDP
+        +% length
+}
+
+fn ethernet(destination: u64, source: u64, kind: u64) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    push(inout frame, destination, MAC_BYTES);
+    push(inout frame, source, MAC_BYTES);
+    push(inout frame, kind, FIELD_BYTES);
+    frame
+}
+
+// The ARP message of `operation` that tells `destination_mac`, or everyone,
+// the sender's addresses and asks for or answers the target's.
+pub fn arp_frame(
+    operation: u64,
+    sender_mac: u64,
+    sender_ip: u64,
+    destination_mac: u64,
+    target_ip: u64,
+) -> ChunkSeq[u8] {
+    let mut frame = ethernet(destination_mac, sender_mac, ETHERTYPE_ARP);
+    push(inout frame, ARP_HARDWARE_ETHERNET, FIELD_BYTES);
+    push(inout frame, ETHERTYPE_IPV4, FIELD_BYTES);
+    push(inout frame, MAC_BYTES, 1);
+    push(inout frame, IPV4_ADDRESS_BYTES, 1);
+    push(inout frame, operation, FIELD_BYTES);
+    push(inout frame, sender_mac, MAC_BYTES);
+    push(inout frame, sender_ip, IPV4_ADDRESS_BYTES);
+    // A request does not know the target's hardware address.
+    let target_mac = if operation == ARP_REQUEST {
+        0
+    } else {
+        destination_mac
+    };
+    push(inout frame, target_mac, MAC_BYTES);
+    push(inout frame, target_ip, IPV4_ADDRESS_BYTES);
+    frame
+}
+
+fn patch(inout frame: ChunkSeq[u8], at: u64, value: u64) {
+    let _high = frame.try_set(at, wrapping_u8(wrapping_shr_u64(value, BYTE_SHIFT) & BYTE_MASK));
+    let _low = frame.try_set(at +% 1, wrapping_u8(value & BYTE_MASK));
+}
+
+// The IPv4 datagram of `protocol` that carries `payload`, in a frame.
+// `identification` tells a datagram's header from the others'.
+fn ipv4_frame(
+    route: Segment,
+    destination_mac: u64,
+    protocol: u64,
+    identification: u64,
+    in payload: Slice[u8],
+) -> ChunkSeq[u8] {
+    let mut frame = ethernet(destination_mac, route.source_mac, ETHERTYPE_IPV4);
+    push(inout frame, IPV4_VERSION_AND_LENGTH, 1);
+    push(inout frame, 0, 1);
+    push(inout frame, IPV4_BYTES +% payload.len(), FIELD_BYTES);
+    push(inout frame, identification, FIELD_BYTES);
+    push(inout frame, IPV4_DO_NOT_FRAGMENT, FIELD_BYTES);
+    push(inout frame, IPV4_TIME_TO_LIVE, 1);
+    push(inout frame, protocol, 1);
+    push(inout frame, 0, FIELD_BYTES);
+    push(inout frame, route.source_ip, IPV4_ADDRESS_BYTES);
+    push(inout frame, route.destination_ip, IPV4_ADDRESS_BYTES);
+    let header_end = ETHERNET_BYTES +% IPV4_BYTES;
+    let sum = checksum(add_words(in frame.as_slice()[ETHERNET_BYTES..header_end], 0));
+    patch(inout frame, ETHERNET_BYTES +% IPV4_CHECKSUM_AT, sum);
+    frame.extend(in payload);
+    frame
+}
+
+// The frame that carries `payload` from `route`'s source to its destination.
+pub fn udp_frame(
+    route: Udp,
+    destination_mac: u64,
+    identification: u64,
+    in payload: Slice[u8],
+) -> ChunkSeq[u8] {
+    let length = UDP_BYTES +% payload.len();
+    let mut datagram = ChunkSeq::new[u8]();
+    push(inout datagram, route.source_port, FIELD_BYTES);
+    push(inout datagram, route.destination_port, FIELD_BYTES);
+    push(inout datagram, length, FIELD_BYTES);
+    push(inout datagram, 0, FIELD_BYTES);
+    datagram.extend(in payload);
+    let total = pseudo_header(route.source_ip, route.destination_ip, length);
+    let mut sum = checksum(add_words(in datagram.as_slice(), total));
+    // Zero says that a datagram has no checksum.
+    if sum == 0 {
+        sum = HALF_MASK;
+    }
+    patch(inout datagram, UDP_CHECKSUM_AT, sum);
+    let carried = Segment {
+        source_mac: route.source_mac,
+        source_ip: route.source_ip,
+        destination_ip: route.destination_ip,
+        start: 0,
+        length: 0,
+    };
+    ipv4_frame(carried, destination_mac, PROTOCOL_UDP, identification, in datagram.as_slice())
+}
+
+// The frame that carries the TCP segment `payload`, whose checksum is filled.
+pub fn tcp_frame(
+    route: Segment,
+    destination_mac: u64,
+    identification: u64,
+    in payload: Slice[u8],
+) -> ChunkSeq[u8] {
+    ipv4_frame(route, destination_mac, PROTOCOL_TCP, identification, in payload)
+}
+
+fn parse_arp(in frame: Slice[u8]) -> Parsed {
+    let at = ETHERNET_BYTES;
+    if frame.len() < at +% ARP_BYTES
+        || read(in frame, at, FIELD_BYTES) != ARP_HARDWARE_ETHERNET
+        || read(in frame, at +% ARP_PROTOCOL_AT, FIELD_BYTES) != ETHERTYPE_IPV4
+        || read(in frame, at +% ARP_HARDWARE_LENGTH_AT, 1) != MAC_BYTES
+        || read(in frame, at +% ARP_PROTOCOL_LENGTH_AT, 1) != IPV4_ADDRESS_BYTES
+    {
+        return Parsed::Ignored;
+    }
+    Parsed::ArpMessage(
+        Arp {
+            operation: read(in frame, at +% ARP_OPERATION_AT, FIELD_BYTES),
+            sender_mac: read(in frame, at +% ARP_SENDER_MAC_AT, MAC_BYTES),
+            sender_ip: read(in frame, at +% ARP_SENDER_IP_AT, IPV4_ADDRESS_BYTES),
+            target_ip: read(in frame, at +% ARP_TARGET_IP_AT, IPV4_ADDRESS_BYTES),
+        },
+    )
+}
+
+// The datagram at `udp` of `length` bytes, its checksum sound.
+fn parse_udp(
+    in frame: Slice[u8],
+    udp: u64,
+    length: u64,
+    source_ip: u64,
+    destination_ip: u64,
+) -> Parsed {
+    if length < UDP_BYTES {
+        return Parsed::Ignored;
+    }
+    let size = read(in frame, udp +% UDP_LENGTH_AT, FIELD_BYTES);
+    if size < UDP_BYTES || size > length {
+        return Parsed::Ignored;
+    }
+    let sum = pseudo_header(source_ip, destination_ip, size);
+    if read(in frame, udp +% UDP_CHECKSUM_AT, FIELD_BYTES) != 0
+        && checksum(add_words(in frame[udp..udp +% size], sum)) != 0
+    {
+        return Parsed::Ignored;
+    }
+    Parsed::UdpMessage(
+        Udp {
+            source_mac: read(in frame, ETHERNET_SOURCE_AT, MAC_BYTES),
+            source_ip,
+            destination_ip,
+            source_port: read(in frame, udp, FIELD_BYTES),
+            destination_port: read(in frame, udp +% UDP_DESTINATION_AT, FIELD_BYTES),
+            start: udp +% UDP_BYTES,
+            length: size -% UDP_BYTES,
+        },
+    )
+}
+
+// A whole IPv4 datagram with a sound header. A fragment is ignored.
+fn parse_ipv4(in frame: Slice[u8]) -> Parsed {
+    let at = ETHERNET_BYTES;
+    if frame.len() < at +% IPV4_BYTES {
+        return Parsed::Ignored;
+    }
+    let first = read(in frame, at, 1);
+    let header = (first & IPV4_LENGTH_MASK) *% WORD_BYTES;
+    let total = read(in frame, at +% IPV4_TOTAL_AT, FIELD_BYTES);
+    if (first >> IPV4_VERSION_SHIFT) != IPV4_VERSION
+        || header < IPV4_BYTES
+        || total < header
+        || frame.len() < at +% total
+        || (read(in frame, at +% IPV4_FRAGMENT_AT, FIELD_BYTES) & IPV4_FRAGMENTED) != 0
+        || checksum(add_words(in frame[at..at +% header], 0)) != 0
+    {
+        return Parsed::Ignored;
+    }
+    let source_ip = read(in frame, at +% IPV4_SOURCE_AT, IPV4_ADDRESS_BYTES);
+    let destination_ip = read(in frame, at +% IPV4_DESTINATION_AT, IPV4_ADDRESS_BYTES);
+    let protocol = read(in frame, at +% IPV4_PROTOCOL_AT, 1);
+    let start = at +% header;
+    let length = total -% header;
+    if protocol == PROTOCOL_UDP {
+        parse_udp(in frame, start, length, source_ip, destination_ip)
+    } else if protocol == PROTOCOL_TCP {
+        Parsed::TcpMessage(
+            Segment {
+                source_mac: read(in frame, ETHERNET_SOURCE_AT, MAC_BYTES),
+                source_ip,
+                destination_ip,
+                start,
+                length,
+            },
+        )
+    } else {
+        Parsed::Ignored
+    }
+}
+
+// What `frame` holds for a service.
+pub fn parse(in frame: Slice[u8]) -> Parsed {
+    let kind = read(in frame, ETHERNET_TYPE_AT, FIELD_BYTES);
+    if kind == ETHERTYPE_ARP {
+        parse_arp(in frame)
+    } else if kind == ETHERTYPE_IPV4 {
+        parse_ipv4(in frame)
+    } else {
+        Parsed::Ignored
+    }
+}
