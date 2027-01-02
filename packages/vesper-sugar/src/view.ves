@@ -35,6 +35,15 @@ const MESSAGE_SUFFIX: Str = "_msg";
 // The builder names the expansion imports, each under the fresh prefix.
 const BUILDER_NAMES: Str = "VIEW_ROOT View button disable group hide label row text_input view";
 const SPACE: u8 = 32;
+// The bytes of a path: `A` to `Z`, `a` to `z`, digits, `_` and `:`.
+const UPPER_A: u8 = 65;
+const UPPER_Z: u8 = 90;
+const LOWER_A: u8 = 97;
+const LOWER_Z: u8 = 122;
+const DIGIT_0: u8 = 48;
+const DIGIT_9: u8 = 57;
+const UNDERSCORE: u8 = 95;
+const COLON: u8 = 58;
 // In a piece of generated text, the place of the fresh prefix.
 const MARK: u8 = 126;
 // The surface CST's kinds for an element (`NodeKind::ViewElement`) and for
@@ -207,8 +216,12 @@ fn closing_leaf(in cst: Cst, in leaves: ChunkSeq[u64], open: u64) -> u64 {
 
 // The parts of a `@view` function's header the expansion reuses.
 copy struct Header {
-    // `@view`'s `@`, and what stands between `@view` and `fn`.
+    // Where the item starts, the other words before `@view` (attributes,
+    // `pub`) and whether `pub` is among them.
     at: u64,
+    lead: Span,
+    public: bool,
+    // What stands between `@view` and `fn`.
     prefix: Span,
     name: Span,
     // From `fn` to the parameters' `)`.
@@ -230,6 +243,8 @@ fn no_span() -> Span {
 fn no_header() -> Header {
     Header {
         at: 0,
+        lead: no_span(),
+        public: false,
         prefix: no_span(),
         name: no_span(),
         signature: no_span(),
@@ -251,7 +266,10 @@ fn header(in cst: Cst, in src: ChunkSeq[u8], item: u64, body_start: u64) -> Opti
         return Option::None;
     }
     let mut h = no_header();
-    h.at = leaf_s(in cst, at_leaf(in leaves.as_slice(), attribute -% 1));
+    let sign = attribute -% 1;
+    h.at = leaf_s(in cst, at_leaf(in leaves.as_slice(), 0));
+    h.lead = Span { start: h.at, end: leaf_s(in cst, at_leaf(in leaves.as_slice(), sign)) };
+    h.public = find_word(in cst, in src, in leaves, 0, in "pub") < sign;
     h.prefix = Span {
         start: leaf_e(in cst, at_leaf(in leaves.as_slice(), attribute)),
         end: leaf_s(in cst, at_leaf(in leaves.as_slice(), keyword)),
@@ -545,6 +563,29 @@ fn put_flag(
     put(inout o, in ");\n    }\n");
 }
 
+// Whether the words at `span` are a path, such as `Msg::Named`.
+fn is_path(in src: Slice[u8], span: Span) -> bool {
+    for at in span.start..span.end {
+        let byte = src.try_get(at).unwrap_or(0);
+        let lower = byte >= LOWER_A && byte <= LOWER_Z;
+        let upper = byte >= UPPER_A && byte <= UPPER_Z;
+        let digit = byte >= DIGIT_0 && byte <= DIGIT_9;
+        if !(lower || upper || digit || byte == UNDERSCORE || byte == COLON) {
+            return false;
+        }
+    }
+    true
+}
+
+// A callback, in parentheses unless it is a path: a closure's body would
+// otherwise take the argument list.
+fn put_callee(inout o: Out, in src: Slice[u8], callback: Span) {
+    let path = is_path(in src, callback);
+    put(inout o, in if path { "" } else { "(" });
+    put_copy(inout o, in src, callback);
+    put(inout o, in if path { "" } else { ")" });
+}
+
 // The clause of the message function that answers the handler `key`.
 fn put_message(
     inout o: Out,
@@ -562,7 +603,7 @@ fn put_message(
             in mark,
             in " {\n        if let Option::Some(~typed) = String::from_utf8(in ~text) {\n            return Option::Some(",
         );
-        put_copy(inout o, in src, message);
+        put_callee(inout o, in src, message);
         put_marked(inout o, in mark, in "(~typed));\n        }\n    }\n");
     } else {
         put(inout o, in " {\n        return Option::Some(");
@@ -767,6 +808,7 @@ pub fn expand_view(
     if import {
         put_import(inout r#out, in mark);
     }
+    put_copy(inout r#out, in src.as_slice(), h.lead);
     put_copy(inout r#out, in src.as_slice(), h.prefix);
     put_copy(inout r#out, in src.as_slice(), h.signature);
     put_marked(inout r#out, in mark, in " -> ~View");
@@ -775,7 +817,7 @@ pub fn expand_view(
     append(inout r#out, in calls);
     put_marked(inout r#out, in mark, in "    ~tree\n}\n\n");
     put_copy(inout r#out, in src.as_slice(), h.prefix);
-    put(inout r#out, in "fn ");
+    put(inout r#out, in if h.public { "pub fn " } else { "fn " });
     put_copy(inout r#out, in src.as_slice(), h.name);
     put(inout r#out, in MESSAGE_SUFFIX);
     put_copy(inout r#out, in src.as_slice(), h.open);
@@ -831,6 +873,53 @@ test {
                     && holds(in text, in "if !(n > 0) {")
                     && holds(in text, in "fn page_msg(n: u64, ")
                     && holds(in text, in "return Option::Some(Msg::Go);"),
+            Option::None => false,
+        }
+    }
+
+    // Where `part` first stands in `text`, or the text's length.
+    fn position(in text: ChunkSeq[u8], in part: Str) -> u64 {
+        let want = part.as_bytes();
+        if want.len() > text.len() {
+            return text.len();
+        }
+        for start in 0..(text.len() -% want.len() +% 1) {
+            if text[start..(start +% want.len())].eq(in want) {
+                return start;
+            }
+        }
+        text.len()
+    }
+
+    // The words before `@view` stay on the function, after the import.
+    fn test_words_before_view_stay_on_the_function() -> bool {
+        let source = "@trusted\npub @must_inspect @view\nfn page() -> View[Msg] {\n    Text(label)\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                position(in text, in "use @vesper") < position(in text, in "@trusted")
+                    && position(in text, in "@trusted") < position(in text, in "fn page()")
+                    && holds(in text, in "pub fn page_msg("),
+            Option::None => false,
+        }
+    }
+
+    // A callback that is not a path is called as a whole.
+    fn test_a_closure_callback_is_called_as_a_whole() -> bool {
+        let source = "@view\nfn page() -> View[Msg] {\n    TextField(label, value: typed, on_change: |name: String| Msg::Named(name))\n}\n";
+        match expanded(in source) {
+            Option::Some(text) => holds(in text, in "(|name: String| Msg::Named(name))("),
+            Option::None => false,
+        }
+    }
+
+    // A sugar use in a view expands before the view does.
+    fn test_a_view_waits_for_its_own_sugar() -> bool {
+        let source = "sugar same: call { rule (same!($value:expr)) => { $value } }\n\n@view\nfn page() -> View[Msg] {\n    Text(same!(\"Hello\"))\n}\n\nfn after() -> u64 {\n    1\n}\n";
+        match expanded(in source) {
+            Option::Some(text) =>
+                holds(in text, in "fn page_msg(")
+                    && holds(in text, in "fn after() -> u64 {")
+                    && !holds(in text, in "same!("),
             Option::None => false,
         }
     }
