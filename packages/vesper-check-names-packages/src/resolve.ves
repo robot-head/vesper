@@ -766,6 +766,17 @@ pub fn visible_sugar_keys(in loader: St, module: u32, name: u32) -> ChunkSeq[u64
             }
         }
     }
+    if let Option::Some(canonical) = loader.sugar_export_key.get(pair(module, name)) {
+        let mut seen = false;
+        for key in keys.as_slice() {
+            if key == canonical {
+                seen = true;
+            }
+        }
+        if !seen {
+            keys.push(canonical);
+        }
+    }
     keys
 }
 
@@ -792,7 +803,58 @@ pub fn sugar_export_names(in loader: St, module: u32) -> ChunkSeq[u32] {
             }
         }
     }
+    for i in 0..loader.sugar_export_key.len() {
+        if let Option::Some((exposed, _)) = loader.sugar_export_key.entry_at(i) {
+            if hi(exposed) == module {
+                names.push(lo(exposed));
+            }
+        }
+    }
     names
+}
+
+// Claim one syntax-only public spelling monotonically. Compare every
+// late candidate even after the primary spelling is populated. A conflict
+// invalidates the export surface eagerly, not just at downstream calls.
+// This table never participates in ordinary root overrides or native ABI.
+pub fn claim_public_sugar(
+    inout loader: St,
+    module: u32,
+    local: u32,
+    definition: u64,
+    origin: u64,
+) -> bool {
+    let exposed = pair(module, local);
+    let existing = visible_sugar_keys(in loader, module, local);
+    for old in existing.as_slice() {
+        if old != definition {
+            if !loader.sugar_export_conflicts.contains_key(exposed) {
+                loader.sugar_export_conflicts.insert(exposed, 1);
+                err(
+                    inout loader,
+                    ambiguous(),
+                    at32(in loader.import_start, origin),
+                    at32(in loader.import_end, origin),
+                );
+                let mut message = String::new();
+                message.push_str(in "ambiguous public sugar export '");
+                push_sym(in loader, local, inout message);
+                message.push_str(in "': ");
+                push_shown(in loader, old, inout message);
+                message.push_str(in " and ");
+                push_shown(in loader, definition, inout message);
+                loader.err_msg.push_str(in message);
+                emit(inout loader, at32(in loader.mod_file, w(module)));
+            }
+            return false;
+        }
+    }
+    if loader.sugar_export_key.contains_key(exposed) {
+        return false;
+    }
+    loader.sugar_export_key.insert(exposed, definition);
+    loader.sugar_export_origin.insert(exposed, origin);
+    true
 }
 
 pub fn private_sugar_declared(in loader: St, module: u32, name: u32) -> bool {
@@ -882,7 +944,7 @@ pub fn collect_module_aliases(inout loader: St) {
                 let found = lookup(inout loader, parent, name, same, in shown, start, end);
                 let missing = found.is_none() && loader.err_code == unknown_import();
                 loader.err_code = 0;
-                if !missing {
+                if !missing || loader.sugar_export_key.contains_key(pair(parent, name)) {
                     continue;
                 }
                 let local = local_of(in loader, row);
