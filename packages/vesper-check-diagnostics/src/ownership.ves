@@ -115,7 +115,16 @@ use self::projections::{
 };
 use self::scopes::ident_byte;
 use self::slice_proof::{disjoint_intervals, distinct_indices, pure};
-use self::view_loans::{ViewEscape, ViewLoan, answered_views, gives_apart, outlives, view_loans};
+use self::view_loans::{
+    ViewEscape,
+    ViewLoan,
+    answered_views,
+    gives_apart,
+    holds_view,
+    outlives,
+    root_name,
+    view_loans,
+};
 use self::linear::{
     PLACE_REPLACE,
     PLACE_SWAP,
@@ -2663,8 +2672,97 @@ fn mark_views(in ck: Ck, e: u32, inout lent: ChunkSeq[u8], inout views: ChunkSeq
     }
 }
 
+// Appends to `given` what the binding at `site`, which `whole` declares, may
+// hold: its `let` value, and what `whole` assigns it. False when no `let`
+// names it.
+fn binding_values(in ck: Ck, site: u64, whole: Ex, inout given: ChunkSeq[u32]) -> bool {
+    let mut declared = false;
+    let mut inside = ck.inside(whole.start, whole.end);
+    while let Option::Some(i) = ck.step_inside(inout inside) {
+        let ex = ck.ex(wrapping_u32(i));
+        if ex.kind == E_BLOCK {
+            for j in 0..widen_u64(ex.n) {
+                let stmt = stmt_at(in ck, widen_u64(ex.a) +% j);
+                if stmt.is_let
+                    && ck.pats.pat(stmt.pat).kind == PAT_BIND
+                    && ck.patx(stmt.pat).start == site
+                {
+                    answered_views(in ck, stmt.value, inout given);
+                    declared = true;
+                }
+            }
+        } else if ex.kind == E_ASSIGN
+            && ck.ex_kind(ex.x) == E_NAME
+            && ex_site(in ck, ex.x) == site
+        {
+            answered_views(in ck, ex.z, inout given);
+        }
+    }
+    declared
+}
+
+// Whether everything the view `view` reads lasts past `whole`, the value that
+// answers it, and past the binding the assignment `given` assigns. A view of a
+// binding that `whole` declares and that is itself a view reads what that
+// binding was given.
+fn answer_lasts(in ck: Ck, view: u32, whole: Ex, given: Option[Ex]) -> bool {
+    let mut pending = ChunkSeq::new[u32]();
+    let mut followed = ChunkSeq::new[u64]();
+    pending.push(view);
+    while let Option::Some(at) = pending.pop() {
+        let mut place = at;
+        for _ in 0..ck.exs.len() {
+            if place == NONE32 || !makes_view(in ck, place) {
+                break;
+            }
+            if reads_static_text(in ck, place) {
+                break;
+            }
+            let loan = exclusive_view_base(in ck, place);
+            place = if loan != NONE32 {
+                loan
+            } else {
+                viewed_place(in ck, place)
+            };
+        }
+        if place == NONE32 {
+            return false;
+        }
+        if reads_static_text(in ck, place) {
+            continue;
+        }
+        if place_root(in ck, place) == NONE32 {
+            return false;
+        }
+        let site = root_site(in ck, place);
+        if site != NONE64 && site >= whole.start && site < whole.end {
+            // Storage that `whole` owns ends with it.
+            if !holds_view(in ck, ex_type(in ck, root_name(in ck, place))) {
+                return false;
+            }
+            let mut again = false;
+            for i in 0..followed.len() {
+                again = again || u64_at(in followed, i) == site;
+            }
+            if !again {
+                followed.push(site);
+                if !binding_values(in ck, site, whole, inout pending) {
+                    return false;
+                }
+            }
+            continue;
+        }
+        if let Option::Some(ex) = given {
+            if !outlives(in ck, site, root_site(in ck, ex.x), ex) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 // Marks the views that the value of a `let`, or of the assignment `given`, may
-// be, less those of what the value itself binds or makes: that ends before the
+// be, less those of what the value itself owns or makes: that ends before the
 // binding does. `views` is scratch.
 fn mark_answers(
     in ck: Ck,
@@ -2678,34 +2776,9 @@ fn mark_answers(
     answered_views(in ck, value, inout views);
     for i in 0..views.len() {
         let view = u32_at(in views, i);
-        if !makes_view(in ck, view) {
-            continue;
+        if makes_view(in ck, view) && answer_lasts(in ck, view, whole, given) {
+            mark(inout lent, view);
         }
-        let mut place = view;
-        for _ in 0..ck.exs.len() {
-            if place == NONE32 || !makes_view(in ck, place) {
-                break;
-            }
-            let loan = exclusive_view_base(in ck, place);
-            place = if loan != NONE32 {
-                loan
-            } else {
-                viewed_place(in ck, place)
-            };
-        }
-        if place == NONE32 || place_root(in ck, place) == NONE32 {
-            continue;
-        }
-        let site = root_site(in ck, place);
-        if site != NONE64 && site >= whole.start && site < whole.end {
-            continue;
-        }
-        if let Option::Some(ex) = given {
-            if !outlives(in ck, site, root_site(in ck, ex.x), ex) {
-                continue;
-            }
-        }
-        mark(inout lent, view);
     }
 }
 
