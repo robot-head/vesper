@@ -66,6 +66,7 @@ use self::input::{
     SR_HAS_WORST,
     SR_WITHIN,
     STACK_LIMIT_BYTES_AT,
+    STACK_LIMIT_ISR_AT,
     STACK_LIMIT_WORDS,
     V_CT,
     V_DF,
@@ -95,9 +96,11 @@ use self::stack::measure_emitted;
 use self::stack_bound::{
     EXTERNAL_SYMBOL,
     EXTERNAL_WORDS,
+    ISR_BUDGET_OPEN,
     PAIR_SECOND,
     PAIR_WORDS,
     RULE_BUDGET,
+    STACK_LIMIT_OPEN,
     StackGraph,
     StackPol,
     analyze_stack,
@@ -559,21 +562,25 @@ fn source_graph(inout ctx: Cx) -> StackGraph {
 }
 
 // The (instance key, bytes) root of every emitted instance of a function
-// with `@stack_limit`. A function no code reaches has nothing to measure.
+// whose stack budget an `@isr` sets, or, without `isr`, a `@stack_limit`. A
+// function no code reaches has nothing to measure.
 // One whose code was expanded into its callers cannot be measured, which is
 // a finding rather than a pass.
-fn stack_limit_roots(inout ctx: Cx) -> ChunkSeq[u64] {
+fn stack_limit_roots(inout ctx: Cx, isr: bool) -> ChunkSeq[u64] {
     let mut roots = ChunkSeq::new[u64]();
     let mut emitted = take_vector[u64](inout ctx.work.words);
     for e in 0..ctx.cap_stack_limit.len() / STACK_LIMIT_WORDS {
         let base = e *% STACK_LIMIT_WORDS;
+        if (g(in ctx.cap_stack_limit, base +% STACK_LIMIT_ISR_AT) != 0) != isr {
+            continue;
+        }
         let function = g(in ctx.cap_stack_limit, base +% ROW_KEY);
         let bytes = g(in ctx.cap_stack_limit, base +% STACK_LIMIT_BYTES_AT);
         instances(in ctx, function, inout emitted);
         if emitted.is_empty() {
             let row = world_fn(in ctx, function);
             if row != NONE && wfw(in ctx, row, WF_SPECIALIZED) == 1 {
-                unchecked_limit(inout ctx, function);
+                unchecked_limit(inout ctx, function, isr);
             }
             continue;
         }
@@ -594,11 +601,16 @@ fn stack_limit_finding(inout ctx: Cx, function: u64, at: u64) {
     push(inout ctx, V_STACK, function, false, 0, rule_at, rule_len, at, message_len, 0);
 }
 
-fn unchecked_limit(inout ctx: Cx, function: u64) {
+fn unchecked_limit(inout ctx: Cx, function: u64, isr: bool) {
     let at = ctx.report.text.len();
+    if isr {
+        put(inout ctx.report.text, "@isr stack_budget_bytes");
+    } else {
+        put(inout ctx.report.text, "@stack_limit");
+    }
     put(
         inout ctx.report.text,
-        "@stack_limit cannot be checked: the function has no code of its own, only copies in its callers",
+        " cannot be checked: the function has no code of its own, only copies in its callers",
     );
     stack_limit_finding(inout ctx, function, at);
 }
@@ -634,16 +646,27 @@ fn unbounded_reason(in graph: StackGraph, in report: Report, root: u64) -> u64 {
     NONE
 }
 
-// `@stack_limit(bytes = N)` (§27.5): the worst-case stack depth below each
-// limited function, over the emitted call graph.
+// `@stack_limit(bytes = N)` (§27.5) and the budget of an `@isr` (§27.3): the
+// worst-case stack depth below each function that has one, over the emitted
+// call graph.
 fn run_stack_limits(inout ctx: Cx) {
     ctx.report.verifiers = ctx.report.verifiers | V_STACK;
+    run_budgets(inout ctx, false);
+    run_budgets(inout ctx, true);
+}
+
+// The budgets that `@isr` sets, or, without `isr`, those of `@stack_limit`.
+fn run_budgets(inout ctx: Cx, isr: bool) {
+    let roots = stack_limit_roots(inout ctx, isr);
+    if roots.is_empty() || ctx.failed {
+        return;
+    }
     let graph = source_graph(inout ctx);
     if ctx.failed {
         return;
     }
     let mut policy = pol_new();
-    let roots = stack_limit_roots(inout ctx);
+    policy.isr_budgets = isr;
     policy.roots.extend(in roots.as_slice());
     policy.external_bounds.extend(in ctx.policy.stack_ext_bounds.as_slice());
     let mut report = report_new();
@@ -665,7 +688,12 @@ fn run_stack_limits(inout ctx: Cx) {
                 }
             }
         } else {
-            put(inout ctx.report.text, "no stack bound under @stack_limit(");
+            put(inout ctx.report.text, "no stack bound under ");
+            if isr {
+                put(inout ctx.report.text, ISR_BUDGET_OPEN);
+            } else {
+                put(inout ctx.report.text, STACK_LIMIT_OPEN);
+            }
             putn(inout ctx.report.text, g(in report.sr, base +% SR_BUDGET));
             put(inout ctx.report.text, ")");
             let reason = unbounded_reason(in graph, in report, root);

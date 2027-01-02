@@ -24,10 +24,124 @@ const CONTEXT_AFTER: u64 = 48;
 const MAX_IDENT_BYTES: u64 = 64;
 const LABEL_FEATURE: Str = "Feature: ";
 const LABEL_CODES: Str = "Codes: ";
+test {
+    fn test_moved_value_diagnostic_preserves_snapshot_and_transfer() -> bool {
+        let Option::Some(doc) = diag_entry(3) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0303")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let moved = consume(sink token);\n    let snapshot = inspect(in token);\n    snapshot +% moved\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let snapshot = inspect(in token);\n    let moved = consume(sink token);\n    snapshot +% moved\n}",
+            )
+            && match explain_topic(in "E0303".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_DOUBLE_QUOTE: u8 = 34;
+test {
+    fn test_type_mismatch_guidance_widens_before_arithmetic() -> bool {
+        let Option::Some(doc) = diag_entry(1) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0200")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a;\n    let y: u64 = b;\n    x +% y\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a :> u64;\n    let y: u64 = b :> u64;\n    x +% y\n}",
+            )
+            && match explain_topic(in "E0200".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_BACKSLASH: u8 = 92;
+test {
+    fn test_overlap_diagnostic_preserves_disjoint_nested_updates() -> bool {
+        let Option::Some(doc) = diag_entry(2) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0301")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.left);\n    state\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.right);\n    state\n}",
+            )
+            && match explain_topic(in "E0301".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_BACKSPACE: u8 = 8;
+test {
+    fn test_abort_diagnostic_preserves_linear_out_obligations() -> bool {
+        let Option::Some(doc) = diag_entry(5) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0402")
+            && ascii_eq(
+                in doc.summary.as_bytes(),
+                in "A live linear value, including one already written into a partially initialized out destination, can be abandoned by an abort; a non-stationary `inout` may also be rejected at that boundary. In the invalid example fallible preparation follows installation of a linear field. Moving preparation before installation inside the same fallible out helper is not enough on the pinned checker: the caller's uninitialized linear slot may still be considered live across that call. The corrected private API performs typed fallible preparation in the caller before declaring the linear slot, then uses a non-failing initializer and consumes the fully initialized packet on success. The caller handles the exact failure. Only reorder when effects and evaluation order permit, and update compatible callers rather than changing a public ABI silently.",
+            )
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, ok: bool, id: u8, tag: u8) eff [Fail[u64]] {\n    dst.token = Token { id };\n    dst.tag = prepare(ok, tag);\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let mut p: Packet = uninit;\n        fill(out p, ok, id, tag);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, id: u8, prepared: u8) eff [] {\n    dst.token = Token { id };\n    dst.tag = prepared;\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let prepared = prepare(ok, tag);\n        let mut p: Packet = uninit;\n        fill(out p, id, prepared);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            )
+            && match explain_topic(in "E0402".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_FORM_FEED: u8 = 12;
+test {
+    fn test_syntax_diagnostic_has_complete_shared_slice_recipe() -> bool {
+        let Option::Some(doc) = diag_entry(0) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0002")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn checksum(bytes: &Slice<u8>) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b as u64);\n    }\n    h\n}",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn checksum(in bytes: Slice[u8]) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b :> u64);\n    }\n    h\n}",
+            )
+            && match explain_topic(in "E0002".as_bytes(), true)
+        {
+            Option::Some(bytes) => !bytes.is_empty(),
+            Option::None => false,
+        }
+    }
+}
+
 const BYTE_LF: u8 = 10;
 const BYTE_CR: u8 = 13;
 const BYTE_TAB: u8 = 9;
@@ -134,7 +248,45 @@ test {
 }
 
 pub const HELP_AMP_REF: Str = "Vesper uses explicit in pass modes (fn read(in x: T), in Slice[T], in Str) instead of &T shared borrow references.";
+test {
+    fn test_checked_index_guidance_preserves_typed_missing_index() -> bool {
+        let Option::Some(feature) = feature_entry(5) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "checked-indexing")
+            && ascii_eq(
+                in feature.summary.as_bytes(),
+                in "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges. When absence is a typed failure, `s[?i] !? error` makes that mapping explicit while preserving the `Fail` row; the example raises the exact missing index rather than substituting zero. On the pinned compiler, lint may refuse this sugar with `lint Result construction requires explicit closed type arguments`; that is not a lint-clean result. Use the explicit match when checked lint analysis is required. Omitting the live Fail row is rejected in the manual form (E0401); the sugar form may instead decline analysis.",
+            )
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    match s.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => Fail::raise(i),\n    }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    s[?i] !? i\n}",
+            )
+    }
+}
+
 pub const HELP_AS_CAST: Str = "Vesper forbids ambiguous `as` casts: use :> for lossless widening (x :> u64), as? for checked narrowing (raises Fail[ArithOverflow]), as% for modular truncation, or as| for saturating casts.";
+test {
+    fn test_saturating_arithmetic_guidance_preserves_clamped_endpoints() -> bool {
+        let Option::Some(feature) = feature_entry(3) else {
+            return false;
+        };
+        ascii_eq(in feature.slug.as_bytes(), in "total-arithmetic")
+            && ascii_eq(
+                in feature.before.as_bytes(),
+                in "const BYTE_MAX: u8 = 255;\nfn capped_add(a: u8, b: u8) -> u8 eff [] {\n    if b > BYTE_MAX -% a { BYTE_MAX } else { a +% b }\n}\nfn floor_sub(a: u8, b: u8) -> u8 eff [] {\n    if b > a { 0 } else { a -% b }\n}",
+            )
+            && ascii_eq(
+                in feature.after.as_bytes(),
+                in "fn capped_add(a: u8, b: u8) -> u8 eff [] { a +| b }\nfn floor_sub(a: u8, b: u8) -> u8 eff [] { a -| b }",
+            )
+    }
+}
+
 pub const HELP_FN_MUT_PARAM: Str = "Vesper separates pass modes from local rebinding: use inout x: T to mutate a caller's place, or x: T with `let mut x = x;` inside the body.";
 
 test {
@@ -707,6 +859,22 @@ struct DiagDoc {
 }
 
 test {
+    fn test_canonical_mask_guidance_preserves_producer() -> bool {
+        let Option::Some(doc) = rule_entry(8) else {
+            return false;
+        };
+        doc.fixable
+            && ascii_eq(in doc.code.as_bytes(), in "L0302")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { ((sample(inout calls, x) & mask) & mask) +% 0 }",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { sample(inout calls, x) & mask }",
+            )
+    }
+
     fn test_contract_guidance_preserves_wrapping_domain() -> bool {
         let Option::Some(feature) = feature_entry(13) else {
             return false;
@@ -759,9 +927,9 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "total-arithmetic",
             title: "Total & Explicit Wrapping Arithmetic",
             codes: "L0301, L0302, L0623, L0633, E0401",
-            summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations.",
-            before: "let h = wrapping_add(a <<% 5, b);",
-            after: "let h = (a <<% 5) +% b;",
+            summary: "Ordinary `+`, `-`, `*`, `<<`, `>>` are checked and may require `Fail`. Use `+%`, `-%`, `*%`, `<<%`, `>>%` and `&`, `|`, `^` for total modular/bitwise operations. Use `+|`, `-|` and `*|` for saturating arithmetic when clamping at the numeric type's endpoints is the contract; the unsigned byte example replaces explicit clamp guards, not checked failures or modular wrap.",
+            before: "const BYTE_MAX: u8 = 255;\nfn capped_add(a: u8, b: u8) -> u8 eff [] {\n    if b > BYTE_MAX -% a { BYTE_MAX } else { a +% b }\n}\nfn floor_sub(a: u8, b: u8) -> u8 eff [] {\n    if b > a { 0 } else { a -% b }\n}",
+            after: "fn capped_add(a: u8, b: u8) -> u8 eff [] { a +| b }\nfn floor_sub(a: u8, b: u8) -> u8 eff [] { a -| b }",
             agent_hint: "Prefer infix `+%`, `-%`, `*%`, `&`, `|`, `^` over equivalent wrapping and bitwise calls. Preserve checked arithmetic and its Fail unless the contract explicitly calls for modular or saturating results.",
         }),
         4 => Option::Some(FeatureDoc {
@@ -777,9 +945,9 @@ fn feature_entry(index: u64) -> Option[FeatureDoc] {
             slug: "checked-indexing",
             title: "Checked Indexing & Bounds Discipline",
             codes: "L0603, L0615, E0401",
-            summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges.",
-            before: "if s.len() == 0 { return 0; } let v = s[0];",
-            after: "if s.is_empty() { return 0; } let v = s[?0] ?? 0;",
+            summary: "Use `s[?i]` for an `Option[T]` read that never raises, `is_empty()` instead of `len() == 0`, and `0..s.len()` half-open ranges. When absence is a typed failure, `s[?i] !? error` makes that mapping explicit while preserving the `Fail` row; the example raises the exact missing index rather than substituting zero. On the pinned compiler, lint may refuse this sugar with `lint Result construction requires explicit closed type arguments`; that is not a lint-clean result. Use the explicit match when checked lint analysis is required. Omitting the live Fail row is rejected in the manual form (E0401); the sugar form may instead decline analysis.",
+            before: "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    match s.try_get(i) {\n        Option::Some(v) => v,\n        Option::None => Fail::raise(i),\n    }\n}",
+            after: "fn required(in s: Slice[u64], i: u64) -> u64 eff [Fail[u64]] {\n    s[?i] !? i\n}",
             agent_hint: "Use `s[?i]` to inspect a potentially missing element. A fallback is equivalent only if absence is impossible or the intended contract defines that fallback; otherwise preserve Fail or handle absence explicitly. Use `for x in s` when the index itself is not needed.",
         }),
         6 => Option::Some(FeatureDoc {
@@ -961,9 +1129,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             name: "checked_arith_in_loan_hazard",
             feature: "total-arithmetic",
             fixable: false,
-            summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration.",
-            before: "write(inout s, s.n + 1);",
-            after: "let n = s.n + 1; write(inout s, n);",
+            summary: "Checked arithmetic inside a loan/resource scope can raise Fail before cleanup or restoration. This example computes a checked increment of an independent copy scalar before the nested record call borrows State; the update function still has its caller loan. Both forms leave state unchanged on overflow here. Preserve typed Fail and move only computations whose evaluation order and effects permit this.",
+            before: "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { record(inout s, input + 1); }",
+            after: "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { let n = input + 1; record(inout s, n); }",
             agent_hint: "Compute fallible values before taking the loan when this preserves evaluation order and effects, or handle Fail with cleanup on every path. Keep checked overflow unless the contract explicitly allows wrapping or saturation.",
         }),
         8 => Option::Some(RuleDoc {
@@ -971,9 +1139,9 @@ fn rule_entry(index: u64) -> Option[RuleDoc] {
             name: "algebraic_canonicalization",
             feature: "total-arithmetic",
             fixable: true,
-            summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics.",
-            before: "x +% 0",
-            after: "x",
+            summary: "Identity arithmetic or redundant nested bitmask can be simplified without changing semantics. This example evaluates the effectful producer exactly once, uses the same unchanged copy-valued mask twice, and removes the second mask and wrapping zero add. A zero mask still requires evaluating the producer; do not erase observable calls.",
+            before: "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { ((sample(inout calls, x) & mask) & mask) +% 0 }",
+            after: "fn sample(inout calls: u64, x: u64) -> u64 { calls = calls +% 1; x } fn normalize(inout calls: u64, x: u64, mask: u64) -> u64 { sample(inout calls, x) & mask }",
             agent_hint: "Simplify a proven algebraic identity, e.g. `x +% 0` or nested identical masks. `x & 0` is zero, not x; preserve evaluation effects when eliminating a value.",
         }),
         9 => Option::Some(RuleDoc {
@@ -1269,33 +1437,33 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
         0 => Option::Some(DiagDoc {
             code: "E0002",
             feature: "generics-syntax",
-            summary: "Syntax error.",
-            before: "fn f<T>(x: &T) -> T { x as T }",
-            after: "fn f[T](sink x: T) -> T { x }",
-            agent_hint: "Check for foreign syntax: `[T]` generics (not `<T>` or `::<T>`), `in`/`inout`/`sink` (not `&`, `&mut` or `mut x`), `:>`/`as?`/`as%`/`as|` (not `as`).",
+            summary: "Syntax error. Foreign-language reference types, angle-bracket generic arguments and plain `as` casts are not Vesper syntax. The complete byte-slice example uses explicit shared pass mode, square-bracket type arguments, and lossless widening to preserve the ordered checksum.",
+            before: "fn checksum(bytes: &Slice<u8>) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b as u64);\n    }\n    h\n}",
+            after: "fn checksum(in bytes: Slice[u8]) -> u64 eff [] {\n    let mut h = 0u64;\n    for b in bytes {\n        h = h *% 3 +% (b :> u64);\n    }\n    h\n}",
+            agent_hint: "Use `[T]` generic arguments and parameters (not `<T>` or `::<T>`), `in`/`inout`/`out`/`sink` instead of Rust reference syntax, and explicit numeric `:>`/`as?`/`as%`/`as|` instead of plain `as`. Choose a mode matching ownership and actual access and a conversion matching the value's intended range. For this read-only slice use `in` and widen each unsigned byte before the modular checksum operation; do not treat casts as a generic error suppression strategy.",
         }),
         1 => Option::Some(DiagDoc {
             code: "E0200",
             feature: "explicit-casts",
-            summary: "Type mismatch between the expected and the actual value.",
-            before: "let y: u64 = x_u32;",
-            after: "let y: u64 = x_u32 :> u64;",
-            agent_hint: "Use explicit widening (`:>`), checked narrowing (`as?`), modular (`as%`), or saturating (`as|`) casts.",
+            summary: "Type mismatch between the expected and actual value. Numeric width changes must use the conversion that matches the intended range and arithmetic contract.",
+            before: "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a;\n    let y: u64 = b;\n    x +% y\n}",
+            after: "fn total(a: u32, b: u32) -> u64 eff [] {\n    let x: u64 = a :> u64;\n    let y: u64 = b :> u64;\n    x +% y\n}",
+            agent_hint: "Here both u32 operands are widened with `:>` before adding, preserving the full sum in u64. The wide modular addition cannot wrap over these input ranges; widening a narrow wrapping result instead loses the carry. For actual narrowing choose checked `as?`, modular `as%` or saturating `as|` according to the contract. Do not insert an arbitrary cast, truncate data, or remove a required typed failure simply to satisfy the expected type.",
         }),
         2 => Option::Some(DiagDoc {
             code: "E0301",
             feature: "field-projections",
-            summary: "Overlapping argument or borrow projections.",
-            before: "fn step(inout s: S, inout c: u64)\n  step(inout s, inout s.counter);",
-            after: "fn step(inout s.{state}: S, inout c: u64)\n  step(inout s, inout s.counter);",
+            summary: "Overlapping argument or borrow projections. The invalid example aliases the same nested field as two exclusive mutable arguments. The corrected call selects the intended distinct sibling fields; both mutate in order while the audit field remains untouched. Identical or ancestor/descendant paths overlap regardless of how they are spelled. If the operation really needs the same place twice, redesign or sequence the access rather than disguising overlap.",
+            before: "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.left);\n    state\n}",
+            after: "copy struct Pair { left: u64, right: u64 }\ncopy struct State { pair: Pair, audit: u64 }\nfn step(inout left: u64, inout right: u64) {\n    left = left +% 1;\n    right = right +% left;\n}\nfn update(left: u64, right: u64, audit: u64) -> State {\n    let mut state = State { pair: Pair { left, right }, audit };\n    step(inout state.pair.left, inout state.pair.right);\n    state\n}",
             agent_hint: "Project `inout` parameters only to their actual accessed fields. If the fields overlap, sequence the calls or redesign ownership; a projection cannot make overlapping access disjoint.",
         }),
         3 => Option::Some(DiagDoc {
             code: "E0303",
             feature: "modal-ownership",
-            summary: "Use of a moved value.",
-            before: "send(sink msg); log(in msg);",
-            after: "log(in msg); send(sink msg);",
+            summary: "Use of a moved value. The before example transfers a linear Token and then tries to borrow the moved owner. A pure observation can precede the transfer when reordering respects the contract, as in the after example. If an observation must happen after transfer, return the required snapshot or redesign ownership rather than reordering effects or weakening linearity.",
+            before: "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let moved = consume(sink token);\n    let snapshot = inspect(in token);\n    snapshot +% moved\n}",
+            after: "linear struct Token { id: u64, salt: u64 }\nfn inspect(in token: Token) -> u64 { token.id *% 3 +% token.salt }\nfn consume(sink token: Token) -> u64 {\n    let Token { id, salt } = token;\n    id +% (salt *% 5)\n}\nfn combine(id: u64, salt: u64) -> u64 {\n    let token = Token { id, salt };\n    let snapshot = inspect(in token);\n    let moved = consume(sink token);\n    snapshot +% moved\n}",
             agent_hint: "Borrow with `in` before transferring ownership with `sink` only if reordering is valid; otherwise redesign the API to return ownership or stop using the moved value. Do not change affine or linear resources to `copy` just to silence the error.",
         }),
         4 => Option::Some(DiagDoc {
@@ -1309,18 +1477,18 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
         5 => Option::Some(DiagDoc {
             code: "E0402",
             feature: "effects-and-handlers",
-            summary: "A live linear value, or a non-stationary `inout`, crosses an operation that can abort.",
-            before: "let t = T { id: x }; let n = x + 1; close(sink t);",
-            after: "let n = x + 1; let t = T { id: x }; close(sink t);",
+            summary: "A live linear value, including one already written into a partially initialized out destination, can be abandoned by an abort; a non-stationary `inout` may also be rejected at that boundary. In the invalid example fallible preparation follows installation of a linear field. Moving preparation before installation inside the same fallible out helper is not enough on the pinned checker: the caller's uninitialized linear slot may still be considered live across that call. The corrected private API performs typed fallible preparation in the caller before declaring the linear slot, then uses a non-failing initializer and consumes the fully initialized packet on success. The caller handles the exact failure. Only reorder when effects and evaluation order permit, and update compatible callers rather than changing a public ABI silently.",
+            before: "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, ok: bool, id: u8, tag: u8) eff [Fail[u64]] {\n    dst.token = Token { id };\n    dst.tag = prepare(ok, tag);\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let mut p: Packet = uninit;\n        fill(out p, ok, id, tag);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
+            after: "linear struct Token { id: u8 }\nlinear struct Packet { token: Token, tag: u8 }\nfn prepare(ok: bool, tag: u8) -> u8 eff [Fail[u64]] {\n    if !ok { Fail::raise(2u64); }\n    tag\n}\nfn fill(out dst: Packet, id: u8, prepared: u8) eff [] {\n    dst.token = Token { id };\n    dst.tag = prepared;\n}\nfn consume(sink p: Packet) -> u64 {\n    let Packet { token, tag } = p;\n    let Token { id } = token;\n    (id :> u64) *% 3 +% (tag :> u64) *% 5\n}\ncopy struct Outcome { ok: bool, value: u64 }\nfn observe(ok: bool, id: u8, tag: u8) -> Outcome eff [] {\n    handle Fail[u64] in {\n        let prepared = prepare(ok, tag);\n        let mut p: Packet = uninit;\n        fill(out p, id, prepared);\n        consume(sink p)\n    } with {\n        return v => Outcome { ok: true, value: v },\n        raise(e, _resume) => Outcome { ok: false, value: e },\n    }\n}",
             agent_hint: "Do the fallible work before acquiring the linear value only when this preserves observable effects and evaluation order. Otherwise handle failure and consume or return the value on every applicable path.",
         }),
         6 => Option::Some(DiagDoc {
             code: "E0410",
             feature: "effects-and-handlers",
-            summary: "Place IR check: a linear temporary or an overlapping loan crosses an abort or call.",
-            before: "w(inout o, w(inout o, 0))",
-            after: "let n = w(inout o, 0); w(inout o, n)",
-            agent_hint: "Bind the inner result to a local so that the earlier call finishes before the next loan starts.",
+            summary: "Place IR check: a linear temporary or an overlapping loan crosses an abort or call. In the example, a later argument renews a String while the earlier as_str() view borrows it. The correction deliberately observes the old byte length before renewal, then performs the renewal exactly once.",
+            before: "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { size(s.as_str(), renew(inout s)) }",
+            after: "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { let old_size = size(s.as_str(), 0); let n = renew(inout s); old_size +% n }",
+            agent_hint: "Choose the intended observation point before sequencing a loan across mutation: if the caller needs the old value, read a copy-valued snapshot before the mutating call; if it needs the new value, complete the mutation before borrowing again. Simply moving the mutating argument first changes the observed length here. This is a repair of invalid code, not a behavior-preserving rewrite of an executable program. For live linear temporaries across an abort, consume or return the resource on the applicable paths; do not drop it or widen its mode.",
         }),
         7 => Option::Some(DiagDoc {
             code: "E0212",
@@ -1335,6 +1503,21 @@ fn diag_entry(index: u64) -> Option[DiagDoc] {
 }
 
 test {
+    fn test_place_ir_guidance_preserves_intended_pre_mutation_snapshot() -> bool {
+        let Option::Some(doc) = diag_entry(6) else {
+            return false;
+        };
+        ascii_eq(in doc.code.as_bytes(), in "E0410")
+            && ascii_eq(
+                in doc.before.as_bytes(),
+                in "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { size(s.as_str(), renew(inout s)) }",
+            )
+            && ascii_eq(
+                in doc.after.as_bytes(),
+                in "fn renew(inout s: String) -> u64 { s = String::new(); 1 } fn size(in b: Str, x: u64) -> u64 { b.len() +% x } fn observe(inout s: String) -> u64 { let old_size = size(s.as_str(), 0); let n = renew(inout s); old_size +% n }",
+            )
+    }
+
     fn test_coalesce_guidance_preserves_lazy_example() -> bool {
         let Option::Some(feature) = feature_entry(6) else {
             return false;
@@ -1735,9 +1918,11 @@ pub fn coach_rank(in code: Slice[u8]) -> Option[u64] {
         return Option::Some(0);
     }
     if ascii_eq(in code, in CANONICALIZATION_RULE)
+        || ascii_eq(in code, in "L0104")
         || ascii_eq(in code, in CONTAINER_OR_MATH_RULE)
         || ascii_eq(in code, in REDUNDANT_FLOW_RULE)
         || ascii_eq(in code, in MANUAL_COMBINATOR_RULE)
+        || ascii_eq(in code, in "L0623")
     {
         return Option::Some(1);
     }
@@ -1765,6 +1950,11 @@ pub fn coach_hint(in code: Slice[u8], fixable: bool) -> Option[ChunkSeq[u8]] {
             put_str(inout advice, in doc.before.as_str());
             put_str(inout advice, in " -> ");
             put_str(inout advice, in doc.after.as_str());
+            put_str(
+                inout advice,
+                in "\n  Rule guidance (review applicability; not permission to apply edits): ",
+            );
+            put_str(inout advice, in doc.agent_hint.as_str());
             put_str(inout advice, in "\n  ");
             if fixable && doc.fixable {
                 put_str(
@@ -1772,7 +1962,10 @@ pub fn coach_hint(in code: Slice[u8], fixable: bool) -> Option[ChunkSeq[u8]] {
                     in "Lint reports a rewrite candidate; use checked replay before applying it.",
                 );
             } else {
-                put_str(inout advice, in "No checked rewrite candidate reported; review manually.");
+                put_str(
+                    inout advice,
+                    in "No checked rewrite candidate reported; review manually; do not apply an automatic fix for this finding.",
+                );
             }
             put_str(
                 inout advice,
@@ -1917,7 +2110,12 @@ test {
 
 pub struct CheckGuidance {
     pub ok: bool,
+    pub help: bool,
     pub output: ChunkSeq[u8],
+}
+
+fn check_guidance_help() -> CheckGuidance {
+    CheckGuidance { ok: true, help: true, output: ChunkSeq::new[u8]() }
 }
 
 const MIN_CHECK_GUIDANCE_ARGS: u64 = 2;
@@ -2015,6 +2213,9 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         let e = super::arg_end(in args, i);
         let a = args.bytes[s..e];
         if super::eq(in a, in "--help") || super::eq(in a, in "-h") {
+            if want_features || want_explain {
+                return Option::Some(check_guidance_help());
+            }
             return Option::None;
         } else if super::eq(in a, in "--json") {
             json = true;
@@ -2027,7 +2228,11 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
                 let next = i +% 1;
                 let next_start = super::arg_start(in args, next);
                 let next_end = super::arg_end(in args, next);
-                if !super::eq(in args.bytes[next_start..next_end], in "--json") {
+                let next_arg = args.bytes[next_start..next_end];
+                if super::eq(in next_arg, in "--help") || super::eq(in next_arg, in "-h") {
+                    return Option::Some(check_guidance_help());
+                }
+                if !super::eq(in next_arg, in "--json") {
                     break;
                 }
                 json = true;
@@ -2047,11 +2252,12 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
         return Option::None;
     }
     if want_features {
-        return Option::Some(CheckGuidance { ok: true, output: render_features(json) });
+        return Option::Some(CheckGuidance { ok: true, help: false, output: render_features(json) });
     }
     if !has_topic {
         return Option::Some(CheckGuidance {
             ok: false,
+            help: false,
             output: bytes_seq(
                 in "--explain requires a diagnostic code, lint rule, or feature slug"
             ),
@@ -2059,9 +2265,12 @@ pub fn check_guidance_response(in args: super::Args) -> Option[CheckGuidance] {
     }
     let topic = args.bytes[topic_start..topic_end];
     match explain_topic(in topic, json) {
-        Option::Some(text) => Option::Some(CheckGuidance { ok: true, output: text }),
-        Option::None =>
-            Option::Some(CheckGuidance { ok: false, output: unknown_explain_message(in topic) }),
+        Option::Some(text) => Option::Some(CheckGuidance { ok: true, help: false, output: text }),
+        Option::None => Option::Some(CheckGuidance {
+            ok: false,
+            help: false,
+            output: unknown_explain_message(in topic),
+        }),
     }
 }
 
@@ -2199,10 +2408,91 @@ test {
         let checked_loan = match rule_entry(7) {
             Option::Some(doc) =>
                 !doc.fixable
-                    && doc.after.as_bytes().eq(in "let n = s.n + 1; write(inout s, n);".as_bytes()),
+                    && doc.before
+                        .as_bytes()
+                        .eq(
+                            in "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { record(inout s, input + 1); }"
+                                .as_bytes()
+                        )
+                    && doc.after
+                        .as_bytes()
+                        .eq(
+                            in "struct State { value: u64, calls: u64 } fn record(inout s: State, x: u64) eff [] { s.value = x; s.calls = s.calls +% 1; } fn update(inout s: State, input: u64) eff [Fail[ArithOverflow]] { let n = input + 1; record(inout s, n); }"
+                                .as_bytes()
+                        ),
             Option::None => false,
         };
         checked_add && checked_loan
+    }
+
+    fn explain_help_after_flag(in flag: Str, json: bool, topic: bool) -> bool {
+        let mut args = super::args_new();
+        super::args_push(inout args, in "check".as_bytes());
+        super::args_push(inout args, in "--explain".as_bytes());
+        if json {
+            super::args_push(inout args, in "--json".as_bytes());
+        }
+        if topic {
+            super::args_push(inout args, in "E0301".as_bytes());
+        }
+        super::args_push(inout args, in flag.as_bytes());
+        match check_guidance_response(in args) {
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
+        }
+    }
+
+    fn test_check_explain_help_is_not_consumed_as_topic() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--help".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        explain_help_after_flag(in "--help", false, false)
+            && explain_help_after_flag(in "-h", false, false)
+            && explain_help_after_flag(in "--help", true, false)
+            && explain_help_after_flag(in "-h", true, false)
+            && explain_help_after_flag(in "--help", false, true)
+            && match check_guidance_response(in first)
+        {
+            Option::Some(_) => false,
+            Option::None => true,
+        }
+    }
+
+    fn test_check_explain_json_topic_order_and_missing_preserved() -> bool {
+        let mut first = super::args_new();
+        super::args_push(inout first, in "check".as_bytes());
+        super::args_push(inout first, in "--explain".as_bytes());
+        super::args_push(inout first, in "--json".as_bytes());
+        let missing = match check_guidance_response(in first) {
+            Option::Some(r) =>
+                !r.ok
+                    && !r.help
+                    && r.output.as_slice()
+                        .eq(
+                            in "--explain requires a diagnostic code, lint rule, or feature slug"
+                                .as_bytes()
+                        ),
+            Option::None => false,
+        };
+        super::args_push(inout first, in "E0301".as_bytes());
+        let Option::Some(expected) = explain_topic(in "E0301".as_bytes(), true) else {
+            return false;
+        };
+        let before = match check_guidance_response(in first) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        let mut after = super::args_new();
+        super::args_push(inout after, in "check".as_bytes());
+        super::args_push(inout after, in "--explain".as_bytes());
+        super::args_push(inout after, in "E0301".as_bytes());
+        super::args_push(inout after, in "--json".as_bytes());
+        let last = match check_guidance_response(in after) {
+            Option::Some(r) => r.ok && !r.help && r.output.as_slice().eq(in expected.as_slice()),
+            Option::None => false,
+        };
+        missing && before && last
     }
 
     fn test_check_guidance_response() -> bool {
@@ -2237,8 +2527,8 @@ test {
         super::args_push(inout help_args, in "--features".as_bytes());
         super::args_push(inout help_args, in "--help".as_bytes());
         let help_pass = match check_guidance_response(in help_args) {
-            Option::Some(_) => false,
-            Option::None => true,
+            Option::Some(r) => r.ok && r.help && r.output.is_empty(),
+            Option::None => false,
         };
 
         let mut normal_args = super::args_new();

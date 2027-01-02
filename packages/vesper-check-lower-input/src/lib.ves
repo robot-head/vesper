@@ -1133,7 +1133,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
     let mut handled = handler_moves_new();
     if needs_handler_proof(in ck, 0, NONE64) {
         let spans = row_spans(in ck, ROW_FUNCTION);
-        let operations = failing_operations(in ck);
+        let mut operations = failing_operations(in ck);
         let mut user = ChunkSeq::new[u8]();
         user.resize(ck.params.len(), 1);
         let linear = linear_facts(in ck, in user);
@@ -1141,7 +1141,7 @@ fn closure_facts(inout ck: Ck) -> Facts {
             let lo = span_start(in spans, k);
             let hi = span_end(in spans, k);
             if needs_handler_proof(in ck, lo, hi) {
-                handler_moves_of(inout ck, in linear, in operations, lo, hi, inout handled);
+                handler_moves_of(inout ck, in linear, inout operations, lo, hi, inout handled);
             }
         }
     }
@@ -2186,7 +2186,7 @@ fn checked_rewinds_with_buffers(
     }
     user.resize(ck.params.len(), 1);
     let spans = row_spans(in ck, ROW_FUNCTION);
-    let operations = failing_operations(in ck);
+    let mut operations = failing_operations(in ck);
     let linear = linear_facts(in ck, in user);
     for _i in 0..span_count(in spans) {
         checked.push(false);
@@ -2204,7 +2204,14 @@ fn checked_rewinds_with_buffers(
             if !checked.try_get(k).unwrap_or(false) {
                 let mut findings = ChunkSeq::new[FailUnwind]();
                 let rows = ck.r#out.len();
-                let ok = linear_proof(inout ck, in linear, in operations, lo, hi, inout findings);
+                let ok = linear_proof(
+                    inout ck,
+                    in linear,
+                    inout operations,
+                    lo,
+                    hi,
+                    inout findings,
+                );
                 ck.r#out.truncate(rows);
                 if !ok || !findings.is_empty() {
                     return false;
@@ -4224,6 +4231,83 @@ pub fn checks_but_for(in source: Str, in tolerated: Str) -> bool {
             let head = LINEAR_DECLINE.len();
             reason.len() >= head && reason[0..head].eq(in LINEAR_DECLINE.as_bytes())
         },
+    }
+}
+
+// Where the diagnostic record that starts at `at` of `view` ends: its code,
+// message, span, related labels and help.
+fn diag_record_end(in view: Slice[u8], at: u64) -> u64 {
+    let code_len = view.try_read_u64_le(at).unwrap_or(0);
+    let message_len_at = at +% WORD_BYTES +% code_len;
+    let message_len = view.try_read_u64_le(message_len_at).unwrap_or(0);
+    let mut end = message_len_at +% WORD_BYTES +% message_len +% WORD_BYTES +% WORD_BYTES;
+    skip_diag_tail(in view, inout end);
+    end
+}
+
+// Whether `records`, `count` diagnostic records after their count, hold `record`.
+fn holds_record(in records: Slice[u8], count: u64, in record: Slice[u8]) -> bool {
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let end = diag_record_end(in records, at);
+        if records[at..end].eq(in record) {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+// Whether the projections of `source` bring no diagnostic of their own: it has
+// none but those coded `tolerated` and those of `unprojected`, the same text
+// with its projections blanked. A text that is no program by itself, such as a
+// method lifted out of its `impl`, has errors whether or not it projects.
+pub fn projections_add_nothing(in source: Str, in unprojected: Str, in tolerated: Str) -> bool {
+    let (count, bytes) = match checked_all(in source) {
+        CheckedFields::Fields(count, bytes) => (count, bytes),
+        CheckedFields::Declined(_) => return false,
+    };
+    let (plain_count, plain) = match checked_all(in unprojected) {
+        CheckedFields::Fields(count, bytes) => (count, bytes),
+        CheckedFields::Declined(_) => return false,
+    };
+    let view = bytes.as_slice();
+    let mut at = WORD_BYTES;
+    for _ in 0..count {
+        let code_len = view.try_read_u64_le(at).unwrap_or(0);
+        let code_at = at +% WORD_BYTES;
+        let end = diag_record_end(in view, at);
+        if !view[code_at..code_at +% code_len].eq(in tolerated.as_bytes())
+            && !holds_record(in plain.as_slice(), plain_count, in view[at..end])
+        {
+            return false;
+        }
+        at = end;
+    }
+    true
+}
+
+test {
+    // A unit with a type it never declares, and the same with no projection.
+    const UNDECLARED: Str = "struct P { a: u64, b: u64 } fn other(k: K) -> u64 { 0 }";
+
+    fn adds_nothing(in head: Str, in blank: Str, in body: Str) -> bool {
+        let mut source = String::new();
+        source.push_str(in UNDECLARED);
+        source.push_str(in head);
+        source.push_str(in body);
+        let mut unprojected = String::new();
+        unprojected.push_str(in UNDECLARED);
+        unprojected.push_str(in blank);
+        unprojected.push_str(in body);
+        projections_add_nothing(source.as_str(), unprojected.as_str(), "E0100")
+    }
+
+    fn test_a_projection_answers_only_for_its_own_errors() -> bool {
+        let projected = " fn get(in p.{a}: P) -> u64 ";
+        let blank = " fn get(in p    : P) -> u64 ";
+        adds_nothing(in projected, in blank, in "{ p.a }")
+            && !adds_nothing(in projected, in blank, in "{ p.b }")
     }
 }
 

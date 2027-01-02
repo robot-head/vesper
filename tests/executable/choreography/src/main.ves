@@ -1,0 +1,377 @@
+// `@choreography`: one protocol, lowered to a function for each role. Each role
+// is run against the values the others would send it, and what it asks of the
+// transport must be its side of the protocol and nothing else. The exit status
+// is 0, or the number of the first check that failed.
+
+// Where the roles of each protocol stand in its `roles` list.
+const LEADER: u64 = 0;
+const FOLLOWER: u64 = 1;
+const WITNESS: u64 = 2;
+
+// What a role asked of the transport. An event is the kind, the other role and
+// the value, as `kind * 10000 + role * 1000 + value`.
+const WRITE: u64 = 1;
+const AWAIT: u64 = 2;
+const SEND: u64 = 3;
+const RECV: u64 = 4;
+const CHOOSE: u64 = 5;
+const CHOSEN: u64 = 6;
+const KIND_PLACE: u64 = 10000;
+const ROLE_PLACE: u64 = 1000;
+
+const FAILED_LEADER: u64 = 1;
+const FAILED_FOLLOWER: u64 = 2;
+const FAILED_OTHER_BRANCH: u64 = 3;
+const FAILED_THREE: u64 = 4;
+const FAILED_LAST_MESSAGE: u64 = 5;
+
+effect Link {
+    fn write_slot(to: u64, value: u64);
+    fn await_slot(from: u64, slot: u64);
+    fn send_hdr(to: u64, value: u64);
+    fn recv_hdr(from: u64) -> u64;
+    fn send_ack(to: u64, value: u64);
+    fn recv_ack(from: u64) -> u64;
+    fn send_quorum(to: u64, value: u64);
+    fn recv_quorum(from: u64) -> u64;
+    fn send_done(to: u64, value: u64);
+    fn recv_done(from: u64) -> u64;
+    fn choose(to: u64, way: bool);
+    fn chosen(from: u64) -> bool;
+}
+
+@choreography(roles = [Leader, Follower], via = Link) fn replicate(
+    Leader.hdr: u64,
+    Leader.quorum: u64,
+    Follower.slot: u64,
+    Follower.base: u64,
+) -> Leader.u64 eff [Link] {
+    rdma_write_imm Leader.(hdr) -> Follower.slot;
+    comm Leader.hdr -> Follower;
+    let Follower.ack: u64 = Follower.hdr +% Follower.base;
+    comm Follower.ack -> Leader;
+    if Leader.ack >= Leader.quorum {
+        select Leader -> Follower;
+        comm Leader.quorum -> Follower;
+        let Follower.done: u64 = Follower.quorum +% Follower.slot;
+        comm Follower.done -> Leader;
+        Leader.done
+    } else {
+        select Leader -> Follower;
+        Leader.ack
+    }
+}
+
+// The last message is the choreography's value at the role that receives it.
+@choreography(roles = [Leader, Follower], via = Link) fn acked(
+    Leader.hdr: u64,
+    Follower.base: u64,
+) -> Leader.u64 eff [Link] {
+    comm Leader.hdr -> Follower;
+    let Follower.ack: u64 = Follower.hdr +% Follower.base;
+    comm Follower.ack -> Leader
+}
+
+// The witness is told of neither branch, so it does the same in both.
+@choreography(roles = [Leader, Follower, Witness], via = Link) fn watched(
+    Leader.hdr: u64,
+    Witness.base: u64,
+) -> Witness.u64 eff [Link] {
+    comm Leader.hdr -> Witness;
+    if Leader.hdr > 9 {
+        select Leader -> Follower;
+        comm Leader.hdr -> Follower;
+    } else {
+        select Leader -> Follower;
+    }
+    let Witness.total: u64 = Witness.hdr +% Witness.base;
+    Witness.total
+}
+
+// What the transport hands a role, and what the role asked of it.
+struct Wire {
+    fed: ChunkSeq[u64],
+    next: u64,
+    events: ChunkSeq[u64],
+}
+
+fn wire(in fed: Slice[u64]) -> Wire {
+    let mut w = Wire { fed: ChunkSeq::new[u64](), next: 0, events: ChunkSeq::new[u64]() };
+    w.fed.extend(in fed);
+    w
+}
+
+fn note(inout w.{events}: Wire, kind: u64, role: u64, value: u64) {
+    w.events.push(kind *% KIND_PLACE +% role *% ROLE_PLACE +% value);
+}
+
+fn take(inout w.{fed, next}: Wire) -> u64 {
+    let value = w.fed.try_get(w.next).unwrap_or(0);
+    w.next = w.next +% 1;
+    value
+}
+
+fn asked(in w: Wire, in expected: Slice[u64]) -> bool {
+    if w.events.len() != expected.len() || w.next != w.fed.len() {
+        return false;
+    }
+    for i in 0..expected.len() {
+        if w.events.try_get(i) != expected.try_get(i) {
+            return false;
+        }
+    }
+    true
+}
+
+fn event(kind: u64, role: u64, value: u64) -> u64 {
+    kind *% KIND_PLACE +% role *% ROLE_PLACE +% value
+}
+
+struct Ran {
+    result: u64,
+    wire: Wire,
+}
+
+// Which role function a run calls, with its arguments.
+copy enum Role {
+    ReplicateLeader(u64, u64),
+    ReplicateFollower(u64, u64),
+    WatchedLeader(u64),
+    WatchedFollower,
+    WatchedWitness(u64),
+    AckedLeader(u64),
+    AckedFollower(u64),
+}
+
+fn perform(role: Role) -> u64 eff [Link] {
+    match role {
+        Role::ReplicateLeader(hdr, quorum) => replicate_leader(hdr, quorum),
+        Role::ReplicateFollower(slot, base) => {
+            replicate_follower(slot, base);
+            0
+        },
+        Role::WatchedLeader(hdr) => {
+            watched_leader(hdr);
+            0
+        },
+        Role::WatchedFollower => {
+            watched_follower();
+            0
+        },
+        Role::WatchedWitness(base) => watched_witness(base),
+        Role::AckedLeader(hdr) => acked_leader(hdr),
+        Role::AckedFollower(base) => {
+            acked_follower(base);
+            0
+        },
+    }
+}
+
+fn run(role: Role, in fed: Slice[u64]) -> Ran {
+    handle Link state w = wire(in fed) in {
+        perform(role)
+    } with {
+        return (result, w) => Ran { result, wire: w },
+        write_slot(to, value, w, k) => {
+            let mut next = w;
+            note(inout next, WRITE, to, value);
+            k((), sink next)
+        },
+        await_slot(from, slot, w, k) => {
+            let mut next = w;
+            note(inout next, AWAIT, from, slot);
+            k((), sink next)
+        },
+        send_hdr(to, value, w, k) => {
+            let mut next = w;
+            note(inout next, SEND, to, value);
+            k((), sink next)
+        },
+        recv_hdr(from, w, k) => {
+            let mut next = w;
+            let value = take(inout next);
+            note(inout next, RECV, from, value);
+            k(value, sink next)
+        },
+        send_ack(to, value, w, k) => {
+            let mut next = w;
+            note(inout next, SEND, to, value);
+            k((), sink next)
+        },
+        recv_ack(from, w, k) => {
+            let mut next = w;
+            let value = take(inout next);
+            note(inout next, RECV, from, value);
+            k(value, sink next)
+        },
+        send_quorum(to, value, w, k) => {
+            let mut next = w;
+            note(inout next, SEND, to, value);
+            k((), sink next)
+        },
+        recv_quorum(from, w, k) => {
+            let mut next = w;
+            let value = take(inout next);
+            note(inout next, RECV, from, value);
+            k(value, sink next)
+        },
+        send_done(to, value, w, k) => {
+            let mut next = w;
+            note(inout next, SEND, to, value);
+            k((), sink next)
+        },
+        recv_done(from, w, k) => {
+            let mut next = w;
+            let value = take(inout next);
+            note(inout next, RECV, from, value);
+            k(value, sink next)
+        },
+        choose(to, way, w, k) => {
+            let mut next = w;
+            note(inout next, CHOOSE, to, if way { 1 } else { 0 });
+            k((), sink next)
+        },
+        chosen(from, w, k) => {
+            let mut next = w;
+            let value = take(inout next);
+            note(inout next, CHOSEN, from, value);
+            k(value == 1, sink next)
+        },
+    }
+}
+
+// The leader writes 5, hears 8 from the follower, which reaches its quorum of
+// 7, and returns the 16 the follower then reports.
+fn leader_commits() -> u64 {
+    let mut fed = ChunkSeq::new[u64]();
+    fed.push(8);
+    fed.push(16);
+    let ran = run(Role::ReplicateLeader(5, 7), in fed.as_slice());
+    let mut expected = ChunkSeq::new[u64]();
+    expected.push(event(WRITE, FOLLOWER, 5));
+    expected.push(event(SEND, FOLLOWER, 5));
+    expected.push(event(RECV, FOLLOWER, 8));
+    expected.push(event(CHOOSE, FOLLOWER, 1));
+    expected.push(event(SEND, FOLLOWER, 7));
+    expected.push(event(RECV, FOLLOWER, 16));
+    if ran.result != 16 || !asked(in ran.wire, in expected.as_slice()) {
+        return FAILED_LEADER;
+    }
+    0
+}
+
+fn follower_follows() -> u64 {
+    // The header, the leader's choice and the quorum.
+    let mut fed = ChunkSeq::new[u64]();
+    fed.push(5);
+    fed.push(1);
+    fed.push(7);
+    let ran = run(Role::ReplicateFollower(9, 3), in fed.as_slice());
+    let mut expected = ChunkSeq::new[u64]();
+    expected.push(event(AWAIT, LEADER, 9));
+    expected.push(event(RECV, LEADER, 5));
+    expected.push(event(SEND, LEADER, 8));
+    expected.push(event(CHOSEN, LEADER, 1));
+    expected.push(event(RECV, LEADER, 7));
+    expected.push(event(SEND, LEADER, 16));
+    if !asked(in ran.wire, in expected.as_slice()) {
+        return FAILED_FOLLOWER;
+    }
+    0
+}
+
+// Short of its quorum the leader says so and returns the ack, and a follower
+// told that does nothing more.
+fn leader_falls_short() -> u64 {
+    let mut heard = ChunkSeq::new[u64]();
+    heard.push(8);
+    let ran = run(Role::ReplicateLeader(5, 20), in heard.as_slice());
+    let mut expected = ChunkSeq::new[u64]();
+    expected.push(event(WRITE, FOLLOWER, 5));
+    expected.push(event(SEND, FOLLOWER, 5));
+    expected.push(event(RECV, FOLLOWER, 8));
+    expected.push(event(CHOOSE, FOLLOWER, 0));
+    if ran.result != 8 || !asked(in ran.wire, in expected.as_slice()) {
+        return FAILED_OTHER_BRANCH;
+    }
+    let mut fed = ChunkSeq::new[u64]();
+    fed.push(5);
+    fed.push(0);
+    let followed = run(Role::ReplicateFollower(9, 3), in fed.as_slice());
+    let mut followed_events = ChunkSeq::new[u64]();
+    followed_events.push(event(AWAIT, LEADER, 9));
+    followed_events.push(event(RECV, LEADER, 5));
+    followed_events.push(event(SEND, LEADER, 8));
+    followed_events.push(event(CHOSEN, LEADER, 0));
+    if !asked(in followed.wire, in followed_events.as_slice()) {
+        return FAILED_OTHER_BRANCH;
+    }
+    0
+}
+
+fn three_roles() -> u64 {
+    let none = ChunkSeq::new[u64]();
+    let led = run(Role::WatchedLeader(12), in none.as_slice());
+    let mut led_events = ChunkSeq::new[u64]();
+    led_events.push(event(SEND, WITNESS, 12));
+    led_events.push(event(CHOOSE, FOLLOWER, 1));
+    led_events.push(event(SEND, FOLLOWER, 12));
+    let mut yes = ChunkSeq::new[u64]();
+    yes.push(1);
+    yes.push(12);
+    let followed = run(Role::WatchedFollower, in yes.as_slice());
+    let mut followed_events = ChunkSeq::new[u64]();
+    followed_events.push(event(CHOSEN, LEADER, 1));
+    followed_events.push(event(RECV, LEADER, 12));
+    let mut told = ChunkSeq::new[u64]();
+    told.push(12);
+    let witnessed = run(Role::WatchedWitness(30), in told.as_slice());
+    let mut witnessed_events = ChunkSeq::new[u64]();
+    witnessed_events.push(event(RECV, LEADER, 12));
+    if !asked(in led.wire, in led_events.as_slice())
+        || !asked(in followed.wire, in followed_events.as_slice())
+        || !asked(in witnessed.wire, in witnessed_events.as_slice())
+        || witnessed.result != 42
+    {
+        return FAILED_THREE;
+    }
+    0
+}
+
+fn last_message_is_the_value() -> u64 {
+    let mut ack = ChunkSeq::new[u64]();
+    ack.push(13);
+    let led = run(Role::AckedLeader(4), in ack.as_slice());
+    let mut led_events = ChunkSeq::new[u64]();
+    led_events.push(event(SEND, FOLLOWER, 4));
+    led_events.push(event(RECV, FOLLOWER, 13));
+    let mut header = ChunkSeq::new[u64]();
+    header.push(4);
+    let followed = run(Role::AckedFollower(9), in header.as_slice());
+    let mut followed_events = ChunkSeq::new[u64]();
+    followed_events.push(event(RECV, LEADER, 4));
+    followed_events.push(event(SEND, LEADER, 13));
+    if led.result != 13
+        || !asked(in led.wire, in led_events.as_slice())
+        || !asked(in followed.wire, in followed_events.as_slice())
+    {
+        return FAILED_LAST_MESSAGE;
+    }
+    0
+}
+
+fn main() -> i32 {
+    let checks: [u64; 5] = [
+        leader_commits(),
+        follower_follows(),
+        leader_falls_short(),
+        three_roles(),
+        last_message_is_the_value(),
+    ];
+    for code in checks {
+        if code != 0 {
+            return wrapping_i32(code);
+        }
+    }
+    0
+}

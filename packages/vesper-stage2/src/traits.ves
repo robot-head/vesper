@@ -420,6 +420,49 @@ pub fn captured_argument(in tr: TraitInfo, owner: u32, call: Ex, raw: u32) -> u3
     raw
 }
 
+// The name of a type written `[..]`.
+const BRACKET_TYPE: Str = "[]";
+const ASCII_LOWER_A: u8 = 97;
+const ASCII_LOWER_Z: u8 = 122;
+
+/// The row that the type argument `ty` gives a row parameter. `[..]` is a
+/// type named `BRACKET_TYPE` until a parameter tells that it is a row.
+pub fn bracket_row(in names: Names, inout types: Types, ty: u32) -> u32 {
+    if types.kind(ty) != TyKind::Named
+        || !names.spells(types.name(ty), in BRACKET_TYPE.as_bytes())
+    {
+        return ty;
+    }
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut args = ChunkSeq::new[u32]();
+    let count = types.arity(ty);
+    let mut tail: u32 = 0;
+    for i in 0..count {
+        let entry = types.arg(ty, i);
+        let first = names.byte(types.name(entry), 0);
+        if count == 1
+            && types.arity(entry) == 0
+            && first >= ASCII_LOWER_A
+            && first <= ASCII_LOWER_Z
+        {
+            tail = types.name(entry) +% 1;
+            break;
+        }
+        let start = n32(args.len());
+        for k in 0..types.arity(entry) {
+            args.push(types.arg(entry, k));
+        }
+        effects.push(EffNode {
+            label: 0,
+            name: types.name(entry),
+            a: start,
+            n: n32(types.arity(entry)),
+        });
+    }
+    let row = types.mk_row(in effects, in args, tail);
+    types.row_type(row)
+}
+
 fn evidence_matches(in tr: TraitInfo, in types: Types, formal: u32, actual: u32) -> bool {
     if formal == actual {
         return true;
@@ -1087,6 +1130,34 @@ pub fn bind_conf_vars(
     );
     let applied = substitute(inout types, c.trait_type, in vars);
     evidence_matches(in tr, in types, applied, trait_type)
+}
+
+// Gives the parameters of the trait that `application` applies (`Conv[u64]`)
+// their arguments, except those that `vars` already holds.
+pub fn bind_trait_parameters(
+    in tr: TraitInfo,
+    in types: Types,
+    application: u32,
+    inout vars: Vars,
+) {
+    if application == NONE32 {
+        return;
+    }
+    let index = trait_index(in tr, types.name(application));
+    if index == NONE64 {
+        return;
+    }
+    let decl = trait_at(in tr, index);
+    if types.arity(application) != w(decl.gn) {
+        return;
+    }
+    for i in 0..w(decl.gn) {
+        if let Option::Some(parameter) = tr.trait_generics.try_get(w(decl.g0) +% i) {
+            if !parameter.row && vars.get(parameter.name) == NONE32 {
+                vars.set(parameter.name, types.arg(application, i));
+            }
+        }
+    }
 }
 
 // Whether conformance `ci` is of trait `trait_name` (any when NONE32),
@@ -2651,6 +2722,43 @@ fn evidence(
     selected_evidence(in tr, conf, span)
 }
 
+// `evidence` for the application `application` of a trait with parameters
+// (`Into[u64]`): a type can implement one trait at several arguments.
+fn applied_evidence(
+    in p: Planner,
+    in tr: TraitInfo,
+    inout types: Types,
+    ctx: u32,
+    trait_name: u32,
+    application: u32,
+    ty: u32,
+    span: u64,
+) -> Evidence {
+    let stored = instance_evidence(
+        in p,
+        in tr,
+        inout types,
+        ctx,
+        trait_name,
+        application,
+        NONE32,
+        ty,
+    );
+    if stored.conf != NONE64 {
+        return stored;
+    }
+    let conf = select_conf_application(
+        in tr,
+        inout types,
+        trait_name,
+        application,
+        NONE32,
+        ty,
+        span,
+    );
+    selected_evidence(in tr, conf, span)
+}
+
 pub copy struct MissingEvidence {
     callee: u32,
     trait_name: u32,
@@ -2696,30 +2804,16 @@ fn callee_evidence(
         let ev = if b.trait_type == NONE32 {
             evidence(in p, in tr, inout types, ctx, b.trait_name, receiver, span)
         } else {
-            let stored = instance_evidence(
+            applied_evidence(
                 in p,
                 in tr,
                 inout types,
                 ctx,
                 b.trait_name,
                 application,
-                NONE32,
                 receiver,
-            );
-            if stored.conf != NONE64 {
-                stored
-            } else {
-                let conf = select_conf_application(
-                    in tr,
-                    inout types,
-                    b.trait_name,
-                    application,
-                    NONE32,
-                    receiver,
-                    span,
-                );
-                selected_evidence(in tr, conf, span)
-            }
+                span,
+            )
         };
         if ev.conf == NONE64 {
             return Result::Err(MissingEvidence {
@@ -3271,11 +3365,26 @@ fn visit(
             }
             // Two parameters can be bounded by one trait and take one type,
             // so the parameter and its bound's application pick the evidence.
+            // A type can also implement one trait at several arguments.
             let own = bound_evidence(in p, in tr, inout types, ctx, c, recv, in vars);
             let selected = if own.conf != NONE64 {
                 own
             } else {
-                evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0)
+                let application = bound_application(inout types, c, in vars);
+                if application == NONE32 || mentions_generic(in a, in types, in f, application) {
+                    evidence(in p, in tr, inout types, ctx, c.trait_name, recv, c.s0)
+                } else {
+                    applied_evidence(
+                        in p,
+                        in tr,
+                        inout types,
+                        ctx,
+                        c.trait_name,
+                        application,
+                        recv,
+                        c.s0,
+                    )
+                }
             };
             let conf = selected.conf;
             let target = conf_fn(in tr, conf, c.method);

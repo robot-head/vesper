@@ -140,7 +140,6 @@ use @vesper/place-ir-lower::ast::{
     call_arg_projection_range,
     handler_parameters,
     handler_return_input,
-    lent_function_type,
 };
 use @vesper/place-ir-lower::handler_heads::{
     HANDLER_GROUP_AMBIGUOUS,
@@ -251,11 +250,13 @@ use self::traits::{
     TraitInfo,
     application_pairs,
     bind_conf_vars,
+    bind_trait_parameters,
     bound_method,
     bound_method_mode,
     bound_stream_signature,
     boxed_object,
     boxed_trait,
+    bracket_row,
     captured_argument,
     conf_at,
     conf_fn,
@@ -457,6 +458,10 @@ copy struct LitUse {
 // How far the state's pattern sits from the end of an operation clause's
 // patterns, whose last is the continuation.
 const STATE_FROM_END: u64 = 2;
+// A continuation call that resumes with a new state, `resume(value, state)`, has
+// this many arguments, the new state at this position.
+const RESUME_WITH_STATE: u64 = 2;
+const RESUME_STATE_ARGUMENT: u64 = 1;
 // How many probe runs may refine the hints (`PROBE_ROUNDS`).
 const LITERAL_PROBE_ROUNDS: u64 = 4;
 // The literal-typing rows reserved before the functions are checked.
@@ -617,6 +622,10 @@ pub struct Tc {
     sugar_checked_calls: ChunkSeq[u64],
     sugar_ambient_row: u32,
     sugar_handler_row: u32,
+    // In a closure that writes its row, that row and how many of the handlers
+    // in `sugar_handler_row` are outside it; else NONE32 and 0.
+    closure_row: u32,
+    closure_handlers: u64,
     pulse_child: Option[PolicySpan],
     timer_scope: Option[PolicySpan],
     region_active: bool,
@@ -726,6 +735,8 @@ fn tc_new(sink names: Names, sink types: Types, sink world: World, sink sugar: P
         sugar_checked_calls: ChunkSeq::new[u64](),
         sugar_ambient_row: empty_row,
         sugar_handler_row: empty_row,
+        closure_row: NONE32,
+        closure_handlers: 0,
         pulse_child: Option::None,
         timer_scope: Option::None,
         region_active: false,
@@ -926,6 +937,11 @@ fn lit_hint(in tc: Tc, pid: u64) -> u32 {
     NONE32
 }
 
+// Whether a context's type `ty` says all of what its value is.
+fn is_settled(in tc: Tc, ty: u32) -> bool {
+    tc.types.kind(ty) != TyKind::Infer && !unresolved(in tc.types, ty)
+}
+
 fn is_int_ty(in tc: Tc, ty: u32) -> bool {
     tc.types.kind(ty) == TyKind::Named && tc.world.k.is_integer(tc.types.name(ty))
 }
@@ -936,6 +952,41 @@ fn note_int_mismatch(inout tc: Tc, lt: u32, rt: u32, e: Ex) {
     if lt != rt && tc.lit_mismatch.is_none() && is_int_ty(in tc, lt) && is_int_ty(in tc, rt) {
         tc.lit_mismatch = Option::Some((e.s0, e.s1));
     }
+}
+
+// The kind of two plain numbers that meet: the default kind of the one that
+// needs the wider.
+fn wider_default(in tc: Tc, left: u32, right: u32) -> u32 {
+    if default_width(in tc, right) > default_width(in tc, left) {
+        right
+    } else {
+        left
+    }
+}
+
+// The place of `ty` among the kinds a plain number defaults to, or 0.
+fn default_width(in tc: Tc, ty: u32) -> u64 {
+    if !is_int_ty(in tc, ty) {
+        return 0;
+    }
+    let name = tc.types.name(ty);
+    if name == tc.world.k.u128_ {
+        3
+    } else if name == tc.world.k.i128_ {
+        2
+    } else if ty == tc.u64_ty {
+        1
+    } else {
+        0
+    }
+}
+
+// Whether a number of two words stands where a kind of one word is expected, so
+// that the kind is not the number's.
+fn needs_wider(in tc: Tc, e: Ex, expected: u32) -> bool {
+    let two_words = e.a == Lit::WideInt
+        || (e.a == Lit::Int && e.c != 0 && (e.c != NONE64 || e.b < I128_SIGN_WORD));
+    two_words && is_int_ty(in tc, expected) && default_width(in tc, expected) < 2
 }
 
 // In a probe run, a use of an open binding that settled to `ty`.
@@ -1212,6 +1263,39 @@ fn check_irrefutable_range(inout tc.{range_fault}: Tc, in a: Ast, id: u64) {
     }
 }
 
+// A constructor pattern holds in the low half of `c` whether it names its
+// fields, and in the high half the word that `c` is for a name or a tuple:
+// the annotation of its `let`, plus one.
+const ANNOTATION_SHIFT: u64 = 32;
+const NAMES_FIELDS_MASK: u64 = 4294967295;
+
+pub fn names_fields(p: Pt) -> bool {
+    p.c & NAMES_FIELDS_MASK != 0
+}
+
+// The type a `let` writes for its pattern, plus one, or 0.
+fn annotation_word(p: Pt) -> u64 {
+    if p.kind == Pat::Literal || p.kind == Pat::Range {
+        0
+    } else if p.kind == Pat::Constructor {
+        p.c >> ANNOTATION_SHIFT
+    } else {
+        p.c
+    }
+}
+
+// The pattern `p` of a `let` that writes the type `ty`.
+pub fn annotate(p: Pt, ty: u32) -> Pt {
+    let mut annotated = p;
+    let word = widen_u64(ty) +% 1;
+    if p.kind == Pat::Constructor {
+        annotated.c = (p.c & NAMES_FIELDS_MASK) | (word << ANNOTATION_SHIFT);
+    } else if p.kind != Pat::Literal && p.kind != Pat::Range {
+        annotated.c = word;
+    }
+    annotated
+}
+
 fn bind_irrefutable_pat(inout tc: Tc, in a: Ast, id: u64, ty: u32, local: bool) {
     check_irrefutable_range(inout tc, in a, id);
     bind_pat(inout tc, in a, id, ty, local);
@@ -1312,7 +1396,7 @@ fn bind_pat(inout tc: Tc, in a: Ast, pid: u64, ty: u32, local: bool) {
                 let mut fty = tc.infer_ty;
                 for fj in 0..w(v.fc) {
                     let f = tc.world.field(w(v.fa) +% fj);
-                    if (p.c != 0 && f.name == fnm) || (p.c == 0 && fj == i) {
+                    if (names_fields(p) && f.name == fnm) || (!names_fields(p) && fj == i) {
                         fty = substitute(inout tc.types, f.ty, in vars);
                         break;
                     }
@@ -2046,6 +2130,64 @@ fn closure_ambient_row(
     joined
 }
 
+// The effects code here may perform: those of the handlers around it in the
+// function's body, the nearest first, and the function's row. A closure that
+// writes its row stands for the function in it. An operation that names no
+// label goes to the first instance of its effect.
+fn available_row(
+    inout tc.{closure_handlers, closure_row, sugar_ambient_row, sugar_handler_row, types}: Tc,
+) -> u32 {
+    let mut effects = ChunkSeq::new[EffNode]();
+    let mut params = take_vector[u32](inout tc.types.work.ids);
+    let handled = tc.types.row(tc.sugar_handler_row);
+    let inside = w(handled.n) -% tc.closure_handlers;
+    for i in 0..inside {
+        let at = (w(handled.a) +% w(handled.n)) -% (i +% 1);
+        append_effect(in tc.types, tc.types.effect_at(at), inout effects, inout params);
+    }
+    let own = if tc.closure_row == NONE32 {
+        tc.sugar_ambient_row
+    } else {
+        tc.closure_row
+    };
+    append_fixed_effects(in tc.types, own, inout effects, inout params);
+    let tail = tc.types.row(own).tail;
+    let row = tc.types.mk_row(in effects, in params, tail);
+    return_vector[u32](inout tc.types.work.ids, sink params);
+    row
+}
+
+// Whether to type the closure `e`, which no context types and which writes no
+// mode, although its body may perform or fail. Its row is the one it writes,
+// or else every effect its place in the function may perform
+// (`available_row`).
+fn performing_candidate(in tc: Tc, in a: Ast, e: Ex, expected: u32) -> bool {
+    let flags = a.x(e.x +% CLOSURE_MODE_FLAGS);
+    if tc.pulse_child.is_some()
+        || tc.types.kind(expected) != TyKind::Infer
+        || wrapping_u8(flags & CLOSURE_MODE_MASK) != CLOSURE_INFER_MODE
+    {
+        return false;
+    }
+    for i in 0..e.n {
+        let parameter = a.param(e.b +% i);
+        if parameter.proj_count != 0 || tc.types.kind(parameter.ty) == TyKind::Infer {
+            return false;
+        }
+    }
+    true
+}
+
+// Whether such a closure hands back a copy value, so that nothing it captured
+// leaves with the result.
+fn performing_body(in tc: Tc, in a: Ast, e: Ex, expected: u32, result: u32) -> bool {
+    if tc.types.kind(result) == TyKind::Infer || !performing_candidate(in tc, in a, e, expected) {
+        return false;
+    }
+    let bounds = stream_mode_bounds(in tc, in a);
+    mode_of(in tc.types, in tc.names, in tc.world, result, in bounds) == TyMode::Copy
+}
+
 fn type_region_closure(inout tc: Tc, in a: Ast, e: Ex, expected: u32) -> u32 {
     let mut params = take_vector[u32](inout tc.types.work.ids);
     let mut passes = take_vector[u8](inout tc.types.work.bytes);
@@ -2130,7 +2272,15 @@ fn type_region_closure_with_buffers(
     if tc.pulse_child.is_none() {
         tc.sugar_ambient_row = closure_ambient_row(inout tc, in a, e, expected);
     }
+    let outer_row = tc.closure_row;
+    let outer_handlers = tc.closure_handlers;
+    if (a.x(e.x +% CLOSURE_MODE_FLAGS) & CLOSURE_INFER_EFFECTS) == 0 {
+        tc.closure_row = n32(a.x(e.x +% CLOSURE_EFFECTS));
+        tc.closure_handlers = w(tc.types.row(tc.sugar_handler_row).n);
+    }
     let mut body = check_owned_expr(inout tc, in a, e.c, goal);
+    tc.closure_row = outer_row;
+    tc.closure_handlers = outer_handlers;
     tc.sugar_ambient_row = outer_ambient;
     // An explicit return diverges inside the child, but supplies the
     // value received by its caller. Keep that type across inference.
@@ -2151,6 +2301,8 @@ fn type_region_closure_with_buffers(
         if signature_fault {
             note_callable_fault(inout tc, e);
         }
+    } else {
+        body = contextual_callable_type(inout tc, in a, e.c, goal, body);
     }
     let result = if tc.types.kind(result) == TyKind::Infer {
         default_type(inout tc.types, body)
@@ -2190,9 +2342,11 @@ fn type_region_closure_with_buffers(
     let mut pending_row = false;
     let inherited_detfloat = inferred_detfloat_body(in tc, in a, e, expected);
     let annotated_row = declared_row(in tc, in a, e, expected);
+    let performing = !branded && performing_body(in tc, in a, e, expected, result);
     if !branded
         && !inherited_detfloat
         && !annotated_row
+        && !performing
         && (ordinary_signature
             || (!inferred_copy_body(in tc, in a, e)
                 && !inferred_total_body(inout tc, in a, e, result)))
@@ -2251,6 +2405,13 @@ fn type_region_closure_with_buffers(
         tc.sugar_ambient_row
     } else if !branded && annotated_row {
         n32(a.x(e.x +% CLOSURE_EFFECTS))
+    } else if performing && (flags & CLOSURE_INFER_EFFECTS) == 0 {
+        n32(a.x(e.x +% CLOSURE_EFFECTS))
+    } else if performing
+        && !inferred_copy_body(in tc, in a, e)
+        && !inferred_total_body(inout tc, in a, e, result)
+    {
+        available_row(inout tc)
     } else {
         observed
     };
@@ -5160,11 +5321,19 @@ fn append_fixed_effects(
 ) {
     let row = types.row(id);
     for i in 0..w(row.n) {
-        let cap = types.effect_at(w(row.a) +% i);
-        let start = n32(params.len());
-        push_effect_args(in types, cap, inout params);
-        effects.push(EffNode { label: cap.label, name: cap.name, a: start, n: cap.n });
+        append_effect(in types, types.effect_at(w(row.a) +% i), inout effects, inout params);
     }
+}
+
+fn append_effect(
+    in types: Types,
+    cap: EffNode,
+    inout effects: ChunkSeq[EffNode],
+    inout params: ChunkSeq[u32],
+) {
+    let start = n32(params.len());
+    push_effect_args(in types, cap, inout params);
+    effects.push(EffNode { label: cap.label, name: cap.name, a: start, n: cap.n });
 }
 
 // Only fixed operations in the callback signature are handled locally.
@@ -5246,19 +5415,21 @@ fn check_fn_call(
     ce: Ex,
     expected: u32,
 ) -> u32 {
-    check_fn_call_preset(
-        inout tc,
-        in a,
-        f,
-        receiver_ty,
-        e,
-        ce,
-        expected,
-        NONE32,
-        NONE64,
-        NONE32,
-        NONE32,
-    )
+    let none = CallPreset { self_ty: NONE32, application: NONE32, conf: NONE64, conf_recv: NONE32 };
+    check_fn_call_preset(inout tc, in a, f, receiver_ty, e, ce, expected, none)
+}
+
+// What a trait method call settles about the type parameters of the function
+// it checks against, before its arguments are looked at.
+copy struct CallPreset {
+    // The receiver a bound's stub takes as `Self`, or NONE32.
+    self_ty: u32,
+    // The bound itself (`Conv[u64]`), which gives the trait's parameters, or
+    // NONE32.
+    application: u32,
+    // The selected conformance and the receiver it covers.
+    conf: u64,
+    conf_recv: u32,
 }
 
 fn check_fn_call_preset(
@@ -5269,10 +5440,7 @@ fn check_fn_call_preset(
     e: Ex,
     ce: Ex,
     expected: u32,
-    preset_self: u32,
-    preset_conf: u64,
-    preset_conf_recv: u32,
-    preset_application: u32,
+    preset: CallPreset,
 ) -> u32 {
     let mut arg_types = take_vector[u32](inout tc.types.work.ids);
     let mut gnames = take_vector[u32](inout tc.types.work.ids);
@@ -5285,10 +5453,7 @@ fn check_fn_call_preset(
         e,
         ce,
         expected,
-        preset_self,
-        preset_conf,
-        preset_conf_recv,
-        preset_application,
+        preset,
         inout arg_types,
         inout gnames,
         inout params,
@@ -6048,10 +6213,7 @@ fn check_fn_call_with_buffers(
     e: Ex,
     ce: Ex,
     expected: u32,
-    preset_self: u32,
-    preset_conf: u64,
-    preset_conf_recv: u32,
-    preset_application: u32,
+    preset: CallPreset,
     inout arg_types: ChunkSeq[u32],
     inout gnames: ChunkSeq[u32],
     inout params: ChunkSeq[u32],
@@ -6117,23 +6279,21 @@ fn check_fn_call_with_buffers(
     }
     let mut vars = vars_new();
     let mut conf_gen_off: u64 = 0;
-    if preset_conf != NONE64 && preset_conf_recv != NONE32 {
-        let cr = conf_at(in tc.tr, preset_conf);
+    if preset.conf != NONE64 && preset.conf_recv != NONE32 {
+        let cr = conf_at(in tc.tr, preset.conf);
         if cr.gn > 0 {
             let _ = bind_conf_vars(
                 in tc.tr,
                 inout tc.types,
-                preset_conf,
+                preset.conf,
                 NONE32,
-                preset_conf_recv,
+                preset.conf_recv,
                 inout vars,
             );
             conf_gen_off = w(cr.gn);
         }
     }
-    // A trait's arguments are the ones its application names.
-    bind_application(in tc, preset_application, inout vars);
-    let self_gen_off: u64 = if preset_self != NONE32 { 1 } else { 0 };
+    let self_gen_off: u64 = if preset.self_ty != NONE32 { 1 } else { 0 };
     let targ_gen_off = if self_gen_off > 0 {
         self_gen_off
     } else {
@@ -6143,12 +6303,13 @@ fn check_fn_call_with_buffers(
         match a.gens.try_get(f.generic_start +% gi) {
             Option::Some(gn) => {
                 gnames.push(gn.name);
-                if preset_self != NONE32 && gi == 0 {
-                    vars.set(gn.name, preset_self);
+                if preset.self_ty != NONE32 && gi == 0 {
+                    vars.set(gn.name, preset.self_ty);
                 } else if gi >= targ_gen_off && (gi -% targ_gen_off) < e.m {
                     let ta = call_type_argument(inout tc, in a, e, gi -% targ_gen_off);
                     let arg = if gn.is_row {
-                        captured_argument(in tc.tr, tc.cur_fn, e, ta)
+                        let captured = captured_argument(in tc.tr, tc.cur_fn, e, ta);
+                        bracket_row(in tc.names, inout tc.types, captured)
                     } else {
                         ta
                     };
@@ -6158,10 +6319,11 @@ fn check_fn_call_with_buffers(
             Option::None => {},
         }
     }
+    bind_trait_parameters(in tc.tr, in tc.types, preset.application, inout vars);
     // An explicit prefix (in particular the clock argument of delay[k])
     // leaves later parameters to be inferred from the arguments and result.
     let mut infer_remaining = (targ_gen_off +% e.m) < f.generic_count;
-    if !infer_remaining && (preset_self != NONE32 || preset_conf != NONE64) {
+    if !infer_remaining && (preset.self_ty != NONE32 || preset.conf != NONE64) {
         for gi in 0..gnames.len() {
             if vars.get(u32_at(in gnames, gi)) == NONE32 {
                 infer_remaining = true;
@@ -6217,7 +6379,7 @@ fn check_fn_call_with_buffers(
             match a.pms.try_get(f.param_start +% pi) {
                 Option::Some(pm) => {
                     pt = substitute(inout tc.types, pm.ty, in vars);
-                    if preset_self != NONE32 || f.generic_count > 0 {
+                    if preset.self_ty != NONE32 || f.generic_count > 0 {
                         pt = normalize_associated(
                             in tc.tr,
                             in tc.names,
@@ -6331,7 +6493,7 @@ fn check_fn_call_with_buffers(
                         bind_stub_object(inout tc, f.name, at, in gnames, inout vars);
                     }
                     let mut target = substitute(inout tc.types, pm.ty, in vars);
-                    if preset_self != NONE32 || f.generic_count > 0 {
+                    if preset.self_ty != NONE32 || f.generic_count > 0 {
                         target = normalize_associated(
                             in tc.tr,
                             in tc.names,
@@ -6500,7 +6662,7 @@ fn check_fn_call_with_buffers(
     // In the second trait pass an erased call names its vtable stub.
     // The object's item argument still fixes the result of this poll.
     let mut substituted = substitute(inout tc.types, f.result, in vars);
-    if preset_self != NONE32 || f.generic_count > 0 {
+    if preset.self_ty != NONE32 || f.generic_count > 0 {
         substituted = normalize_associated(
             in tc.tr,
             in tc.names,
@@ -6552,20 +6714,6 @@ fn bind_stub_object(
     let first = gnames.len() -% count;
     for i in 0..count {
         vars.set(u32_at(in gnames, first +% i), tc.types.arg(application, i));
-    }
-}
-
-// Binds in `vars` the trait parameters `application` names, if any.
-fn bind_application(in tc.{types, tr}: Tc, application: u32, inout vars: Vars) {
-    if application == NONE32 {
-        return;
-    }
-    let mut pairs = ChunkSeq::new[Pair]();
-    let count = application_pairs(in tc.tr, in tc.types, application, inout pairs);
-    for i in 0..count {
-        if let Option::Some(pair) = pairs.try_get(i) {
-            vars.set(pair.name, pair.ty);
-        }
     }
 }
 
@@ -6696,10 +6844,13 @@ fn check_parameter_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pm: Pm, actu
 pub fn check_argument_mode(inout tc: Tc, in a: Ast, call: Ex, ai: u64, pass: u8, ty: u32) {
     let written = call_arg_mode(in a, call, ai);
     // An indirect call has only the lowered signature (§4.2).
+    // A callback lent `inout` is passed like one lent `in` (§4.2), and a
+    // call may still write `inout` before the argument. `ty` is the type of
+    // the argument, which is `copy` for a function that captures nothing.
     if pass == TyPass::In
         && wrapping_u8(written) == TyPass::Inout
         && ty != NONE32
-        && lent_function_type(in tc.types, ty)
+        && tc.types.kind(ty) == TyKind::Fn
     {
         return;
     }
@@ -7508,10 +7659,15 @@ fn join_tuple_arms_with_buffers(
                     continue;
                 }
                 let ek = tc.types.arg(tk, j);
-                if !tuple_elem_lit(in tc, in a, u64_at(in bodies, k), j) && is_int_ty(in tc, ek) {
+                if !tuple_elem_lit(in tc, in a, u64_at(in bodies, k), j) {
+                    if is_int_ty(in tc, ek) {
+                        el = ek;
+                        changed = true;
+                        break;
+                    }
+                } else if wider_default(in tc, el, ek) != el {
                     el = ek;
                     changed = true;
-                    break;
                 }
             }
         }
@@ -7522,6 +7678,27 @@ fn join_tuple_arms_with_buffers(
     } else {
         res
     }
+}
+
+// The goal for an arm after one that built the tuple `ty` with integer
+// literals: the elements of `body` that are literals give no kind, and the
+// others still type the arm (`Option::None`).
+fn without_literal_elements(inout tc: Tc, in a: Ast, body: u64, ty: u32) -> u32 {
+    if tc.types.kind(ty) != TyKind::Tuple {
+        return tc.infer_ty;
+    }
+    let mut elems = take_vector[u32](inout tc.types.work.ids);
+    for i in 0..tc.types.arity(ty) {
+        let element = if tuple_elem_lit(in tc, in a, body, i) {
+            tc.infer_ty
+        } else {
+            tc.types.arg(ty, i)
+        };
+        elems.push(element);
+    }
+    let goal = tc.types.tuple(in elems);
+    return_vector[u32](inout tc.types.work.ids, sink elems);
+    goal
 }
 
 // Rust's `join_types` of a branch `eid` (type `ty`) with `other`: each
@@ -7617,15 +7794,247 @@ fn has_u64(in xs: ChunkSeq[u64], x: u64) -> bool {
     false
 }
 
-// Whether `eid` was checked as `Never` (a diverging branch).
+// Whether `eid` was checked as `Never` (a diverging branch), or, before its
+// check, plainly leaves: it returns, or calls something that gives `Never`.
 fn diverges_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
     match a.exs.try_get(eid) {
         Option::Some(ex) => {
             let ty = span_ty(in tc, ex.s0, ex.s1);
-            ty == tc.never_ty || (ty != NONE32 && has_u64(in tc.lit_never, ex.s0))
+            if ty == NONE32 {
+                return leaves(in tc, in a, ex);
+            }
+            ty == tc.never_ty || has_u64(in tc.lit_never, ex.s0)
         },
         Option::None => false,
     }
+}
+
+fn leaves(in tc: Tc, in a: Ast, e: Ex) -> bool {
+    if e.kind == X_RETURN || e.kind == X_BREAK || e.kind == X_CONTINUE {
+        return true;
+    }
+    if e.kind == X_BLOCK {
+        for i in 0..e.n {
+            let (is_let, _, value) = block_statement(in a, e, i);
+            if is_let == 0 && leaves(in tc, in a, a.ex(value)) {
+                return true;
+            }
+        }
+        return e.b != NONE64 && leaves(in tc, in a, a.ex(e.b));
+    }
+    if e.kind == X_IF {
+        return e.c != NONE64 && leaves(in tc, in a, a.ex(e.b)) && leaves(in tc, in a, a.ex(e.c));
+    }
+    let callee = if e.kind == X_CALL {
+        lookup_ctor_callee(in tc, in a, e)
+    } else {
+        NONE32
+    };
+    if callee == NONE32 {
+        return false;
+    }
+    let function = a.fn_index(callee);
+    if function != NONE64 {
+        return a.function(function).result == tc.never_ty;
+    }
+    let mut pending = ChunkSeq::new[u32]();
+    match lookup_eop(in a, in tc.names, callee, inout pending) {
+        Option::Some((_, op)) => op.result == tc.never_ty,
+        Option::None => false,
+    }
+}
+
+// Whether the value `eid` (through blocks and branches) is built where it
+// stands, so that its literals can take their kinds from what a match does with
+// them.
+fn builds_value(in a: Ast, eid: u64) -> bool {
+    if eid == NONE64 {
+        return false;
+    }
+    let e = a.ex(eid);
+    if e.kind == X_BLOCK {
+        return builds_value(in a, e.b);
+    }
+    if e.kind == X_IF {
+        return builds_value(in a, e.b) || builds_value(in a, e.c);
+    }
+    if e.kind == X_MATCH {
+        for i in 0..e.n {
+            if builds_value(in a, a.match_body(e, i)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    e.kind == X_CALL || e.kind == X_TUPLE
+}
+
+// Whether arm `arm` of the match `e` gives back a name that its pattern binds to
+// a part of a value built where it stands.
+fn gives_matched(in a: Ast, e: Ex, arm: u64) -> bool {
+    let body = a.ex(a.match_body(e, arm));
+    body.kind == X_NAME
+        && binds_name(in a, a.match_pattern(e, arm), body.a)
+        && builds_value(in a, e.a)
+}
+
+fn binds_name(in a: Ast, pid: u64, name: u64) -> bool {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(p) => p,
+        Option::None => return false,
+    };
+    if p.kind == Pat::Bind {
+        return p.a == name;
+    }
+    if p.kind != Pat::Tuple && p.kind != Pat::Constructor {
+        return false;
+    }
+    for i in 0..p.n {
+        let at = if p.kind == Pat::Tuple {
+            i
+        } else {
+            (i *% PATTERN_FIELD_WORDS) +% PATTERN_FIELD_VALUE_OFFSET
+        };
+        if binds_name(in a, u64_at(in a.pxs, p.b +% at), name) {
+            return true;
+        }
+    }
+    false
+}
+
+// Leaves open the names that the match pattern `pid` just bound to a defaulted
+// integer, or to a value of no known type. A name whose value is a real `i64`
+// has no use of another kind, and gets no hint.
+fn open_matched(inout tc: Tc, in a: Ast, pid: u64) {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(p) => p,
+        Option::None => return,
+    };
+    if p.kind == Pat::Bind {
+        let ty = lookup_var(in tc, n32(p.a));
+        if ty != NONE32
+            && (ty == tc.i64_ty || tc.types.kind(ty) == TyKind::Infer)
+            && lit_hint(in tc, pid) == NONE32
+        {
+            open_named(inout tc, n32(p.a), pid);
+        }
+    } else if p.kind == Pat::Tuple {
+        for i in 0..p.n {
+            open_matched(inout tc, in a, u64_at(in a.pxs, p.b +% i));
+        }
+    } else if p.kind == Pat::Constructor {
+        for i in 0..p.n {
+            let at = (i *% PATTERN_FIELD_WORDS) +% PATTERN_FIELD_VALUE_OFFSET;
+            open_matched(inout tc, in a, u64_at(in a.pxs, p.b +% at));
+        }
+    }
+}
+
+// The type that the uses of the names in the match pattern `pid` give the value
+// it takes apart, with `Infer` where they say nothing, or NONE32.
+fn pattern_hint(inout tc: Tc, in a: Ast, pid: u64) -> u32 {
+    let p = match a.pts.try_get(pid) {
+        Option::Some(p) => p,
+        Option::None => return NONE32,
+    };
+    if p.kind == Pat::Bind {
+        return lit_hint(in tc, pid);
+    }
+    if p.kind != Pat::Tuple && p.kind != Pat::Constructor {
+        return NONE32;
+    }
+    let mut items = take_vector[u32](inout tc.types.work.ids);
+    let hinted = pattern_hint_with_buffers(inout tc, in a, p, inout items);
+    return_vector[u32](inout tc.types.work.ids, sink items);
+    hinted
+}
+
+fn pattern_hint_with_buffers(inout tc: Tc, in a: Ast, p: Pt, inout items: ChunkSeq[u32]) -> u32 {
+    let mut hinted = false;
+    if p.kind == Pat::Tuple {
+        for i in 0..p.n {
+            let hint = pattern_hint(inout tc, in a, u64_at(in a.pxs, p.b +% i));
+            hinted = hinted || hint != NONE32;
+            items.push(if hint == NONE32 { tc.infer_ty } else { hint });
+        }
+        return if hinted {
+            tc.types.tuple(in items)
+        } else {
+            NONE32
+        };
+    }
+    let (owner, _) = split_last_colon(inout tc.names, n32(p.a));
+    if owner == NONE32 {
+        return NONE32;
+    }
+    let (adt, vi, _) = ctor_info(inout tc, n32(p.a), tc.infer_ty);
+    if adt == NONE32 {
+        return NONE32;
+    }
+    let record = tc.world.adt(adt);
+    items.resize(w(record.gn), tc.infer_ty);
+    let variant = tc.world.variant(vi);
+    for i in 0..p.n {
+        let at = p.b +% (i *% PATTERN_FIELD_WORDS);
+        let field_name = n32(u64_at(in a.pxs, at));
+        let hint = pattern_hint(
+            inout tc,
+            in a,
+            u64_at(in a.pxs, at +% PATTERN_FIELD_VALUE_OFFSET),
+        );
+        if hint == NONE32 {
+            continue;
+        }
+        for j in 0..w(variant.fc) {
+            let field = tc.world.field(w(variant.fa) +% j);
+            if if names_fields(p) {
+                field.name != field_name
+            } else {
+                j != i
+            }
+            {
+                continue;
+            }
+            // Only a field that holds one of the type's parameters says what
+            // that parameter is.
+            for g in 0..w(record.gn) {
+                let parameter = tc.world.generic(w(record.ga) +% g).name;
+                if tc.types.kind(field.ty) == TyKind::Named
+                    && tc.types.arity(field.ty) == 0
+                    && tc.types.name(field.ty) == parameter
+                {
+                    let _ = items.try_set(g, hint);
+                    hinted = true;
+                }
+            }
+        }
+    }
+    if hinted {
+        tc.types.named(record.name, in items)
+    } else {
+        NONE32
+    }
+}
+
+// The type that the arms of the match `e` give the literals of its value, or
+// `Infer`.
+fn matched_hint(inout tc: Tc, in a: Ast, e: Ex) -> u32 {
+    let mut goal = tc.infer_ty;
+    if tc.lit_hints.is_empty() || !builds_value(in a, e.a) {
+        return goal;
+    }
+    for i in 0..e.n {
+        let hint = pattern_hint(inout tc, in a, a.match_pattern(e, i));
+        if hint == NONE32 {
+            continue;
+        }
+        goal = if goal == tc.infer_ty {
+            hint
+        } else {
+            join_named_arms(inout tc, goal, hint)
+        };
+    }
+    goal
 }
 
 // Whether `body` (through blocks without statements) names the binding
@@ -7689,9 +8098,13 @@ fn returns_body(in tc: Tc, in a: Ast, h: Hd) -> bool {
 
 // Gives the clauses of the handler `h` the integer kind `settled` that one of
 // them has. The others are literals, typed `open` so far, or typed values that
-// must agree. `bound`: the return clause passes on a binding, which takes the
-// kind in the next run.
-fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, bound: bool) {
+// must agree. `returned`: the binding the return clause passes on, or NONE64.
+// It takes the kind in the next run.
+fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, returned: u64) {
+    let bound = returned != NONE64;
+    if tc.lit_probe && bound {
+        note_lit_use(inout tc, returned, settled);
+    }
     for index in 0..(h.op_count +% 1) {
         let Option::Some(clause) = a.cls.try_get(h.return_clause +% index) else {
             continue;
@@ -7701,6 +8114,37 @@ fn settle_clauses(inout tc: Tc, in a: Ast, h: Hd, open: u32, settled: u32, bound
         let actual = span_ty(in tc, body.s0, body.s1);
         if actual != NONE32 && (actual != open || index == 0 && bound) {
             note_int_mismatch(inout tc, settled, actual, body);
+        }
+    }
+}
+
+// In a probe run, a clause that resumes with a new state uses the state at the
+// new state's kind, whether or not the clause names the state: each call
+// `resume(value, state)` inside `body`, where `resume` is the clause's
+// continuation pattern.
+fn note_resumed_state(inout tc: Tc, in a: Ast, resume: u64, body: u64, state: u64) {
+    let continuation = a.pt(resume);
+    if continuation.kind != Pat::Bind {
+        return;
+    }
+    let clause = a.ex(body);
+    for i in 0..a.exs.len() {
+        let e = a.ex(i);
+        if e.kind != X_CALL || e.n != RESUME_WITH_STATE || e.s0 < clause.s0 || e.s1 > clause.s1 {
+            continue;
+        }
+        let callee = a.ex(e.a);
+        if callee.kind != X_NAME || callee.a != continuation.a {
+            continue;
+        }
+        let argument = call_arg_expr(in a, e, RESUME_STATE_ARGUMENT);
+        if is_int_lit_expr(in tc, in a, argument) {
+            continue;
+        }
+        let value = a.ex(argument);
+        let ty = span_ty(in tc, value.s0, value.s1);
+        if ty != NONE32 {
+            note_lit_use(inout tc, state, ty);
         }
     }
 }
@@ -7779,7 +8223,9 @@ pub fn is_int_lit_expr(in tc: Tc, in a: Ast, eid: u64) -> bool {
                         continue;
                     }
                     let body = a.match_body(ex, i);
-                    if is_int_lit_expr(in tc, in a, body) {
+                    if is_int_lit_expr(in tc, in a, body)
+                        || (tc.lit_probe && gives_matched(in a, ex, i))
+                    {
                         any = true;
                     } else if !diverges_expr(in tc, in a, body) {
                         all = false;
@@ -8543,6 +8989,13 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 tc.types.named0(tc.world.k.string)
             }
+        } else if needs_wider(in tc, e, expected) {
+            // The number is right where it stands and the expected kind is not:
+            // that is the default of a number it meets.
+            if tc.lit_mismatch.is_none() {
+                tc.lit_mismatch = Option::Some((e.s0, e.s1));
+            }
+            check_expr(inout tc, in a, eid, tc.infer_ty)
         } else if tc.types.kind(expected) == TyKind::Named
             && tc.world.k.is_integer(tc.types.name(expected))
         {
@@ -8558,6 +9011,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         } else if e.a == Lit::Int && e.c == 0 {
             // `i64`, unless the function's result names the default.
             let name = default_integer(in tc.types, false, e.b, 0);
+            tc.types.named0(name)
+        } else if e.a == Lit::Int {
+            let name = default_integer(in tc.types, true, 0 -% e.b, 0);
             tc.types.named0(name)
         } else {
             tc.i64_ty
@@ -8576,11 +9032,18 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             }
             let pid = open_pid(in tc, nm);
             let goal = is_int_ty(in tc, expected);
-            if tc.lit_probe && pid != NONE64 && is_int_ty(in tc, lv) {
+            if tc.lit_probe
+                && pid != NONE64
+                && (is_int_ty(in tc, lv) || tc.types.kind(lv) == TyKind::Infer)
+            {
                 // A use of an open binding reads as a literal (`literal_use`).
-                let t = if goal { expected } else { lv };
-                note_lit_use(inout tc, pid, t);
-                t
+                // One that expects no kind says nothing of the binding's.
+                if goal {
+                    note_lit_use(inout tc, pid, expected);
+                    expected
+                } else {
+                    lv
+                }
             } else {
                 lv
             }
@@ -8622,12 +9085,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let dt = default_type(inout tc.types, expected);
         for i in 0..e.n {
             let sub = u64_at(in a.xs, e.a +% i);
-            // Rust's goal for an element: the expected element type only
-            // when it is a float or a tuple; integer literals settle later
-            // (`constrain_literals`). A 128-bit integer is the goal here
-            // too: it is two words, and not every tuple in a typed position
-            // is constrained afterwards, so a literal left at `i64` would
-            // lay the tuple out a word short.
+            // The goal for an element is the expected element type when it is a
+            // number, a tuple or an applied generic type, whose constructor takes
+            // its literals' types from it. Not every tuple in a typed position is
+            // constrained afterwards (`constrain_literals`), and a literal left at
+            // `i64` may be of the wrong width.
             let exp_i = if tc.types.kind(dt) == TyKind::Tuple && i < tc.types.arity(dt) {
                 let et = tc.types.arg(dt, i);
                 let float = tc.types.kind(et) == TyKind::Named
@@ -8642,8 +9104,18 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 let wide = tc.types.kind(et) == TyKind::Named
                     && (tc.types.name(et) == tc.world.k.u128_
                         || tc.types.name(et) == tc.world.k.i128_);
+                let applied = tc.types.kind(et) == TyKind::Named
+                    && tc.types.arity(et) > 0
+                    && !unresolved(in tc.types, et);
+                // A computed number keeps the type of its operands: the index
+                // of `xs[at % n] = v` is no `u64`.
+                let int = is_int_ty(in tc, et)
+                    && !tc.rust_literals
+                    && is_int_lit_expr(in tc, in a, sub);
                 if float
+                    || int
                     || wide
+                    || applied
                     || tc.types.kind(et) == TyKind::Tuple
                     || tc.types.kind(et) == TyKind::Fn
                     || bare_ctor
@@ -8866,7 +9338,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 note_int_mismatch(inout tc, lt, rt, e);
             }
             tc.bool_ty
-        } else if tc.types.kind(expected) == TyKind::Infer
+        } else if (tc.types.kind(expected) == TyKind::Infer || is_int_ty(in tc, expected))
             && !shift
             && is_num_lit_expr(in tc, in a, e.b)
             && !is_num_lit_expr(in tc, in a, e.c)
@@ -8889,6 +9361,14 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             note_int_mismatch(inout tc, lt, rt, e);
             if tc.types.kind(lt) == TyKind::Infer {
                 rt
+            } else if lt != rt
+                && is_int_lit_expr(in tc, in a, e.b)
+                && is_int_lit_expr(in tc, in a, e.c)
+            {
+                let kind = wider_default(in tc, lt, rt);
+                constrain_literals(inout tc, in a, e.b, kind);
+                constrain_literals(inout tc, in a, e.c, kind);
+                kind
             } else {
                 lt
             }
@@ -8996,12 +9476,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             if is_let != 0 {
                 match a.pts.try_get(pt) {
                     Option::Some(pv) => {
-                        if pv.kind != Pat::Literal
-                            && pv.kind != Pat::Constructor
-                            && pv.kind != Pat::Range
-                            && pv.c > 0
-                        {
-                            let ann = n32(pv.c -% 1);
+                        let written = annotation_word(pv);
+                        if written > 0 {
+                            let ann = n32(written -% 1);
                             if tc.types.kind(ann) != TyKind::Infer {
                                 exp = region_annotation(inout tc, ann);
                                 annotated = true;
@@ -9273,7 +9750,11 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             // branch's integer kind wins.
             let then_lit = is_int_lit_expr(in tc, in a, e.b);
             let then_tuple_lit = tuple_has_int_lit(in tc, in a, e.b);
-            let exp_e = if tt == tc.never_ty || then_lit || then_tuple_lit {
+            let exp_e = if tt == tc.never_ty
+                || then_lit
+                || then_tuple_lit
+                || is_settled(in tc, expected)
+            {
                 expected
             } else {
                 tt
@@ -9287,6 +9768,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 et
             } else if then_lit && !is_int_lit_expr(in tc, in a, e.c) && is_int_ty(in tc, et) {
                 et
+            } else if then_lit && et != tt {
+                wider_default(in tc, tt, et)
             } else if then_tuple_lit {
                 // A diverging `else` leaves the literals to the context
                 // (`(DECL_USE, Missing)` against a written `(u64, u8)`).
@@ -9310,7 +9793,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         }
         let previous_subject = tc.sequence_match_subject;
         tc.sequence_match_subject = e.a;
-        let vt = check_expr(inout tc, in a, e.a, tc.infer_ty);
+        let subject_goal = matched_hint(inout tc, in a, e);
+        let vt = check_expr(inout tc, in a, e.a, subject_goal);
+        let opens = builds_value(in a, e.a);
         tc.sequence_match_subject = previous_subject;
         let node = tc.types.node(vt);
         let boxed = tc.world.box_active
@@ -9333,12 +9818,15 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
         let mut res = tc.never_ty;
         // Whether `res` is a literal arm's, which a typed arm overrides.
         let mut res_lit = false;
+        // Whether it is a tuple that holds one.
         let mut res_tuple_lit = false;
         // Each arm's body and type, and the arm `res` came from.
         let mut bodies = take_vector[u64](inout tc.types.work.words);
         let mut tys = take_vector[u32](inout tc.types.work.ids);
         let mut res_arm: u64 = NONE64;
         let mut bindings = ChunkSeq::new[Binding]();
+        // The open names that arms give back.
+        let mut given = ChunkSeq::new[u64]();
         for i in 0..e.n {
             let pt = a.match_pattern(e, i);
             let body = a.match_body(e, i);
@@ -9366,6 +9854,9 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 pop_scope(inout tc);
                 continue;
             }
+            if opens {
+                open_matched(inout tc, in a, pt);
+            }
             bindings.clear();
             if (i +% 1) < e.n && a.match_body(e, i +% 1) == body {
                 for j in base..tc.env.len() {
@@ -9389,8 +9880,12 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 body
             };
-            let exp_b = if res == tc.never_ty || res_lit {
+            let exp_b = if res == tc.never_ty || res_lit || is_settled(in tc, expected) {
                 expected
+            } else if res_tuple_lit && !diverges_expr(in tc, in a, body) {
+                // An arm that leaves takes the whole type: a goal with holes
+                // would stand as its type and reach the match's.
+                without_literal_elements(inout tc, in a, u64_at(in bodies, res_arm), res)
             } else {
                 res
             };
@@ -9408,6 +9903,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 res = bt;
                 res_lit = false;
                 res_arm = bodies.len() -% 1;
+            } else if res_lit && body_lit && bt != res {
+                res = wider_default(in tc, res, bt);
             } else if res_tuple_lit && !tuple_lit && tc.types.kind(bt) == TyKind::Tuple {
                 // As for `if`: a typed tuple wins over a literal one.
                 res = bt;
@@ -9416,7 +9913,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             } else {
                 res = join_control_flow(inout tc, res, bt, a.ex(body));
             }
+            if opens && tc.lit_probe {
+                let value = a.ex(body);
+                if value.kind == X_NAME && open_pid(in tc, n32(value.a)) != NONE64 {
+                    given.push(open_pid(in tc, n32(value.a)));
+                }
+            }
             pop_scope(inout tc);
+        }
+        for pid in given.as_slice() {
+            note_lit_use(inout tc, pid, res);
         }
         if res_arm != NONE64 {
             res = join_tuple_arms(inout tc, in a, in bodies, in tys, res_arm, res);
@@ -9611,6 +10117,8 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                 if tc.loop_value == NONE32 || (!lit && tc.loop_value_lit) {
                     tc.loop_value = vt;
                     tc.loop_value_lit = lit;
+                } else if lit && tc.loop_value_lit {
+                    tc.loop_value = wider_default(in tc, tc.loop_value, vt);
                 } else {
                     // As for if and match, different exits can supply
                     // complementary type arguments. The loop local needs
@@ -9653,6 +10161,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
             || tc.types.kind(expected) == TyKind::Fn
             || inferred_copy_body(in tc, in a, e)
             || total_body_candidate(inout tc, in a, e)
+            || performing_candidate(in tc, in a, e, expected)
             || declared_row(in tc, in a, e, expected)
             || inferred_detfloat_body(in tc, in a, e, expected))
     {
@@ -9878,6 +10387,16 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                                 rt
                             };
                             let ot = check_owned_expr(inout tc, in a, oc.body, clause_expected);
+                            if literal_state && tc.lit_probe && oc.pattern_count != 0 {
+                                let last = oc.pattern_count -% 1;
+                                note_resumed_state(
+                                    inout tc,
+                                    in a,
+                                    u64_at(in a.xs, oc.pattern_start +% last),
+                                    oc.body,
+                                    h.state_pattern,
+                                );
+                            }
                             pop_scope(inout tc);
                             if open_output && ot != rt && is_int_ty(in tc, ot) {
                                 if settled == NONE32 && !is_int_lit_expr(in tc, in a, oc.body) {
@@ -9901,7 +10420,7 @@ fn check_expr_value(inout tc: Tc, in a: Ast, eid: u64, e: Ex, expected: u32) -> 
                     }
                 }
                 if settled != NONE32 {
-                    settle_clauses(inout tc, in a, h, rt, settled, returned != NONE64);
+                    settle_clauses(inout tc, in a, h, rt, settled, returned);
                     rt = settled;
                 }
                 // A handler may construct complementary variants in its
@@ -11659,6 +12178,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        closure_row: tc_closure_row,
+        closure_handlers: tc_closure_handlers,
         pulse_child: tc_pulse_child,
         timer_scope: tc_timer_scope,
         region_active: tc_region_active,
@@ -11759,6 +12280,8 @@ fn copy_checked_rows(
         sugar_checked_calls: tc_sugar_checked_calls,
         sugar_ambient_row: tc_sugar_ambient_row,
         sugar_handler_row: tc_sugar_handler_row,
+        closure_row: tc_closure_row,
+        closure_handlers: tc_closure_handlers,
         pulse_child: tc_pulse_child,
         timer_scope: tc_timer_scope,
         region_active: tc_region_active,
@@ -13176,10 +13699,12 @@ fn trait_call_ext(
         e,
         ce,
         expected,
-        preset_self,
-        selected_conf,
-        preset_conf_recv,
-        applied,
+        CallPreset {
+            self_ty: preset_self,
+            application: applied,
+            conf: selected_conf,
+            conf_recv: preset_conf_recv,
+        },
     ))
 }
 

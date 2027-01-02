@@ -670,3 +670,135 @@ pub fn parse_progress_metadata(in m: Slice[u8], expected_tag_hex_len: u64) -> (u
     }
     (epoch, val_start, val_len)
 }
+
+test {
+    @derive(Arbitrary)
+    copy struct Change {
+        source_lsn: u64,
+        event_ts_ms: i64,
+        z_weight: i64,
+        partition_id: u32,
+        schema_id: u16,
+        flags: u16,
+    }
+
+    @fuzz_prop(cases = 200)
+    fn prop_a_change_record_returns(change: Change, in row: ChunkSeq[i64]) -> bool {
+        let bytes = encode_cdc_value(
+            change.source_lsn,
+            change.event_ts_ms,
+            change.z_weight,
+            widen_u64(change.partition_id),
+            widen_u64(widen_u32(change.schema_id)),
+            widen_u64(widen_u32(change.flags)),
+            in row,
+        );
+        let mut sent = ChunkSeq::new[i64]();
+        sent.push(wrapping_i64(change.source_lsn));
+        sent.push(change.event_ts_ms);
+        sent.push(change.z_weight);
+        sent.push(widen_i64(change.partition_id));
+        sent.push(widen_i64(change.schema_id));
+        sent.push(widen_i64(change.flags));
+        sent.extend(in row);
+        handle Fail[CdcErr] in {
+            decode_group_record(in bytes, row.len()) == sent
+        } with {
+            return same => same,
+            raise(_, _) => false,
+        }
+    }
+
+    @fuzz_prop(cases = 200)
+    fn prop_a_position_returns(lsn: u64, in damage: ChunkSeq[u8]) -> bool {
+        let mut text = format_input_metadata(lsn);
+        let read = handle Fail[CdcErr] in {
+            parse_input_metadata_bytes(in text) == lsn
+        } with {
+            return same => same,
+            raise(_, _) => false,
+        };
+        // More digits either do not fit or stand for the longer number.
+        let mut digits: u64 = 0;
+        for byte in damage {
+            text.push(ASCII_ZERO +% byte % 10);
+            digits = digits +% 1;
+        }
+        let longer = handle Fail[CdcErr] in {
+            digits == 0 || lsn == 0 || parse_input_metadata_bytes(in text) > lsn
+        } with {
+            return more => more,
+            raise(_, _) => digits != 0,
+        };
+        read && longer
+    }
+
+    // The partition of `key`, or `parts` where there is none.
+    fn partition(key: i64, parts: u64) -> u64 {
+        handle Fail[CdcErr] in {
+            let (_, p) = output_div_rem(splitmix64_hash(key), parts);
+            p
+        } with {
+            return p => p,
+            raise(_, _) => parts,
+        }
+    }
+
+    // Every row is planned once, in its key's partition and in its order
+    // there, and no batch is longer than the limit or left open.
+    @fuzz_prop(cases = 100)
+    fn prop_a_plan_places_every_row_once(
+        in keys: ChunkSeq[(i64, i64)],
+        spread: u8,
+        limit: u8,
+    ) -> bool {
+        let width: u64 = 2;
+        let parts = widen_u64(spread % 7) +% 1;
+        let batch_limit = widen_u64(limit % 5) +% 1;
+        let mut cells = ChunkSeq::new[i64]();
+        for (first, key) in keys {
+            cells.push(first);
+            cells.push(key);
+            cells.push(1);
+        }
+        let planned = handle Fail[CdcErr] in {
+            output_plan(in cells, width, 1, parts, batch_limit)
+        } with {
+            return plan => plan,
+            raise(_, _) => ChunkSeq::new[u64](),
+        };
+        if planned.len() != parts +% keys.len() {
+            return false;
+        }
+        let mut at = parts;
+        for p in 0..parts {
+            let end = parts +% word(in planned, p);
+            if end < at || end > planned.len() {
+                return false;
+            }
+            let mut next_row: u64 = 0;
+            let mut batch: u64 = 0;
+            while at < end {
+                let entry = word(in planned, at);
+                let row = entry >> ROW_SHIFT;
+                if row < next_row
+                    || row >= keys.len()
+                    || partition(cell(in cells, row *% (width +% 1) +% 1), parts) != p
+                {
+                    return false;
+                }
+                next_row = row +% 1;
+                batch = batch +% 1;
+                at = at +% 1;
+                let last = (entry & BATCH_END) != 0;
+                if batch > batch_limit || last != (batch == batch_limit || at == end) {
+                    return false;
+                }
+                if last {
+                    batch = 0;
+                }
+            }
+        }
+        at == planned.len()
+    }
+}

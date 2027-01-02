@@ -1,0 +1,266 @@
+// The state-space tier. Tempest's explorer visits the states of the cluster
+// breadth first. A state is kept as the choices that lead to it, and rebuilt by
+// running them again on new replicas, since the node's state cannot be copied.
+// Two sequences whose replicas saw the same requests, with the same messages in
+// flight, are one state.
+use self::world::{
+    Budget,
+    Choice,
+    Disks,
+    Numbered,
+    Violation,
+    World,
+    enabled,
+    fingerprint,
+    take,
+    world,
+};
+use @vesper-test/tempest::explore::{
+    Action,
+    Config,
+    DEFAULT_FAIR_BUDGET,
+    ExploreVerdict,
+    Explorer,
+    Limits,
+    Properties,
+    space,
+};
+
+// The table of fingerprints: a power of two of slots, a few times the states
+// it holds, so a lookup probes by masking.
+const SLOTS_PER_STATE: u64 = 4;
+// The replicas in the prelude of a committed start.
+const LEADER: u64 = 0;
+const FIRST_FOLLOWER: u64 = 1;
+const SECOND_FOLLOWER: u64 = 2;
+
+// Where a search starts: on empty replicas, or after the first one has been
+// elected and its first entry committed, so that the faults and elections that
+// follow a commit are within the search's depth.
+pub copy enum Start {
+    Empty,
+    Committed,
+}
+
+// How a state was first reached.
+copy struct Reached {
+    fingerprint: u64,
+    parent: u64,
+    choice: u64,
+}
+
+affine struct States {
+    all: ChunkSeq[Reached],
+    // Open addressing: a state's number plus one, or zero.
+    slots: ChunkSeq[u64],
+}
+
+pub affine struct Explored {
+    // The kind of the first violation, and the choices that led to it.
+    pub violation: Option[Violation],
+    pub witness: ChunkSeq[Choice],
+    // False when the explorer found a problem with the search itself.
+    pub sound: bool,
+    pub states: u64,
+    pub transitions: u64,
+    // Transitions that committed an entry.
+    pub commits: u64,
+}
+
+fn states_for(limit: u64) -> States {
+    let mut size: u64 = 1;
+    while size < limit *% SLOTS_PER_STATE {
+        size = size *% 2;
+    }
+    let mut slots = ChunkSeq::new[u64]();
+    slots.resize(size, 0);
+    States { all: ChunkSeq::new[Reached](), slots }
+}
+
+// The number of the state with this fingerprint, adding it when it is new and
+// there is room. `limit` when there is none.
+fn intern(inout s.{all, slots}: States, entry: Reached, limit: u64) -> u64 {
+    let mask = s.slots.len() -% 1;
+    let mut at = entry.fingerprint & mask;
+    loop {
+        let held = s.slots.try_get(at).unwrap_or(0);
+        if held == 0 {
+            break;
+        }
+        let number = held -% 1;
+        if let Option::Some(old) = s.all.try_get(number) {
+            if old.fingerprint == entry.fingerprint {
+                return number;
+            }
+        }
+        at = (at +% 1) & mask;
+    }
+    let number = s.all.len();
+    if number >= limit {
+        return limit;
+    }
+    s.all.push(entry);
+    let _ = s.slots.try_set(at, number +% 1);
+    number
+}
+
+// The choice ids that lead from the start to state `number`, latest first.
+fn path_to(in s: States, number: u64) -> ChunkSeq[u64] {
+    let mut ids = ChunkSeq::new[u64]();
+    let mut at = number;
+    while at != 0 {
+        let Option::Some(entry) = s.all.try_get(at) else {
+            break;
+        };
+        ids.push(entry.choice);
+        at = entry.parent;
+    }
+    ids
+}
+
+fn find(in choices: Slice[Numbered], id: u64) -> Option[Numbered] {
+    for c in choices {
+        if c.id == id {
+            return Option::Some(c);
+        }
+    }
+    Option::None
+}
+
+// Delivers messages, oldest slot first, until none is in flight.
+fn settle(inout w: World) eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    while w.in_flight_count() > 0 && w.violation.is_none() {
+        take(inout w, Choice::Deliver(0));
+    }
+}
+
+fn prepared(start: Start, disks: Disks) -> World eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let mut w = world(disks);
+    if start == Start::Committed {
+        take(inout w, Choice::Campaign(LEADER));
+        settle(inout w);
+        take(inout w, Choice::Propose(LEADER));
+        take(inout w, Choice::Replicate(LEADER, FIRST_FOLLOWER));
+        take(inout w, Choice::Replicate(LEADER, SECOND_FOLLOWER));
+        settle(inout w);
+    }
+    w
+}
+
+// Replicas at the start, taken along `path`, which is latest first.
+fn rebuild(in path: Slice[u64], start: Start, budget: Budget, disks: Disks) -> World
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let mut w = prepared(start, disks);
+    let mut left = path.len();
+    while left > 0 {
+        left = left -% 1;
+        let choices = enabled(in w, budget);
+        if let Option::Some(c) = find(in choices.as_slice(), path.try_get(left).unwrap_or(0)) {
+            take(inout w, c.choice);
+        }
+    }
+    w
+}
+
+// The choices of `path`, which is latest first, in the order they were taken,
+// followed by `last`.
+fn witness(
+    in path: Slice[u64],
+    last: Choice,
+    start: Start,
+    budget: Budget,
+    disks: Disks,
+) -> ChunkSeq[Choice] eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let mut taken = ChunkSeq::new[Choice]();
+    let mut w = prepared(start, disks);
+    let mut left = path.len();
+    while left > 0 {
+        left = left -% 1;
+        let choices = enabled(in w, budget);
+        if let Option::Some(c) = find(in choices.as_slice(), path.try_get(left).unwrap_or(0)) {
+            taken.push(c.choice);
+            take(inout w, c.choice);
+        }
+    }
+    taken.push(last);
+    taken
+}
+
+pub fn explore_cluster(from_start: Start, budget: Budget, disks: Disks, limits: Limits) -> Explored
+    eff [Ffi[durable_os], Ffi[QuarryOs]] {
+    let config = Config {
+        limits,
+        order: Explorer::Bfs,
+        recurrent: false,
+        fair_budget: DEFAULT_FAIR_BUDGET,
+    };
+    let mut search = space[u64](config);
+    let mut states = states_for(limits.max_states);
+    let mut found = Explored {
+        violation: Option::None,
+        witness: ChunkSeq::new[Choice](),
+        sound: true,
+        states: 0,
+        transitions: 0,
+        commits: 0,
+    };
+    let root = prepared(from_start, disks);
+    let print = fingerprint(in root);
+    let start = intern(
+        inout states,
+        Reached { fingerprint: print, parent: 0, choice: 0 },
+        limits.max_states,
+    );
+    search.initial(
+        0,
+        start,
+        print,
+        Properties { always: true, sometimes: false, eventually_fair: true },
+    );
+    loop {
+        let Option::Some(from) = search.next() else {
+            break;
+        };
+        let path = path_to(in states, from.value);
+        let here = rebuild(in path.as_slice(), from_start, budget, disks);
+        let choices = enabled(in here, budget);
+        for c in choices.as_slice() {
+            let mut next = rebuild(in path.as_slice(), from_start, budget, disks);
+            let commits = next.seen.commits;
+            take(inout next, c.choice);
+            found.transitions = found.transitions +% 1;
+            if next.seen.commits > commits {
+                found.commits = found.commits +% 1;
+            }
+            let digest = fingerprint(in next);
+            let number = intern(
+                inout states,
+                Reached { fingerprint: digest, parent: from.value, choice: c.id },
+                limits.max_states,
+            );
+            let properties = Properties {
+                always: next.violation.is_none(),
+                sometimes: next.seen.commits > 0,
+                eventually_fair: true,
+            };
+            if next.violation.is_some() && found.violation.is_none() {
+                found.violation = next.violation;
+                found.witness = witness(in path.as_slice(), c.choice, from_start, budget, disks);
+            }
+            search.transition(
+                from,
+                Action { id: c.id, fairness: Option::None },
+                number,
+                digest,
+                properties,
+            );
+        }
+    }
+    found.states = states.all.len();
+    found.sound = match search.verdict() {
+        ExploreVerdict::Complete(_) | ExploreVerdict::UnknownLimit => found.violation.is_none(),
+        ExploreVerdict::Unsafe(_) => found.violation.is_some(),
+        _ => false,
+    };
+    found
+}

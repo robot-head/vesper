@@ -1,0 +1,150 @@
+// Chorus's durable log on a Nightmare disk. The log writes, syncs and recovers
+// its own files while a sync fails or the power cuts, and every entry it
+// synced has to come back.
+use @vesper-std/sugar::guard;
+use @vesper/chorus-durable::{
+    DurableLog,
+    Entry,
+    LOG_FILE,
+    Opened,
+    append,
+    last_index,
+    nightmare_disk_cut_append,
+    nightmare_disk_fail_dir_sync,
+    nightmare_disk_fail_sync,
+    nightmare_disk_of,
+    nightmare_disk_power_cut,
+    open_nightmare,
+    set_term_vote,
+    sim_reopen,
+    sync,
+};
+use @vesper/nightmare::{FsyncEioPolicy, PowerCut, new};
+
+const MAX_PAGES: u64 = 64;
+const MAX_INODES: u64 = 8;
+// The entries synced before the fault.
+const SYNCED: u64 = 3;
+const FIRST_TERM: u64 = 1;
+const SECOND_TERM: u64 = 2;
+// A cut that keeps no whole sector and this many bytes of the page.
+const TORN_BYTES: u16 = 10;
+const FIRST_SECTOR: u8 = 1;
+
+fn entries(count: u64) -> ChunkSeq[Entry] {
+    let mut made = ChunkSeq::new[Entry]();
+    for i in 0..count {
+        made.push(Entry { term: FIRST_TERM, cmd: i });
+    }
+    made
+}
+
+// Memory pressure, a power cut and a restart. False when recovery refuses.
+fn restart(inout log: DurableLog) -> bool eff [Ffi[durable_os]] {
+    nightmare_disk_power_cut(inout log.disk.nightmare);
+    match sim_reopen(inout log) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+fn fresh(policy: FsyncEioPolicy) -> Option[Opened] eff [Ffi[durable_os]] {
+    let fs = new(MAX_PAGES, MAX_INODES, policy);
+    match open_nightmare(sink nightmare_disk_of(sink fs)) {
+        Result::Ok(opened) => Option::Some(opened),
+        Result::Err(_) => Option::None,
+    }
+}
+
+// Appends and syncs `SYNCED` entries. False when the healthy disk refuses.
+fn fill(inout log: DurableLog) -> bool eff [Ffi[durable_os]] {
+    let first = entries(SYNCED);
+    if let Result::Err(_) = append(inout log, in first.as_slice()) {
+        return false;
+    }
+    match sync(inout log) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    }
+}
+
+// After a failed sync the log refuses further writes, so it never acknowledges
+// an entry whose page the cache has stopped tracking.
+fn survives_failed_sync(policy: FsyncEioPolicy) -> bool eff [Ffi[durable_os]] {
+    guard let Option::Some(opened) = fresh(policy) else {
+        return false;
+    };
+    let Opened { log: started, recovery: _ } = opened;
+    let mut log = started;
+    let one = entries(1);
+    if !fill(inout log) {
+        return false;
+    }
+    if let Result::Err(_) = append(inout log, in one.as_slice()) {
+        return false;
+    }
+    nightmare_disk_fail_sync(inout log.disk.nightmare, in LOG_FILE);
+    if let Result::Ok(_) = sync(inout log) {
+        return false;
+    }
+    if let Result::Ok(_) = sync(inout log) {
+        return false;
+    }
+    if let Result::Ok(_) = append(inout log, in one.as_slice()) {
+        return false;
+    }
+    restart(inout log) && last_index(in log) == SYNCED
+}
+
+fn survives_cut_append(cut: PowerCut) -> bool eff [Ffi[durable_os]] {
+    guard let Option::Some(opened) = fresh(FsyncEioPolicy::KeepClean) else {
+        return false;
+    };
+    let Opened { log: started, recovery: _ } = opened;
+    let mut log = started;
+    let one = entries(1);
+    if !fill(inout log) {
+        return false;
+    }
+    nightmare_disk_cut_append(inout log.disk.nightmare, in LOG_FILE, cut);
+    if let Result::Ok(_) = append(inout log, in one.as_slice()) {
+        return false;
+    }
+    // A cut after the write may keep the entry, which was never acknowledged.
+    restart(inout log) && last_index(in log) >= SYNCED && last_index(in log) <= SYNCED +% 1
+}
+
+test {
+    @test(tempest = Nightmare)
+    fn test_chorus_log_stops_after_a_failed_sync() -> bool eff [Ffi[durable_os]] {
+        survives_failed_sync(FsyncEioPolicy::KeepClean)
+            && survives_failed_sync(FsyncEioPolicy::RevertClean)
+    }
+
+    @test(tempest = Nightmare)
+    fn test_chorus_log_recovers_from_a_cut_append() -> bool eff [Ffi[durable_os]] {
+        survives_cut_append(PowerCut::PreApply)
+            && survives_cut_append(PowerCut::MidApply(0, TORN_BYTES))
+            && survives_cut_append(PowerCut::MidApply(FIRST_SECTOR, TORN_BYTES))
+            && survives_cut_append(PowerCut::PostApplyPreReturn)
+    }
+
+    // The new term is written beside the old one and renamed into place, so a
+    // failed directory sync leaves the old term.
+    @test(tempest = Nightmare)
+    fn test_chorus_term_survives_a_failed_directory_sync() -> bool eff [Ffi[durable_os]] {
+        guard let Option::Some(opened) = fresh(FsyncEioPolicy::KeepClean) else {
+            return false;
+        };
+        let Opened { log: started, recovery: _ } = opened;
+        let mut log = started;
+        if let Result::Err(_) = set_term_vote(inout log, FIRST_TERM, Option::None) {
+            return false;
+        }
+        nightmare_disk_fail_dir_sync(inout log.disk.nightmare);
+        if let Result::Ok(_) = set_term_vote(inout log, SECOND_TERM, Option::None) {
+            return false;
+        }
+        restart(inout log) && log.persisted.term == FIRST_TERM
+    }
+}

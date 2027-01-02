@@ -15,10 +15,12 @@ use self::ascii::{
     BYTE_TAB,
     BYTE_UPPER_A,
     BYTE_UPPER_F,
+    BYTE_UPPER_Z,
     BYTE_ZERO,
     DECIMAL,
     byte_at,
     eq_ignore_case,
+    find_byte,
     push_decimal,
 };
 use self::url::{HTTPS_PORT, MAX_PORT};
@@ -228,6 +230,18 @@ fn space(b: u8) -> bool {
     b == BYTE_SPACE || b == BYTE_TAB
 }
 
+// RFC 9110 field names are nonempty tokens; these are the token punctuation
+// bytes in addition to ASCII letters and decimal digits.
+const BYTE_LOWER_Z: u8 = 122;
+const FIELD_NAME_PUNCTUATION: Str = "!#$%&'*+-.^_`|~";
+
+fn field_name_byte(b: u8) -> bool {
+    (b >= BYTE_ZERO && b <= BYTE_NINE)
+        || (b >= BYTE_UPPER_A && b <= BYTE_UPPER_Z)
+        || (b >= BYTE_LOWER_A && b <= BYTE_LOWER_Z)
+        || find_byte(in FIELD_NAME_PUNCTUATION.as_bytes(), b, 0) < FIELD_NAME_PUNCTUATION.len()
+}
+
 fn header(
     inout d.{chunked, has_length, lines, phase, remaining}: HttpDecoder,
     in line: Slice[u8],
@@ -264,7 +278,7 @@ fn header(
         if b == BYTE_COLON {
             break;
         }
-        if b <= BYTE_SPACE || b >= BYTE_DEL {
+        if !field_name_byte(b) {
             return MALFORMED;
         }
         colon = colon +% 1;
@@ -441,4 +455,73 @@ pub fn http_feed(
         }
     }
     MORE
+}
+
+test {
+    const TEST_LIMIT: u64 = 64;
+    const TEST_SCRATCH: u64 = 256;
+
+    fn decode_reply(in reply: Str, split: u64) -> (u64, bool) {
+        let data = reply.as_bytes();
+        let mut d = http_decoder();
+        let mut scratch = ChunkSeq::new[u8]();
+        scratch.resize(TEST_SCRATCH, 0);
+        let mut body = ChunkSeq::new[u8]();
+        let mut tag = ChunkSeq::new[u8]();
+        let first = http_feed(
+            inout d,
+            inout scratch.as_slice_mut(),
+            in data[0..split],
+            TEST_LIMIT,
+            inout body,
+            inout tag,
+        );
+        let result = if first == MORE && split < data.len() {
+            http_feed(
+                inout d,
+                inout scratch.as_slice_mut(),
+                in data[split..data.len()],
+                TEST_LIMIT,
+                inout body,
+                inout tag,
+            )
+        } else {
+            first
+        };
+        (result, body.as_slice().eq(in "ok".as_bytes()))
+    }
+
+    fn test_http_field_names_are_tokens() -> bool {
+        let valid = "HTTP/1.1 200 OK\r\nX!#$%&'*+-.^_`|~0aZ: value\r\nContent-Length: 2\r\n\r\nok";
+        let malformed = "HTTP/1.1 200 OK\r\nX(Bad: v\r\nContent-Length: 2\r\n\r\nok";
+        for split in 1..(valid.len() +% 1) {
+            if decode_reply(in valid, split) != (COMPLETE, true) {
+                return false;
+            }
+        }
+        for split in 1..(malformed.len() +% 1) {
+            let (status, _) = decode_reply(in malformed, split);
+            if status != MALFORMED {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn test_http_trailer_names_are_tokens() -> bool {
+        let valid = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX!#$%&'*+-.^_`|~0aZ: v\r\n\r\n";
+        let malformed = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\nX/Bad: v\r\n\r\n";
+        for split in 1..(valid.len() +% 1) {
+            if decode_reply(in valid, split) != (COMPLETE, true) {
+                return false;
+            }
+        }
+        for split in 1..(malformed.len() +% 1) {
+            let (status, _) = decode_reply(in malformed, split);
+            if status != MALFORMED {
+                return false;
+            }
+        }
+        true
+    }
 }

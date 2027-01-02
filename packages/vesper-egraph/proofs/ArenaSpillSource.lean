@@ -386,7 +386,7 @@ def GraphResources (search : LocalSearch) (seed : Scalar.Seeds) (ptr : Ty) (stop
     Nat → UInt64 → U → Words → Body → SessionBuilder → Prop
   | 0, _, _, _, _, _ => True
   | n+1, i, names, w, body, b =>
-    let r := decodedLocal i stop ptr names w
+    let r := enterLocal body.blocks.size (decodedLocal i stop ptr names w)
     ∃ lanes,
       ((∀ j : Nat, j < body.snames.size → body.snames[j]? ≠ some («Words::next» w).1) →
         RegisterRoom b (lanes+1)) ∧
@@ -486,8 +486,8 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
     refine ⟨lanes,space,?_⟩
     intro answer installed
     obtain ⟨input,tail⟩ := step answer installed
-    let r := decodedLocal i stop ptr names w
-    have key : r.key = i := by unfold r decodedLocal; dsimp only; split <;> rfl
+    let r := enterLocal body.blocks.size (decodedLocal i stop ptr names w)
+    have key : r.key = i := by unfold r enterLocal decodedLocal; dsimp only; split <;> rfl
     have aligned : LocalWidths answer.body r.key.toNat := by
       rw [key]
       have binding := installed.binding
@@ -499,13 +499,13 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
         split
         · exact ⟨widths.vars,widths.addresses,widths.kinds⟩
         · exact widths
-    have ptrEq : r.ptr = ptr := by unfold r decodedLocal; dsimp only; split <;> rfl
+    have ptrEq : r.ptr = ptr := by unfold r enterLocal decodedLocal; dsimp only; split <;> rfl
     have bound : SpillSources answer.body answer.builder :=
       binding_spill_sources sources (by
         intro miss
         apply space
         have name : r.name = («Words::next» w).1 := by
-          unfold r decodedLocal; dsimp only; split <;> rfl
+          unfold r enterLocal decodedLocal; dsimp only; split <;> rfl
         rw [name] at miss
         exact miss) installed
     obtain ⟨out,next,growth,keeps,budget,q,run⟩ :=
@@ -527,6 +527,7 @@ theorem graph_resources (s : ParkSeeds) (search : LocalSearch) (seed : Scalar.Se
     have inc : (i+1).toNat = i.toNat+1 := by
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
     rw [key,← inc] at next
+    have blocks := local_blocks installed out (run q (Nat.le_refl _))
     exact ⟨out,q,run,ih _ _ _ _ _ preserved remaining (finish_widths _ _ r answer.slot answer.fresh next)
       (by rw [inc]; omega) (tail out q (run q (Nat.le_refl _)) budget) post
       (fun last more => done last (growth.chain more))⟩
@@ -543,7 +544,7 @@ theorem graph_locals_ready (s : ParkSeeds) (search : LocalSearch) (seed : Scalar
     ∃ state builder, SlotGrowth b stop.toNat builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
       state.snames.size ≤ body.snames.size + stop.toNat ∧
       ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
-        some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
+        some ((),state,builder,localPacket body.blocks.size ptr stop stop.toNat 0 names («Words::next» w).2) := by
   exact graph_locals search seed ptr names w body b scope small width _
     (graph_resources s search seed ptr _ _ 0 _ _ _ _ sources typed capacity empty (by simp) room _ (fun _ h => h))
 
@@ -558,7 +559,7 @@ theorem graph_locals_budget (s : ParkSeeds) (search : LocalSearch) (seed : Scala
     ∃ state builder, SlotGrowth b stop.toNat builder ∧ Scoped state ∧ state.svar.size ≤ body.svar.size + stop.toNat ∧
       state.snames.size ≤ body.snames.size + stop.toNat ∧
       ∃ bound, ∀ k ≥ bound, «Body::graph_locals$fuel» (m := Option) k body b ptr w names =
-        some ((),state,builder,localPacket ptr stop stop.toNat 0 names («Words::next» w).2) := by
+        some ((),state,builder,localPacket body.blocks.size ptr stop stop.toNat 0 names («Words::next» w).2) := by
   exact graph_locals_ready s search seed ptr names w body b scope empty sources typed capacity small width
     (initial_resources search seed ptr _ _ _ _ _ _ _ room)
 

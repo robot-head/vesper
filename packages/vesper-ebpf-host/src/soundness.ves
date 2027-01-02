@@ -1,0 +1,379 @@
+// The verifier against the interpreter: a program the verifier accepts runs
+// without a fault, whatever the packet holds.
+use self::asm::{Asm, AsmError, Label, asm_new};
+use self::env::env_new;
+use self::program::{Program, map_def};
+
+test {
+    use @vesper/ebpf::helpers::Helper;
+    use @vesper/ebpf::insn::{AluOp, AtomicOp, Endian, Insn, JmpOp, Operand, Size};
+    use @vesper/ebpf::program::{MapKind, ProgramType};
+    use @vesper/ebpf::verify::verify;
+
+    // The registers of a generated program: the first `SCALARS` hold numbers
+    // read from the packet, and the rest the pointers they are added to.
+    const SCALARS: u8 = 6;
+    const CTX: u8 = 6;
+    const VALUE: u8 = 7;
+    const DATA: u8 = 8;
+    const DATA_END: u8 = 9;
+    const FRAME: u8 = 10;
+    const PT_REGS_SIZE: u64 = 168;
+
+    // The packet bytes the prologue checks, and the size of the map's value.
+    const CHECKED_BYTES: i32 = 64;
+    const VALUE_BYTES: u64 = 48;
+    const STACK_BYTES: i16 = 64;
+    const KEY_SLOT: i16 = -72;
+    const SPILL_SLOT: i16 = -80;
+    const MAX_STEPS: u64 = 24;
+    const STEP_KINDS: u8 = 16;
+
+    @derive(Arbitrary)
+    copy struct Step {
+        kind: u8,
+        op: u8,
+        a: u8,
+        b: u8,
+        off: i16,
+        imm: i32,
+    }
+
+    fn size_of(n: u8) -> Size {
+        match n % 4 {
+            0 => Size::B,
+            1 => Size::H,
+            2 => Size::W,
+            _ => Size::DW,
+        }
+    }
+
+    fn alu_of(n: u8) -> AluOp {
+        match n % 18 {
+            0 => AluOp::Add,
+            1 => AluOp::Sub,
+            2 => AluOp::Mul,
+            3 => AluOp::Div,
+            4 => AluOp::SDiv,
+            5 => AluOp::Or,
+            6 => AluOp::And,
+            7 => AluOp::Lsh,
+            8 => AluOp::Rsh,
+            9 => AluOp::Neg,
+            10 => AluOp::Mod,
+            11 => AluOp::SMod,
+            12 => AluOp::Xor,
+            13 => AluOp::Mov,
+            14 => AluOp::MovSx(8),
+            15 => AluOp::MovSx(16),
+            16 => AluOp::MovSx(32),
+            _ => AluOp::Arsh,
+        }
+    }
+
+    fn jump_of(n: u8) -> JmpOp {
+        match n % 11 {
+            0 => JmpOp::Eq,
+            1 => JmpOp::Gt,
+            2 => JmpOp::Ge,
+            3 => JmpOp::Set,
+            4 => JmpOp::Ne,
+            5 => JmpOp::SGt,
+            6 => JmpOp::SGe,
+            7 => JmpOp::Lt,
+            8 => JmpOp::Le,
+            9 => JmpOp::SLt,
+            _ => JmpOp::SLe,
+        }
+    }
+
+    // A small number, one near a width's edge, or any.
+    fn number(pick: u8, n: i32) -> i32 {
+        match pick % 8 {
+            0 => n,
+            1 => 2147483647 -% (n & 7),
+            2 => -2147483648 +% (n & 7),
+            3 => 0 -% (n & 63),
+            _ => n & 63,
+        }
+    }
+
+    // The second operand of an operation: a scalar register or a number. A
+    // shift by a number stays below the width and a division is by no zero, as
+    // the verifier refuses either.
+    fn operand(s: Step, op: AluOp, wide: bool) -> Operand {
+        let n = number(s.b, s.imm);
+        match op {
+            AluOp::Neg => Operand::Imm(0),
+            AluOp::MovSx(_) => Operand::Reg(s.b % SCALARS),
+            AluOp::Lsh | AluOp::Rsh | AluOp::Arsh => if s.off & 1 == 0 {
+                Operand::Imm(n & (if wide { 63 } else { 31 }))
+            } else {
+                Operand::Reg(s.b % SCALARS)
+            },
+            AluOp::Div | AluOp::SDiv | AluOp::Mod | AluOp::SMod => if s.off & 1 == 0 {
+                Operand::Imm(if n == 0 { 3 } else { n })
+            } else {
+                Operand::Reg(s.b % SCALARS)
+            },
+            _ => if s.off & 1 == 0 {
+                Operand::Imm(n)
+            } else {
+                Operand::Reg(s.b % SCALARS)
+            },
+        }
+    }
+
+    // Keeps register `index` between 0 and 63, one of several ways, or leaves
+    // it as the steps before made it.
+    fn bound(inout asm: Asm, s: Step, index: u8, done: Label) {
+        let most = Operand::Imm(s.imm & 63);
+        match s.off & 7 {
+            0 => {},
+            1 => asm.alu64(AluOp::And, index, most),
+            2 => asm.jmp(JmpOp::Gt, index, most, done),
+            3 => asm.alu64(AluOp::Rsh, index, Operand::Imm(58)),
+            4 => {
+                asm.jmp(JmpOp::SGt, index, most, done);
+                asm.jmp(JmpOp::SLt, index, Operand::Imm(0), done);
+            },
+            5 => {
+                asm.jmp32(JmpOp::Ge, index, most, done);
+                asm.alu32(AluOp::Mov, index, Operand::Reg(index));
+            },
+            6 => asm.alu32(AluOp::Rsh, index, Operand::Imm(26)),
+            _ => {
+                asm.alu64(AluOp::Lsh, index, Operand::Imm(59));
+                asm.alu64(AluOp::Rsh, index, Operand::Imm(59));
+            },
+        }
+    }
+
+    // `base + scalar` into register 0, then an access through it.
+    fn access(inout asm: Asm, s: Step, base: u8, done: Label) {
+        let index = s.a % (SCALARS -% 1) +% 1;
+        bound(inout asm, s, index, done);
+        asm.mov64(0, Operand::Reg(base));
+        asm.add64(0, Operand::Reg(index));
+        touch(inout asm, s, 0, (s.off >> 3) & 15);
+    }
+
+    fn touch(inout asm: Asm, s: Step, ptr: u8, off: i16) {
+        let size = size_of(s.op);
+        let value = s.b % (SCALARS -% 1) +% 1;
+        match s.b % 4 {
+            0 => asm.stx(size, ptr, off, value),
+            1 => asm.st(size, ptr, off, s.imm),
+            _ => asm.insn(Insn::Ldx {
+                size,
+                dst: value,
+                src: ptr,
+                off,
+                sign_extend: s.imm & 7 == 0 && s.op % 4 != 3,
+            }),
+        }
+    }
+
+    fn emit(inout asm: Asm, s: Step, skip: Label, done: Label) {
+        let a = s.a % SCALARS;
+        match s.kind % STEP_KINDS {
+            0 | 1 | 2 | 3 | 4 => {
+                let op = alu_of(s.op);
+                let wide = s.a < 128;
+                // A sign extension within 32 bits moves less than 32.
+                let op = if !wide && s.op % 18 == 16 {
+                    AluOp::MovSx(8)
+                } else {
+                    op
+                };
+                if wide {
+                    asm.alu64(op, a, operand(s, op, true));
+                } else {
+                    asm.alu32(op, a, operand(s, op, false));
+                }
+            },
+            // A mask or a bound, which the accesses below need.
+            5 => asm.alu64(AluOp::And, a, Operand::Imm(s.imm & 63)),
+            6 | 7 => {
+                let n = Operand::Imm(number(s.b | 4, s.imm));
+                if s.op < 128 {
+                    asm.jmp(jump_of(s.op), a, n, done);
+                } else {
+                    asm.jmp32(jump_of(s.op), a, n, done);
+                }
+            },
+            8 | 9 => {
+                let other = if s.off & 1 == 0 {
+                    Operand::Reg(s.b % SCALARS)
+                } else {
+                    Operand::Imm(number(s.b, s.imm))
+                };
+                if s.op < 128 {
+                    asm.jmp(jump_of(s.op), a, other, skip);
+                } else {
+                    asm.jmp32(jump_of(s.op), a, other, skip);
+                }
+            },
+            10 | 11 => access(inout asm, s, VALUE, done),
+            12 => {
+                // The packet, behind a check of its own.
+                let index = s.a % (SCALARS -% 1) +% 1;
+                bound(inout asm, s, index, done);
+                asm.mov64(0, Operand::Reg(DATA));
+                asm.add64(0, Operand::Reg(index));
+                asm.mov64(1, Operand::Reg(0));
+                asm.add64(1, Operand::Imm(s.imm & 15));
+                asm.jmp(JmpOp::Gt, 1, Operand::Reg(DATA_END), done);
+                touch(inout asm, s, 0, s.off & 7);
+                asm.mov64(1, Operand::Imm(1));
+            },
+            13 => touch(inout asm, s, FRAME, 0 -% (s.off & 56) -% 8),
+            14 => {
+                asm.insn(Insn::Stx { size: Size::DW, dst: FRAME, src: VALUE, off: SPILL_SLOT });
+                asm.insn(Insn::Ldx {
+                    size: Size::DW,
+                    dst: 0,
+                    src: FRAME,
+                    off: SPILL_SLOT,
+                    sign_extend: false,
+                });
+                touch(inout asm, s, 0, s.off & 63);
+                asm.mov64(0, Operand::Imm(7));
+            },
+            _ => if s.b & 1 == 0 {
+                let kind = match s.op % 3 {
+                    0 => Endian::ToLe,
+                    1 => Endian::ToBe,
+                    _ => Endian::Swap,
+                };
+                asm.endian(
+                    kind,
+                    match s.imm & 3 {
+                        0 => 16,
+                        1 => 32,
+                        _ => 64
+                    },
+                    a,
+                );
+            } else {
+                let op = match s.op % 5 {
+                    0 => AtomicOp::Add { fetch: s.imm & 1 == 0 },
+                    1 => AtomicOp::Or { fetch: s.imm & 1 == 0 },
+                    2 => AtomicOp::And { fetch: s.imm & 1 == 0 },
+                    3 => AtomicOp::Xor { fetch: true },
+                    _ => AtomicOp::Xchg,
+                };
+                asm.insn(Insn::Atomic {
+                    size: if s.a & 1 == 0 { Size::W } else { Size::DW },
+                    op,
+                    dst: VALUE,
+                    src: a,
+                    off: s.off & 40,
+                });
+            },
+        }
+    }
+
+    // Reads the scalars from a checked packet and looks up the map's value,
+    // then takes the steps. A step's jump passes over the next few.
+    fn build(in steps: ChunkSeq[Step]) -> Program eff [Fail[AsmError]] {
+        let mut asm = asm_new();
+        let map = asm.map(in map_def("m", MapKind::ArrayMap, 4, VALUE_BYTES, 4));
+        let done = asm.label();
+        asm.mov64(CTX, Operand::Reg(1));
+        asm.st(Size::W, FRAME, KEY_SLOT, 1);
+        asm.ld_map(1, map);
+        asm.mov64(2, Operand::Reg(FRAME));
+        asm.add64(2, Operand::Imm(widen_i32(KEY_SLOT)));
+        asm.call(widen_i32(Helper::MapLookupElem));
+        asm.jmp(JmpOp::Eq, 0, Operand::Imm(0), done);
+        asm.mov64(VALUE, Operand::Reg(0));
+        asm.ldx(Size::W, DATA, CTX, 0);
+        asm.ldx(Size::W, DATA_END, CTX, 4);
+        asm.mov64(0, Operand::Reg(DATA));
+        asm.add64(0, Operand::Imm(CHECKED_BYTES));
+        asm.jmp(JmpOp::Gt, 0, Operand::Reg(DATA_END), done);
+        asm.ldx(Size::DW, 1, DATA, 0);
+        asm.ldx(Size::W, 2, DATA, 8);
+        asm.ldx(Size::B, 3, DATA, 12);
+        asm.ldx(Size::H, 4, DATA, 14);
+        asm.ldx(Size::DW, 5, DATA, 16);
+        asm.ldx(Size::B, 0, DATA, 24);
+        for k in 1i16..=STACK_BYTES / 8 {
+            asm.st(Size::DW, FRAME, 0 -% k *% 8, 0);
+        }
+        let mut open = ChunkSeq::new[u64]();
+        let mut labels = ChunkSeq::new[Label]();
+        let count = if steps.len() < MAX_STEPS {
+            steps.len()
+        } else {
+            MAX_STEPS
+        };
+        for i in 0..count {
+            let Option::Some(s) = steps.try_get(i) else {
+                break;
+            };
+            for k in 0..open.len() {
+                if open.try_get(k) == Option::Some(i) {
+                    match labels.try_get(k) {
+                        Option::Some(l) => asm.bind(l),
+                        Option::None => {},
+                    }
+                }
+            }
+            let skip = asm.label();
+            open.push(i +% 1 +% widen_u64(s.a >> 6));
+            labels.push(skip);
+            emit(inout asm, s, skip, done);
+        }
+        for k in 0..open.len() {
+            if open.try_get(k).unwrap_or(0) >= count {
+                match labels.try_get(k) {
+                    Option::Some(l) => asm.bind(l),
+                    Option::None => {},
+                }
+            }
+        }
+        asm.bind(done);
+        asm.mov64(0, Operand::Imm(2));
+        asm.exit();
+        asm.finish("fuzzed", ProgramType::Xdp)
+    }
+
+    fn built(in steps: ChunkSeq[Step]) -> Option[Program] {
+        handle Fail[AsmError] in {
+            build(in steps)
+        } with {
+            return p => Option::Some(p),
+            raise(_, _) => Option::None,
+        }
+    }
+
+    // A program that assembles and that the verifier accepts returns.
+    @fuzz_prop(cases = 200)
+    fn prop_an_accepted_program_does_not_fault(
+        in steps: ChunkSeq[Step],
+        in packet: ChunkSeq[u8],
+        long: u8,
+    ) -> bool {
+        let Option::Some(prog) = built(in steps) else {
+            return false;
+        };
+        let verdict = verify(in prog.base, wrapping_i64(PT_REGS_SIZE));
+        if !verdict.accepted {
+            return true;
+        }
+        let mut bytes = ChunkSeq::new[u8]();
+        for i in 0..wrapping_u64(CHECKED_BYTES) +% widen_u64(long & 63) {
+            bytes.push(packet.try_get(i).unwrap_or(if i & 1 == 0 { 255 } else { long }));
+        }
+        let mut env = env_new(in prog, PT_REGS_SIZE);
+        for _round in 0u64..2 {
+            match env.run_xdp(in prog, in bytes.as_slice()) {
+                Result::Ok(_) => {},
+                Result::Err(_) => return false,
+            }
+        }
+        true
+    }
+}
