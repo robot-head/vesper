@@ -5694,7 +5694,7 @@ pub fn format_items(
 // must never disappear into the rest. A single entry loses its braces.
 // Runs end at blank lines, comments or any non-private-import statement.
 // An attached comment, nested imports, `pub use` and `use model` stay put.
-// Syntax imports are not yet admitted by the compiler parser.
+// Syntax-domain imports have separate groups; formatting does not activate them.
 
 const CMP_EQUAL: u8 = 0;
 const CMP_LESS: u8 = 1;
@@ -5717,6 +5717,7 @@ struct Uses {
     last: ChunkSeq[u32],
     joined: ChunkSeq[u8],
     braced: ChunkSeq[u8],
+    syntax_import: ChunkSeq[u8],
     module_off: ChunkSeq[u32],
     module_len: ChunkSeq[u32],
     item_first: ChunkSeq[u32],
@@ -5735,6 +5736,7 @@ fn uses_new() -> Uses {
         last: ChunkSeq::new[u32](),
         joined: ChunkSeq::new[u8](),
         braced: ChunkSeq::new[u8](),
+        syntax_import: ChunkSeq::new[u8](),
         module_off: ChunkSeq::new[u32](),
         module_len: ChunkSeq::new[u32](),
         item_first: ChunkSeq::new[u32](),
@@ -5902,6 +5904,11 @@ fn compare_items(in u: Uses, x: u64, y: u64) -> u8 {
 }
 
 fn compare_modules(in u: Uses, x: u64, y: u64) -> u8 {
+    let xd = byte_at8(in u.syntax_import.as_slice(), x);
+    let yd = byte_at8(in u.syntax_import.as_slice(), y);
+    if xd != yd {
+        return if xd < yd { CMP_LESS } else { CMP_GREATER };
+    }
     compare_bytes(
         in u.arena.as_slice(),
         w32(in u.module_off.as_slice(), x),
@@ -5986,33 +5993,66 @@ fn record_use(
             return false;
         }
     }
+    // The contextual syntax-domain word is distinct from the module
+    // prefix. It participates in grouping/order, not path bytes.
+    let mut module_first: u64 = 0;
+    if m > 1 {
+        let head = w32(in sig.as_slice(), 0);
+        if tok_kind(in t, head) == K_LOWER
+            && text_is(in src, tok_start(in t, head), tok_end(in t, head), in "sugar".as_bytes())
+        {
+            let root = w32(in sig.as_slice(), 1);
+            let root_kind = tok_kind(in t, root);
+            if root_kind != K_AT
+                && root_kind != K_SELF_KW
+                && !(root_kind == K_LOWER
+                    && (text_is(
+                        in src,
+                        tok_start(in t, root),
+                        tok_end(in t, root),
+                        in "super".as_bytes()
+                    )
+                        || text_is(
+                            in src,
+                            tok_start(in t, root),
+                            tok_end(in t, root),
+                            in "sys".as_bytes()
+                        )))
+            {
+                return false;
+            }
+            module_first = 1;
+        }
+    }
     // The module prefix ends at the final `::` before the target.
     let mut found: Option[u64] = Option::None;
     if let Option::Some(open) = brace {
-        if close != Option::Some(m -% 1) || open < IMPORT_PREFIX_MIN {
+        if close != Option::Some(m -% 1) || open < IMPORT_PREFIX_MIN +% module_first {
             return false;
         }
         found = Option::Some(open -% 1);
     } else {
-        for j in 0..m {
+        for j in module_first..m {
             if tok_kind(in t, w32(in sig.as_slice(), j)) == K_COLON_COLON {
                 found = Option::Some(j);
             }
         }
     }
     let separator = match found {
-        Option::Some(j) if j != 0 && tok_kind(in t, w32(in sig.as_slice(), j)) == K_COLON_COLON =>
-            j,
+        Option::Some(j) if j > module_first
+            && tok_kind(in t, w32(in sig.as_slice(), j)) == K_COLON_COLON => j,
         _ => return false,
     };
     // A module path is written without spaces (`@a/b::c`); spaced tokens
     // (`@a/b c::`) are a syntax error that joining them would hide.
-    for j in 0..(separator +% 1) {
+    for j in module_first..(separator +% 1) {
         let here = w32(in sig.as_slice(), j);
-        if tok_kind(in t, here) == K_DOT_DOT {
+        if tok_kind(in t, here) == K_DOT_DOT
+            || (module_first != 0 && tok_kind(in t, here) == K_UPPER)
+        {
             return false;
         }
-        if j > 0 {
+        if j > module_first {
             let before = w32(in sig.as_slice(), j -% 1);
             if tok_end(in t, before) != tok_start(in t, here) {
                 return false;
@@ -6083,9 +6123,10 @@ fn record_use(
     }
     // Everything checks: copy the module path and the items.
     let module_at = u.arena.len();
-    for j in 0..separator {
+    for j in module_first..separator {
         let _ = arena_token(inout u.arena, in src, in t, w32(in sig.as_slice(), j));
     }
+    u.syntax_import.push(if module_first == 0 { 0 } else { 1 });
     u.module_off.push(wrapping_u32(module_at));
     u.module_len.push(wrapping_u32(u.arena.len() -% module_at));
     u.item_first.push(wrapping_u32(u.name_off.len()));
@@ -6348,7 +6389,11 @@ fn write_run(inout r#out: ChunkSeq[u8], in u: Uses, a: u64, b: u64, inout w.{ids
         }
         wrote = true;
         let module = w32(in u.module_off.as_slice(), lead);
-        r#out.extend("use ".as_bytes());
+        if byte_at8(in u.syntax_import.as_slice(), lead) == 0 {
+            r#out.extend("use ".as_bytes());
+        } else {
+            r#out.extend("use sugar ".as_bytes());
+        }
         r#out.extend(arena[module..(module +% w32(in u.module_len.as_slice(), lead))]);
         r#out.extend("::".as_bytes());
         if unique.len() == 1 {
@@ -7856,13 +7901,32 @@ test {
             )
             && normalized_imports_as(
                 in "use @a/b::x;\nuse sugar @a/b::..;\nuse @a/b::..;\n",
-                in "use @a/b::x;\nuse sugar @a/b::..;\nuse @a/b::..;\n",
+                in "use @a/b::{x, ..};\nuse sugar @a/b::..;\n",
+            )
+    }
+
+    fn test_syntax_import_normalization_keeps_domains_separate() -> bool {
+        normalized_imports_as(
+            in "use sugar @z/b::{..,};\nuse @a/b::omit;\nuse sugar @a/b::kw as chosen;\nuse @a/b::..;\nuse sugar @a/b::{omit as _, ..};\n",
+            in "use @a/b::{omit, ..};\nuse sugar @a/b::{kw as chosen, omit as _, ..};\nuse sugar @z/b::..;\n",
+        )
+            && normalized_imports_as(
+                in "use sugar self::m::..;\nuse self::m::{..};\nuse sugar self::m::kw;\nuse sugar super::..;\n",
+                in "use self::m::..;\nuse sugar self::m::{kw, ..};\nuse sugar super::..;\n",
+            )
+            && normalized_imports_as(
+                in "use sugar self::m::z;\n// attached\nuse sugar self::m::{y, x, ..};\npub use sugar self::m::{z, ..};\ntest { use sugar self::m::{z, y, ..}; }\n",
+                in "use sugar self::m::z;\n// attached\nuse sugar self::m::{y, x, ..};\npub use sugar self::m::{z, ..};\ntest { use sugar self::m::{z, y, ..}; }\n",
             )
     }
 
     fn test_rest_import_normalization_does_not_repair_invalid_grammar() -> bool {
         let bad = "use @a/b::a;\nuse @a/b::{.., x};\nuse @a/b::{x, .., ..};\nuse @a/b::{.. as x};\nuse @a/b::..::x;\nuse @a/b::_;\nuse @a/b::b;\n";
         normalized_imports_as(in bad, in bad)
+            && normalized_imports_as(
+                in "use sugar self::Color::..;\nuse sugar self::{.., kw};\nuse sugar missing::kw;\n",
+                in "use sugar self::Color::..;\nuse sugar self::{.., kw};\nuse sugar missing::kw;\n",
+            )
     }
 
     fn test_view_elements_start_their_own_lines() -> bool {
