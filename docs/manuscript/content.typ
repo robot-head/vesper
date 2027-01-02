@@ -15327,8 +15327,6 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [A separate model pairs exports by position and checks target and layout metadata as well. Every old slot must pass. The check composes across releases and permits additional slots at the end.],
   [#_evidence("ExportCorrespondence", "Catalogue.ordered_signatures", "Catalogue.table_preserved", "Catalogue.lookups", "Catalogue.slot_client")],
   [For numbered slots, any sequence of known lookups retains its signatures, including repeated requests. The passing mode, field access bounds and client predicate hold for each matched slot. The caller supplies the metadata and the address limit.],
-  [#_evidence("LoomCorrespondence", "is_some_eq", "is_none_eq", "slot_entry", "entry_some", "entry_slot", "cx_entry", "fx_entry", "set_slot_size", "set_slot_read")],
-  [The emitted table reads return the entry a slot holds, absent past the end of the table. An emitted write inside the table changes the slot it selects and no other.],
   [#_evidence("LoomCorrespondence", "Step.before", "enter", "seed_step", "seeded", "done", "pop")],
   [At each queue boundary, the extracted executable equations and fuel companion advance to the same next state or return the exhausted queue.],
   [#_evidence("LoomCorrespondence", "visit", "visited", "bit_step", "next_parent")],
