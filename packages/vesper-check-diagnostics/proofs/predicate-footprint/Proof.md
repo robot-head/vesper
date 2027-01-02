@@ -70,11 +70,32 @@ recursive callbacks, including both full-state Result child calls.
 The returned state preserves loan path, owned locals, unpacking, marker,
 wide literals, proofs, declined, quiet, approximate, while_proof, and
 failure. Context, wires, kids, labels, and pending rows may change.
-Arbitrary recursive arena-prefix and descriptor-shape guarantees are not
-implied by this narrower custody theorem; the admitted ordinary row trace
-and publication lemmas explicitly require child shape and prefix evidence.
-A fuel exhaustion has no returned state. This is a proof of the selected
-source projection, not arbitrary source typing or runtime execution.
+The narrower custody theorem alone does not imply arena-prefix or
+descriptor-shape guarantees. A fuel exhaustion has no returned state.
+
+`ArenaFamilyPartJoin` establishes a separate actual general append-only
+arena theorem, `ArenaResult`, over the same four emitted finite-fuel
+producer families. It derives the returned wires, kids and labels as
+extensions of their input arrays for every returned state, including
+semantic refusal. The proof uses the original `intern`, `make_product`,
+Option/Result packing and recursive state callbacks; it keeps both
+full-state Result child responses and both restricted sequence tag
+responses. Pending rows are intentionally not included in this theorem.
+
+`ArenaRead` derives stability of old live wire, child and label reads
+against the actual append-only arena, including the original kind-gated
+`kid` reader. Old index bounds are explicit; no out-of-bounds stability
+is claimed. `ArenaPack` and `ArenaJoint` derive exact selected successful
+Option, Result, sequence and enum terminal descriptors, ordered rows and
+restored pending prefixes under explicit pending balance, representable
+length and pool capacity guards. `ordinary_rows_next_actual` supplies
+the admitted ordinary iteration's child arena and custody facts directly
+from an actual child return using the two finite-fuel family theorems;
+it leaves exact child pending equality explicit alongside the actual
+healthy-child and finite scheduling conditions. General arbitrary
+recursive pending restoration and semantic descriptor shape are separate
+obligations. No arbitrary source typing, runtime equivalence or linked
+solver soundness is established by these state-footprint theorems.
 
 ## Source locks
 
@@ -270,6 +291,32 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `FreshFamilyPartSteps16.lean`
 - `FreshFamilyPartSteps17.lean`
 - `FreshFamilyPartJoin.lean`
+- `ArenaBase.lean`
+- `ArenaBind.lean`
+- `ArenaMulti.lean`
+- `ArenaFamilyPartSpec.lean`
+- `ArenaFamilyPartSteps0.lean`
+- `ArenaFamilyPartSteps1.lean`
+- `ArenaFamilyPartSteps2.lean`
+- `ArenaFamilyPartSteps3.lean`
+- `ArenaFamilyPartSteps4.lean`
+- `ArenaFamilyPartSteps5.lean`
+- `ArenaFamilyPartSteps6.lean`
+- `ArenaFamilyPartSteps7.lean`
+- `ArenaFamilyPartSteps8.lean`
+- `ArenaFamilyPartSteps9.lean`
+- `ArenaFamilyPartSteps10.lean`
+- `ArenaFamilyPartSteps11.lean`
+- `ArenaFamilyPartSteps12.lean`
+- `ArenaFamilyPartSteps13.lean`
+- `ArenaFamilyPartSteps14.lean`
+- `ArenaFamilyPartSteps15.lean`
+- `ArenaFamilyPartSteps16.lean`
+- `ArenaFamilyPartSteps17.lean`
+- `ArenaFamilyPartJoin.lean`
+- `ArenaRead.lean`
+- `ArenaPack.lean`
+- `ArenaJoint.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
