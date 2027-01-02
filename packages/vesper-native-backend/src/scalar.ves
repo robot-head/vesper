@@ -111,6 +111,7 @@ use self::x86_64::{
     is_xmm,
     move_constant,
     move_stack_pointer,
+    optional_register_bit,
     packed_integer_opcode,
     patch_forward_branch,
     patch_relative_branch,
@@ -1285,23 +1286,23 @@ fn assign_vector_homes(
             continue;
         }
         while candidate < VECTOR_HOME_CANDIDATES
-            && (taken & register_bit(vector_home_candidate(candidate))) != 0
+            && (taken & optional_register_bit(vector_home_candidate(candidate))) != 0
         {
             candidate = candidate +% 1;
         }
-        if candidate == VECTOR_HOME_CANDIDATES {
+        let Option::Some(register) = vector_home_candidate(candidate) else {
             break;
-        }
+        };
         let _ = frame.vector_offsets.try_set(frame.vector_registers.len(), offset);
-        frame.vector_registers.push(vector_home_candidate(candidate));
+        frame.vector_registers.push(register);
         candidate = candidate +% 1;
     }
     frame.vector_offsets.truncate(frame.vector_registers.len());
 }
 
-fn promoted_vector_home(in frame: FrameLayout, in record: Record) -> u8 {
+fn promoted_vector_home(in frame: FrameLayout, in record: Record) -> Option[u8] {
     if stack_slot(in record) != frame.home_slot {
-        return UNASSIGNED;
+        return Option::None;
     }
     let offset = stack_access_offset(in record);
     for k in 0..frame.vector_offsets.len() {
@@ -1310,13 +1311,10 @@ fn promoted_vector_home(in frame: FrameLayout, in record: Record) -> u8 {
             off = v;
         }
         if off == offset {
-            if let Option::Some(reg) = frame.vector_registers.try_get(k) {
-                return reg;
-            }
-            return UNASSIGNED;
+            return frame.vector_registers.try_get(k);
         }
     }
-    UNASSIGNED
+    Option::None
 }
 
 // Writes the vector homes to their frame cells around a call, which may change
@@ -1332,10 +1330,9 @@ fn preserve_vector_homes(
         home = s;
     }
     for k in 0..frame.vector_offsets.len() {
-        let mut reg = UNASSIGNED;
-        if let Option::Some(r) = frame.vector_registers.try_get(k) {
-            reg = r;
-        }
+        let Option::Some(reg) = frame.vector_registers.try_get(k) else {
+            continue;
+        };
         let mut voff: u64 = 0;
         if let Option::Some(v) = frame.vector_offsets.try_get(k) {
             voff = v;
@@ -1350,38 +1347,41 @@ fn preserve_vector_homes(
     }
 }
 
-pub fn vmctx_offset(in words: Slice[u64]) -> u64 {
+// Where the frame keeps the region context, if the program pins one.
+pub fn vmctx_offset(in words: Slice[u64]) -> Option[u64] {
     if (word_at(in words, ARGUMENT_COUNT) & PIN_VMCTX) == 0 {
-        return NO_VALUE;
+        return Option::None;
     }
     let slot = read_record(in words, 0);
     if slot.op != STACK_SLOT || slot.left == 0 || slot.left % SPILL_SLOT_BYTES != 0 {
-        return NO_VALUE;
+        return Option::None;
     }
-    slot.left -% SPILL_SLOT_BYTES
+    Option::Some(slot.left -% SPILL_SLOT_BYTES)
 }
 
-pub fn vmctx_access(in r: Record, offset: u64) -> bool {
-    offset != NO_VALUE
-        && ((r.op == STACK_LOAD && r.left == 0 && r.right == offset && r.extra == QWORD_BITS)
-            || (r.op == STACK_STORE_QWORD && r.right == 0 && r.extra == offset))
+pub fn vmctx_access(in r: Record, vmctx: Option[u64]) -> bool {
+    let Option::Some(offset) = vmctx else {
+        return false;
+    };
+    (r.op == STACK_LOAD && r.left == 0 && r.right == offset && r.extra == QWORD_BITS)
+        || (r.op == STACK_STORE_QWORD && r.right == 0 && r.extra == offset)
 }
 
-fn promoted_home(in frame: FrameLayout, in record: Record, vmctx: u64) -> u8 {
+fn promoted_home(in frame: FrameLayout, in record: Record, vmctx: Option[u64]) -> Option[u8] {
     if vmctx_access(in record, vmctx) {
-        return VMCTX_REGISTER;
+        return Option::Some(VMCTX_REGISTER);
     }
     let home = stack_access_offset(in record) / SPILL_SLOT_BYTES;
     if stack_slot(in record) != frame.home_slot || home >= frame.promoted {
-        return UNASSIGNED;
+        return Option::None;
     }
     let bit = register_bit(wrapping_u8(home));
     if (frame.gp_homes & bit) != 0 {
         home_register(home)
     } else if ((frame.single_homes | frame.double_homes) & bit) != 0 {
-        xmm_home_register(home)
+        Option::Some(xmm_home_register(home))
     } else {
-        UNASSIGNED
+        Option::None
     }
 }
 
@@ -2748,17 +2748,19 @@ fn computes_anywhere(op: u64) -> bool {
         || op == STACK_LOAD
 }
 
-fn gp_home_register(in frame: FrameLayout, in record: Record, vmctx: u64) -> u8 {
-    let reg = promoted_home(in frame, in record, vmctx);
+fn gp_home_register(in frame: FrameLayout, in record: Record, vmctx: Option[u64]) -> Option[u8] {
+    let Option::Some(reg) = promoted_home(in frame, in record, vmctx) else {
+        return Option::None;
+    };
     // The region context is live across blocks and calls. A temporary
     // used to install it must not take its register before the store.
-    if vmctx != NO_VALUE && reg == VMCTX_REGISTER {
-        return UNASSIGNED;
+    if vmctx.is_some() && reg == VMCTX_REGISTER {
+        return Option::None;
     }
-    if reg != UNASSIGNED && !is_xmm(reg) {
-        reg
+    if is_xmm(reg) {
+        Option::None
     } else {
-        UNASSIGNED
+        Option::Some(reg)
     }
 }
 
@@ -2767,13 +2769,13 @@ fn gp_home_mask(in frame: FrameLayout) -> u32 {
     let mut mask: u32 = 0;
     for home in 0..frame.promoted {
         if (frame.gp_homes & register_bit(wrapping_u8(home))) != 0 {
-            mask = mask | register_bit(home_register(home));
+            mask = mask | optional_register_bit(home_register(home));
         }
     }
     mask
 }
 
-// The home register each value lives in, UNASSIGNED for the others. A reload
+// The home register each value lives in, if any. A reload
 // takes its home's register when nothing stores to the home while the value
 // is read, and a value that a later store puts in a home is computed there
 // when the home's old contents are dead. Both leave nothing to move. A branch
@@ -2786,10 +2788,11 @@ fn pin_homes(
     count: u64,
     paired: bool,
     in frame: FrameLayout,
-) -> ChunkSeq[u8] {
+) -> ChunkSeq[Option[u8]] {
     let values = arguments +% count;
-    let mut pinned = ChunkSeq::with_capacity[u8](values);
-    pinned.resize(values, UNASSIGNED);
+    let mut pinned = ChunkSeq::with_capacity[Option[u8]](values);
+    let unpinned: Option[u8] = Option::None;
+    pinned.resize(values, unpinned);
     if frame.gp_homes == 0 {
         return pinned;
     }
@@ -2805,10 +2808,9 @@ fn pin_homes(
         if !is_stack_operation(record.op) {
             continue;
         }
-        let reg = gp_home_register(in frame, in record, vmctx);
-        if reg == UNASSIGNED {
+        let Option::Some(reg) = gp_home_register(in frame, in record, vmctx) else {
             continue;
-        }
+        };
         let code = widen_u64(reg);
         let _ = following.try_set(index, next_store.try_get(code).unwrap_or(count));
         if is_stack_store(record.op) {
@@ -2831,17 +2833,16 @@ fn pin_homes(
         if !is_stack_operation(record.op) {
             continue;
         }
-        let reg = gp_home_register(in frame, in record, vmctx);
-        if reg == UNASSIGNED {
+        let Option::Some(reg) = gp_home_register(in frame, in record, vmctx) else {
             continue;
-        }
+        };
         let code = widen_u64(reg);
         let value = arguments +% index;
         let after = following.try_get(index).unwrap_or(0);
         if record.op == STACK_LOAD {
             let last = last_read(in reads, value);
             if last != NEVER_READ && last < values && arguments +% after >= last {
-                let _ = pinned.try_set(value, reg);
+                let _ = pinned.try_set(value, Option::Some(reg));
                 if last > held.try_get(code).unwrap_or(0) {
                     let _ = held.try_set(code, last);
                 }
@@ -2858,8 +2859,9 @@ fn pin_homes(
                 || (live == source
                     && !(reads_right(in producer, paired)
                         && !can_reuse_right(producer.op)
-                        && pinned.try_get(producer.right).unwrap_or(UNASSIGNED) == reg));
-            if pinned.try_get(source).unwrap_or(UNASSIGNED) == UNASSIGNED
+                        && pinned_register(in pinned.as_slice(), producer.right)
+                            == Option::Some(reg)));
+            if pinned_register(in pinned.as_slice(), source).is_none()
                 && computes_anywhere(producer.op)
                 && accessed.try_get(code).unwrap_or(0) <= producer_index
                 && split <= producer_index
@@ -2867,13 +2869,21 @@ fn pin_homes(
                 && last < values
                 && arguments +% after >= last
             {
-                let _ = pinned.try_set(source, reg);
+                let _ = pinned.try_set(source, Option::Some(reg));
                 let _ = held.try_set(code, last);
             }
         }
         let _ = accessed.try_set(code, index);
     }
     pinned
+}
+
+// The home register `pin_homes` gave `value`.
+fn pinned_register(in pinned: Slice[Option[u8]], value: u64) -> Option[u8] {
+    match pinned.try_get(value) {
+        Option::Some(register) => register,
+        Option::None => Option::None,
+    }
 }
 
 fn assigned(in locations: Slice[Location], value: u64) -> Location {
@@ -2883,8 +2893,8 @@ fn assigned(in locations: Slice[Location], value: u64) -> Location {
     }
 }
 
-fn without_register(used: u32, register: u8) -> u32 {
-    used ^ (used & register_bit(register))
+fn without_register(used: u32, register: Option[u8]) -> u32 {
+    used ^ (used & optional_register_bit(register))
 }
 
 fn emits_instruction(in record: Record, result_live: bool, home_slot: u64) -> bool {
@@ -2906,11 +2916,14 @@ fn emits_instruction(in record: Record, result_live: bool, home_slot: u64) -> bo
             || has_no_result(op))
 }
 
-fn compatible_register(reg: u8, floating: bool) -> u8 {
+fn compatible_register(register: Option[u8], floating: bool) -> Option[u8] {
+    let Option::Some(reg) = register else {
+        return Option::None;
+    };
     if is_xmm(reg) == floating {
-        reg
+        Option::Some(reg)
     } else {
-        UNASSIGNED
+        Option::None
     }
 }
 
@@ -2922,17 +2935,17 @@ fn dying_register(
     operand: u64,
     current: u64,
     homes: u32,
-) -> u8 {
+) -> Option[u8] {
     if last_read(in reads.as_slice(), operand) != current {
-        return UNASSIGNED;
+        return Option::None;
     }
     match assigned(in locations.as_slice(), operand) {
         Location::Register(reg) => if (homes & register_bit(reg)) != 0 {
-            UNASSIGNED
+            Option::None
         } else {
-            reg
+            Option::Some(reg)
         },
-        _ => UNASSIGNED,
+        _ => Option::None,
     }
 }
 
@@ -2981,7 +2994,7 @@ fn spill_slot(
 }
 
 // The register of the wanted class among `held` whose value is read last,
-// when that is after `end`; UNASSIGNED when no value there outlives it.
+// when that is after `end`; none when no value there outlives it.
 // `holders` gives the value last put in each register.
 fn latest_read_register(
     in reads: Slice[u64],
@@ -2989,9 +3002,9 @@ fn latest_read_register(
     held: u32,
     floating: bool,
     end: u64,
-) -> u8 {
+) -> Option[u8] {
     let mut latest = end;
-    let mut found = UNASSIGNED;
+    let mut found: Option[u8] = Option::None;
     for code in 0..holders.len() {
         let reg = wrapping_u8(code);
         let mut holder = NO_VALUE;
@@ -3004,7 +3017,7 @@ fn latest_read_register(
         let last = last_read(in reads, holder);
         if last > latest {
             latest = last;
-            found = reg;
+            found = Option::Some(reg);
         }
     }
     found
@@ -3022,7 +3035,7 @@ fn allocate(
     paired: bool,
     spills: bool,
     windows_abi: bool,
-    in pinned: Slice[u8],
+    in pinned: Slice[Option[u8]],
     inout spill_ends: ChunkSeq[u64],
 ) -> Option[Allocation] {
     let mut locations = ChunkSeq::with_capacity[Location](arguments +% count);
@@ -3068,7 +3081,7 @@ fn allocate(
         reserved = reserved | scratch;
         callee_save_mask = callee_save_mask | scratch;
     }
-    if vmctx_offset(in words) != NO_VALUE {
+    if vmctx_offset(in words).is_some() {
         reserved = reserved | register_bit(VMCTX_REGISTER);
         callee_save_mask = callee_save_mask | register_bit(VMCTX_REGISTER);
     }
@@ -3076,18 +3089,14 @@ fn allocate(
     for home in 0..frame.promoted {
         let bit = register_bit(wrapping_u8(home));
         if (frame.gp_homes & bit) != 0 {
-            callee_save_mask = callee_save_mask | register_bit(home_register(home));
+            callee_save_mask = callee_save_mask | optional_register_bit(home_register(home));
         }
         if (xmm_homes & bit) != 0 {
             reserved = reserved | register_bit(xmm_home_register(home));
         }
     }
     for k in 0..frame.vector_registers.len() {
-        let mut vreg = UNASSIGNED;
-        if let Option::Some(r) = frame.vector_registers.try_get(k) {
-            vreg = r;
-        }
-        reserved = reserved | register_bit(vreg);
+        reserved = reserved | optional_register_bit(frame.vector_registers.try_get(k));
     }
     let mut used = reserved | callee_save_mask;
     let homes = gp_home_mask(in frame);
@@ -3118,12 +3127,12 @@ fn allocate(
     let mut next_call: u64 = 0;
     let reads_s = reads.as_slice();
     for argument in 0..arguments {
-        if argument < register_arguments {
-            let reg = if windows_abi {
-                win64_arg_register(argument)
-            } else {
-                arg_register(argument)
-            };
+        let incoming = if windows_abi {
+            win64_arg_register(argument)
+        } else {
+            arg_register(argument)
+        };
+        if let Option::Some(reg) = incoming {
             locations.push(Location::Register(reg));
             if last_read(in reads_s, argument) != NEVER_READ {
                 used = used | register_bit(reg);
@@ -3147,8 +3156,7 @@ fn allocate(
             locations.push(Location::NoHome);
             continue;
         }
-        let home = pinned.try_get(value).unwrap_or(UNASSIGNED);
-        if home != UNASSIGNED {
+        if let Option::Some(home) = pinned_register(in pinned, value) {
             // The home is saved for the whole function, so it needs no other
             // bookkeeping, and the operands that die here free their registers.
             if reads_left(in record) {
@@ -3182,20 +3190,21 @@ fn allocate(
                 );
             }
         }
+        let no_register: Option[u8] = Option::None;
         let left = if reads_left(in record) {
             dying_register(in reads, in locations, record.left, value, homes)
         } else {
-            UNASSIGNED
+            no_register
         };
         let right = if reads_right(in record, paired) {
             dying_register(in reads, in locations, record.right, value, homes)
         } else {
-            UNASSIGNED
+            no_register
         };
         let third = if reads_third(op) {
             dying_register(in reads, in locations, record.extra, value, homes)
         } else {
-            UNASSIGNED
+            no_register
         };
         let survivors = without_register(
             without_register(without_register(used, left), right),
@@ -3230,22 +3239,22 @@ fn allocate(
         let right = compatible_register(right, floating);
         let third = compatible_register(third, floating);
         let register = if op == FLOAT_ARGUMENT {
-            XMM0 +% wrapping_u8(record.left)
+            Option::Some(XMM0 +% wrapping_u8(record.left))
         } else if atomic && (used & register_bit(RAX)) == 0 {
-            RAX
-        } else if atomic && right != UNASSIGNED && right != left {
+            Option::Some(RAX)
+        } else if atomic && right.is_some() && right != left {
             right
         } else if (fixed || fp_call) && (survivors & register_bit(implicit_result)) == 0 {
-            implicit_result
-        } else if (op == SELECT || op == FLOAT_SELECT || is_min_max) && right != UNASSIGNED {
+            Option::Some(implicit_result)
+        } else if (op == SELECT || op == FLOAT_SELECT || is_min_max) && right.is_some() {
             right
-        } else if is_fused && left != UNASSIGNED {
+        } else if is_fused && left.is_some() {
             left
-        } else if third != UNASSIGNED {
+        } else if third.is_some() {
             third
-        } else if left != UNASSIGNED {
+        } else if left.is_some() {
             left
-        } else if right != UNASSIGNED && can_reuse_right(op) {
+        } else if right.is_some() && can_reuse_right(op) {
             right
         } else if floating {
             find_float_register(used)
@@ -3260,7 +3269,7 @@ fn allocate(
             } else {
                 false
             };
-            if fold_store || (register == UNASSIGNED && spills && cheap_immediate(record.left)) {
+            if fold_store || (register.is_none() && spills && cheap_immediate(record.left)) {
                 // Avoid a temporary when the next instruction can encode the value.
                 locations.push(Location::Rematerialized(record.left));
                 used = survivors;
@@ -3270,7 +3279,7 @@ fn allocate(
         // A load cannot be rematerialized after a call that might change
         // its source. Keep it in a nonvolatile register when available.
         // Advance this cursor only for loads; the tape is scanned once.
-        let mut preserved = UNASSIGNED;
+        let mut preserved: Option[u8] = Option::None;
         if op == LOAD && result_live {
             if next_call <= index {
                 next_call = index +% 1;
@@ -3283,9 +3292,9 @@ fn allocate(
             }
         }
         // The retry can use unused nonvolatile registers before spilling.
-        let register = if preserved != UNASSIGNED {
+        let register = if preserved.is_some() {
             preserved
-        } else if register == UNASSIGNED && spills && !floating && result_live {
+        } else if register.is_none() && spills && !floating && result_live {
             find_callee_saved_register(used)
         } else {
             register
@@ -3294,7 +3303,7 @@ fn allocate(
         // is the one to spill: a short-lived result then stays out of memory.
         // A pair call's second result takes none, because it lands before the
         // saved registers are restored.
-        let register = if register == UNASSIGNED
+        let register = if register.is_none()
             && spills
             && (!windows_abi || floating)
             && result_live
@@ -3311,9 +3320,9 @@ fn allocate(
                 floating,
                 end,
             );
-            if victim != UNASSIGNED {
+            if let Option::Some(spilled) = victim {
                 let mut holder = NO_VALUE;
-                if let Option::Some(v) = holders.try_get(widen_u64(victim)) {
+                if let Option::Some(v) = holders.try_get(widen_u64(spilled)) {
                     holder = v;
                 }
                 let Option::Some(offset) = spill_slot(
@@ -3335,7 +3344,7 @@ fn allocate(
         used = survivors;
         let location = if has_no_result(record.op) || ((call || fixed || atomic) && !result_live) {
             Location::NoHome
-        } else if register != UNASSIGNED {
+        } else if let Option::Some(register) = register {
             let bit = register_bit(register);
             if result_live {
                 used = used | bit;
@@ -3642,7 +3651,7 @@ fn call_register(index: u64, floating: bool) -> u8 {
     if floating {
         XMM0 +% wrapping_u8(index)
     } else {
-        arg_register(index)
+        arg_register(index).unwrap_or(UNASSIGNED)
     }
 }
 
@@ -3659,7 +3668,7 @@ fn call_destination(
             if argument.extra != 0 {
                 XMM0 +% wrapping_u8(index)
             } else {
-                win64_arg_register(index)
+                win64_arg_register(index).unwrap_or(UNASSIGNED)
             }
         },
     }
@@ -4785,7 +4794,7 @@ fn encode_block_pass(
         }
         let count = home.size / SPILL_SLOT_BYTES;
         // Windows keeps CFG homes on the stack until the encoder can save XMM homes.
-        let available = if vmctx == NO_VALUE {
+        let available = if vmctx.is_none() {
             HOME_REGISTERS
         } else {
             HOME_REGISTERS -% 1
@@ -4904,7 +4913,7 @@ fn encode_block_pass(
     let pinned = if labeled {
         pin_homes(in words, in reads.as_slice(), arguments, count, paired, in frame)
     } else {
-        ChunkSeq::new[u8]()
+        ChunkSeq::new[Option[u8]]()
     };
     let allocation = match allocate(
         in words,
@@ -5286,11 +5295,13 @@ fn encode_block_pass(
             } else {
                 promoted_home(in frame, in record, vmctx)
             };
-            if promoted != UNASSIGNED && vector {
-                let value = materialize_width(inout output, in source, promoted, VECTOR_BITS);
-                emit(inout output, in Instruction::Move(promoted, value));
-            } else if promoted != UNASSIGNED {
-                move_return(inout output, in source, promoted);
+            if let Option::Some(register) = promoted {
+                if vector {
+                    let value = materialize_width(inout output, in source, register, VECTOR_BITS);
+                    emit(inout output, in Instruction::Move(register, value));
+                } else {
+                    move_return(inout output, in source, register);
+                }
             } else {
                 let offset = match local_displacement(in frame, in record, allocation.local_frame) {
                     Option::Some(offset) => offset,
@@ -5469,8 +5480,8 @@ fn encode_block_pass(
             } else {
                 promoted_home(in frame, in record, vmctx)
             };
-            let instruction = if promoted != UNASSIGNED {
-                Instruction::Move(destination, promoted)
+            let instruction = if let Option::Some(register) = promoted {
+                Instruction::Move(destination, register)
             } else if record.op == STACK_LOAD
                 || record.op == FLOAT_STACK_LOAD
                 || record.op == VECTOR_STACK_LOAD
