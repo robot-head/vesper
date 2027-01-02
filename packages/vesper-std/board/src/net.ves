@@ -1,0 +1,971 @@
+//! UDP and TCP over the board's network device. `with_net` handles a
+//! service's `Net` effect: its datagram sockets, its listeners and the
+//! connections they accept, and the ARP that finds who to send a frame to.
+//! Making a connection and name resolution are unsupported.
+use @vesper-std/io::{
+    IoError,
+    addr_in_use,
+    invalid_input,
+    io_error,
+    timed_out,
+    unsupported,
+    would_block,
+};
+use @vesper-std/io::net::{
+    Net,
+    ShutdownHow,
+    SocketAddr,
+    TcpListener,
+    TcpStream,
+    UdpSocket,
+    addr_family_v4,
+    socket_addr_is_v4,
+    socket_addr_v4,
+    tcp_listener_consume,
+    tcp_listener_from_token,
+    tcp_stream_consume,
+    tcp_stream_from_token,
+    udp_socket_consume,
+    udp_socket_from_token,
+};
+use self::nanoseconds;
+use self::frame::{
+    ARP_REPLY,
+    ARP_REQUEST,
+    Arp,
+    BROADCAST_MAC,
+    PAYLOAD_LIMIT,
+    Parsed,
+    Segment as CarriedSegment,
+    Udp,
+    arp_frame,
+    parse,
+    tcp_frame,
+    udp_frame,
+};
+use self::nic::{Nic, open_nic, receive_frame, send_frame};
+use self::sys::board::{vesper_board_frequency, vesper_board_ticks};
+use self::tcp::{
+    Segment,
+    Tcp,
+    tcp_accept,
+    tcp_addresses,
+    tcp_close_listener,
+    tcp_finish,
+    tcp_listen,
+    tcp_listener_address,
+    tcp_listening,
+    tcp_new,
+    tcp_pending,
+    tcp_poll,
+    tcp_port_used,
+    tcp_read,
+    tcp_readable,
+    tcp_release,
+    tcp_segment,
+    tcp_unsettled,
+    tcp_writable,
+    tcp_write,
+};
+
+const ADDRESS_BITS: u64 = 32;
+const ADDRESS_MASK: u64 = 0xffff_ffff;
+const BROADCAST_IP: u64 = 0xffff_ffff;
+// Addresses from 127.0.0.0 to 127.255.255.255 name the image itself.
+const LOOPBACK_NETWORK: u64 = 127;
+const LOOPBACK_SHIFT: u32 = 24;
+const FIRST_EPHEMERAL_PORT: u64 = 49152;
+const LAST_PORT: u64 = 65535;
+const IDENTIFICATION_MASK: u64 = 0xffff;
+// A socket holds this many unread datagrams, and the next is dropped.
+const QUEUE_LIMIT: u64 = 16;
+const NEIGHBOR_LIMIT: u64 = 32;
+// A request for a hardware address is sent this many times, a second apart.
+const ARP_ATTEMPTS: u64 = 3;
+const NANOS_PER_MILLISECOND: u64 = 1_000_000;
+// The most segments sent before the next frame is taken.
+const SEGMENT_BURST: u64 = 64;
+// How long after the service returns its connections may take to deliver.
+const DRAIN_MILLISECONDS: i64 = 3000;
+
+/// The image's address on its network, the bits of it that name the network,
+/// and the gateway to the others.
+pub copy struct Interface {
+    pub address: SocketAddr,
+    pub prefix: u64,
+    pub gateway: SocketAddr,
+}
+
+/// The interface QEMU's user networking expects: 10.0.2.15/24 behind
+/// 10.0.2.2.
+pub fn user_network() -> Interface {
+    Interface {
+        address: socket_addr_v4(10, 0, 2, 15, 0),
+        prefix: 24,
+        gateway: socket_addr_v4(10, 0, 2, 2, 0),
+    }
+}
+
+struct Datagram {
+    source_ip: u64,
+    source_port: u64,
+    payload: ChunkSeq[u8],
+}
+
+// A socket, by its token. `inbox_at` is the next datagram to read.
+struct Socket {
+    open: bool,
+    address: u64,
+    port: u64,
+    connected: bool,
+    peer_ip: u64,
+    peer_port: u64,
+    nonblocking: bool,
+    inbox: ChunkSeq[Datagram],
+    inbox_at: u64,
+}
+
+copy struct Neighbor {
+    ip: u64,
+    mac: u64,
+}
+
+struct Stack {
+    nic: Option[Nic],
+    address: u64,
+    mask: u64,
+    gateway: u64,
+    ticks_per_second: u64,
+    sockets: ChunkSeq[Socket],
+    neighbors: ChunkSeq[Neighbor],
+    identification: u64,
+    tcp: Tcp,
+}
+
+fn address_mask(prefix: u64) -> u64 {
+    if prefix == 0 {
+        return 0;
+    }
+    let bits = if prefix < ADDRESS_BITS {
+        prefix
+    } else {
+        ADDRESS_BITS
+    };
+    wrapping_shl_u64(ADDRESS_MASK, wrapping_u32(ADDRESS_BITS -% bits)) & ADDRESS_MASK
+}
+
+fn new_stack(config: Interface) -> Stack eff [Ffi[VesperBoard]] {
+    Stack {
+        nic: open_nic(),
+        address: config.address.ip_lo,
+        mask: address_mask(config.prefix),
+        gateway: config.gateway.ip_lo,
+        ticks_per_second: vesper_board_frequency(),
+        sockets: ChunkSeq::new[Socket](),
+        neighbors: ChunkSeq::new[Neighbor](),
+        identification: 0,
+        tcp: tcp_new(),
+    }
+}
+
+fn endpoint(ip: u64, port: u64) -> SocketAddr {
+    SocketAddr {
+        family: addr_family_v4(),
+        port: wrapping_u16(port),
+        ip_hi: 0,
+        ip_lo: ip,
+        flowinfo: 0,
+        scope_id: 0,
+    }
+}
+
+fn is_loopback(ip: u64) -> bool {
+    (ip >> LOOPBACK_SHIFT) == LOOPBACK_NETWORK
+}
+
+fn neighbor(in stack: Stack, ip: u64) -> Option[u64] {
+    for i in 0..stack.neighbors.len() {
+        if let Option::Some(known) = stack.neighbors.try_get(i) {
+            if known.ip == ip {
+                return Option::Some(known.mac);
+            }
+        }
+    }
+    Option::None
+}
+
+// Remembers who `ip` is. A full table starts over.
+fn learn(inout neighbors: ChunkSeq[Neighbor], ip: u64, mac: u64) {
+    for i in 0..neighbors.len() {
+        if let Option::Some(known) = neighbors.try_get(i) {
+            if known.ip == ip {
+                let _set = neighbors.try_set(i, Neighbor { ip, mac });
+                return;
+            }
+        }
+    }
+    if neighbors.len() >= NEIGHBOR_LIMIT {
+        neighbors = ChunkSeq::new[Neighbor]();
+    }
+    neighbors.push(Neighbor { ip, mac });
+}
+
+// The socket that takes a datagram for `port` from `source_ip`'s
+// `source_port`.
+fn receiver(in stack: Stack, port: u64, source_ip: u64, source_port: u64) -> Option[u64] {
+    for i in 0..stack.sockets.len() {
+        if let Option::Some(socket) = stack.sockets.try_get(i) {
+            if socket.open
+                && socket.port == port
+                && (!socket.connected
+                    || (socket.peer_ip == source_ip && socket.peer_port == source_port))
+            {
+                return Option::Some(i);
+            }
+        }
+    }
+    Option::None
+}
+
+fn enqueue(inout stack: Stack, port: u64, source_ip: u64, source_port: u64, in payload: Slice[u8]) {
+    let Option::Some(index) = receiver(in stack, port, source_ip, source_port) else {
+        return;
+    };
+    if let Option::Some(socket) = stack.sockets.try_get_mut(index) {
+        if socket.inbox.len() -% socket.inbox_at < QUEUE_LIMIT {
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in payload);
+            socket.inbox.push(Datagram { source_ip, source_port, payload: bytes });
+        }
+    }
+}
+
+fn answer(inout neighbors: ChunkSeq[Neighbor], address: u64, inout nic: Nic, arp: Arp)
+    eff [Ffi[VesperBoard]] {
+    if arp.target_ip != address {
+        return;
+    }
+    learn(inout neighbors, arp.sender_ip, arp.sender_mac);
+    if arp.operation == ARP_REQUEST {
+        let reply = arp_frame(ARP_REPLY, nic.mac, address, arp.sender_mac, arp.sender_ip);
+        send_frame(inout nic, in reply.as_slice());
+    }
+}
+
+fn deliver(inout stack: Stack, udp: Udp, in frame: Slice[u8]) {
+    if udp.destination_ip != stack.address && udp.destination_ip != BROADCAST_IP {
+        return;
+    }
+    if (udp.source_ip & stack.mask) == (stack.address & stack.mask) {
+        learn(inout stack.neighbors, udp.source_ip, udp.source_mac);
+    }
+    let end = udp.start +% udp.length;
+    enqueue(
+        inout stack,
+        udp.destination_port,
+        udp.source_ip,
+        udp.source_port,
+        in frame[udp.start..end],
+    );
+}
+
+fn now(in stack: Stack) -> u64 eff [Ffi[VesperBoard]] {
+    nanoseconds(vesper_board_ticks(), stack.ticks_per_second)
+}
+
+// Gives a segment that arrived to its connection.
+fn accept_segment(inout stack: Stack, segment: CarriedSegment, in frame: Slice[u8])
+    eff [Ffi[VesperBoard]] {
+    if segment.destination_ip != stack.address {
+        return;
+    }
+    if (segment.source_ip & stack.mask) == (stack.address & stack.mask) {
+        learn(inout stack.neighbors, segment.source_ip, segment.source_mac);
+    }
+    let at = now(in stack);
+    let seed = vesper_board_ticks();
+    let address = stack.address;
+    let end = segment.start +% segment.length;
+    tcp_segment(
+        inout stack.tcp,
+        at,
+        seed,
+        address,
+        segment.source_ip,
+        in frame[segment.start..end],
+    );
+}
+
+// Takes one arrived frame. Whether there was one. Nothing it sends waits on
+// another frame.
+fn take_frame(inout stack: Stack) -> bool eff [Ffi[VesperBoard]] {
+    let Option::Some(nic) = stack.nic else {
+        return false;
+    };
+    let mut nic = nic;
+    let frame = match receive_frame(inout nic) {
+        Option::Some(arrived) => arrived,
+        Option::None => return false,
+    };
+    match parse(in frame.as_slice()) {
+        Parsed::ArpMessage(arp) => {
+            let address = stack.address;
+            answer(inout stack.neighbors, address, inout nic, arp)
+        },
+        Parsed::UdpMessage(udp) => deliver(inout stack, udp, in frame.as_slice()),
+        Parsed::TcpMessage(segment) => accept_segment(inout stack, segment, in frame.as_slice()),
+        Parsed::Ignored => (),
+    }
+    stack.nic = Option::Some(nic);
+    true
+}
+
+// The hardware address a datagram for `ip` is sent to: its own on this
+// network, the gateway's beyond it.
+fn next_hop(inout stack: Stack, ip: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
+    if ip == BROADCAST_IP {
+        return Option::Some(BROADCAST_MAC);
+    }
+    let hop = if (ip & stack.mask) == (stack.address & stack.mask) {
+        ip
+    } else {
+        stack.gateway
+    };
+    for _ in 0..ARP_ATTEMPTS {
+        if let Option::Some(mac) = neighbor(in stack, hop) {
+            return Option::Some(mac);
+        }
+        let Option::Some(nic) = stack.nic else {
+            return Option::None;
+        };
+        let mut nic = nic;
+        let request = arp_frame(ARP_REQUEST, nic.mac, stack.address, BROADCAST_MAC, hop);
+        send_frame(inout nic, in request.as_slice());
+        stack.nic = Option::Some(nic);
+        let started = vesper_board_ticks();
+        while vesper_board_ticks() -% started < stack.ticks_per_second {
+            let _arrived = take_frame(inout stack);
+            if let Option::Some(mac) = neighbor(in stack, hop) {
+                return Option::Some(mac);
+            }
+        }
+    }
+    Option::None
+}
+
+fn send_segment(inout stack: Stack, segment: Segment) eff [Ffi[VesperBoard]] {
+    let Option::Some(_) = stack.nic else {
+        return;
+    };
+    let Option::Some(mac) = next_hop(inout stack, segment.ip) else {
+        return;
+    };
+    let Option::Some(nic) = stack.nic else {
+        return;
+    };
+    let mut nic = nic;
+    stack.identification = (stack.identification +% 1) & IDENTIFICATION_MASK;
+    let route = CarriedSegment {
+        source_mac: nic.mac,
+        source_ip: stack.address,
+        destination_ip: segment.ip,
+        start: 0,
+        length: 0,
+    };
+    let frame = tcp_frame(route, mac, stack.identification, in segment.bytes.as_slice());
+    send_frame(inout nic, in frame.as_slice());
+    stack.nic = Option::Some(nic);
+}
+
+// Sends what the connections want sent, their timers run.
+fn send_due(inout stack: Stack) eff [Ffi[VesperBoard]] {
+    for _ in 0..SEGMENT_BURST {
+        let at = now(in stack);
+        match tcp_poll(inout stack.tcp, at) {
+            Option::Some(segment) => send_segment(inout stack, segment),
+            Option::None => break,
+        }
+    }
+}
+
+// One turn of the device and the connections. Whether a frame had arrived.
+fn poll(inout stack: Stack) -> bool eff [Ffi[VesperBoard]] {
+    let arrived = take_frame(inout stack);
+    send_due(inout stack);
+    arrived
+}
+
+// Whether `timeout_ms` has passed since `started`. A negative one never does.
+fn expired(in stack: Stack, started: u64, timeout_ms: i64) -> bool eff [Ffi[VesperBoard]] {
+    if timeout_ms < 0 {
+        return false;
+    }
+    let milliseconds = (now(in stack) -% started) / NANOS_PER_MILLISECOND;
+    milliseconds >= wrapping_u64(timeout_ms)
+}
+
+fn invalid() -> IoError {
+    io_error(invalid_input(), 0)
+}
+
+fn refused_op() -> IoError {
+    io_error(unsupported(), 0)
+}
+
+fn is_open(in stack: Stack, index: u64) -> bool {
+    match stack.sockets.try_get(index) {
+        Option::Some(socket) => socket.open,
+        Option::None => false,
+    }
+}
+
+fn bound(in stack: Stack, port: u64) -> bool {
+    for i in 0..stack.sockets.len() {
+        if let Option::Some(socket) = stack.sockets.try_get(i) {
+            if socket.open && socket.port == port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn free_port(in stack: Stack) -> Option[u64] {
+    let mut port = FIRST_EPHEMERAL_PORT;
+    while port <= LAST_PORT {
+        if !bound(in stack, port) {
+            return Option::Some(port);
+        }
+        port = port +% 1;
+    }
+    Option::None
+}
+
+fn bind(inout stack: Stack, addr: SocketAddr) -> Result[UdpSocket, IoError] {
+    let Option::Some(_) = stack.nic else {
+        return Result::Err(refused_op());
+    };
+    let ip = addr.ip_lo;
+    if !socket_addr_is_v4(addr) || (ip != 0 && ip != stack.address && !is_loopback(ip)) {
+        return Result::Err(invalid());
+    }
+    let port = if addr.port == 0 {
+        match free_port(in stack) {
+            Option::Some(found) => found,
+            Option::None => return Result::Err(io_error(addr_in_use(), 0)),
+        }
+    } else {
+        widen_u64(addr.port)
+    };
+    if bound(in stack, port) {
+        return Result::Err(io_error(addr_in_use(), 0));
+    }
+    let token = stack.sockets.len();
+    stack.sockets.push(
+        Socket {
+            open: true,
+            address: ip,
+            port,
+            connected: false,
+            peer_ip: 0,
+            peer_port: 0,
+            nonblocking: false,
+            inbox: ChunkSeq::new[Datagram](),
+            inbox_at: 0,
+        },
+    );
+    Result::Ok(udp_socket_from_token(token))
+}
+
+fn local_address(in stack: Stack, index: u64) -> Result[SocketAddr, IoError] {
+    match stack.sockets.try_get(index) {
+        Option::Some(socket) => if socket.open {
+            Result::Ok(endpoint(socket.address, socket.port))
+        } else {
+            Result::Err(invalid())
+        },
+        Option::None => Result::Err(invalid()),
+    }
+}
+
+fn connect(inout stack.{sockets}: Stack, index: u64, peer: SocketAddr) -> Result[Unit, IoError] {
+    if !socket_addr_is_v4(peer) {
+        return Result::Err(invalid());
+    }
+    match stack.sockets.try_get_mut(index) {
+        Option::Some(socket) => if socket.open {
+            socket.connected = true;
+            socket.peer_ip = peer.ip_lo;
+            socket.peer_port = widen_u64(peer.port);
+            Result::Ok(())
+        } else {
+            Result::Err(invalid())
+        },
+        Option::None => Result::Err(invalid()),
+    }
+}
+
+fn set_nonblocking(
+    inout stack.{sockets}: Stack,
+    index: u64,
+    nonblocking: bool,
+) -> Result[Unit, IoError] {
+    match stack.sockets.try_get_mut(index) {
+        Option::Some(socket) => if socket.open {
+            socket.nonblocking = nonblocking;
+            Result::Ok(())
+        } else {
+            Result::Err(invalid())
+        },
+        Option::None => Result::Err(invalid()),
+    }
+}
+
+// Sends `src` from the socket's port to `ip`'s `port`.
+fn transmit(
+    inout stack: Stack,
+    index: u64,
+    in src: Slice[u8],
+    ip: u64,
+    port: u64,
+) -> Result[u64, IoError] eff [Ffi[VesperBoard]] {
+    if !is_open(in stack, index) || src.len() > PAYLOAD_LIMIT {
+        return Result::Err(invalid());
+    }
+    let from = match stack.sockets.try_get(index) {
+        Option::Some(socket) => socket.port,
+        Option::None => return Result::Err(invalid()),
+    };
+    if ip == stack.address || is_loopback(ip) {
+        enqueue(inout stack, port, ip, from, in src);
+        return Result::Ok(src.len());
+    }
+    let Option::Some(_) = stack.nic else {
+        return Result::Err(refused_op());
+    };
+    let Option::Some(mac) = next_hop(inout stack, ip) else {
+        return Result::Err(io_error(timed_out(), 0));
+    };
+    let Option::Some(nic) = stack.nic else {
+        return Result::Err(refused_op());
+    };
+    let mut nic = nic;
+    stack.identification = (stack.identification +% 1) & IDENTIFICATION_MASK;
+    let route = Udp {
+        source_mac: nic.mac,
+        source_ip: stack.address,
+        destination_ip: ip,
+        source_port: from,
+        destination_port: port,
+        start: 0,
+        length: 0,
+    };
+    let frame = udp_frame(route, mac, stack.identification, in src);
+    send_frame(inout nic, in frame.as_slice());
+    stack.nic = Option::Some(nic);
+    Result::Ok(src.len())
+}
+
+fn send_to(
+    inout stack: Stack,
+    index: u64,
+    in src: Slice[u8],
+    target: SocketAddr,
+) -> Result[u64, IoError] eff [Ffi[VesperBoard]] {
+    if !socket_addr_is_v4(target) {
+        return Result::Err(invalid());
+    }
+    transmit(inout stack, index, in src, target.ip_lo, widen_u64(target.port))
+}
+
+fn send_connected(inout stack: Stack, index: u64, in src: Slice[u8]) -> Result[u64, IoError]
+    eff [Ffi[VesperBoard]] {
+    let (ip, port) = match stack.sockets.try_get(index) {
+        Option::Some(socket) => if socket.connected {
+            (socket.peer_ip, socket.peer_port)
+        } else {
+            return Result::Err(invalid());
+        },
+        Option::None => return Result::Err(invalid()),
+    };
+    transmit(inout stack, index, in src, ip, port)
+}
+
+// The socket's next unread datagram: at most `max` bytes of it, its whole
+// length and its sender.
+fn take(
+    inout stack.{sockets}: Stack,
+    index: u64,
+    max: u64,
+) -> Option[(ChunkSeq[u8], u64, SocketAddr)] {
+    let mut taken: Option[(ChunkSeq[u8], u64, SocketAddr)] = Option::None;
+    if let Option::Some(socket) = stack.sockets.try_get_mut(index) {
+        if let Option::Some(datagram) = socket.inbox.try_get(socket.inbox_at) {
+            let length = datagram.payload.len();
+            let count = if length < max { length } else { max };
+            let mut bytes = ChunkSeq::new[u8]();
+            bytes.extend(in datagram.payload.as_slice()[0..count]);
+            taken = Option::Some(
+                (bytes, length, endpoint(datagram.source_ip, datagram.source_port))
+            );
+            socket.inbox_at = socket.inbox_at +% 1;
+        }
+        // Read datagrams are let go of once none is left unread.
+        if socket.inbox_at > 0 && socket.inbox_at == socket.inbox.len() {
+            socket.inbox = ChunkSeq::new[Datagram]();
+            socket.inbox_at = 0;
+        }
+    }
+    taken
+}
+
+fn listen(
+    inout stack.{tcp, address, nic}: Stack,
+    addr: SocketAddr,
+) -> Result[TcpListener, IoError] {
+    let Option::Some(_) = stack.nic else {
+        return Result::Err(refused_op());
+    };
+    let ip = addr.ip_lo;
+    if !socket_addr_is_v4(addr) || (ip != 0 && ip != stack.address) {
+        return Result::Err(invalid());
+    }
+    let mut port = widen_u64(addr.port);
+    if port == 0 {
+        port = FIRST_EPHEMERAL_PORT;
+        while port < LAST_PORT && tcp_port_used(in stack.tcp, port) {
+            port = port +% 1;
+        }
+    }
+    if tcp_port_used(in stack.tcp, port) {
+        return Result::Err(io_error(addr_in_use(), 0));
+    }
+    Result::Ok(tcp_listener_from_token(tcp_listen(inout stack.tcp, ip, port)))
+}
+
+fn listener_address(in stack: Stack, number: u64) -> Result[SocketAddr, IoError] {
+    match tcp_listener_address(in stack.tcp, number) {
+        Option::Some((ip, port)) => Result::Ok(endpoint(ip, port)),
+        Option::None => Result::Err(invalid()),
+    }
+}
+
+fn stream_address(in stack: Stack, number: u64, peer: bool) -> Result[SocketAddr, IoError] {
+    match tcp_addresses(in stack.tcp, number) {
+        Option::Some((local_ip, local_port, remote_ip, remote_port)) => if peer {
+            Result::Ok(endpoint(remote_ip, remote_port))
+        } else {
+            Result::Ok(endpoint(local_ip, local_port))
+        },
+        Option::None => Result::Err(invalid()),
+    }
+}
+
+// Waits until a connection of the listener can be accepted, and answers it.
+fn await_connection(inout stack: Stack, listener: u64, timeout_ms: i64) -> Option[u64]
+    eff [Ffi[VesperBoard]] {
+    let started = now(in stack);
+    loop {
+        if let Option::Some(number) = tcp_pending(in stack.tcp, listener) {
+            break Option::Some(number);
+        }
+        let _arrived = poll(inout stack);
+        if expired(in stack, started, timeout_ms) {
+            break tcp_pending(in stack.tcp, listener);
+        }
+    }
+}
+
+fn accept_one(
+    inout stack: Stack,
+    listener: u64,
+    timeout_ms: i64,
+) -> Result[Option[(TcpStream, SocketAddr)], IoError] eff [Ffi[VesperBoard]] {
+    if !tcp_listening(in stack.tcp, listener) {
+        return Result::Err(invalid());
+    }
+    let Option::Some(number) = await_connection(inout stack, listener, timeout_ms) else {
+        return Result::Ok(Option::None);
+    };
+    tcp_accept(inout stack.tcp, number);
+    let peer = stream_address(in stack, number, true)?;
+    Result::Ok(Option::Some((tcp_stream_from_token(number), peer)))
+}
+
+fn accept(inout stack: Stack, listener: u64) -> Result[(TcpStream, SocketAddr), IoError]
+    eff [Ffi[VesperBoard]] {
+    loop {
+        match accept_one(inout stack, listener, -1) {
+            Result::Ok(found) => if let Option::Some(pair) = found {
+                break Result::Ok(pair);
+            },
+            Result::Err(error) => break Result::Err(error),
+        }
+    }
+}
+
+fn readable(inout stack: Stack, number: u64, timeout_ms: i64) -> bool eff [Ffi[VesperBoard]] {
+    let started = now(in stack);
+    loop {
+        if tcp_readable(in stack.tcp, number) {
+            break true;
+        }
+        let _arrived = poll(inout stack);
+        if expired(in stack, started, timeout_ms) {
+            break tcp_readable(in stack.tcp, number);
+        }
+    }
+}
+
+fn writable(inout stack: Stack, number: u64, timeout_ms: i64) -> bool eff [Ffi[VesperBoard]] {
+    let started = now(in stack);
+    loop {
+        if tcp_writable(in stack.tcp, number) {
+            break true;
+        }
+        let _arrived = poll(inout stack);
+        if expired(in stack, started, timeout_ms) {
+            break tcp_writable(in stack.tcp, number);
+        }
+    }
+}
+
+fn read_stream(inout stack: Stack, number: u64, max: u64) -> Result[ChunkSeq[u8], IoError]
+    eff [Ffi[VesperBoard]] {
+    loop {
+        if let Option::Some(result) = tcp_read(inout stack.tcp, number, max) {
+            // The peer learns that the window has room again.
+            send_due(inout stack);
+            break result;
+        }
+        let _arrived = poll(inout stack);
+    }
+}
+
+fn write_stream(inout stack: Stack, number: u64, in src: Slice[u8]) -> Result[u64, IoError]
+    eff [Ffi[VesperBoard]] {
+    loop {
+        if let Option::Some(result) = tcp_write(inout stack.tcp, number, in src) {
+            send_due(inout stack);
+            break result;
+        }
+        let _arrived = poll(inout stack);
+    }
+}
+
+fn shutdown(inout stack: Stack, number: u64, how: ShutdownHow) -> Result[Unit, IoError]
+    eff [Ffi[VesperBoard]] {
+    match how {
+        ShutdownHow::ShutdownRead => (),
+        ShutdownHow::ShutdownWrite => tcp_finish(inout stack.tcp, number),
+        ShutdownHow::ShutdownBoth => tcp_finish(inout stack.tcp, number),
+    }
+    send_due(inout stack);
+    Result::Ok(())
+}
+
+fn close_stream(inout stack: Stack, sink stream: TcpStream) eff [Ffi[VesperBoard]] {
+    let number = tcp_stream_consume(sink stream);
+    tcp_release(inout stack.tcp, number);
+    send_due(inout stack);
+}
+
+fn close_listener(inout stack: Stack, sink listener: TcpListener) eff [Ffi[VesperBoard]] {
+    let number = tcp_listener_consume(sink listener);
+    tcp_close_listener(inout stack.tcp, number);
+    send_due(inout stack);
+}
+
+// Keeps the connections going until the peers have what was written.
+fn drain(inout stack: Stack) eff [Ffi[VesperBoard]] {
+    let started = now(in stack);
+    while tcp_unsettled(in stack.tcp) && !expired(in stack, started, DRAIN_MILLISECONDS) {
+        let _arrived = poll(inout stack);
+    }
+}
+
+// Waits on the device for a datagram, unless the socket does not block.
+fn receive(
+    inout stack: Stack,
+    index: u64,
+    max: u64,
+) -> Result[(ChunkSeq[u8], u64, SocketAddr), IoError] eff [Ffi[VesperBoard]] {
+    if !is_open(in stack, index) {
+        return Result::Err(invalid());
+    }
+    let nonblocking = match stack.sockets.try_get(index) {
+        Option::Some(socket) => socket.nonblocking,
+        Option::None => false,
+    };
+    loop {
+        if let Option::Some(datagram) = take(inout stack, index, max) {
+            break Result::Ok(datagram);
+        }
+        if !poll(inout stack) && nonblocking {
+            break Result::Err(io_error(would_block(), 0));
+        }
+    }
+}
+
+fn close(inout stack.{sockets}: Stack, sink socket: UdpSocket) {
+    let index = udp_socket_consume(sink socket);
+    if let Option::Some(closed) = stack.sockets.try_get_mut(index) {
+        closed.open = false;
+        closed.inbox = ChunkSeq::new[Datagram]();
+        closed.inbox_at = 0;
+    }
+}
+
+/// Runs `task` with its `Net` on the board's network device, as `config`
+/// addresses it. Datagram sockets, listeners and the connections they accept
+/// work. Making a connection and name resolution are unsupported, as is
+/// binding on a board with no network device. Connections make progress while
+/// the service is in a network operation, and for a short while after it
+/// returns.
+pub fn with_net[T: mod affine, e: eff](config: Interface, inout task: fn() -> T eff [Net, e]) -> T
+    eff [Ffi[VesperBoard], e] {
+    let initial = new_stack(config);
+    handle Net state stack = initial in {
+        task()
+    } with {
+        return (v, stack) => {
+            let mut last = stack;
+            drain(inout last);
+            v
+        },
+        resolve(_, _, stack, resume) => resume(Result::Err(refused_op()), sink stack),
+        tcp_bind(addr, stack, resume) => {
+            let mut next = stack;
+            let result = listen(inout next, addr);
+            resume(sink result, sink next)
+        },
+        tcp_local_addr(listener, stack, resume) => {
+            let result = listener_address(in stack, listener);
+            resume(result, sink stack)
+        },
+        tcp_listener_poll_readable(listener, timeout_ms, stack, resume) => {
+            let mut next = stack;
+            let found = await_connection(inout next, listener, timeout_ms);
+            let result: Result[bool, IoError] = Result::Ok(found.is_some());
+            resume(result, sink next)
+        },
+        tcp_accept(listener, stack, resume) => {
+            let mut next = stack;
+            let result = accept(inout next, listener);
+            resume(sink result, sink next)
+        },
+        tcp_accept_timeout(listener, timeout_ms, stack, resume) => {
+            let mut next = stack;
+            let result = accept_one(inout next, listener, timeout_ms);
+            resume(sink result, sink next)
+        },
+        tcp_close_listener(listener, stack, resume) => {
+            let mut next = stack;
+            close_listener(inout next, sink listener);
+            resume((), sink next)
+        },
+        tcp_connect(_, stack, resume) => resume(Result::Err(refused_op()), sink stack),
+        tcp_connect_timeout(_, _, stack, resume) => resume(Result::Err(refused_op()), sink stack),
+        tcp_stream_local_addr(stream, stack, resume) => {
+            let result = stream_address(in stack, stream, false);
+            resume(result, sink stack)
+        },
+        tcp_stream_peer_addr(stream, stack, resume) => {
+            let result = stream_address(in stack, stream, true);
+            resume(result, sink stack)
+        },
+        tcp_poll_readable(stream, timeout_ms, stack, resume) => {
+            let mut next = stack;
+            let result: Result[bool, IoError] = Result::Ok(
+                readable(inout next, stream, timeout_ms),
+            );
+            resume(result, sink next)
+        },
+        tcp_poll_writable(stream, timeout_ms, stack, resume) => {
+            let mut next = stack;
+            let result: Result[bool, IoError] = Result::Ok(
+                writable(inout next, stream, timeout_ms),
+            );
+            resume(result, sink next)
+        },
+        tcp_read(stream, max, stack, resume) => {
+            let mut next = stack;
+            let result = read_stream(inout next, stream, max);
+            resume(sink result, sink next)
+        },
+        tcp_write(stream, src, stack, resume) => {
+            let mut next = stack;
+            let result = write_stream(inout next, stream, in src.as_slice());
+            resume(result, sink next)
+        },
+        tcp_set_nodelay(_, _, stack, resume) => {
+            let result: Result[Unit, IoError] = Result::Ok(());
+            resume(result, sink stack)
+        },
+        tcp_shutdown(stream, how, stack, resume) => {
+            let mut next = stack;
+            let result = shutdown(inout next, stream, how);
+            resume(result, sink next)
+        },
+        tcp_close(stream, stack, resume) => {
+            let mut next = stack;
+            close_stream(inout next, sink stream);
+            resume((), sink next)
+        },
+        udp_bind(addr, stack, resume) => {
+            let mut next = stack;
+            let result = bind(inout next, addr);
+            resume(sink result, sink next)
+        },
+        udp_local_addr(sock, stack, resume) => {
+            let result = local_address(in stack, sock);
+            resume(result, sink stack)
+        },
+        udp_connect(sock, peer, stack, resume) => {
+            let mut next = stack;
+            let result = connect(inout next, sock, peer);
+            resume(result, sink next)
+        },
+        udp_set_nonblocking(sock, nonblocking, stack, resume) => {
+            let mut next = stack;
+            let result = set_nonblocking(inout next, sock, nonblocking);
+            resume(result, sink next)
+        },
+        udp_send_to(sock, src, target, stack, resume) => {
+            let mut next = stack;
+            let result = send_to(inout next, sock, in src.as_slice(), target);
+            resume(result, sink next)
+        },
+        udp_recv_from(sock, max, stack, resume) => {
+            let mut next = stack;
+            let result = match receive(inout next, sock, max) {
+                Result::Ok((bytes, _, from)) => Result::Ok((bytes, from)),
+                Result::Err(error) => Result::Err(error),
+            };
+            resume(sink result, sink next)
+        },
+        udp_recv_datagram(sock, max, stack, resume) => {
+            let mut next = stack;
+            let result = receive(inout next, sock, max);
+            resume(sink result, sink next)
+        },
+        udp_send(sock, src, stack, resume) => {
+            let mut next = stack;
+            let result = send_connected(inout next, sock, in src.as_slice());
+            resume(result, sink next)
+        },
+        udp_recv(sock, max, stack, resume) => {
+            let mut next = stack;
+            let result = match receive(inout next, sock, max) {
+                Result::Ok((bytes, _, _)) => Result::Ok(bytes),
+                Result::Err(error) => Result::Err(error),
+            };
+            resume(sink result, sink next)
+        },
+        udp_close(sock, stack, resume) => {
+            let mut next = stack;
+            close(inout next, sink sock);
+            resume((), sink next)
+        },
+    }
+}

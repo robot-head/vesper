@@ -1,0 +1,317 @@
+//! The board's virtio-vsock device (virtio 1.2, section 5.10): 44-byte header
+//! with RX, TX, and EVENT queues supporting packed virtqueues with automatic
+//! split-virtqueue fallback.
+use self::sys::board::{vesper_board_copy_in, vesper_board_copy_out, vesper_board_dma};
+use self::virtio::{
+    DESCRIPTOR_WRITE,
+    QUEUE_BYTES,
+    REG_CONFIG,
+    RingState,
+    advance_packed_avail,
+    advance_packed_used,
+    completed,
+    describe,
+    find_device,
+    load64,
+    negotiate_virtio,
+    notify_queue,
+    offer,
+    packed_avail_flags,
+    packed_poll_head,
+    packed_submit_and_wait,
+    reset_device,
+    ring_new,
+    set_queue_mode,
+    start_device,
+    used_length,
+    write_packed_desc,
+};
+
+pub const VSOCK_DEVICE_ID: u64 = 19;
+pub const VSOCK_HEADER_BYTES: u64 = 44;
+pub const VSOCK_HOST_CID: u64 = 2;
+pub const VSOCK_TYPE_STREAM: u16 = 1;
+pub const VSOCK_OP_REQUEST: u16 = 1;
+pub const VSOCK_OP_RESPONSE: u16 = 2;
+pub const VSOCK_OP_RST: u16 = 3;
+pub const VSOCK_OP_SHUTDOWN: u16 = 4;
+pub const VSOCK_OP_RW: u16 = 5;
+
+const RX_QUEUE: u64 = 0;
+const TX_QUEUE: u64 = 1;
+const EVENT_QUEUE: u64 = 2;
+const BUFFER_AT: u64 = QUEUE_BYTES;
+const BUFFER_BYTES: u64 = 2048;
+const MAX_PAYLOAD_BYTES: u64 = BUFFER_BYTES - VSOCK_HEADER_BYTES;
+const QUEUE_MEMORY_BYTES: u64 = BUFFER_AT + BUFFER_BYTES;
+const EVENT_BUFFER_BYTES: u64 = 64;
+const EVENT_MEMORY_BYTES: u64 = BUFFER_AT + EVENT_BUFFER_BYTES;
+const DEFAULT_BUF_ALLOC: u32 = 65536;
+
+pub copy struct VsockHdr {
+    pub src_cid: u64,
+    pub dst_cid: u64,
+    pub src_port: u32,
+    pub dst_port: u32,
+    pub len: u32,
+    pub kind: u16,
+    pub op: u16,
+    pub flags: u32,
+    pub buf_alloc: u32,
+    pub fwd_cnt: u32,
+}
+
+pub copy struct Vsock {
+    transport: u64,
+    pub guest_cid: u64,
+    pub packed: bool,
+    rx: RingState,
+    tx: RingState,
+    event: RingState,
+}
+
+pub struct VsockPacket {
+    pub header: VsockHdr,
+    pub payload: ChunkSeq[u8],
+}
+
+pub fn vsock_encode_hdr(hdr: VsockHdr, inout dst: Slice[u8]) -> bool {
+    if dst.len() < VSOCK_HEADER_BYTES {
+        return false;
+    }
+    let _ = dst.try_write_u64_le(0, hdr.src_cid);
+    let _ = dst.try_write_u64_le(8, hdr.dst_cid);
+    let _ = dst.try_write_u32_le(16, hdr.src_port);
+    let _ = dst.try_write_u32_le(20, hdr.dst_port);
+    let _ = dst.try_write_u32_le(24, hdr.len);
+    let _ = dst.try_write_u16_le(28, hdr.kind);
+    let _ = dst.try_write_u16_le(30, hdr.op);
+    let _ = dst.try_write_u32_le(32, hdr.flags);
+    let _ = dst.try_write_u32_le(36, hdr.buf_alloc);
+    let _ = dst.try_write_u32_le(40, hdr.fwd_cnt);
+    true
+}
+
+pub fn vsock_decode_hdr(in src: Slice[u8]) -> Option[VsockHdr] {
+    if src.len() < VSOCK_HEADER_BYTES {
+        return Option::None;
+    }
+    Option::Some(VsockHdr {
+        src_cid: src.try_read_u64_le(0).unwrap_or(0),
+        dst_cid: src.try_read_u64_le(8).unwrap_or(0),
+        src_port: src.try_read_u32_le(16).unwrap_or(0),
+        dst_port: src.try_read_u32_le(20).unwrap_or(0),
+        len: src.try_read_u32_le(24).unwrap_or(0),
+        kind: src.try_read_u16_le(28).unwrap_or(0),
+        op: src.try_read_u16_le(30).unwrap_or(0),
+        flags: src.try_read_u32_le(32).unwrap_or(0),
+        buf_alloc: src.try_read_u32_le(36).unwrap_or(0),
+        fwd_cnt: src.try_read_u32_le(40).unwrap_or(0),
+    })
+}
+
+fn post_rx(transport: u64, inout ring: RingState) eff [Ffi[VesperBoard]] {
+    let buffer = ring.memory +% BUFFER_AT;
+    if ring.packed {
+        let flags = packed_avail_flags(DESCRIPTOR_WRITE, ring.avail_wrap);
+        write_packed_desc(ring.memory, ring.avail_idx, buffer, BUFFER_BYTES, ring.avail_idx, flags);
+        advance_packed_avail(inout ring, 1);
+        notify_queue(transport, RX_QUEUE);
+    } else {
+        describe(ring.memory, 0, buffer, BUFFER_BYTES, DESCRIPTOR_WRITE, true);
+        offer(transport, RX_QUEUE, ring.memory);
+    }
+}
+
+fn post_event(transport: u64, inout ring: RingState) eff [Ffi[VesperBoard]] {
+    let buffer = ring.memory +% BUFFER_AT;
+    if ring.packed {
+        let flags = packed_avail_flags(DESCRIPTOR_WRITE, ring.avail_wrap);
+        write_packed_desc(
+            ring.memory,
+            ring.avail_idx,
+            buffer,
+            EVENT_BUFFER_BYTES,
+            ring.avail_idx,
+            flags,
+        );
+        advance_packed_avail(inout ring, 1);
+        notify_queue(transport, EVENT_QUEUE);
+    } else {
+        describe(ring.memory, 0, buffer, EVENT_BUFFER_BYTES, DESCRIPTOR_WRITE, true);
+        offer(transport, EVENT_QUEUE, ring.memory);
+    }
+}
+
+pub fn open_vsock() -> Option[Vsock] eff [Ffi[VesperBoard]] {
+    let transport = match find_device(VSOCK_DEVICE_ID) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let negotiated = match negotiate_virtio(transport, 0) {
+        Option::Some(f) => f,
+        Option::None => return Option::None,
+    };
+    let rx_mem = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    let tx_mem = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    let ev_mem = vesper_board_dma(EVENT_MEMORY_BYTES);
+    if rx_mem == 0
+        || tx_mem == 0
+        || ev_mem == 0
+        || !set_queue_mode(transport, RX_QUEUE, rx_mem, negotiated.packed)
+        || !set_queue_mode(transport, TX_QUEUE, tx_mem, negotiated.packed)
+        || !set_queue_mode(transport, EVENT_QUEUE, ev_mem, negotiated.packed)
+    {
+        return Option::None;
+    }
+    start_device(transport);
+    let guest_cid = load64(transport +% REG_CONFIG);
+    let mut rx = ring_new(rx_mem, negotiated.packed);
+    let tx = ring_new(tx_mem, negotiated.packed);
+    let mut event = ring_new(ev_mem, negotiated.packed);
+    post_rx(transport, inout rx);
+    post_event(transport, inout event);
+    Option::Some(Vsock { transport, guest_cid, packed: negotiated.packed, rx, tx, event })
+}
+
+pub fn vsock_send_packet(
+    inout sock: Vsock,
+    src_port: u32,
+    dst_port: u32,
+    op: u16,
+    in payload: Slice[u8],
+) -> bool eff [Ffi[VesperBoard]] {
+    if payload.len() > MAX_PAYLOAD_BYTES {
+        return false;
+    }
+    let hdr = VsockHdr {
+        src_cid: sock.guest_cid,
+        dst_cid: VSOCK_HOST_CID,
+        src_port,
+        dst_port,
+        len: wrapping_u32(payload.len()),
+        kind: VSOCK_TYPE_STREAM,
+        op,
+        flags: 0,
+        buf_alloc: DEFAULT_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    let mut hdr_bytes = ChunkSeq::new[u8]();
+    hdr_bytes.resize(VSOCK_HEADER_BYTES, 0);
+    if !vsock_encode_hdr(hdr, inout hdr_bytes.as_slice_mut()) {
+        return false;
+    }
+    let buffer = sock.tx.memory +% BUFFER_AT;
+    vesper_board_copy_in(buffer, in hdr_bytes.as_slice());
+    if !payload.is_empty() {
+        vesper_board_copy_in(buffer +% VSOCK_HEADER_BYTES, in payload);
+    }
+    let total = VSOCK_HEADER_BYTES +% payload.len();
+    if sock.tx.packed {
+        let flags = packed_avail_flags(0, sock.tx.avail_wrap);
+        write_packed_desc(
+            sock.tx.memory,
+            sock.tx.avail_idx,
+            buffer,
+            total,
+            sock.tx.avail_idx,
+            flags,
+        );
+        let _ = packed_submit_and_wait(sock.transport, TX_QUEUE, inout sock.tx, 1);
+    } else {
+        describe(sock.tx.memory, 0, buffer, total, 0, true);
+        offer(sock.transport, TX_QUEUE, sock.tx.memory);
+        loop {
+            if completed(sock.tx.memory) {
+                break;
+            }
+        }
+    }
+    true
+}
+
+pub fn vsock_recv_packet(inout sock: Vsock) -> Option[VsockPacket] eff [Ffi[VesperBoard]] {
+    let written = if sock.rx.packed {
+        match packed_poll_head(in sock.rx) {
+            Option::Some(done) => {
+                advance_packed_used(inout sock.rx, 1);
+                widen_u64(done.byte_len)
+            },
+            Option::None => return Option::None,
+        }
+    } else {
+        if !completed(sock.rx.memory) {
+            return Option::None;
+        }
+        used_length(sock.rx.memory)
+    };
+    if written < VSOCK_HEADER_BYTES || written > BUFFER_BYTES {
+        post_rx(sock.transport, inout sock.rx);
+        return Option::None;
+    }
+    let mut raw = ChunkSeq::new[u8]();
+    raw.resize(written, 0);
+    vesper_board_copy_out(inout raw.as_slice_mut(), sock.rx.memory +% BUFFER_AT);
+    post_rx(sock.transport, inout sock.rx);
+    let header = match vsock_decode_hdr(in raw[0..VSOCK_HEADER_BYTES]) {
+        Option::Some(h) => h,
+        Option::None => return Option::None,
+    };
+    let payload_len = written -% VSOCK_HEADER_BYTES;
+    let mut payload = ChunkSeq::new[u8]();
+    if payload_len > 0 {
+        payload.extend(in raw[VSOCK_HEADER_BYTES..written]);
+    }
+    Option::Some(VsockPacket { header, payload })
+}
+
+pub fn vsock_reset(inout sock: Vsock) eff [Ffi[VesperBoard]] {
+    reset_device(sock.transport);
+    sock.rx.avail_idx = 0;
+    sock.rx.avail_wrap = 1;
+    sock.rx.used_idx = 0;
+    sock.rx.used_wrap = 1;
+    sock.tx.avail_idx = 0;
+    sock.tx.avail_wrap = 1;
+    sock.tx.used_idx = 0;
+    sock.tx.used_wrap = 1;
+    sock.event.avail_idx = 0;
+    sock.event.avail_wrap = 1;
+    sock.event.used_idx = 0;
+    sock.event.used_wrap = 1;
+}
+
+test {
+    fn test_vsock_header_roundtrip() -> bool {
+        let hdr = VsockHdr {
+            src_cid: 3,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 4000,
+            dst_port: 5000,
+            len: 12,
+            kind: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_RW,
+            flags: 0,
+            buf_alloc: DEFAULT_BUF_ALLOC,
+            fwd_cnt: 7,
+        };
+        let mut buf = ChunkSeq::new[u8]();
+        buf.resize(VSOCK_HEADER_BYTES, 0);
+        if !vsock_encode_hdr(hdr, inout buf.as_slice_mut()) {
+            return false;
+        }
+        match vsock_decode_hdr(in buf.as_slice()) {
+            Option::Some(d) =>
+                d.src_cid == 3
+                    && d.dst_cid == VSOCK_HOST_CID
+                    && d.src_port == 4000
+                    && d.dst_port == 5000
+                    && d.len == 12
+                    && d.kind == VSOCK_TYPE_STREAM
+                    && d.op == VSOCK_OP_RW
+                    && d.buf_alloc == DEFAULT_BUF_ALLOC
+                    && d.fwd_cnt == 7,
+            Option::None => false,
+        }
+    }
+}

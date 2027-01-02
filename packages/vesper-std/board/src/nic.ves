@@ -1,0 +1,198 @@
+//! The board's virtio network device (virtio 1.2, section 5.1): one frame
+//! sent at a time, and one buffer the device receives into.
+use self::sys::board::{
+    vesper_board_copy_in,
+    vesper_board_copy_out,
+    vesper_board_dma,
+    vesper_board_load32,
+    vesper_board_store32,
+};
+use self::virtio::{
+    DESCRIPTOR_WRITE,
+    QUEUE_BYTES,
+    REG_CONFIG,
+    RingState,
+    advance_packed_avail,
+    advance_packed_used,
+    completed,
+    describe,
+    find_device,
+    negotiate_virtio,
+    notify_queue,
+    offer,
+    packed_avail_flags,
+    packed_poll_head,
+    packed_submit_and_wait,
+    reset_device,
+    ring_new,
+    set_queue_mode,
+    start_device,
+    submit,
+    used_length,
+    write_packed_desc,
+};
+
+const NETWORK_DEVICE: u64 = 1;
+const FEATURE_MAC: u64 = 1 << 5;
+const RECEIVE_QUEUE: u64 = 0;
+const TRANSMIT_QUEUE: u64 = 1;
+// Each frame follows a header of three words, which ask for no offload.
+const HEADER_BYTES: u64 = 12;
+const HEADER_LENGTH_AT: u64 = 4;
+const HEADER_CHECKSUM_AT: u64 = 8;
+// A queue's memory holds the queue, then the header and frame.
+const BUFFER_AT: u64 = QUEUE_BYTES;
+const BUFFER_BYTES: u64 = 2048;
+const QUEUE_MEMORY_BYTES: u64 = BUFFER_AT + BUFFER_BYTES;
+// The most bytes of a frame: its header and an Ethernet payload.
+const FRAME_LIMIT: u64 = 1514;
+// The address is the first six bytes of the configuration, the first lowest
+// in its word. A device without one takes a locally administered address.
+const CONFIG_MAC_BYTES: u64 = 6;
+const CONFIG_WORD_BYTES: u64 = 4;
+const BYTE_SHIFT: u32 = 8;
+const BYTE_MASK: u64 = 0xff;
+const LOCAL_MAC: u64 = 0x0200_0000_0001;
+
+pub copy struct Nic {
+    transport: u64,
+    receive: RingState,
+    transmit: RingState,
+    pub mac: u64,
+    pub packed: bool,
+}
+
+pub fn nic_is_packed(nic: Nic) -> bool {
+    nic.packed
+}
+
+fn device_mac(transport: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let mut mac: u64 = 0;
+    for i in 0..CONFIG_MAC_BYTES {
+        let word = vesper_board_load32(
+            transport +% REG_CONFIG +% (i / CONFIG_WORD_BYTES) *% CONFIG_WORD_BYTES,
+        );
+        let shift = wrapping_u32(i % CONFIG_WORD_BYTES) *% BYTE_SHIFT;
+        mac = (mac << BYTE_SHIFT) | (wrapping_shr_u64(word, shift) & BYTE_MASK);
+    }
+    mac
+}
+
+// Gives the device the receive buffer.
+fn post(transport: u64, inout ring: RingState) eff [Ffi[VesperBoard]] {
+    let buffer = ring.memory +% BUFFER_AT;
+    if ring.packed {
+        let flags = packed_avail_flags(DESCRIPTOR_WRITE, ring.avail_wrap);
+        write_packed_desc(ring.memory, ring.avail_idx, buffer, BUFFER_BYTES, ring.avail_idx, flags);
+        advance_packed_avail(inout ring, 1);
+        notify_queue(transport, RECEIVE_QUEUE);
+    } else {
+        describe(ring.memory, 0, buffer, BUFFER_BYTES, DESCRIPTOR_WRITE, true);
+        offer(transport, RECEIVE_QUEUE, ring.memory);
+    }
+}
+
+pub fn open_nic() -> Option[Nic] eff [Ffi[VesperBoard]] {
+    let transport = match find_device(NETWORK_DEVICE) {
+        Option::Some(found) => found,
+        Option::None => return Option::None,
+    };
+    let features = match negotiate_virtio(transport, FEATURE_MAC) {
+        Option::Some(accepted) => accepted,
+        Option::None => return Option::None,
+    };
+    let rx_mem = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    let tx_mem = vesper_board_dma(QUEUE_MEMORY_BYTES);
+    if rx_mem == 0
+        || tx_mem == 0
+        || !set_queue_mode(transport, RECEIVE_QUEUE, rx_mem, features.packed)
+        || !set_queue_mode(transport, TRANSMIT_QUEUE, tx_mem, features.packed)
+    {
+        return Option::None;
+    }
+    start_device(transport);
+    let mut receive = ring_new(rx_mem, features.packed);
+    let transmit = ring_new(tx_mem, features.packed);
+    post(transport, inout receive);
+    let mac = if (features.low & FEATURE_MAC) != 0 {
+        device_mac(transport)
+    } else {
+        LOCAL_MAC
+    };
+    Option::Some(Nic { transport, receive, transmit, mac, packed: features.packed })
+}
+
+pub fn send_frame(inout nic: Nic, in frame: Slice[u8]) eff [Ffi[VesperBoard]] {
+    if frame.len() > FRAME_LIMIT {
+        return;
+    }
+    let buffer = nic.transmit.memory +% BUFFER_AT;
+    vesper_board_store32(buffer, 0);
+    vesper_board_store32(buffer +% HEADER_LENGTH_AT, 0);
+    vesper_board_store32(buffer +% HEADER_CHECKSUM_AT, 0);
+    vesper_board_copy_in(buffer +% HEADER_BYTES, in frame);
+    let total = HEADER_BYTES +% frame.len();
+    if nic.transmit.packed {
+        let flags = packed_avail_flags(0, nic.transmit.avail_wrap);
+        write_packed_desc(
+            nic.transmit.memory,
+            nic.transmit.avail_idx,
+            buffer,
+            total,
+            nic.transmit.avail_idx,
+            flags,
+        );
+        let _ = packed_submit_and_wait(nic.transport, TRANSMIT_QUEUE, inout nic.transmit, 1);
+    } else {
+        describe(nic.transmit.memory, 0, buffer, total, 0, true);
+        submit(nic.transport, TRANSMIT_QUEUE, nic.transmit.memory);
+    }
+}
+
+// The next frame that has arrived, if one has (single-fetch bounce semantics).
+pub fn receive_frame(inout nic: Nic) -> Option[ChunkSeq[u8]] eff [Ffi[VesperBoard]] {
+    let written = if nic.receive.packed {
+        match packed_poll_head(in nic.receive) {
+            Option::Some(done) => {
+                advance_packed_used(inout nic.receive, 1);
+                widen_u64(done.byte_len)
+            },
+            Option::None => return Option::None,
+        }
+    } else {
+        if !completed(nic.receive.memory) {
+            return Option::None;
+        }
+        used_length(nic.receive.memory)
+    };
+    let mut frame = ChunkSeq::new[u8]();
+    if written > HEADER_BYTES && written <= BUFFER_BYTES {
+        frame.resize(written -% HEADER_BYTES, 0);
+        vesper_board_copy_out(
+            inout frame.as_slice_mut(),
+            nic.receive.memory +% BUFFER_AT +% HEADER_BYTES,
+        );
+    }
+    post(nic.transport, inout nic.receive);
+    Option::Some(frame)
+}
+
+// Reset the virtio-net transport and reinitialize RX/TX rings cleanly so no
+// stale DMA descriptors survive across a snapshot-fork boundary.
+pub fn nic_reset_and_drain(inout nic: Nic) eff [Ffi[VesperBoard]] {
+    reset_device(nic.transport);
+    let _ = negotiate_virtio(nic.transport, FEATURE_MAC);
+    let rx_mem = nic.receive.memory;
+    let tx_mem = nic.transmit.memory;
+    for off_word in 0..(QUEUE_BYTES / 4) {
+        let off = off_word *% 4;
+        vesper_board_store32(rx_mem +% off, 0);
+        vesper_board_store32(tx_mem +% off, 0);
+    }
+    let _ = set_queue_mode(nic.transport, RECEIVE_QUEUE, rx_mem, nic.packed);
+    let _ = set_queue_mode(nic.transport, TRANSMIT_QUEUE, tx_mem, nic.packed);
+    start_device(nic.transport);
+    nic.receive = ring_new(rx_mem, nic.packed);
+    nic.transmit = ring_new(tx_mem, nic.packed);
+    post(nic.transport, inout nic.receive);
+}

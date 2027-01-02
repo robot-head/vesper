@@ -1,0 +1,232 @@
+// Aether Control and VMGenID MMIO device (`0xf000_4000`, magic "ATHR") plus
+// x86_64 COM1 serial (`0x3f8..0x3ff`) and `isa-debug-exit` (`0xf4`) port
+// helpers for running `vesper build --unikernel` PVH images directly under
+// `@vesper/aether-kvm`.
+use @vesper/aether-core::fork::{VmGenIdWire, fork_encode_vmgenid_wire};
+
+pub const AETHER_CTRL_GPA: u64 = 0xf000_4000;
+pub const AETHER_CTRL_WINDOW: u64 = 0x1000;
+pub const AETHER_CTRL_MAGIC: u32 = 0x5248_5441;
+pub const AETHER_CTRL_VERSION: u32 = 1;
+
+pub const AETHER_CTRL_REG_MAGIC: u64 = 0x00;
+pub const AETHER_CTRL_REG_VERSION: u64 = 0x04;
+pub const AETHER_CTRL_REG_GEN_LO_L: u64 = 0x08;
+pub const AETHER_CTRL_REG_GEN_LO_H: u64 = 0x0c;
+pub const AETHER_CTRL_REG_GEN_HI_L: u64 = 0x10;
+pub const AETHER_CTRL_REG_GEN_HI_H: u64 = 0x14;
+pub const AETHER_CTRL_REG_TSC_KHZ: u64 = 0x18;
+pub const AETHER_CTRL_REG_VIRTIO_COUNT: u64 = 0x1c;
+pub const AETHER_CTRL_REG_DOORBELL: u64 = 0x20;
+pub const AETHER_CTRL_REG_EPOCH_SEQ: u64 = 0x24;
+pub const AETHER_CTRL_REG_STATUS: u64 = 0x28;
+
+pub const AETHER_DOORBELL_QUIESCE: u32 = 1;
+pub const AETHER_STATUS_RUNNING: u32 = 0;
+pub const AETHER_STATUS_QUIESCED: u32 = 1;
+
+// Standard PC COM1 UART and QEMU `isa-debug-exit` ports used by x86_64 PVH
+// images built with `vesper build --unikernel`.
+pub const COM1_DATA_PORT: u16 = 0x3f8;
+pub const COM1_LSR_PORT: u16 = 0x3fd;
+pub const COM1_PORT_END: u16 = 0x3ff;
+pub const COM1_LSR_TX_EMPTY: u8 = 0x60;
+pub const DEBUG_EXIT_PORT: u16 = 0xf4;
+pub const DEBUG_EXIT_SUCCESS: u32 = 0;
+
+const VMGENID_WIRE_BYTES: u64 = 24;
+const WORD_SHIFT: u32 = 32;
+const WORD_MASK: u64 = 0xffff_ffff;
+const REGISTER_BYTES: u64 = 4;
+
+pub copy struct AetherCtrlDevice {
+    pub gen_id: VmGenIdWire,
+    pub epoch_seq: u32,
+    pub status: u32,
+    pub quiesce_count: u64,
+}
+
+pub copy enum AetherCtrlOutcome {
+    ReadWord(u32),
+    Ignored,
+    QuiescedForSnapshot,
+    InvalidAccess,
+}
+
+pub fn aether_ctrl_new(gen_id: VmGenIdWire) -> AetherCtrlDevice {
+    AetherCtrlDevice { gen_id, epoch_seq: 1, status: AETHER_STATUS_RUNNING, quiesce_count: 0 }
+}
+
+pub fn aether_ctrl_is_mmio(address: u64) -> bool {
+    address >= AETHER_CTRL_GPA && address < AETHER_CTRL_GPA +% AETHER_CTRL_WINDOW
+}
+
+pub fn aether_ctrl_encode_wire(in dev: AetherCtrlDevice) -> ChunkSeq[u8] {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(VMGENID_WIRE_BYTES, 0);
+    let _ = fork_encode_vmgenid_wire(dev.gen_id, inout bytes.as_slice_mut());
+    bytes
+}
+
+// Advances the device into a fresh forked clone with a strictly distinct
+// 128-bit VM Generation ID.
+pub fn aether_ctrl_fork_resume(
+    inout dev.{epoch_seq, gen_id, status}: AetherCtrlDevice,
+    next_gen: VmGenIdWire,
+) -> bool {
+    if (next_gen.vm_gen_lo == 0 && next_gen.vm_gen_hi == 0)
+        || (next_gen.vm_gen_lo == dev.gen_id.vm_gen_lo
+            && next_gen.vm_gen_hi == dev.gen_id.vm_gen_hi)
+    {
+        return false;
+    }
+    dev.gen_id = next_gen;
+    dev.epoch_seq = dev.epoch_seq +% 1;
+    dev.status = AETHER_STATUS_RUNNING;
+    true
+}
+
+pub fn aether_ctrl_mmio_read(
+    in dev: AetherCtrlDevice,
+    offset: u64,
+    width: u64,
+) -> AetherCtrlOutcome {
+    if width != REGISTER_BYTES || (offset % REGISTER_BYTES) != 0 || offset >= AETHER_CTRL_WINDOW {
+        return AetherCtrlOutcome::InvalidAccess;
+    }
+    let word = if offset == AETHER_CTRL_REG_MAGIC {
+        AETHER_CTRL_MAGIC
+    } else if offset == AETHER_CTRL_REG_VERSION {
+        AETHER_CTRL_VERSION
+    } else if offset == AETHER_CTRL_REG_GEN_LO_L {
+        wrapping_u32(dev.gen_id.vm_gen_lo & WORD_MASK)
+    } else if offset == AETHER_CTRL_REG_GEN_LO_H {
+        wrapping_u32(wrapping_shr_u64(dev.gen_id.vm_gen_lo, WORD_SHIFT))
+    } else if offset == AETHER_CTRL_REG_GEN_HI_L {
+        wrapping_u32(dev.gen_id.vm_gen_hi & WORD_MASK)
+    } else if offset == AETHER_CTRL_REG_GEN_HI_H {
+        wrapping_u32(wrapping_shr_u64(dev.gen_id.vm_gen_hi, WORD_SHIFT))
+    } else if offset == AETHER_CTRL_REG_TSC_KHZ {
+        dev.gen_id.host_tsc_khz
+    } else if offset == AETHER_CTRL_REG_VIRTIO_COUNT {
+        dev.gen_id.virtio_mmio_count
+    } else if offset == AETHER_CTRL_REG_EPOCH_SEQ {
+        dev.epoch_seq
+    } else if offset == AETHER_CTRL_REG_STATUS {
+        dev.status
+    } else {
+        0
+    };
+    AetherCtrlOutcome::ReadWord(word)
+}
+
+pub fn aether_ctrl_mmio_write(
+    inout dev.{quiesce_count, status}: AetherCtrlDevice,
+    offset: u64,
+    width: u64,
+    value: u32,
+) -> AetherCtrlOutcome {
+    if width != REGISTER_BYTES || (offset % REGISTER_BYTES) != 0 || offset >= AETHER_CTRL_WINDOW {
+        return AetherCtrlOutcome::InvalidAccess;
+    }
+    if offset == AETHER_CTRL_REG_DOORBELL && value == AETHER_DOORBELL_QUIESCE {
+        dev.status = AETHER_STATUS_QUIESCED;
+        dev.quiesce_count = dev.quiesce_count +% 1;
+        return AetherCtrlOutcome::QuiescedForSnapshot;
+    }
+    AetherCtrlOutcome::Ignored
+}
+
+pub copy enum PortOutcome {
+    Com1Tx(u8),
+    Com1Lsr(u8),
+    DebugExit(u32),
+    PortIgnored,
+}
+
+pub fn handle_unikernel_port_out(port: u16, value: u32) -> PortOutcome {
+    if port == COM1_DATA_PORT {
+        PortOutcome::Com1Tx(wrapping_u8(widen_u64(value)))
+    } else if port == DEBUG_EXIT_PORT {
+        PortOutcome::DebugExit(value)
+    } else {
+        PortOutcome::PortIgnored
+    }
+}
+
+pub fn handle_unikernel_port_in(port: u16) -> PortOutcome {
+    if port == COM1_LSR_PORT {
+        PortOutcome::Com1Lsr(COM1_LSR_TX_EMPTY)
+    } else {
+        PortOutcome::PortIgnored
+    }
+}
+
+test {
+    fn test_aether_ctrl_quiesce_and_fork_two_clones() -> bool {
+        let boot_gen = VmGenIdWire {
+            vm_gen_lo: 0x0001_0002_0003_0004,
+            vm_gen_hi: 0x0005_0006_0007_0008,
+            host_tsc_khz: 2_300_000,
+            virtio_mmio_count: 4,
+        };
+        let mut parent = aether_ctrl_new(boot_gen);
+        if aether_ctrl_mmio_read(in parent, AETHER_CTRL_REG_MAGIC, REGISTER_BYTES)
+            != AetherCtrlOutcome::ReadWord(AETHER_CTRL_MAGIC)
+        {
+            return false;
+        }
+        if aether_ctrl_mmio_write(
+            inout parent,
+            AETHER_CTRL_REG_DOORBELL,
+            REGISTER_BYTES,
+            AETHER_DOORBELL_QUIESCE,
+        )
+            != AetherCtrlOutcome::QuiescedForSnapshot
+        {
+            return false;
+        }
+        if parent.status != AETHER_STATUS_QUIESCED || parent.quiesce_count != 1 {
+            return false;
+        }
+        // Snapshot forks into two clones; reusing parent's VMGenID or zero is refused.
+        let mut clone_a = parent;
+        let mut clone_b = parent;
+        if aether_ctrl_fork_resume(inout clone_a, boot_gen) {
+            return false;
+        }
+        let gen_a = VmGenIdWire {
+            vm_gen_lo: 0xaaaa_0000_0000_0001,
+            vm_gen_hi: 0xbbbb_0000_0000_0001,
+            host_tsc_khz: 2_300_000,
+            virtio_mmio_count: 4,
+        };
+        let gen_b = VmGenIdWire {
+            vm_gen_lo: 0xaaaa_0000_0000_0002,
+            vm_gen_hi: 0xbbbb_0000_0000_0002,
+            host_tsc_khz: 2_300_000,
+            virtio_mmio_count: 4,
+        };
+        if !aether_ctrl_fork_resume(inout clone_a, gen_a)
+            || !aether_ctrl_fork_resume(inout clone_b, gen_b)
+        {
+            return false;
+        }
+        let a_lo = aether_ctrl_mmio_read(in clone_a, AETHER_CTRL_REG_GEN_LO_L, REGISTER_BYTES);
+        let b_lo = aether_ctrl_mmio_read(in clone_b, AETHER_CTRL_REG_GEN_LO_L, REGISTER_BYTES);
+        a_lo == AetherCtrlOutcome::ReadWord(1)
+            && b_lo == AetherCtrlOutcome::ReadWord(2)
+            && clone_a.epoch_seq == 2
+            && clone_b.epoch_seq == 2
+            && clone_a.status == AETHER_STATUS_RUNNING
+            && clone_b.status == AETHER_STATUS_RUNNING
+            && aether_ctrl_mmio_read(in clone_a, AETHER_CTRL_REG_MAGIC, 2)
+                == AetherCtrlOutcome::InvalidAccess
+    }
+
+    fn test_unikernel_com1_and_debug_exit_ports() -> bool {
+        handle_unikernel_port_in(COM1_LSR_PORT) == PortOutcome::Com1Lsr(COM1_LSR_TX_EMPTY)
+            && handle_unikernel_port_out(COM1_DATA_PORT, 65) == PortOutcome::Com1Tx(65)
+            && handle_unikernel_port_out(DEBUG_EXIT_PORT, 0) == PortOutcome::DebugExit(0)
+    }
+}

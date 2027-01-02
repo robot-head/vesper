@@ -1,0 +1,100 @@
+//! Bare-metal unikernel verifying `Net` UDP and TCP echo over packed
+//! `virtio-net` via `@vesper-std/board::with_net`.
+use @vesper-std/board::{user_network, with_board, with_net};
+use @vesper-std/io::{
+    IoError,
+    Net,
+    ShutdownHow,
+    Stdio,
+    println_str,
+    socket_addr_v4,
+    tcp_accept_timeout,
+    tcp_read,
+    tcp_shutdown,
+    tcp_write_all,
+    udp_recv_from,
+    udp_send_to,
+};
+use @vesper-std/pulse::Clock;
+
+const UDP_PORT: u16 = 5555;
+const TCP_PORT: u16 = 5556;
+const MAX_PAYLOAD: u64 = 128;
+const ACCEPT_TIMEOUT_MS: i64 = 8000;
+const EXIT_OK: u64 = 0;
+const EXIT_FAIL: u64 = 1;
+
+fn serve_net() -> u64 eff [Stdio, Net, Fail[IoError]] {
+    let udp_addr = socket_addr_v4(0, 0, 0, 0, UDP_PORT);
+    let tcp_addr = socket_addr_v4(0, 0, 0, 0, TCP_PORT);
+    let mut sock = match Net::udp_bind(udp_addr) {
+        Result::Ok(s) => s,
+        Result::Err(_) => {
+            println_str(in "NET_UDP_BIND_FAIL");
+            return EXIT_FAIL;
+        },
+    };
+    let mut listener = match Net::tcp_bind(tcp_addr) {
+        Result::Ok(l) => l,
+        Result::Err(_) => {
+            Net::udp_close(sink sock);
+            println_str(in "NET_TCP_BIND_FAIL");
+            return EXIT_FAIL;
+        },
+    };
+    println_str(in "NET_READY");
+    let mut buf = ChunkSeq::new[u8]();
+    buf.resize(MAX_PAYLOAD, 0);
+    let (udp_len, peer) = match udp_recv_from(inout sock, inout buf.as_slice_mut()) {
+        Result::Ok(res) => res,
+        Result::Err(_) => {
+            Net::tcp_close_listener(sink listener);
+            Net::udp_close(sink sock);
+            println_str(in "NET_UDP_RECV_FAIL");
+            return EXIT_FAIL;
+        },
+    };
+    let _ = udp_send_to(inout sock, in buf[0..udp_len], peer);
+    println_str(in "UDP_ECHO_OK");
+
+    let tcp_ok = match tcp_accept_timeout(inout listener, ACCEPT_TIMEOUT_MS) {
+        Result::Ok(Option::Some((stream, _peer))) => {
+            let mut conn = stream;
+            let mut rx = ChunkSeq::new[u8]();
+            rx.resize(MAX_PAYLOAD, 0);
+            let ok = match tcp_read(inout conn, inout rx.as_slice_mut()) {
+                Result::Ok(n) => {
+                    if n > 0 {
+                        tcp_write_all(inout conn, in rx[0..n]);
+                        true
+                    } else {
+                        false
+                    }
+                },
+                Result::Err(_) => false,
+            };
+            let _ = tcp_shutdown(inout conn, ShutdownHow::ShutdownBoth);
+            Net::tcp_close(sink conn);
+            ok
+        },
+        _ => false,
+    };
+    Net::tcp_close_listener(sink listener);
+    Net::udp_close(sink sock);
+    if tcp_ok {
+        println_str(in "NET_UDP_TCP_OK");
+        EXIT_OK
+    } else {
+        println_str(in "NET_TCP_ECHO_FAIL");
+        EXIT_FAIL
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[VesperBoard]] {
+    handle Fail[IoError] in {
+        with_board(inout || with_net(user_network(), inout || serve_net()))
+    } with {
+        return v => v,
+        raise(_e) => EXIT_FAIL,
+    }
+}

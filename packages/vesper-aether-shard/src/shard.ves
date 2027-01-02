@@ -1,0 +1,165 @@
+//! Seccomp-bpf-locked embedded VMM monitor for a Pulse worker shard.
+use @vesper-std/sugar::guard;
+use @vesper/aether-core::fork::VmGenIdWire;
+use @vesper/aether-kvm::{
+    AETHER_CTRL_MAGIC,
+    AETHER_CTRL_REG_DOORBELL,
+    AETHER_CTRL_REG_GEN_LO_L,
+    AETHER_CTRL_REG_MAGIC,
+    AETHER_DOORBELL_QUIESCE,
+    AETHER_STATUS_QUIESCED,
+    AETHER_STATUS_RUNNING,
+    AetherCtrlDevice,
+    AetherCtrlOutcome,
+    aether_ctrl_fork_resume,
+    aether_ctrl_mmio_read,
+    aether_ctrl_mmio_write,
+    aether_ctrl_new,
+};
+use @vesper/aether-seccomp::{
+    SeccompAction,
+    SeccompArch,
+    SeccompProfile,
+    SeccompProfileError,
+    compile_profile,
+    vmm_profile,
+};
+
+const CTRL_WORD_BYTES: u64 = 4;
+
+pub copy struct ShardMonitorConfig {
+    pub shard_id: u32,
+    pub arch_x86_64: bool,
+    pub allow_userfaultfd: bool,
+    pub boot_gen: VmGenIdWire,
+}
+
+pub struct ShardVmmMonitor {
+    pub shard_id: u32,
+    pub arch_x86_64: bool,
+    pub profile: SeccompProfile,
+    pub bpf_instructions: u64,
+    pub ctrl: AetherCtrlDevice,
+}
+
+pub fn shard_seccomp_profile(arch_x86_64: bool) -> SeccompProfile {
+    let arch = if arch_x86_64 {
+        SeccompArch::SeccompX86_64
+    } else {
+        SeccompArch::SeccompAarch64
+    };
+    vmm_profile(arch, SeccompAction::ActionKillThread)
+}
+
+pub fn shard_monitor_new(
+    config: ShardMonitorConfig
+) -> Result[ShardVmmMonitor, SeccompProfileError] {
+    let profile = shard_seccomp_profile(config.arch_x86_64);
+    let program = match compile_profile(in profile) {
+        Result::Ok(p) => p,
+        Result::Err(err) => return Result::Err(err),
+    };
+    let bpf_instructions = program.len();
+    let ctrl = aether_ctrl_new(config.boot_gen);
+    Result::Ok(ShardVmmMonitor {
+        shard_id: config.shard_id,
+        arch_x86_64: config.arch_x86_64,
+        profile,
+        bpf_instructions,
+        ctrl,
+    })
+}
+
+pub fn shard_quiesce(inout monitor.{ctrl.quiesce_count, ctrl.status}: ShardVmmMonitor) -> bool {
+    match aether_ctrl_mmio_write(
+        inout monitor.ctrl,
+        AETHER_CTRL_REG_DOORBELL,
+        CTRL_WORD_BYTES,
+        AETHER_DOORBELL_QUIESCE,
+    ) {
+        AetherCtrlOutcome::QuiescedForSnapshot => true,
+        AetherCtrlOutcome::ReadWord(_)
+        | AetherCtrlOutcome::Ignored
+        | AetherCtrlOutcome::InvalidAccess => false,
+    }
+}
+
+pub fn shard_fork_clone(
+    in parent: ShardVmmMonitor,
+    next_gen: VmGenIdWire,
+) -> Option[ShardVmmMonitor] {
+    let mut child_ctrl = parent.ctrl;
+    if !aether_ctrl_fork_resume(inout child_ctrl, next_gen) {
+        return Option::None;
+    }
+    Option::Some(ShardVmmMonitor {
+        shard_id: parent.shard_id,
+        arch_x86_64: parent.arch_x86_64,
+        profile: shard_seccomp_profile(parent.arch_x86_64),
+        bpf_instructions: parent.bpf_instructions,
+        ctrl: child_ctrl,
+    })
+}
+
+test {
+    fn test_shard_monitor_compiles_seccomp_and_forks_distinct_clones() -> bool {
+        let boot_gen = VmGenIdWire {
+            vm_gen_lo: 0x1111,
+            vm_gen_hi: 0x2222,
+            host_tsc_khz: 2_400_000,
+            virtio_mmio_count: 4,
+        };
+        let config = ShardMonitorConfig {
+            shard_id: 7,
+            arch_x86_64: true,
+            allow_userfaultfd: true,
+            boot_gen,
+        };
+        let mut parent = match shard_monitor_new(config) {
+            Result::Ok(m) => m,
+            Result::Err(_) => return false,
+        };
+        if parent.bpf_instructions == 0 {
+            return false;
+        }
+        if aether_ctrl_mmio_read(in parent.ctrl, AETHER_CTRL_REG_MAGIC, CTRL_WORD_BYTES)
+            != AetherCtrlOutcome::ReadWord(AETHER_CTRL_MAGIC)
+        {
+            return false;
+        }
+        if !shard_quiesce(inout parent) || parent.ctrl.status != AETHER_STATUS_QUIESCED {
+            return false;
+        }
+        let gen_a = VmGenIdWire {
+            vm_gen_lo: 0xaa01,
+            vm_gen_hi: 0xbb01,
+            host_tsc_khz: 2_400_000,
+            virtio_mmio_count: 4,
+        };
+        let gen_b = VmGenIdWire {
+            vm_gen_lo: 0xaa02,
+            vm_gen_hi: 0xbb02,
+            host_tsc_khz: 2_400_000,
+            virtio_mmio_count: 4,
+        };
+        guard let Option::Some(clone_a) = shard_fork_clone(in parent, gen_a) else {
+            return false;
+        };
+        guard let Option::Some(clone_b) = shard_fork_clone(in parent, gen_b) else {
+            return false;
+        };
+        // Reusing parent VMGenID must fail.
+        match shard_fork_clone(in parent, boot_gen) {
+            Option::Some(_) => return false,
+            Option::None => {},
+        }
+        clone_a.ctrl.status == AETHER_STATUS_RUNNING
+            && clone_b.ctrl.status == AETHER_STATUS_RUNNING
+            && clone_a.ctrl.epoch_seq == 2
+            && clone_b.ctrl.epoch_seq == 2
+            && aether_ctrl_mmio_read(in clone_a.ctrl, AETHER_CTRL_REG_GEN_LO_L, CTRL_WORD_BYTES)
+                == AetherCtrlOutcome::ReadWord(0xaa01)
+            && aether_ctrl_mmio_read(in clone_b.ctrl, AETHER_CTRL_REG_GEN_LO_L, CTRL_WORD_BYTES)
+                == AetherCtrlOutcome::ReadWord(0xaa02)
+    }
+}

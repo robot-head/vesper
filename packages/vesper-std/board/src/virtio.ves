@@ -1,0 +1,474 @@
+//! A virtio-mmio transport supporting both VirtIO 1.2 packed virtqueues
+//! (section 2.8) and split virtqueues (section 2.7) with automatic fallback.
+use self::sys::board::{
+    vesper_board_fence,
+    vesper_board_load32,
+    vesper_board_store32,
+    vesper_board_virtio_slot,
+};
+
+// Register offsets of a transport.
+const REG_MAGIC: u64 = 0x000;
+const REG_VERSION: u64 = 0x004;
+const REG_DEVICE_ID: u64 = 0x008;
+const REG_DEVICE_FEATURES: u64 = 0x010;
+const REG_DEVICE_FEATURES_SELECT: u64 = 0x014;
+const REG_DRIVER_FEATURES: u64 = 0x020;
+const REG_DRIVER_FEATURES_SELECT: u64 = 0x024;
+const REG_QUEUE_SELECT: u64 = 0x030;
+const REG_QUEUE_NUM_MAX: u64 = 0x034;
+const REG_QUEUE_NUM: u64 = 0x038;
+const REG_QUEUE_READY: u64 = 0x044;
+const REG_QUEUE_NOTIFY: u64 = 0x050;
+const REG_STATUS: u64 = 0x070;
+const REG_QUEUE_DESCRIPTORS: u64 = 0x080;
+const REG_QUEUE_AVAILABLE: u64 = 0x090;
+const REG_QUEUE_USED: u64 = 0x0a0;
+pub const REG_CONFIG: u64 = 0x100;
+
+// "virt", the version of a transport that is not legacy, and the status bits.
+const MAGIC: u64 = 0x7472_6976;
+const VERSION: u64 = 2;
+const STATUS_ACKNOWLEDGE: u64 = 1;
+const STATUS_DRIVER: u64 = 2;
+const STATUS_DRIVER_OK: u64 = 4;
+const STATUS_FEATURES_OK: u64 = 8;
+// Feature word 1 bits: VIRTIO_F_VERSION_1 (bit 32) and VIRTIO_F_RING_PACKED (bit 34).
+const FEATURE_VERSION_1_WORD: u64 = 1;
+const FEATURE_RING_PACKED_WORD: u64 = 4;
+
+// The queue's size, and where its parts are in its memory. A descriptor is 16
+// bytes (both split and packed).
+pub const QUEUE_SIZE: u64 = 8;
+const DESCRIPTOR_BYTES: u64 = 16;
+const DESCRIPTOR_LENGTH_AT: u64 = 8;
+// The word of (split: flags | next << 16; packed: desc_id | flags << 16).
+const DESCRIPTOR_LINK_AT: u64 = 12;
+const DESCRIPTOR_NEXT_SHIFT: u32 = 16;
+const AVAILABLE_AT: u64 = 128;
+// A split ring's first word holds its flags and, above them, its index.
+const RING_INDEX_SHIFT: u32 = 16;
+const USED_AT: u64 = 256;
+// Packed event suppression: 4-byte struct at AVAILABLE_AT (driver) and USED_AT (device).
+const PACKED_EVENT_FLAGS_DISABLE: u64 = 0x0001_0000;
+// The used ring's entries follow its first word: a descriptor's index, then
+// how many bytes the device wrote.
+const USED_RING_AT: u64 = 4;
+const USED_ENTRY_BYTES: u64 = 8;
+const USED_LENGTH_AT: u64 = 4;
+// The bytes of a queue's memory that `submit` and `describe` use.
+pub const QUEUE_BYTES: u64 = 384;
+pub const DESCRIPTOR_NEXT: u64 = 1;
+// The device writes the buffer.
+pub const DESCRIPTOR_WRITE: u64 = 2;
+// Packed virtqueue descriptor AVAIL and USED bits (virtio 1.2 §2.8.1).
+pub const VIRTQ_DESC_F_AVAIL: u64 = 1 << 7;
+pub const VIRTQ_DESC_F_USED: u64 = 1 << 15;
+// A 64-bit value is two words, the low one first.
+const LOW_WORD: u64 = 0xffff_ffff;
+const HIGH_WORD_AT: u64 = 4;
+const HIGH_WORD_SHIFT: u32 = 32;
+const HALF_WORD_MASK: u64 = 0xffff;
+const HALF_WORD_SHIFT: u32 = 16;
+// A ring's index counts up to this and wraps.
+const INDEX_MASK: u64 = 0xffff;
+const PACKED_FLAG_AVAIL_BIT: u32 = 7;
+const PACKED_FLAG_USED_BIT: u32 = 15;
+const RESET_POLL_LIMIT: u64 = 1024;
+
+/// VirtIO 1.2 16-byte packed-ring descriptor (chapter 29 §29.2).
+pub wire struct VirtqPackedDescWire {
+    pub buf_gpa: u64le,
+    pub byte_len: u32le,
+    pub desc_id: u16le,
+    pub flags_avail_used: u16le,
+}
+
+/// Linear ownership token for an in-flight VirtIO descriptor slot.
+/// Must be explicitly reclaimed upon completion or retired during reset.
+pub linear struct VirtqDescLease {
+    slot_index: u16,
+    buf_gpa: u64,
+    byte_len: u32,
+    desc_id: u16,
+    packed: bool,
+}
+
+/// Single-fetch snapshot of a completed descriptor read once from DMA memory.
+pub copy struct CompletedDesc {
+    pub desc_id: u16,
+    pub byte_len: u32,
+    pub flags: u16,
+}
+
+/// Negotiated feature word 0 plus whether VirtIO 1.2 packed rings were enabled.
+pub copy struct NegotiatedFeatures {
+    pub low: u64,
+    pub packed: bool,
+}
+
+/// Mutable cursor state for one VirtIO queue (packed or split).
+pub copy struct RingState {
+    pub memory: u64,
+    pub packed: bool,
+    pub avail_idx: u64,
+    pub avail_wrap: u64,
+    pub used_idx: u64,
+    pub used_wrap: u64,
+    pub pending_count: u64,
+}
+
+pub fn ring_new(memory: u64, packed: bool) -> RingState {
+    RingState {
+        memory,
+        packed,
+        avail_idx: 0,
+        avail_wrap: 1,
+        used_idx: 0,
+        used_wrap: 1,
+        pending_count: 0,
+    }
+}
+
+pub fn mint_desc_lease(
+    slot_index: u16,
+    buf_gpa: u64,
+    byte_len: u32,
+    desc_id: u16,
+    packed: bool,
+) -> VirtqDescLease {
+    VirtqDescLease { slot_index, buf_gpa, byte_len, desc_id, packed }
+}
+
+pub fn reclaim_desc_lease(sink lease: VirtqDescLease) -> (u16, u32) {
+    let VirtqDescLease { desc_id, byte_len, .. } = lease;
+    (desc_id, byte_len)
+}
+
+pub fn retire_desc_lease_on_reset(sink lease: VirtqDescLease) -> u16 {
+    let VirtqDescLease { slot_index, .. } = lease;
+    slot_index
+}
+
+// Compute packed descriptor flags for publishing with `wrap` (0 or 1).
+pub fn packed_avail_flags(base_flags: u64, wrap: u64) -> u64 {
+    let avail = if wrap != 0 { VIRTQ_DESC_F_AVAIL } else { 0 };
+    let used = if wrap != 0 { 0 } else { VIRTQ_DESC_F_USED };
+    base_flags | avail | used
+}
+
+// True when a single-fetched `flags` word marks the descriptor used for `wrap`.
+pub fn packed_flags_is_used(flags: u64, wrap: u64) -> bool {
+    let avail = (flags >> PACKED_FLAG_AVAIL_BIT) & 1;
+    let used = (flags >> PACKED_FLAG_USED_BIT) & 1;
+    avail == wrap && used == wrap
+}
+
+// Encode a 16-byte packed descriptor into a byte slice.
+pub fn encode_packed_desc_wire(desc: VirtqPackedDescWire, inout dst: Slice[u8]) -> bool {
+    if dst.len() < DESCRIPTOR_BYTES {
+        return false;
+    }
+    let _ = dst.try_write_u64_le(0, desc.buf_gpa);
+    let _ = dst.try_write_u32_le(8, desc.byte_len);
+    let _ = dst.try_write_u16_le(12, desc.desc_id);
+    let _ = dst.try_write_u16_le(14, desc.flags_avail_used);
+    true
+}
+
+// Decode a 16-byte packed descriptor using a single pass over `src`.
+pub fn decode_packed_desc_wire(in src: Slice[u8]) -> Option[VirtqPackedDescWire] {
+    if src.len() < DESCRIPTOR_BYTES {
+        return Option::None;
+    }
+    let buf_gpa = src.try_read_u64_le(0).unwrap_or(0);
+    let byte_len = src.try_read_u32_le(8).unwrap_or(0);
+    let desc_id = src.try_read_u16_le(12).unwrap_or(0);
+    let flags_avail_used = src.try_read_u16_le(14).unwrap_or(0);
+    Option::Some(VirtqPackedDescWire { buf_gpa, byte_len, desc_id, flags_avail_used })
+}
+
+// The first transport that holds a device of kind `id`.
+pub fn find_device(id: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
+    let mut index: u64 = 0;
+    loop {
+        let transport = vesper_board_virtio_slot(index);
+        if transport == 0 {
+            break Option::None;
+        }
+        if vesper_board_load32(transport +% REG_MAGIC) == MAGIC
+            && vesper_board_load32(transport +% REG_VERSION) == VERSION
+            && vesper_board_load32(transport +% REG_DEVICE_ID) == id
+        {
+            break Option::Some(transport);
+        }
+        index = index +% 1;
+    }
+}
+
+// Resets a VirtIO MMIO transport and waits until status reads back 0.
+pub fn reset_device(transport: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store32(transport +% REG_STATUS, 0);
+    vesper_board_fence();
+    let mut guard_steps: u64 = 0;
+    while vesper_board_load32(transport +% REG_STATUS) != 0 && guard_steps < RESET_POLL_LIMIT {
+        guard_steps = guard_steps +% 1;
+    }
+}
+
+// Resets the device and negotiates `wanted_low` plus VIRTIO_F_VERSION_1 and
+// VIRTIO_F_RING_PACKED (when offered, else falls back cleanly to split rings).
+pub fn negotiate_virtio(transport: u64, wanted_low: u64) -> Option[NegotiatedFeatures]
+    eff [Ffi[VesperBoard]] {
+    reset_device(transport);
+    let driver = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    vesper_board_store32(transport +% REG_STATUS, driver);
+    vesper_board_store32(transport +% REG_DEVICE_FEATURES_SELECT, 0);
+    let accepted = vesper_board_load32(transport +% REG_DEVICE_FEATURES) & wanted_low;
+    vesper_board_store32(transport +% REG_DEVICE_FEATURES_SELECT, 1);
+    let offered_high = vesper_board_load32(transport +% REG_DEVICE_FEATURES);
+    let want_packed = (offered_high & FEATURE_RING_PACKED_WORD) != 0;
+    let accepted_high = if want_packed {
+        FEATURE_VERSION_1_WORD | FEATURE_RING_PACKED_WORD
+    } else {
+        FEATURE_VERSION_1_WORD
+    };
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 0);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, accepted);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 1);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, accepted_high);
+    vesper_board_store32(transport +% REG_STATUS, driver | STATUS_FEATURES_OK);
+    if (vesper_board_load32(transport +% REG_STATUS) & STATUS_FEATURES_OK) == 0 {
+        return Option::None;
+    }
+    Option::Some(NegotiatedFeatures { low: accepted, packed: want_packed })
+}
+
+// Split-only compatibility wrapper for callers using `negotiate`.
+pub fn negotiate(transport: u64, wanted: u64) -> Option[u64] eff [Ffi[VesperBoard]] {
+    reset_device(transport);
+    let driver = STATUS_ACKNOWLEDGE | STATUS_DRIVER;
+    vesper_board_store32(transport +% REG_STATUS, driver);
+    vesper_board_store32(transport +% REG_DEVICE_FEATURES_SELECT, 0);
+    let accepted = vesper_board_load32(transport +% REG_DEVICE_FEATURES) & wanted;
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 0);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, accepted);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES_SELECT, 1);
+    vesper_board_store32(transport +% REG_DRIVER_FEATURES, FEATURE_VERSION_1_WORD);
+    vesper_board_store32(transport +% REG_STATUS, driver | STATUS_FEATURES_OK);
+    if (vesper_board_load32(transport +% REG_STATUS) & STATUS_FEATURES_OK) == 0 {
+        return Option::None;
+    }
+    Option::Some(accepted)
+}
+
+pub fn store64(at: u64, value: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_store32(at, value & LOW_WORD);
+    vesper_board_store32(at +% HIGH_WORD_AT, value >> HIGH_WORD_SHIFT);
+}
+
+pub fn load64(at: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let low = vesper_board_load32(at);
+    low | (vesper_board_load32(at +% HIGH_WORD_AT) << HIGH_WORD_SHIFT)
+}
+
+// Gives the device the queue `index` in zeroed `memory` (split or packed).
+pub fn set_queue_mode(transport: u64, index: u64, memory: u64, packed: bool) -> bool
+    eff [Ffi[VesperBoard]] {
+    vesper_board_store32(transport +% REG_QUEUE_SELECT, index);
+    if vesper_board_load32(transport +% REG_QUEUE_NUM_MAX) < QUEUE_SIZE {
+        return false;
+    }
+    if packed {
+        vesper_board_store32(memory +% AVAILABLE_AT, PACKED_EVENT_FLAGS_DISABLE);
+        vesper_board_store32(memory +% USED_AT, PACKED_EVENT_FLAGS_DISABLE);
+    }
+    vesper_board_store32(transport +% REG_QUEUE_NUM, QUEUE_SIZE);
+    store64(transport +% REG_QUEUE_DESCRIPTORS, memory);
+    store64(transport +% REG_QUEUE_AVAILABLE, memory +% AVAILABLE_AT);
+    store64(transport +% REG_QUEUE_USED, memory +% USED_AT);
+    vesper_board_fence();
+    vesper_board_store32(transport +% REG_QUEUE_READY, 1);
+    true
+}
+
+pub fn set_queue(transport: u64, index: u64, memory: u64) -> bool eff [Ffi[VesperBoard]] {
+    set_queue_mode(transport, index, memory, false)
+}
+
+pub fn start_device(transport: u64) eff [Ffi[VesperBoard]] {
+    let status = vesper_board_load32(transport +% REG_STATUS);
+    vesper_board_store32(transport +% REG_STATUS, status | STATUS_DRIVER_OK);
+    vesper_board_fence();
+}
+
+// Split descriptor `index` of the request: `length` bytes at `address`.
+pub fn describe(memory: u64, index: u64, address: u64, length: u64, flags: u64, last: bool)
+    eff [Ffi[VesperBoard]] {
+    let at = memory +% index *% DESCRIPTOR_BYTES;
+    let link = if last {
+        flags
+    } else {
+        flags | DESCRIPTOR_NEXT | ((index +% 1) << DESCRIPTOR_NEXT_SHIFT)
+    };
+    store64(at, address);
+    vesper_board_store32(at +% DESCRIPTOR_LENGTH_AT, length);
+    vesper_board_store32(at +% DESCRIPTOR_LINK_AT, link);
+}
+
+// Write one packed descriptor slot, publishing `desc_id | flags << 16` after a fence.
+pub fn write_packed_desc(
+    memory: u64,
+    slot: u64,
+    address: u64,
+    length: u64,
+    desc_id: u64,
+    flags: u64,
+) eff [Ffi[VesperBoard]] {
+    let at = memory +% (slot % QUEUE_SIZE) *% DESCRIPTOR_BYTES;
+    store64(at, address);
+    vesper_board_store32(at +% DESCRIPTOR_LENGTH_AT, length);
+    vesper_board_fence();
+    let link = (desc_id & HALF_WORD_MASK) | ((flags & HALF_WORD_MASK) << HALF_WORD_SHIFT);
+    vesper_board_store32(at +% DESCRIPTOR_LINK_AT, link);
+}
+
+pub fn advance_packed_avail(inout ring: RingState, count: u64) {
+    let next = ring.avail_idx +% count;
+    if next >= QUEUE_SIZE {
+        ring.avail_idx = next % QUEUE_SIZE;
+        ring.avail_wrap = 1 -% ring.avail_wrap;
+    } else {
+        ring.avail_idx = next;
+    }
+}
+
+pub fn advance_packed_used(inout ring: RingState, count: u64) {
+    let next = ring.used_idx +% count;
+    if next >= QUEUE_SIZE {
+        ring.used_idx = next % QUEUE_SIZE;
+        ring.used_wrap = 1 -% ring.used_wrap;
+    } else {
+        ring.used_idx = next;
+    }
+}
+
+// Single-fetch check of a packed queue's head used descriptor (Aegis semantics).
+pub fn packed_poll_head(in ring: RingState) -> Option[CompletedDesc] eff [Ffi[VesperBoard]] {
+    let at = ring.memory +% (ring.used_idx % QUEUE_SIZE) *% DESCRIPTOR_BYTES;
+    let link = vesper_board_load32(at +% DESCRIPTOR_LINK_AT);
+    let flags = link >> HALF_WORD_SHIFT;
+    if !packed_flags_is_used(flags, ring.used_wrap) {
+        return Option::None;
+    }
+    vesper_board_fence();
+    let byte_len = vesper_board_load32(at +% DESCRIPTOR_LENGTH_AT);
+    Option::Some(CompletedDesc {
+        desc_id: wrapping_u16(link & HALF_WORD_MASK),
+        byte_len: wrapping_u32(byte_len),
+        flags: wrapping_u16(flags),
+    })
+}
+
+pub fn notify_queue(transport: u64, queue: u64) eff [Ffi[VesperBoard]] {
+    vesper_board_fence();
+    vesper_board_store32(transport +% REG_QUEUE_NOTIFY, queue);
+}
+
+// Makes the request that starts at descriptor 0 available (split ring).
+pub fn offer(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
+    let available = vesper_board_load32(memory +% AVAILABLE_AT) >> RING_INDEX_SHIFT;
+    let sent = (available +% 1) & INDEX_MASK;
+    vesper_board_fence();
+    vesper_board_store32(memory +% AVAILABLE_AT, sent << RING_INDEX_SHIFT);
+    notify_queue(transport, queue);
+}
+
+// Whether the device has used every request offered (split ring).
+pub fn completed(memory: u64) -> bool eff [Ffi[VesperBoard]] {
+    let offered = vesper_board_load32(memory +% AVAILABLE_AT) >> RING_INDEX_SHIFT;
+    (vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT) == offered
+}
+
+// The bytes the device wrote for the last request it used (split ring).
+pub fn used_length(memory: u64) -> u64 eff [Ffi[VesperBoard]] {
+    let index = vesper_board_load32(memory +% USED_AT) >> RING_INDEX_SHIFT;
+    let entry = (index -% 1) % QUEUE_SIZE;
+    let at = memory +% USED_AT +% USED_RING_AT +% entry *% USED_ENTRY_BYTES;
+    vesper_board_load32(at +% USED_LENGTH_AT)
+}
+
+// Offers a single-slot or chained split request and waits until completed.
+pub fn submit(transport: u64, queue: u64, memory: u64) eff [Ffi[VesperBoard]] {
+    offer(transport, queue, memory);
+    loop {
+        if completed(memory) {
+            break;
+        }
+    }
+}
+
+// Publish and wait for a packed chain of `count` descriptors whose descriptors
+// have already been written at `(ring.avail_idx .. ring.avail_idx + count)`.
+// Returns the bytes reported by the device for the head descriptor.
+pub fn packed_submit_and_wait(transport: u64, queue: u64, inout ring: RingState, count: u64) -> u64
+    eff [Ffi[VesperBoard]] {
+    advance_packed_avail(inout ring, count);
+    notify_queue(transport, queue);
+    loop {
+        match packed_poll_head(in ring) {
+            Option::Some(done) => {
+                advance_packed_used(inout ring, count);
+                break widen_u64(done.byte_len);
+            },
+            Option::None => {},
+        }
+    }
+}
+
+test {
+    fn test_packed_desc_wire_roundtrip_and_flags() -> bool {
+        let mut buf = ChunkSeq::new[u8]();
+        buf.resize(DESCRIPTOR_BYTES, 0);
+        let flags = packed_avail_flags(DESCRIPTOR_WRITE, 1);
+        let desc = VirtqPackedDescWire {
+            buf_gpa: 0x0010_2000,
+            byte_len: 1514,
+            desc_id: 3,
+            flags_avail_used: wrapping_u16(flags),
+        };
+        if !encode_packed_desc_wire(desc, inout buf.as_slice_mut()) {
+            return false;
+        }
+        let decoded = match decode_packed_desc_wire(in buf.as_slice()) {
+            Option::Some(d) => d,
+            Option::None => return false,
+        };
+        if decoded.buf_gpa != 0x0010_2000
+            || decoded.byte_len != 1514
+            || decoded.desc_id != 3
+            || packed_flags_is_used(widen_u64(decoded.flags_avail_used), 1)
+        {
+            return false;
+        }
+        let used_flags = VIRTQ_DESC_F_AVAIL | VIRTQ_DESC_F_USED;
+        if !packed_flags_is_used(used_flags, 1) || packed_flags_is_used(used_flags, 0) {
+            return false;
+        }
+        let lease_a = mint_desc_lease(0, 0x1000, 64, 7, true);
+        let (id, len) = reclaim_desc_lease(sink lease_a);
+        let lease_b = mint_desc_lease(2, 0x2000, 128, 9, true);
+        let slot = retire_desc_lease_on_reset(sink lease_b);
+        id == 7 && len == 64 && slot == 2
+    }
+
+    fn test_packed_wrap_counter_toggles() -> bool {
+        let mut r = ring_new(0, true);
+        advance_packed_avail(inout r, 7);
+        if r.avail_idx != 7 || r.avail_wrap != 1 {
+            return false;
+        }
+        advance_packed_avail(inout r, 2);
+        r.avail_idx == 1 && r.avail_wrap == 0
+    }
+}

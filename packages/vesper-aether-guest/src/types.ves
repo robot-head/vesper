@@ -1,0 +1,193 @@
+//! Chapter 29 §29.2–§29.3 wire formats, linear fork capabilities, and effects.
+pub use @vesper-std/board::{VirtqDescLease, VirtqPackedDescWire};
+use self::vault::{AeadCipher, AeadKeySlot, AeadSealer, SecretSlab, sealer_epoch, sealer_shred};
+
+pub const VMGENID_WIRE_BYTES: u64 = 24;
+pub const QUIC_SHORT_HDR_BYTES: u64 = 16;
+pub const QUIC_FLAG_SHORT_1RTT: u8 = 0x40;
+pub const QUIC_FLAG_QUIESCE_REQ: u8 = 0x41;
+pub const UMEM_FRAME_CAPACITY: u64 = 2048;
+
+/// 24-byte hypervisor VM-Generation-ID boot/fork wire block (chapter 29 §29.2).
+pub wire struct AetherVmGenIdWire {
+    pub vm_gen_lo: u64le,
+    pub vm_gen_hi: u64le,
+    pub host_tsc_khz: u32le,
+    pub virtio_mmio_count: u32le,
+}
+
+pub fn encode_vmgenid_wire(w: AetherVmGenIdWire, inout dst: Slice[u8]) -> bool {
+    if dst.len() < VMGENID_WIRE_BYTES {
+        return false;
+    }
+    let _ = dst.try_write_u64_le(0, w.vm_gen_lo);
+    let _ = dst.try_write_u64_le(8, w.vm_gen_hi);
+    let _ = dst.try_write_u32_le(16, w.host_tsc_khz);
+    let _ = dst.try_write_u32_le(20, w.virtio_mmio_count);
+    true
+}
+
+pub fn decode_vmgenid_wire(in src: Slice[u8]) -> Option[AetherVmGenIdWire] {
+    if src.len() < VMGENID_WIRE_BYTES {
+        return Option::None;
+    }
+    Option::Some(AetherVmGenIdWire {
+        vm_gen_lo: src.try_read_u64_le(0).unwrap_or(0),
+        vm_gen_hi: src.try_read_u64_le(8).unwrap_or(0),
+        host_tsc_khz: src.try_read_u32_le(16).unwrap_or(0),
+        virtio_mmio_count: src.try_read_u32_le(20).unwrap_or(0),
+    })
+}
+
+/// Linear capability returned on clone wake carrying the fresh 128-bit VMGenID.
+pub linear struct SnapshotResumeTicket {
+    gen_lo: u64,
+    gen_hi: u64,
+    epoch_seq: u32,
+}
+
+pub fn ticket_new(gen_lo: u64, gen_hi: u64, epoch_seq: u32) -> SnapshotResumeTicket {
+    SnapshotResumeTicket { gen_lo, gen_hi, epoch_seq }
+}
+
+pub fn ticket_consume(sink ticket: SnapshotResumeTicket) -> (u64, u64, u32) {
+    let SnapshotResumeTicket { gen_lo, gen_hi, epoch_seq } = ticket;
+    (gen_lo, gen_hi, epoch_seq)
+}
+
+/// Post-fork epoch authority carrying a newly derived `AeadSealer[Alg]`.
+pub linear struct ReseededVaultEpoch[Alg] {
+    pub fresh_sealer: AeadSealer[Alg],
+    pub fork_epoch_id: u64,
+}
+
+/// Linear proof minted only after closing active sessions and draining VirtIO
+/// TX/RX rings prior to a snapshot-fork point.
+pub linear struct DrainedTransportProof {
+    drained_epoch: u64,
+    reset_done: bool,
+}
+
+pub fn mint_drained_transport_proof(drained_epoch: u64, reset_done: bool) -> DrainedTransportProof {
+    DrainedTransportProof { drained_epoch, reset_done }
+}
+
+pub fn consume_drained_transport_proof(sink proof: DrainedTransportProof) -> (u64, bool) {
+    let DrainedTransportProof { drained_epoch, reset_done } = proof;
+    (drained_epoch, reset_done)
+}
+
+/// Compact connection row stored inside `TiledSeq[QuicConnTile]` in a post-fork
+/// 256 KiB lexical `Region`.
+pub tiled(16) copy struct QuicConnTile {
+    hot conn_id_lo: u64,
+    hot conn_id_hi: u64,
+    hot last_epoch: u32,
+    hot last_seq: u64,
+    hot packets_served: u64,
+    cold active: bool,
+}
+
+pub fn quic_conn_tile_empty() -> QuicConnTile {
+    QuicConnTile {
+        conn_id_lo: 0,
+        conn_id_hi: 0,
+        last_epoch: 0,
+        last_seq: 0,
+        packets_served: 0,
+        active: false,
+    }
+}
+
+/// 16-byte padding-free short QUIC 1-RTT packet header matching
+/// `u32be(epoch) || u64be(seq)` AEAD nonce partitioning.
+pub wire struct QuicShortHdrWire {
+    pub flags: u8,
+    pub dcid_tag: u8,
+    pub payload_len: u16le,
+    pub epoch: u32be,
+    pub seq: u64be,
+}
+
+/// Owned UMEM frame slot for zero-copy XDP/VirtIO packet processing.
+pub linear struct UmemFrame {
+    bytes: ChunkSeq[u8],
+    len: u64,
+    peer_ip: u32,
+    peer_port: u16,
+    local_port: u16,
+}
+
+pub fn umem_frame_new(
+    in data: Slice[u8],
+    peer_ip: u32,
+    peer_port: u16,
+    local_port: u16,
+) -> UmemFrame {
+    let mut bytes = ChunkSeq::new[u8]();
+    let take = if data.len() < UMEM_FRAME_CAPACITY {
+        data.len()
+    } else {
+        UMEM_FRAME_CAPACITY
+    };
+    bytes.extend(in data[0..take]);
+    UmemFrame { bytes, len: take, peer_ip, peer_port, local_port }
+}
+
+pub fn umem_frame_len(in frame: UmemFrame) -> u64 {
+    frame.len
+}
+
+pub fn umem_frame_copy_bytes(in frame: UmemFrame) -> ChunkSeq[u8] {
+    let mut copied = ChunkSeq::new[u8]();
+    copied.extend(in frame.bytes.as_slice());
+    copied
+}
+
+pub fn umem_frame_peer(in frame: UmemFrame) -> (u32, u16, u16) {
+    (frame.peer_ip, frame.peer_port, frame.local_port)
+}
+
+pub fn umem_frame_into_parts(sink frame: UmemFrame) -> (ChunkSeq[u8], u32, u16, u16) {
+    let UmemFrame { bytes, len: _, peer_ip, peer_port, local_port } = frame;
+    (bytes, peer_ip, peer_port, local_port)
+}
+
+/// Linear in-flight QUIC packet wrapping an owned UMEM frame.
+pub linear struct InFlightQuicPkt {
+    pub frame: UmemFrame,
+    pub header: QuicShortHdrWire,
+}
+
+/// Linear hypervisor snapshot-fork and VMGenID reseeding effect (chapter 29 §29.2).
+pub linear effect AetherVm[Alg] {
+    fn quiesce_and_fork_snapshot(
+        sink old_sealer: AeadSealer[Alg],
+        sink drained: DrainedTransportProof,
+    ) -> SnapshotResumeTicket;
+    fn reseed_after_fork(
+        sink ticket: SnapshotResumeTicket,
+        in master_key: AeadKeySlot[Alg],
+        inout slab: SecretSlab,
+    ) -> ReseededVaultEpoch[Alg];
+}
+
+/// Linear VirtIO/XDP transport effect ensuring queues are drained before fork
+/// and all sessions close before exiting a post-fork region.
+pub linear effect XdpNic {
+    fn drain_and_reset_virtqueues() -> DrainedTransportProof;
+    fn close_all_sessions(closed_count: u64) -> ();
+    fn poll_rx() -> Option[UmemFrame];
+    fn send_tx(sink frame: UmemFrame) -> bool;
+}
+
+/// Helper consuming an old sealer and drain proof cleanly inside `AetherVm` handlers.
+pub fn retire_sealer_and_proof[Alg: AeadCipher](
+    sink old_sealer: AeadSealer[Alg],
+    sink drained: DrainedTransportProof,
+) -> (u32, u64, u64, bool) {
+    let old_epoch = sealer_epoch[Alg](in old_sealer);
+    let (_, old_seq) = sealer_shred[Alg](sink old_sealer);
+    let (drained_epoch, reset_done) = consume_drained_transport_proof(sink drained);
+    (old_epoch, old_seq, drained_epoch, reset_done)
+}

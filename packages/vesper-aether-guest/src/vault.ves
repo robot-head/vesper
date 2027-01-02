@@ -1,0 +1,419 @@
+//! Freestanding Vesper Vault primitives for `@vesper/aether-guest` (zero C ABI).
+//! Implements `AeadCipher`, `ChaCha20Poly1305Alg`, `Aes256GcmAlg`, linear
+//! `SecretSlab`, `AeadKeySlot[Alg]`, `NonceTicket[Alg]`, and `AeadSealer[Alg]`
+//! with big-endian `u32be(epoch) || u64be(seq)` nonces and Doom-Principle wipe.
+use @vesper-std/board::{board_fence, board_volatile_zero};
+use self::crypto::{
+    AEAD_KEY_BYTES,
+    AEAD_NONCE_BYTES,
+    AEAD_TAG_BYTES,
+    aes256_gcm_open,
+    aes256_gcm_seal,
+    chacha20_poly1305_open,
+    chacha20_poly1305_seal,
+    zero_slice,
+};
+
+pub const ALG_AES256_GCM: u8 = 2;
+pub const ALG_CHACHA20_POLY1305: u8 = 3;
+const EPOCH_BYTES: u64 = 4;
+const SEQ_BYTES: u64 = 8;
+const BYTE_SHIFT: u64 = 8;
+const MAX_NONCE_SEQ: u64 = 0xffff_ffff_ffff_ffff;
+
+pub copy enum VaultError {
+    NonceExhausted,
+    WrongEpoch,
+    AuthFailed,
+    ForeignTicket,
+    BufferTooShort,
+}
+
+fn copy_fixed_bytes(in src: Slice[u8], len: u64) -> ChunkSeq[u8] {
+    let mut copied = ChunkSeq::new[u8]();
+    copied.resize(len, 0);
+    for i in 0..len {
+        let _ = copied.try_set(i, src.try_get(i).unwrap_or(0));
+    }
+    copied
+}
+
+/// Pure-Vesper AEAD cipher interface for freestanding Aether guests.
+pub trait AeadCipher {
+    fn alg_id() -> u8;
+    fn key_bytes() -> u64;
+    fn nonce_bytes() -> u64;
+    fn tag_bytes() -> u64;
+    fn seal_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+    ) -> ChunkSeq[u8];
+    fn open_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+        in tag: Slice[u8],
+    ) -> bool;
+}
+
+pub copy struct ChaCha20Poly1305Alg {}
+
+impl AeadCipher for ChaCha20Poly1305Alg {
+    fn alg_id() -> u8 { ALG_CHACHA20_POLY1305 }
+
+    fn key_bytes() -> u64 { AEAD_KEY_BYTES }
+
+    fn nonce_bytes() -> u64 { AEAD_NONCE_BYTES }
+
+    fn tag_bytes() -> u64 { AEAD_TAG_BYTES }
+
+    fn seal_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+    ) -> ChunkSeq[u8] {
+        chacha20_poly1305_seal(in key, in nonce, in aad, inout buf)
+    }
+
+    fn open_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+        in tag: Slice[u8],
+    ) -> bool {
+        chacha20_poly1305_open(in key, in nonce, in aad, inout buf, in tag)
+    }
+}
+
+pub copy struct Aes256GcmAlg {}
+
+impl AeadCipher for Aes256GcmAlg {
+    fn alg_id() -> u8 { ALG_AES256_GCM }
+
+    fn key_bytes() -> u64 { AEAD_KEY_BYTES }
+
+    fn nonce_bytes() -> u64 { AEAD_NONCE_BYTES }
+
+    fn tag_bytes() -> u64 { AEAD_TAG_BYTES }
+
+    fn seal_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+    ) -> ChunkSeq[u8] {
+        aes256_gcm_seal(in key, in nonce, in aad, inout buf)
+    }
+
+    fn open_in_place(
+        in key: Slice[u8],
+        in nonce: Slice[u8],
+        in aad: Slice[u8],
+        inout buf: Slice[u8],
+        in tag: Slice[u8],
+    ) -> bool {
+        aes256_gcm_open(in key, in nonce, in aad, inout buf, in tag)
+    }
+}
+
+/// Encode the 96-bit clone-safe nonce layout: `u32be(epoch) || u64be(seq)`.
+pub fn encode_nonce_be(epoch: u32, seq: u64) -> ChunkSeq[u8] {
+    let mut nonce = ChunkSeq::new[u8]();
+    nonce.resize(AEAD_NONCE_BYTES, 0);
+    for i in 0..EPOCH_BYTES {
+        let shift = wrapping_u32((EPOCH_BYTES -% 1 -% i) *% BYTE_SHIFT);
+        let _ = nonce.try_set(i, wrapping_u8(wrapping_shr_u64(widen_u64(epoch), shift)));
+    }
+    for i in 0..SEQ_BYTES {
+        let shift = wrapping_u32((SEQ_BYTES -% 1 -% i) *% BYTE_SHIFT);
+        let _ = nonce.try_set(EPOCH_BYTES +% i, wrapping_u8(wrapping_shr_u64(seq, shift)));
+    }
+    nonce
+}
+
+/// Linear secret-memory slab holding transient fork/KDF working bytes.
+pub linear struct SecretSlab {
+    bytes: ChunkSeq[u8],
+    dma_addr: u64,
+    dma_len: u64,
+}
+
+pub fn secret_slab_new(size: u64) -> SecretSlab {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(size, 0);
+    SecretSlab { bytes, dma_addr: 0, dma_len: 0 }
+}
+
+pub fn secret_slab_from_dma(size: u64, dma_addr: u64) -> SecretSlab {
+    let mut bytes = ChunkSeq::new[u8]();
+    bytes.resize(size, 0);
+    SecretSlab { bytes, dma_addr, dma_len: size }
+}
+
+pub fn secret_slab_len(in slab: SecretSlab) -> u64 {
+    slab.bytes.len()
+}
+
+pub fn secret_slab_write(inout slab.{bytes}: SecretSlab, offset: u64, in src: Slice[u8]) -> bool {
+    if offset > slab.bytes.len() || src.len() > slab.bytes.len() -% offset {
+        return false;
+    }
+    for i in 0..src.len() {
+        let _ = slab.bytes.try_set(offset +% i, src.try_get(i).unwrap_or(0));
+    }
+    true
+}
+
+pub fn secret_slab_read(in slab: SecretSlab, offset: u64, inout dst: Slice[u8]) -> bool {
+    if offset > slab.bytes.len() || dst.len() > slab.bytes.len() -% offset {
+        return false;
+    }
+    for i in 0..dst.len() {
+        let _ = dst.try_set(i, slab.bytes.try_get(offset +% i).unwrap_or(0));
+    }
+    true
+}
+
+pub fn secret_slab_wipe(inout slab: SecretSlab) {
+    zero_slice(inout slab.bytes.as_slice_mut());
+}
+
+pub fn secret_slab_shred(sink slab: SecretSlab) {
+    let mut s = slab;
+    zero_slice(inout s.bytes.as_slice_mut());
+    let SecretSlab { bytes: _, dma_addr: _, dma_len: _ } = s;
+}
+
+pub fn secret_slab_shred_board(sink slab: SecretSlab) eff [Ffi[VesperBoard]] {
+    let mut s = slab;
+    zero_slice(inout s.bytes.as_slice_mut());
+    if s.dma_addr != 0 && s.dma_len > 0 {
+        board_volatile_zero(s.dma_addr, s.dma_len);
+    } else {
+        board_fence();
+    }
+    let SecretSlab { bytes: _, dma_addr: _, dma_len: _ } = s;
+}
+
+/// Linear 256-bit key slot bound to cipher algorithm `Alg`.
+pub linear struct AeadKeySlot[Alg] {
+    key: ChunkSeq[u8],
+    epoch_hint: u32,
+}
+
+pub fn key_slot_new[Alg: AeadCipher](in key: Slice[u8], epoch_hint: u32) -> AeadKeySlot[Alg] {
+    AeadKeySlot { key: copy_fixed_bytes(in key, AEAD_KEY_BYTES), epoch_hint }
+}
+
+pub fn key_slot_copy_bytes[Alg: AeadCipher](in slot: AeadKeySlot[Alg]) -> ChunkSeq[u8] {
+    let mut copied = ChunkSeq::new[u8]();
+    copied.extend(in slot.key.as_slice());
+    copied
+}
+
+pub fn key_slot_epoch_hint[Alg: AeadCipher](in slot: AeadKeySlot[Alg]) -> u32 {
+    slot.epoch_hint
+}
+
+pub fn key_slot_shred[Alg: AeadCipher](sink slot: AeadKeySlot[Alg]) {
+    let mut s = slot;
+    zero_slice(inout s.key.as_slice_mut());
+    let AeadKeySlot { key: _, epoch_hint: _ } = s;
+}
+
+/// Linear single-use nonce permission minted monotonically by `AeadSealer`.
+pub linear struct NonceTicket[Alg] {
+    sealer_id: u64,
+    epoch: u32,
+    seq: u64,
+    nonce: ChunkSeq[u8],
+}
+
+pub fn nonce_ticket_epoch[Alg: AeadCipher](in ticket: NonceTicket[Alg]) -> u32 {
+    ticket.epoch
+}
+
+pub fn nonce_ticket_seq[Alg: AeadCipher](in ticket: NonceTicket[Alg]) -> u64 {
+    ticket.seq
+}
+
+pub fn nonce_ticket_copy_bytes[Alg: AeadCipher](in ticket: NonceTicket[Alg]) -> ChunkSeq[u8] {
+    let mut copied = ChunkSeq::new[u8]();
+    copied.extend(in ticket.nonce.as_slice());
+    copied
+}
+
+pub fn burn_nonce_ticket[Alg: AeadCipher](sink ticket: NonceTicket[Alg]) {
+    let NonceTicket { sealer_id: _, epoch: _, seq: _, nonce: _ } = ticket;
+}
+
+/// Linear AEAD sealer whose 96-bit nonces partition strictly by
+/// `u32be(epoch) || u64be(seq)`.
+pub linear struct AeadSealer[Alg] {
+    sealer_id: u64,
+    epoch: u32,
+    next_seq: u64,
+    exhausted: bool,
+    key: ChunkSeq[u8],
+}
+
+pub fn sealer_new[Alg: AeadCipher](
+    sealer_id: u64,
+    epoch: u32,
+    in key: Slice[u8],
+) -> AeadSealer[Alg] {
+    AeadSealer {
+        sealer_id,
+        epoch,
+        next_seq: 0,
+        exhausted: false,
+        key: copy_fixed_bytes(in key, AEAD_KEY_BYTES),
+    }
+}
+
+pub fn sealer_epoch[Alg: AeadCipher](in sealer: AeadSealer[Alg]) -> u32 {
+    sealer.epoch
+}
+
+pub fn sealer_next_seq[Alg: AeadCipher](in sealer: AeadSealer[Alg]) -> u64 {
+    sealer.next_seq
+}
+
+pub fn sealer_mint_nonce[Alg: AeadCipher](
+    inout sealer.{epoch, exhausted, next_seq, sealer_id}: AeadSealer[Alg],
+) -> Result[NonceTicket[Alg], VaultError] {
+    if sealer.exhausted {
+        return Result::Err(VaultError::NonceExhausted);
+    }
+    let seq = sealer.next_seq;
+    if seq == MAX_NONCE_SEQ {
+        sealer.exhausted = true;
+    } else {
+        sealer.next_seq = seq +% 1;
+    }
+    let nonce = encode_nonce_be(sealer.epoch, seq);
+    Result::Ok(NonceTicket { sealer_id: sealer.sealer_id, epoch: sealer.epoch, seq, nonce })
+}
+
+pub fn sealer_seal_with_ticket[Alg: AeadCipher](
+    in sealer: AeadSealer[Alg],
+    sink ticket: NonceTicket[Alg],
+    in aad: Slice[u8],
+    inout buf: Slice[u8],
+) -> Result[(u32, u64, ChunkSeq[u8]), VaultError] {
+    let NonceTicket { sealer_id, epoch, seq, nonce } = ticket;
+    if sealer_id != sealer.sealer_id || epoch != sealer.epoch {
+        return Result::Err(VaultError::ForeignTicket);
+    }
+    let tag = Alg::seal_in_place(in sealer.key.as_slice(), in nonce.as_slice(), in aad, inout buf);
+    Result::Ok((epoch, seq, tag))
+}
+
+pub fn sealer_seal_in_place[Alg: AeadCipher](
+    inout sealer: AeadSealer[Alg],
+    in aad: Slice[u8],
+    inout buf: Slice[u8],
+) -> Result[(u32, u64, ChunkSeq[u8]), VaultError] {
+    match sealer_mint_nonce[Alg](inout sealer) {
+        Result::Ok(ticket) =>
+            sealer_seal_with_ticket[Alg](in sealer, sink ticket, in aad, inout buf),
+        Result::Err(VaultError::NonceExhausted) => Result::Err(VaultError::NonceExhausted),
+        Result::Err(VaultError::WrongEpoch) => Result::Err(VaultError::WrongEpoch),
+        Result::Err(VaultError::AuthFailed) => Result::Err(VaultError::AuthFailed),
+        Result::Err(VaultError::ForeignTicket) => Result::Err(VaultError::ForeignTicket),
+        Result::Err(VaultError::BufferTooShort) => Result::Err(VaultError::BufferTooShort),
+    }
+}
+
+/// Cryptographic Doom Principle: rejects wrong epoch or bad tag and zeroes
+/// `buf` in place before returning `Err`.
+pub fn sealer_open_in_place[Alg: AeadCipher](
+    in sealer: AeadSealer[Alg],
+    epoch: u32,
+    seq: u64,
+    in aad: Slice[u8],
+    inout buf: Slice[u8],
+    in tag: Slice[u8],
+) -> Result[Unit, VaultError] {
+    if epoch != sealer.epoch {
+        zero_slice(inout buf);
+        return Result::Err(VaultError::WrongEpoch);
+    }
+    let nonce = encode_nonce_be(epoch, seq);
+    if !Alg::open_in_place(
+        in sealer.key.as_slice(),
+        in nonce.as_slice(),
+        in aad,
+        inout buf,
+        in tag,
+    ) {
+        zero_slice(inout buf);
+        return Result::Err(VaultError::AuthFailed);
+    }
+    Result::Ok(())
+}
+
+pub fn sealer_shred[Alg: AeadCipher](sink sealer: AeadSealer[Alg]) -> (u32, u64) {
+    let mut s = sealer;
+    let epoch = s.epoch;
+    let seq = s.next_seq;
+    zero_slice(inout s.key.as_slice_mut());
+    let AeadSealer { sealer_id: _, epoch: _, next_seq: _, exhausted: _, key: _ } = s;
+    (epoch, seq)
+}
+
+test {
+    fn test_nonce_be_encoding_and_epoch_separation() -> bool {
+        let n1 = encode_nonce_be(1, 0x0102_0304_0506_0708);
+        let n2 = encode_nonce_be(2, 0x0102_0304_0506_0708);
+        n1.try_get(0) == Option::Some(0)
+            && n1.try_get(1) == Option::Some(0)
+            && n1.try_get(2) == Option::Some(0)
+            && n1.try_get(3) == Option::Some(1)
+            && n1.try_get(4) == Option::Some(1)
+            && n1.try_get(11) == Option::Some(8)
+            && n2.try_get(3) == Option::Some(2)
+            && !n1.as_slice().eq(in n2.as_slice())
+    }
+
+    fn test_sealer_roundtrip_and_doom_wipe() -> bool {
+        let mut key = ChunkSeq::new[u8]();
+        key.resize(AEAD_KEY_BYTES, 0x42);
+        let mut sealer_a = sealer_new[ChaCha20Poly1305Alg](1, 1, in key.as_slice());
+        let mut sealer_b = sealer_new[ChaCha20Poly1305Alg](2, 2, in key.as_slice());
+        let aad = "hdr";
+        let mut payload = ChunkSeq::new[u8]();
+        payload.extend(in "hello-quic".as_bytes());
+        let (ep, seq, tag) = match sealer_seal_in_place[ChaCha20Poly1305Alg](
+            inout sealer_a,
+            in aad.as_bytes(),
+            inout payload.as_slice_mut(),
+        ) {
+            Result::Ok(res) => res,
+            Result::Err(_) => {
+                let _ = sealer_shred[ChaCha20Poly1305Alg](sink sealer_a);
+                let _ = sealer_shred[ChaCha20Poly1305Alg](sink sealer_b);
+                return false;
+            },
+        };
+        let wrong = sealer_open_in_place[ChaCha20Poly1305Alg](
+            in sealer_b,
+            ep,
+            seq,
+            in aad.as_bytes(),
+            inout payload.as_slice_mut(),
+            in tag.as_slice(),
+        );
+        let _ = sealer_shred[ChaCha20Poly1305Alg](sink sealer_a);
+        let _ = sealer_shred[ChaCha20Poly1305Alg](sink sealer_b);
+        match wrong {
+            Result::Err(VaultError::WrongEpoch) => payload.try_get(0) == Option::Some(0),
+            _ => false,
+        }
+    }
+}

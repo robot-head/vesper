@@ -1,0 +1,360 @@
+//! Core worker loop and epoch burst handler for clone-safe freestanding
+//! Aether microVMs (chapter 29 §29.3).
+use @vesper-std/pulse::Clock;
+use self::crypto::zero_slice;
+use self::types::{
+    AetherVm,
+    DrainedTransportProof,
+    QUIC_FLAG_QUIESCE_REQ,
+    QUIC_FLAG_SHORT_1RTT,
+    QUIC_SHORT_HDR_BYTES,
+    QuicConnTile,
+    QuicShortHdrWire,
+    ReseededVaultEpoch,
+    SnapshotResumeTicket,
+    UmemFrame,
+    XdpNic,
+    quic_conn_tile_empty,
+    umem_frame_into_parts,
+    umem_frame_new,
+    umem_frame_peer,
+};
+use self::vault::{
+    AeadCipher,
+    AeadKeySlot,
+    AeadSealer,
+    SecretSlab,
+    VaultError,
+    nonce_ticket_epoch,
+    nonce_ticket_seq,
+    sealer_epoch,
+    sealer_mint_nonce,
+    sealer_open_in_place,
+    sealer_seal_with_ticket,
+    sealer_shred,
+};
+
+const AEAD_TAG_BYTES: u64 = 16;
+const EPOCH_ARENA_BYTES: u64 = 262144;
+const CONN_TABLE_CAPACITY: u64 = 256;
+const DEFAULT_BURST_LIMIT: u64 = 64;
+const MAX_QUIET_POLLS: u64 = 4096;
+const SHORT_HDR_EPOCH_OFF: u64 = 4;
+const SHORT_HDR_SEQ_OFF: u64 = 8;
+const SHORT_HDR_LEN_OFF: u64 = 2;
+const SHORT_HDR_DCID_OFF: u64 = 1;
+const REPLY_PREFIX_BYTES: u64 = QUIC_SHORT_HDR_BYTES;
+
+pub copy struct BurstSummary {
+    pub epoch: u32,
+    pub fork_epoch_id: u64,
+    pub served_packets: u64,
+    pub rejected_packets: u64,
+    pub last_tx_seq: u64,
+    pub quiesced: bool,
+}
+
+fn decode_short_hdr(in bytes: Slice[u8]) -> Option[QuicShortHdrWire] {
+    if bytes.len() < QUIC_SHORT_HDR_BYTES {
+        return Option::None;
+    }
+    Option::Some(QuicShortHdrWire {
+        flags: bytes.try_get(0).unwrap_or(0),
+        dcid_tag: bytes.try_get(SHORT_HDR_DCID_OFF).unwrap_or(0),
+        payload_len: bytes.try_read_u16_le(SHORT_HDR_LEN_OFF).unwrap_or(0),
+        epoch: bytes.try_read_u32_be(SHORT_HDR_EPOCH_OFF).unwrap_or(0),
+        seq: bytes.try_read_u64_be(SHORT_HDR_SEQ_OFF).unwrap_or(0),
+    })
+}
+
+fn encode_short_hdr(hdr: QuicShortHdrWire, inout dst: Slice[u8]) {
+    let _ = dst.try_set(0, hdr.flags);
+    let _ = dst.try_set(SHORT_HDR_DCID_OFF, hdr.dcid_tag);
+    let _ = dst.try_write_u16_le(SHORT_HDR_LEN_OFF, hdr.payload_len);
+    let _ = dst.try_write_u32_be(SHORT_HDR_EPOCH_OFF, hdr.epoch);
+    let _ = dst.try_write_u64_be(SHORT_HDR_SEQ_OFF, hdr.seq);
+}
+
+fn record_conn_packet[epoch_arena: Region](
+    inout conn_table: TiledSeq[QuicConnTile, epoch_arena],
+    dcid_tag: u8,
+    epoch: u32,
+    seq: u64,
+) eff [epoch_arena: Region] {
+    let slot = widen_u64(dcid_tag) % CONN_TABLE_CAPACITY;
+    let count = conn_table.len();
+    if count == 0 {
+        let mut entry = quic_conn_tile_empty();
+        entry.conn_id_lo = widen_u64(dcid_tag);
+        entry.last_epoch = epoch;
+        entry.last_seq = seq;
+        entry.packets_served = 1;
+        entry.active = true;
+        conn_table.push(entry);
+        return;
+    }
+    let idx = if slot < count { slot } else { 0 };
+    let mut existing = conn_table.get(idx);
+    existing.conn_id_lo = widen_u64(dcid_tag);
+    existing.last_epoch = epoch;
+    existing.last_seq = seq;
+    existing.packets_served = existing.packets_served +% 1;
+    existing.active = true;
+    conn_table.set(idx, existing);
+}
+
+pub fn clear_conn_table[epoch_arena: Region](
+    inout conn_table: TiledSeq[QuicConnTile, epoch_arena],
+) -> u64 eff [epoch_arena: Region] {
+    let count = conn_table.len();
+    let mut closed: u64 = 0;
+    for i in 0..count {
+        let existing = conn_table.get(i);
+        if existing.active {
+            closed = closed +% 1;
+        }
+        conn_table.set(i, quic_conn_tile_empty());
+    }
+    closed
+}
+
+/// Process a burst of AEAD-authenticated QUIC 1-RTT frames inside a single
+/// post-fork epoch. Rejects stale-epoch or tampered packets (Doom Principle
+/// zeroing) and seals replies with `u32be(fork_epoch_id) || u64be(seq)`.
+pub fn serve_forked_epoch_burst[Alg: AeadCipher, P: IsaProfile, epoch_arena: Region](
+    fork_epoch_id: u64,
+    inout conn_table: TiledSeq[QuicConnTile, epoch_arena],
+    in _secret_slab: SecretSlab,
+    inout active_sealer: AeadSealer[Alg],
+) -> BurstSummary eff [epoch_arena: Region, XdpNic, Clock, Isa[P]] {
+    let epoch = sealer_epoch[Alg](in active_sealer);
+    let mut served: u64 = 0;
+    let mut rejected: u64 = 0;
+    let mut last_tx_seq: u64 = 0;
+    let mut quiesced = false;
+    let mut quiet_polls: u64 = 0;
+
+    while served < DEFAULT_BURST_LIMIT && quiet_polls < MAX_QUIET_POLLS {
+        let maybe_frame = XdpNic::poll_rx();
+        let frame = match maybe_frame {
+            Option::Some(f) => f,
+            Option::None => {
+                quiet_polls = quiet_polls +% 1;
+                continue;
+            },
+        };
+        quiet_polls = 0;
+        let (peer_ip, peer_port, local_port) = umem_frame_peer(in frame);
+        let (raw, _, _, _) = umem_frame_into_parts(sink frame);
+        let hdr = match decode_short_hdr(in raw.as_slice()) {
+            Option::Some(h) => h,
+            Option::None => {
+                rejected = rejected +% 1;
+                continue;
+            },
+        };
+        if hdr.flags == QUIC_FLAG_QUIESCE_REQ {
+            quiesced = true;
+            break;
+        }
+        if hdr.flags != QUIC_FLAG_SHORT_1RTT {
+            rejected = rejected +% 1;
+            continue;
+        }
+        let body_len = widen_u64(hdr.payload_len);
+        let needed = QUIC_SHORT_HDR_BYTES +% body_len +% AEAD_TAG_BYTES;
+        if raw.len() < needed {
+            rejected = rejected +% 1;
+            continue;
+        }
+        let mut aad = ChunkSeq::new[u8]();
+        aad.resize(QUIC_SHORT_HDR_BYTES, 0);
+        for i in 0..QUIC_SHORT_HDR_BYTES {
+            let _ = aad.try_set(i, raw.try_get(i).unwrap_or(0));
+        }
+        let mut payload = ChunkSeq::new[u8]();
+        payload.resize(body_len, 0);
+        for i in 0..body_len {
+            let _ = payload.try_set(i, raw.try_get(QUIC_SHORT_HDR_BYTES +% i).unwrap_or(0));
+        }
+        let mut tag = ChunkSeq::new[u8]();
+        tag.resize(AEAD_TAG_BYTES, 0);
+        let tag_at = QUIC_SHORT_HDR_BYTES +% body_len;
+        for i in 0..AEAD_TAG_BYTES {
+            let _ = tag.try_set(i, raw.try_get(tag_at +% i).unwrap_or(0));
+        }
+        match sealer_open_in_place[Alg](
+            in active_sealer,
+            hdr.epoch,
+            hdr.seq,
+            in aad.as_slice(),
+            inout payload.as_slice_mut(),
+            in tag.as_slice(),
+        ) {
+            Result::Ok(_) => {},
+            Result::Err(VaultError::WrongEpoch)
+            | Result::Err(VaultError::AuthFailed)
+            | Result::Err(VaultError::NonceExhausted)
+            | Result::Err(VaultError::ForeignTicket)
+            | Result::Err(VaultError::BufferTooShort) => {
+                zero_slice(inout payload.as_slice_mut());
+                rejected = rejected +% 1;
+                continue;
+            },
+        }
+        record_conn_packet[epoch_arena: Region](inout conn_table, hdr.dcid_tag, hdr.epoch, hdr.seq);
+        let ticket = match sealer_mint_nonce[Alg](inout active_sealer) {
+            Result::Ok(t) => t,
+            Result::Err(_) => {
+                rejected = rejected +% 1;
+                continue;
+            },
+        };
+        let out_epoch = nonce_ticket_epoch[Alg](in ticket);
+        let out_seq = nonce_ticket_seq[Alg](in ticket);
+        let mut reply_aad = ChunkSeq::new[u8]();
+        reply_aad.resize(REPLY_PREFIX_BYTES, 0);
+        let reply_hdr = QuicShortHdrWire {
+            flags: QUIC_FLAG_SHORT_1RTT,
+            dcid_tag: hdr.dcid_tag,
+            payload_len: wrapping_u16(payload.len()),
+            epoch: out_epoch,
+            seq: out_seq,
+        };
+        encode_short_hdr(reply_hdr, inout reply_aad.as_slice_mut());
+        let (_, _, out_tag) = match sealer_seal_with_ticket[Alg](
+            in active_sealer,
+            sink ticket,
+            in reply_aad.as_slice(),
+            inout payload.as_slice_mut(),
+        ) {
+            Result::Ok(res) => res,
+            Result::Err(_) => {
+                rejected = rejected +% 1;
+                continue;
+            },
+        };
+        let mut wire_reply = ChunkSeq::new[u8]();
+        wire_reply.extend(in reply_aad.as_slice());
+        wire_reply.extend(in payload.as_slice());
+        wire_reply.extend(in out_tag.as_slice());
+        let tx_frame = umem_frame_new(in wire_reply.as_slice(), peer_ip, peer_port, local_port);
+        let _ = XdpNic::send_tx(sink tx_frame);
+        last_tx_seq = out_seq;
+        served = served +% 1;
+    }
+
+    BurstSummary {
+        epoch,
+        fork_epoch_id,
+        served_packets: served,
+        rejected_packets: rejected,
+        last_tx_seq,
+        quiesced,
+    }
+}
+
+fn run_scoped_epoch_burst[Alg: AeadCipher, P: IsaProfile](
+    fork_epoch_id: u64,
+    in secret_slab: SecretSlab,
+    inout active_sealer: AeadSealer[Alg],
+) -> BurstSummary eff [XdpNic, Clock, Isa[P]] {
+    Region::scoped(EPOCH_ARENA_BYTES, |cap epoch_arena| {
+        let mut conn_table: TiledSeq[QuicConnTile, epoch_arena] = TiledSeq::with_region[
+            QuicConnTile
+        ](in epoch_arena, CONN_TABLE_CAPACITY);
+        let burst = serve_forked_epoch_burst[Alg, P, epoch_arena: Region](
+            fork_epoch_id,
+            inout conn_table,
+            in secret_slab,
+            inout active_sealer,
+        );
+        let closed = clear_conn_table[epoch_arena: Region](inout conn_table);
+        XdpNic::close_all_sessions(closed);
+        burst
+    })
+}
+
+fn step_forked_epoch[Alg: AeadCipher, P: IsaProfile](
+    in root_key: AeadKeySlot[Alg],
+    inout secret_slab: SecretSlab,
+    sink active_sealer: AeadSealer[Alg],
+    inout summaries: ChunkSeq[BurstSummary],
+) -> AeadSealer[Alg] eff [AetherVm[Alg], XdpNic, Clock, Isa[P]] {
+    let drained: DrainedTransportProof = XdpNic::drain_and_reset_virtqueues();
+    let fork_ticket: SnapshotResumeTicket = AetherVm::quiesce_and_fork_snapshot(
+        sink active_sealer,
+        sink drained,
+    );
+    let ReseededVaultEpoch { fresh_sealer, fork_epoch_id } = AetherVm::reseed_after_fork(
+        sink fork_ticket,
+        in root_key,
+        inout secret_slab,
+    );
+    let mut next_sealer = fresh_sealer;
+    let summary = run_scoped_epoch_burst[Alg, P](fork_epoch_id, in secret_slab, inout next_sealer);
+    summaries.push(summary);
+    next_sealer
+}
+
+fn step_forked_epoch_forever[Alg: AeadCipher, P: IsaProfile](
+    in root_key: AeadKeySlot[Alg],
+    inout secret_slab: SecretSlab,
+    sink active_sealer: AeadSealer[Alg],
+) -> AeadSealer[Alg] eff [AetherVm[Alg], XdpNic, Clock, Isa[P]] {
+    let drained: DrainedTransportProof = XdpNic::drain_and_reset_virtqueues();
+    let fork_ticket: SnapshotResumeTicket = AetherVm::quiesce_and_fork_snapshot(
+        sink active_sealer,
+        sink drained,
+    );
+    let ReseededVaultEpoch { fresh_sealer, fork_epoch_id } = AetherVm::reseed_after_fork(
+        sink fork_ticket,
+        in root_key,
+        inout secret_slab,
+    );
+    let mut next_sealer = fresh_sealer;
+    let _ = run_scoped_epoch_burst[Alg, P](fork_epoch_id, in secret_slab, inout next_sealer);
+    next_sealer
+}
+
+/// Finite-epoch entry point sharing the exact §29.3 loop body for QEMU and
+/// unit-test execution.
+pub fn unikernel_serverless_worker_epochs[Alg: AeadCipher, P: IsaProfile](
+    in root_key: AeadKeySlot[Alg],
+    inout secret_slab: SecretSlab,
+    sink initial_sealer: AeadSealer[Alg],
+    epoch_count: u64,
+) -> (AeadSealer[Alg], ChunkSeq[BurstSummary]) eff [AetherVm[Alg], XdpNic, Clock, Isa[P]] {
+    let mut active_sealer = initial_sealer;
+    let mut summaries = ChunkSeq::new[BurstSummary]();
+    for _ in 0..epoch_count {
+        active_sealer = step_forked_epoch[Alg, P](
+            in root_key,
+            inout secret_slab,
+            sink active_sealer,
+            inout summaries,
+        );
+    }
+    (active_sealer, summaries)
+}
+
+/// Chapter 29 §29.3 non-terminating serverless unikernel worker loop.
+pub fn unikernel_serverless_worker_loop[Alg: AeadCipher, P: IsaProfile](
+    in root_key: AeadKeySlot[Alg],
+    inout secret_slab: SecretSlab,
+    sink initial_sealer: AeadSealer[Alg],
+) -> Never eff [AetherVm[Alg], XdpNic, Clock, Isa[P]] {
+    let mut active_sealer = initial_sealer;
+    loop {
+        active_sealer = step_forked_epoch_forever[Alg, P](
+            in root_key,
+            inout secret_slab,
+            sink active_sealer,
+        );
+        if false {
+            break;
+        }
+    }
+    let _ = sealer_shred[Alg](sink active_sealer);
+    loop {}
+}

@@ -1,0 +1,526 @@
+//! End-to-end Chapter 29 freestanding unikernel worker image.
+//! Verifies Stdio, Clock, Storage (virtio-blk packed), virtio-vsock header
+//! and open/reset, packed virtio-net negotiation, and serves real AEAD
+//! QUIC 1-RTT traffic across 2 snapshot-fork epochs with distinct VMGenID,
+//! derived keys, and nonces while rejecting stale Epoch-1 ciphertext in Epoch 2.
+use @vesper-std/board::{
+    Nic,
+    VSOCK_HEADER_BYTES,
+    VSOCK_HOST_CID,
+    VSOCK_OP_RW,
+    VSOCK_TYPE_STREAM,
+    VsockHdr,
+    board_entropy64,
+    board_sleep_ns,
+    board_write_console,
+    nic_is_packed,
+    nic_reset_and_drain,
+    open_nic,
+    open_vsock,
+    receive_frame,
+    send_frame,
+    vsock_decode_hdr,
+    vsock_encode_hdr,
+    vsock_reset,
+    with_board,
+    with_disk,
+};
+use @vesper-std/io::{
+    IoError,
+    Stdio,
+    Storage,
+    println_str,
+    storage_open,
+    storage_open_rw_create,
+    storage_read_at,
+    storage_sync_all,
+    storage_write_at,
+};
+use @vesper-std/pulse::Clock;
+use @vesper/aether-guest::{
+    AEAD_KEY_BYTES,
+    AetherVm,
+    AetherVmGenIdWire,
+    BurstSummary,
+    ChaCha20Poly1305Alg,
+    ReseededVaultEpoch,
+    XdpNic,
+    blake3_kdf_32,
+    derive_epoch_key,
+    key_slot_new,
+    key_slot_shred,
+    mint_drained_transport_proof,
+    retire_sealer_and_proof,
+    sealer_new,
+    sealer_shred,
+    secret_slab_new,
+    secret_slab_shred_board,
+    secret_slab_write,
+    ticket_consume,
+    ticket_new,
+    umem_frame_into_parts,
+    umem_frame_new,
+    unikernel_serverless_worker_epochs,
+};
+
+const DISK_PATH: Str = "/dev/vda";
+const DISK_MARKER: Str = "VESPER-AETHER-BLK-OK";
+const ETH_HDR_BYTES: u64 = 14;
+const ETH_TYPE_OFF: u64 = 12;
+const ETH_TYPE_AETHER: u16 = 0x88b5;
+const HEX_DIGITS: Str = "0123456789abcdef";
+const INIT_GEN_LO: u64 = 0x1111_2222_3333_4444;
+const INIT_GEN_HI: u64 = 0x5555_6666_7777_8888;
+const HOST_TSC_KHZ: u32 = 2_400_000;
+const VIRTIO_MMIO_COUNT: u32 = 4;
+const ROOT_KEY_BYTE: u8 = 0x42;
+const SECRET_SLAB_BYTES: u64 = 64;
+const EPOCH_COUNT: u64 = 2;
+const QUIET_SLEEP_NS: u64 = 1_000_000;
+const KEY_FP_BYTES: u64 = 8;
+const KEY_FP_CONTEXT: Str = "vesper aether public key fp v1";
+const VSOCK_GUEST_CID: u64 = 3;
+const VSOCK_SRC_PORT: u32 = 4000;
+const VSOCK_DST_PORT: u32 = 5000;
+const VSOCK_BUF_ALLOC: u32 = 65536;
+const BYTE_HIGH_SHIFT: u32 = 4;
+const BYTE_LOW_MASK: u64 = 0x0f;
+const U64_BYTES: u64 = 8;
+const BYTE_SHIFT: u32 = 8;
+const DECIMAL_BASE: u64 = 10;
+const ASCII_ZERO: u8 = 48;
+const EXIT_OK: u64 = 0;
+const EXIT_FAIL: u64 = 1;
+
+copy struct WorkerVmState {
+    epoch_cursor: u32,
+    last_lo: u64,
+    last_hi: u64,
+}
+
+copy struct WorkerNicState {
+    nic: Option[Nic],
+    drained_epoch: u64,
+}
+
+fn append_hex_byte(inout buf: ChunkSeq[u8], b: u8) {
+    let digits = HEX_DIGITS.as_bytes();
+    let hi = wrapping_shr_u64(widen_u64(b), BYTE_HIGH_SHIFT) & BYTE_LOW_MASK;
+    let lo = widen_u64(b) & BYTE_LOW_MASK;
+    buf.push(digits.try_get(hi).unwrap_or(ASCII_ZERO));
+    buf.push(digits.try_get(lo).unwrap_or(ASCII_ZERO));
+}
+
+fn append_hex_u64(inout buf: ChunkSeq[u8], v: u64) {
+    for i in 0..U64_BYTES {
+        let shift = wrapping_u32((U64_BYTES -% 1 -% i) *% widen_u64(BYTE_SHIFT));
+        append_hex_byte(inout buf, wrapping_u8(wrapping_shr_u64(v, shift)));
+    }
+}
+
+const MAX_U64_DEC_DIGITS: u64 = 20;
+
+fn append_dec_u64(inout buf: ChunkSeq[u8], v: u64) {
+    if v == 0 {
+        buf.push(ASCII_ZERO);
+        return;
+    }
+    let mut digits = ChunkSeq::with_capacity[u8](MAX_U64_DEC_DIGITS);
+    let mut n = v;
+    while n > 0 {
+        digits.push(ASCII_ZERO +% wrapping_u8(n % DECIMAL_BASE));
+        n = n / DECIMAL_BASE;
+    }
+    let mut i = digits.len();
+    while i > 0 {
+        i = i -% 1;
+        buf.push(digits.try_get(i).unwrap_or(ASCII_ZERO));
+    }
+}
+
+fn print_bytes(in bytes: Slice[u8]) eff [Stdio, Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in bytes);
+    line.push(10);
+    Stdio::write_stdout(sink line);
+}
+
+fn key_fingerprint(in key: Slice[u8]) -> u64 {
+    let fp = blake3_kdf_32(in KEY_FP_CONTEXT, in key);
+    let mut acc: u64 = 0;
+    for i in 0..KEY_FP_BYTES {
+        acc = wrapping_shl_u64(acc, BYTE_SHIFT) | widen_u64(fp.try_get(i).unwrap_or(0));
+    }
+    acc
+}
+
+fn check_disk() -> bool eff [Storage, Stdio, Fail[IoError]] {
+    let mut file = match storage_open(in DISK_PATH.as_bytes(), storage_open_rw_create()) {
+        Result::Ok(f) => f,
+        Result::Err(_) => return false,
+    };
+    let marker = DISK_MARKER.as_bytes();
+    let wrote = match storage_write_at(inout file, 0, in marker) {
+        Result::Ok(n) => n == marker.len(),
+        Result::Err(_) => false,
+    };
+    let synced = match storage_sync_all(inout file) {
+        Result::Ok(_) => true,
+        Result::Err(_) => false,
+    };
+    let mut read_buf = ChunkSeq::new[u8]();
+    read_buf.resize(marker.len(), 0);
+    let read_ok = match storage_read_at(inout file, 0, inout read_buf.as_slice_mut()) {
+        Result::Ok(n) => n == marker.len() && read_buf.as_slice().eq(in marker),
+        Result::Err(_) => false,
+    };
+    let _ = Storage::close_stored(sink file);
+    if wrote && synced && read_ok {
+        println_str(in "BLK_OK=true");
+        true
+    } else {
+        println_str(in "BLK_OK=false");
+        false
+    }
+}
+
+fn check_vsock() -> bool eff [Ffi[VesperBoard], Stdio, Fail[IoError]] {
+    let hdr = VsockHdr {
+        src_cid: VSOCK_GUEST_CID,
+        dst_cid: VSOCK_HOST_CID,
+        src_port: VSOCK_SRC_PORT,
+        dst_port: VSOCK_DST_PORT,
+        len: 4,
+        kind: VSOCK_TYPE_STREAM,
+        op: VSOCK_OP_RW,
+        flags: 0,
+        buf_alloc: VSOCK_BUF_ALLOC,
+        fwd_cnt: 0,
+    };
+    let mut wire = ChunkSeq::new[u8]();
+    wire.resize(VSOCK_HEADER_BYTES, 0);
+    if !vsock_encode_hdr(hdr, inout wire.as_slice_mut()) {
+        return false;
+    }
+    let ok = match vsock_decode_hdr(in wire.as_slice()) {
+        Option::Some(d) => {
+            d.src_cid == VSOCK_GUEST_CID
+                && d.dst_cid == VSOCK_HOST_CID
+                && d.op == VSOCK_OP_RW
+                && d.kind == VSOCK_TYPE_STREAM
+        },
+        Option::None => false,
+    };
+    match open_vsock() {
+        Option::Some(sock) => {
+            let mut s = sock;
+            vsock_reset(inout s);
+            println_str(in "VSOCK_DEV=true");
+        },
+        Option::None => {
+            println_str(in "VSOCK_DEV=false");
+        },
+    }
+    if ok {
+        println_str(in "VSOCK_OK=true");
+    } else {
+        println_str(in "VSOCK_OK=false");
+    }
+    ok
+}
+
+fn wrap_eth_frame(in payload: Slice[u8], in guest_mac: u64) -> ChunkSeq[u8] {
+    let mut frame = ChunkSeq::new[u8]();
+    frame.resize(ETH_HDR_BYTES, 0);
+    // Broadcast destination MAC so QEMU socket netdev delivers to the host peer.
+    for i in 0..6 {
+        let _ = frame.try_set(i, 0xff);
+    }
+    for i in 0..6 {
+        let shift = wrapping_u32((5 -% i) *% widen_u64(BYTE_SHIFT));
+        let _ = frame.try_set(6 +% i, wrapping_u8(wrapping_shr_u64(guest_mac, shift)));
+    }
+    let _ = frame.try_write_u16_be(ETH_TYPE_OFF, ETH_TYPE_AETHER);
+    frame.extend(in payload);
+    frame
+}
+
+fn unwrap_eth_frame(in frame: Slice[u8]) -> bool {
+    frame.len() >= ETH_HDR_BYTES
+        && frame.try_read_u16_be(ETH_TYPE_OFF) == Option::Some(ETH_TYPE_AETHER)
+}
+
+fn write_console_line(in bytes: Slice[u8]) eff [Ffi[VesperBoard]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in bytes);
+    line.push(10);
+    board_write_console(in line.as_slice());
+}
+
+fn print_epoch_ready(epoch_seq: u32, gen_lo: u64, gen_hi: u64, ent: u64, fp: u64)
+    eff [Ffi[VesperBoard]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "EPOCH_READY epoch=".as_bytes());
+    append_dec_u64(inout line, widen_u64(epoch_seq));
+    line.extend(in " gen_lo=".as_bytes());
+    append_hex_u64(inout line, gen_lo);
+    line.extend(in " gen_hi=".as_bytes());
+    append_hex_u64(inout line, gen_hi);
+    line.extend(in " ent=".as_bytes());
+    append_hex_u64(inout line, ent);
+    line.extend(in " key_fp=".as_bytes());
+    append_hex_u64(inout line, fp);
+    write_console_line(in line.as_slice());
+}
+
+fn print_summary(index: u64, s: BurstSummary) eff [Stdio, Fail[IoError]] {
+    let mut line = ChunkSeq::new[u8]();
+    line.extend(in "EPOCH_DONE idx=".as_bytes());
+    append_dec_u64(inout line, index);
+    line.extend(in " epoch=".as_bytes());
+    append_dec_u64(inout line, widen_u64(s.epoch));
+    line.extend(in " served=".as_bytes());
+    append_dec_u64(inout line, s.served_packets);
+    line.extend(in " rejected=".as_bytes());
+    append_dec_u64(inout line, s.rejected_packets);
+    line.extend(in " last_tx_seq=".as_bytes());
+    append_dec_u64(inout line, s.last_tx_seq);
+    print_bytes(in line.as_slice());
+}
+
+fn execute_worker_epochs() -> ChunkSeq[BurstSummary]
+    eff [AetherVm[ChaCha20Poly1305Alg], XdpNic, Clock, Ffi[VesperBoard]] {
+    if Isa::supported[Baseline128]() {
+        let mut root_bytes = ChunkSeq::new[u8]();
+        root_bytes.resize(AEAD_KEY_BYTES, ROOT_KEY_BYTE);
+        let root_key = key_slot_new[ChaCha20Poly1305Alg](in root_bytes.as_slice(), 0);
+        let mut slab = secret_slab_new(SECRET_SLAB_BYTES);
+        let init_sealer = sealer_new[ChaCha20Poly1305Alg](0, 0, in root_bytes.as_slice());
+        let (final_sealer, summaries) = unikernel_serverless_worker_epochs[
+            ChaCha20Poly1305Alg,
+            Baseline128
+        ](in root_key, inout slab, sink init_sealer, EPOCH_COUNT);
+        let _ = sealer_shred[ChaCha20Poly1305Alg](sink final_sealer);
+        key_slot_shred[ChaCha20Poly1305Alg](sink root_key);
+        secret_slab_shred_board(sink slab);
+        summaries
+    } else {
+        ChunkSeq::new[BurstSummary]()
+    }
+}
+
+fn run_with_worker_handlers(
+    initial_vm: WorkerVmState,
+    initial_nic: WorkerNicState,
+    guest_mac: u64,
+) -> ChunkSeq[BurstSummary] eff [Clock, Ffi[VesperBoard]] {
+    handle AetherVm[ChaCha20Poly1305Alg] state vm = initial_vm in {
+        handle XdpNic state nic_state = initial_nic in {
+            execute_worker_epochs()
+        } with {
+            return (v, _) => v,
+            drain_and_reset_virtqueues(nic_state, resume) => {
+                let (reset_done, next_nic) = match nic_state.nic {
+                    Option::Some(dev) => {
+                        let mut dev = dev;
+                        nic_reset_and_drain(inout dev);
+                        (true, Option::Some(dev))
+                    },
+                    Option::None => (false, Option::None),
+                };
+                let next_epoch = nic_state.drained_epoch +% 1;
+                let proof = mint_drained_transport_proof(next_epoch, reset_done);
+                resume(sink proof, WorkerNicState { nic: next_nic, drained_epoch: next_epoch })
+            },
+            close_all_sessions(_closed, nic_state, resume) => {
+                resume((), nic_state)
+            },
+            poll_rx(nic_state, resume) => {
+                let (frame, next_nic) = match nic_state.nic {
+                    Option::Some(dev) => {
+                        let mut dev = dev;
+                        let received = receive_frame(inout dev);
+                        let parsed = match received {
+                            Option::Some(raw) => {
+                                if unwrap_eth_frame(in raw.as_slice()) {
+                                    let mut body = ChunkSeq::new[u8]();
+                                    for i in ETH_HDR_BYTES..raw.len() {
+                                        body.push(raw.try_get(i).unwrap_or(0));
+                                    }
+                                    Option::Some(umem_frame_new(in body.as_slice(), 0, 0, 0))
+                                } else {
+                                    Option::None
+                                }
+                            },
+                            Option::None => {
+                                board_sleep_ns(QUIET_SLEEP_NS);
+                                Option::None
+                            },
+                        };
+                        (parsed, Option::Some(dev))
+                    },
+                    Option::None => (Option::None, Option::None),
+                };
+                resume(
+                    sink frame,
+                    WorkerNicState { nic: next_nic, drained_epoch: nic_state.drained_epoch },
+                )
+            },
+            send_tx(frame, nic_state, resume) => {
+                let (payload, _, _, _) = umem_frame_into_parts(sink frame);
+                let eth = wrap_eth_frame(in payload.as_slice(), guest_mac);
+                let (sent, next_nic) = match nic_state.nic {
+                    Option::Some(dev) => {
+                        let mut dev = dev;
+                        send_frame(inout dev, in eth.as_slice());
+                        (true, Option::Some(dev))
+                    },
+                    Option::None => (false, Option::None),
+                };
+                resume(
+                    sent,
+                    WorkerNicState { nic: next_nic, drained_epoch: nic_state.drained_epoch },
+                )
+            },
+        }
+    } with {
+        return (v, _) => v,
+        quiesce_and_fork_snapshot(old_sealer, drained, vm, resume) => {
+            let (old_epoch, _, _, _) = retire_sealer_and_proof(sink old_sealer, sink drained);
+            let next_cursor = if vm.epoch_cursor >= old_epoch {
+                vm.epoch_cursor +% 1
+            } else {
+                old_epoch +% 1
+            };
+            let ent = board_entropy64();
+            let next_lo = vm.last_lo ^ ent ^ widen_u64(next_cursor);
+            let next_hi = vm.last_hi +% widen_u64(next_cursor);
+            let next_vm = WorkerVmState {
+                epoch_cursor: next_cursor,
+                last_lo: next_lo,
+                last_hi: next_hi,
+            };
+            let ticket = ticket_new(next_lo, next_hi, next_cursor);
+            resume(sink ticket, next_vm)
+        },
+        reseed_after_fork(ticket, master_key, s_slab, vm, resume) => {
+            let (gen_lo, gen_hi, epoch_seq) = ticket_consume(sink ticket);
+            let ent = board_entropy64();
+            let derived = derive_epoch_key[ChaCha20Poly1305Alg](
+                in master_key,
+                gen_lo,
+                gen_hi,
+                epoch_seq,
+                ent,
+            );
+            let _ = secret_slab_write(inout s_slab, 0, in derived.as_slice());
+            let sealer_id = gen_lo ^ gen_hi ^ widen_u64(epoch_seq);
+            let fresh_sealer = sealer_new[ChaCha20Poly1305Alg](
+                sealer_id,
+                epoch_seq,
+                in derived.as_slice(),
+            );
+            let fp = key_fingerprint(in derived.as_slice());
+            print_epoch_ready(epoch_seq, gen_lo, gen_hi, ent, fp);
+            let reseeded = ReseededVaultEpoch {
+                fresh_sealer,
+                fork_epoch_id: widen_u64(epoch_seq),
+            };
+            resume(sink reseeded, vm)
+        },
+    }
+}
+
+fn run_worker_epochs(nic: Option[Nic], guest_mac: u64) -> ChunkSeq[BurstSummary]
+    eff [Clock, Ffi[VesperBoard]] {
+    let init_gen = AetherVmGenIdWire {
+        vm_gen_lo: INIT_GEN_LO,
+        vm_gen_hi: INIT_GEN_HI,
+        host_tsc_khz: HOST_TSC_KHZ,
+        virtio_mmio_count: VIRTIO_MMIO_COUNT,
+    };
+    let initial_vm = WorkerVmState {
+        epoch_cursor: 0,
+        last_lo: init_gen.vm_gen_lo,
+        last_hi: init_gen.vm_gen_hi,
+    };
+    let initial_nic = WorkerNicState { nic, drained_epoch: 0 };
+    run_with_worker_handlers(initial_vm, initial_nic, guest_mac)
+}
+
+fn run_worker() -> u64 eff [Stdio, Clock, Storage, Ffi[VesperBoard], Fail[IoError]] {
+    let t0 = Clock::now_ns();
+    let t1 = Clock::now_ns();
+    if t1 < t0 {
+        println_str(in "CLOCK_OK=false");
+        return EXIT_FAIL;
+    }
+    println_str(in "CLOCK_OK=true");
+    if !check_disk() || !check_vsock() {
+        return EXIT_FAIL;
+    }
+    let mut nic = open_nic();
+    let (packed, guest_mac) = match nic {
+        Option::Some(dev) => (nic_is_packed(dev), dev.mac),
+        Option::None => {
+            println_str(in "NIC_PACKED=false");
+            return EXIT_FAIL;
+        },
+    };
+    if packed {
+        println_str(in "NIC_PACKED=true");
+    } else {
+        println_str(in "NIC_PACKED=false");
+        return EXIT_FAIL;
+    }
+    let summaries = run_worker_epochs(nic, guest_mac);
+
+    if summaries.len() != EPOCH_COUNT {
+        println_str(in "AETHER_WORKER_FAIL=epoch_count");
+        return EXIT_FAIL;
+    }
+    let s0 = summaries
+        .try_get(0)
+        .unwrap_or(BurstSummary {
+            epoch: 0,
+            fork_epoch_id: 0,
+            served_packets: 0,
+            rejected_packets: 0,
+            last_tx_seq: 0,
+            quiesced: false,
+        });
+    let s1 = summaries
+        .try_get(1)
+        .unwrap_or(BurstSummary {
+            epoch: 0,
+            fork_epoch_id: 0,
+            served_packets: 0,
+            rejected_packets: 0,
+            last_tx_seq: 0,
+            quiesced: false,
+        });
+    print_summary(0, s0);
+    print_summary(1, s1);
+    let stale_ok = s1.rejected_packets >= 1;
+    if stale_ok {
+        println_str(in "STALE_REJECTED=true");
+    } else {
+        println_str(in "STALE_REJECTED=false");
+    }
+    if s0.epoch != s1.epoch && s0.served_packets >= 1 && s1.served_packets >= 1 && stale_ok {
+        println_str(in "AETHER_WORKER_OK");
+        EXIT_OK
+    } else {
+        println_str(in "AETHER_WORKER_FAIL=assertions");
+        EXIT_FAIL
+    }
+}
+
+pub fn main() -> u64 eff [Ffi[VesperBoard]] {
+    handle Fail[IoError] in {
+        with_board(inout || with_disk(inout || run_worker()))
+    } with {
+        return v => v,
+        raise(_e) => EXIT_FAIL,
+    }
+}

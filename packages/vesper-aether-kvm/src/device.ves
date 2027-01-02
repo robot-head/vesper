@@ -10,6 +10,7 @@ use @vesper/aether-block::{
     BlkStats,
     blk_stats,
 };
+use @vesper/aether-core::fork::VmGenIdWire;
 use @vesper/aether-mmio::{
     MMIO_CONFIG,
     MMIO_DO_ACTIVATE,
@@ -57,6 +58,16 @@ use @vesper/aether-net::{
 };
 use @vesper/aether-virtqueue::VQ_INDEX_MASK;
 use @vesper/aether-vsock::{VSOCK_F_SEQPACKET, VsockStats, vsock_stats};
+use super::aether_ctrl::{
+    AETHER_CTRL_GPA,
+    AetherCtrlDevice,
+    AetherCtrlOutcome,
+    aether_ctrl_fork_resume,
+    aether_ctrl_is_mmio,
+    aether_ctrl_mmio_read,
+    aether_ctrl_mmio_write,
+    aether_ctrl_new,
+};
 use super::disk::{SERIAL, activate, disk_new};
 use super::nic::{
     NetworkBackend,
@@ -116,12 +127,26 @@ const EMPTY_CONFIG: u64 = 0;
 const TX: u32 = 1;
 const RX: u32 = 0;
 const NET_KIND_MASK: u64 = 255;
+const DEFAULT_BOOT_GEN_LO: u64 = 0x5645_5350_4552_0001;
+const DEFAULT_BOOT_GEN_HI: u64 = 0x4145_5448_4552_0001;
+const DEFAULT_HOST_TSC_KHZ: u32 = 2_400_000;
+const DEFAULT_VIRTIO_MMIO_COUNT: u32 = 4;
+
+fn default_vmgen_id() -> VmGenIdWire {
+    VmGenIdWire {
+        vm_gen_lo: DEFAULT_BOOT_GEN_LO,
+        vm_gen_hi: DEFAULT_BOOT_GEN_HI,
+        host_tsc_khz: DEFAULT_HOST_TSC_KHZ,
+        virtio_mmio_count: DEFAULT_VIRTIO_MMIO_COUNT,
+    }
+}
 
 pub struct Devices {
     terminal: Endpoint,
     storage: Endpoint,
     network: Endpoint,
     vsock: Endpoint,
+    aether_ctrl: AetherCtrlDevice,
     backends: Backends,
 }
 
@@ -140,6 +165,7 @@ pub struct DeviceReport {
     pub block_bus: MmioStats,
     pub network_bus: MmioStats,
     pub vsock_bus: MmioStats,
+    pub aether_ctrl: AetherCtrlDevice,
 }
 
 pub fn finish_devices(sink devices: Devices) -> DeviceReport {
@@ -155,9 +181,21 @@ pub fn finish_devices(sink devices: Devices) -> DeviceReport {
         block_bus: mmio_stats(in devices.storage.bus),
         network_bus: mmio_stats(in devices.network.bus),
         vsock_bus: mmio_stats(in devices.vsock.bus),
+        aether_ctrl: devices.aether_ctrl,
         disk: devices.backends.disk.data,
         flushed: devices.backends.disk.durable,
     }
+}
+
+pub fn devices_set_vmgenid(inout devices.{aether_ctrl}: Devices, gen_id: VmGenIdWire) {
+    devices.aether_ctrl = aether_ctrl_new(gen_id);
+}
+
+pub fn devices_fork_resume(
+    inout devices.{aether_ctrl.epoch_seq, aether_ctrl.gen_id, aether_ctrl.status}: Devices,
+    next_gen: VmGenIdWire,
+) -> bool {
+    aether_ctrl_fork_resume(inout devices.aether_ctrl, next_gen)
 }
 
 // Bit i routes to interrupt vector BASE_VECTOR + i.
@@ -296,7 +334,15 @@ pub fn devices_new(
     sizes.try_write_u16_le(QUEUE_BYTES, SOCKET_RING_SIZE);
     sizes.try_write_u16_le(widen_u64(EVENT_QUEUE) *% QUEUE_BYTES, EVENT_RING_SIZE);
     let vsock = endpoint(base, capacity, VIRTIO_SOCKET, VSOCK_F_SEQPACKET, in sizes.as_slice());
-    Devices { terminal, storage, network, vsock, backends: Backends { disk, nic, socket } }
+    let aether_ctrl = aether_ctrl_new(default_vmgen_id());
+    Devices {
+        terminal,
+        storage,
+        network,
+        vsock,
+        aether_ctrl,
+        backends: Backends { disk, nic, socket },
+    }
 }
 
 fn valid_mmio(base: u64, address: u64, width: u64, write: u64) -> bool {
@@ -527,6 +573,7 @@ fn process(
 
 pub fn mmio_exit(
     inout devices.{
+        aether_ctrl,
         backends.disk.config,
         backends.disk.data,
         backends.disk.durable,
@@ -571,6 +618,32 @@ pub fn mmio_exit(
     let _ = load(inout address, area +% Access::Address, Access::Data -% Access::Address);
     let _ = load(inout width, area +% Access::Length, WORD_BYTES);
     let _ = load(inout write, area +% Access::Write, 1);
+    if aether_ctrl_is_mmio(address) {
+        let offset = address -% AETHER_CTRL_GPA;
+        if write == 0 {
+            return match aether_ctrl_mmio_read(in devices.aether_ctrl, offset, width) {
+                AetherCtrlOutcome::ReadWord(word) => {
+                    let wide = widen_u64(word);
+                    let _ = store(area +% Access::Data, in wide, WORD_BYTES);
+                    true
+                },
+                AetherCtrlOutcome::Ignored
+                | AetherCtrlOutcome::QuiescedForSnapshot
+                | AetherCtrlOutcome::InvalidAccess => false,
+            };
+        }
+        let mut value: u64 = 0;
+        let _ = load(inout value, area +% Access::Data, WORD_BYTES);
+        return match aether_ctrl_mmio_write(
+            inout devices.aether_ctrl,
+            offset,
+            width,
+            wrapping_u32(value),
+        ) {
+            AetherCtrlOutcome::QuiescedForSnapshot | AetherCtrlOutcome::Ignored => true,
+            AetherCtrlOutcome::ReadWord(_) | AetherCtrlOutcome::InvalidAccess => false,
+        };
+    }
     if address >= SOCKET_GPA {
         if !valid_mmio(SOCKET_GPA, address, width, write) {
             return false;
