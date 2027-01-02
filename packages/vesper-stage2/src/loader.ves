@@ -38,6 +38,7 @@ use @vesper/check-data::util::{
     WorkVectors,
     find_byte,
     identifier_end,
+    push_decimal,
     return_vector,
     stage2_heap_mark,
     stage2_heap_reset,
@@ -51,7 +52,14 @@ use @vesper/check-data::util::{
     work_vectors,
 };
 use @vesper/check-diagnostics::holes::{GraphHoles, declare_graph_holes};
-use @vesper/check-names-packages::{GraphKeys, graph_keys, resolve_sugar_imports_bytes};
+use @vesper/check-names-packages::{
+    GraphKeys,
+    ResolvedSugarImport,
+    TieredSugarHorizon,
+    graph_keys,
+    resolve_sugar_imports_bytes,
+    resolve_tiered_sugar_imports_bytes,
+};
 use @vesper/check-names-packages::load::{
     NO_ALLOC_MODULE,
     PACKAGE_PRIVATE_MODULE,
@@ -84,6 +92,7 @@ use @vesper/preludes::{
 };
 use @vesper/sugar::driver::{
     BootstrapSugarOutput,
+    Dg,
     FREE_NAME_WORDS,
     ModuleSugarOutput,
     PackageSugarBinding,
@@ -99,8 +108,11 @@ use @vesper/sugar::driver::{
     may_declare_sugar,
     plan_bootstrap_definitions,
     plan_bootstrap_sugars,
+    plan_tiered_scoped_sugars,
     private_sugar_imports,
     public_helper,
+    tiered_import_definitions,
+    validate_public_sugar_exports,
     with_linear_effects,
 };
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
@@ -5399,7 +5411,13 @@ fn finish_graph(
         inout mods,
     );
     let projects = wire_views == WireViews::Called;
-    let encoded = prepare_sugar_graph(in pkgs, inout files, inout mods, projects)?;
+    let encoded = prepare_sugar_graph_with_detail(
+        in pkgs,
+        inout files,
+        inout mods,
+        projects,
+        inout detail,
+    )?;
     with_declared_holes(sink encoded, inout detail)
 }
 
@@ -6059,6 +6077,8 @@ fn import_helper(
 enum Expansion {
     SimpleExpansion(BootstrapSugarOutput),
     FullExpansion(ModuleSugarOutput),
+    TieredExpansion(ModuleSugarOutput, ChunkSeq[u64]),
+    TieredFailure(Dg),
 }
 
 fn expand_caller(
@@ -6068,13 +6088,39 @@ fn expand_caller(
     in catalogue: ChunkSeq[PackageSugarDefinition],
     in effects: EffectNames,
     bounded: bool,
+    tiered: bool,
+    in explicit: ChunkSeq[PackageSugarBinding],
+    in rest: ChunkSeq[PackageSugarBinding],
 ) -> Option[Expansion] {
     if let Option::Some(source) = mods.try_get(module) {
         if bounded && source.text.len() > WORKER_SOURCE_LIMIT {
             return Option::None;
         }
-        let planned = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
         let linear = imported_linear_effects(in effects, in source.text.as_slice());
+        if tiered {
+            let planned = plan_tiered_scoped_sugars(
+                module,
+                mods.len(),
+                in catalogue,
+                in explicit,
+                in rest,
+            )?;
+            let authors = tiered_import_definitions(in planned);
+            let plan = with_linear_effects(sink planned, sink linear);
+            // Keep the existing full expander's conservative free-name
+            // boundary. Cross-author nested templates still need the
+            // Stage 2 helper/region metadata bridge.
+            let expanded = if bounded {
+                expand_module_bounded(in source.text, in plan, EXPANSION_WORK)
+            } else {
+                expand_module(in source.text, in plan)
+            };
+            return match expanded {
+                Result::Ok(output) => Option::Some(Expansion::TieredExpansion(output, authors)),
+                Result::Err(issue) => Option::Some(Expansion::TieredFailure(issue)),
+            };
+        }
+        let planned = plan_bootstrap_sugars(module, mods.len(), in catalogue, in bindings)?;
         let plan = with_linear_effects(sink planned, sink linear);
         let mark = stage2_heap_mark();
         match expand_bootstrap_module(in source.text, in plan) {
@@ -6111,6 +6157,11 @@ fn expand_graph_module(
     inout sugar_policy_words: ChunkSeq[u64],
     inout sugar_scopes: ChunkSeq[u8],
     inout extra: ChunkSeq[u8],
+    tiered: bool,
+    in explicit: ChunkSeq[PackageSugarBinding],
+    in rest: ChunkSeq[PackageSugarBinding],
+    in files: ChunkSeq[FileEntry],
+    inout failure: ChunkSeq[u8],
 ) -> Option[BootstrapSugarOutput] {
     let candidate = match pending.try_get_mut(module) {
         Option::Some(slot) => replace(inout slot, sink Option::None),
@@ -6125,13 +6176,42 @@ fn expand_graph_module(
             in catalogue,
             in effects,
             false,
+            tiered,
+            in explicit,
+            in rest,
         )?,
     };
-    let mut expanded = match expanded {
+    let (output, authors) = match expanded {
         Expansion::SimpleExpansion(output) => return Option::Some(output),
-        Expansion::FullExpansion(output) => output,
+        Expansion::FullExpansion(output) =>
+            (output, plan_bootstrap_definitions(module, in bindings)),
+        Expansion::TieredExpansion(output, authors) => (output, authors),
+        Expansion::TieredFailure(issue) => {
+            let file = match mods.try_get(module) {
+                Option::Some(entry) => entry.file,
+                Option::None => return Option::None,
+            };
+            // Imported declaration parse spans are relative to that
+            // declaration, not the caller. Only the actual E0113
+            // dispatch diagnostic has a caller-range contract here.
+            // Preserve other messages with caller context, not a
+            // fabricated source location.
+            let caller_range = issue.code.as_slice().eq(in "E0113".as_bytes());
+            let start = if caller_range { issue.span_start } else { 0 };
+            let end = if caller_range { issue.span_end } else { 0 };
+            stage2_sugar_detail(
+                inout failure,
+                in files,
+                file,
+                start,
+                end,
+                in issue.code.as_slice(),
+                in issue.msg.as_slice(),
+            );
+            return Option::None;
+        },
     };
-    let authors = plan_bootstrap_definitions(module, in bindings);
+    let mut expanded = output;
     let mut helpers = ChunkSeq::new[HelperImport]();
     for row in 0..(expanded.free.len() / FREE_NAME_WORDS) {
         let at = row *% FREE_NAME_WORDS;
@@ -6239,6 +6319,37 @@ fn expand_graph_module(
         return Option::None;
     }
     Option::Some(BootstrapSugarOutput { source: expanded.source, mappings: expanded.mappings })
+}
+
+// Cheap prefilter only; actual surface rows and the shared resolver
+// determine whether a contextual syntax import exists.
+fn possible_syntax_import(in source: Slice[u8]) -> bool {
+    let keyword = "use".as_bytes();
+    let marker = "sugar".as_bytes();
+    let mut at: u64 = 0;
+    while at < source.len() {
+        let start = match source[at..source.len()].find_byte(b'u') {
+            Option::Some(offset) => at +% offset,
+            Option::None => return false,
+        };
+        at = start +% 1;
+        let mut next = start +% keyword.len();
+        if next >= source.len() || !source[start..next].eq(in keyword) {
+            continue;
+        }
+        while next < source.len() && byte_at(in source, next) <= 32 {
+            next = next +% 1;
+        }
+        let end = next +% marker.len();
+        if (end <= source.len() && source[next..end].eq(in marker))
+            || (next < source.len()
+                && byte_at(in source, next) == 47
+                && contains_word(in source[next..source.len()], in "sugar"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_bootstrap_sugar_candidate(in source: ChunkSeq[u8]) -> bool {
@@ -6469,16 +6580,16 @@ fn rebase_files_like_rust(
     }
 }
 
-fn prepare_sugar_graph(
-    in pkgs: ChunkSeq[PkgNode],
-    inout files: ChunkSeq[FileEntry],
-    inout mods: ChunkSeq[ModEntry],
-    wire_projected: bool,
-) -> Option[ChunkSeq[u8]] {
+const SUGAR_DETAIL_RESERVE: u64 = 65536;
+
+// The same preflight selects both the legacy fast path and marked-only
+// validation (including a graph with no sugar declarations).
+fn stage2_sugar_preflight(in mods: ChunkSeq[ModEntry]) -> (bool, bool, u64) {
     if stage2_lanes() > 1 && mods.len() >= MIN_PREFLIGHT_MODULES {
         parallel_for(in mods.as_slice(), mods.len(), sugar_words);
     }
     let mut possible_sugar = false;
+    let mut possible_marked = false;
     let mut source_bytes: u64 = 0;
     for module in 0..mods.len() {
         match mods.try_get(module) {
@@ -6488,12 +6599,28 @@ fn prepare_sugar_graph(
                 if !possible_sugar && ((flags & SUGAR_SCANNED) == 0 || (flags & SUGAR_WORD) != 0) {
                     possible_sugar = has_bootstrap_sugar_candidate(in source.text);
                 }
+                if !possible_marked && ((flags & SUGAR_SCANNED) == 0 || (flags & SUGAR_WORD) != 0) {
+                    possible_marked = possible_syntax_import(in source.text.as_slice());
+                }
             },
             Option::None => {},
         }
     }
+    // Marked imports must be validated even when no module declares sugar.
+    (possible_sugar || possible_marked, possible_marked, source_bytes)
+}
+
+fn prepare_sugar_graph_with_detail(
+    in pkgs: ChunkSeq[PkgNode],
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    wire_projected: bool,
+    inout detail: ChunkSeq[u8],
+) -> Option[ChunkSeq[u8]] {
+    let (possible_sugar, possible_marked, source_bytes) = stage2_sugar_preflight(in mods);
     // Keep the output below the parsing scratch. Encoding directly here
     // avoids a second whole-graph byte buffer and a full copy at the end.
+    possible_sugar = possible_sugar || possible_marked;
     let compact = possible_sugar && stage2_heap_mark() != 0;
     let reserve = if compact {
         source_bytes *% 2 +% SUGAR_GRAPH_RESERVE_SLACK_BYTES
@@ -6501,20 +6628,39 @@ fn prepare_sugar_graph(
         0
     };
     let mut kept = ChunkSeq::with_capacity[u8](reserve);
+    let mut failure = ChunkSeq::with_capacity[u8](
+        if possible_marked {
+            SUGAR_DETAIL_RESERVE
+        } else {
+            0
+        }
+    );
     let scratch_start = stage2_heap_mark();
     let size = match prepare_sugar_graph_in_scratch(
         in pkgs,
         inout files,
         inout mods,
         possible_sugar,
+        possible_marked,
         wire_projected,
         inout kept,
+        inout failure,
     ) {
         Option::Some(size) => size,
         Option::None => {
-            if compact {
+            if compact
+                && failure.len()
+                    <= (
+                        if possible_marked {
+                            SUGAR_DETAIL_RESERVE
+                        } else {
+                            0
+                        }
+                    )
+            {
                 stage2_heap_reset(scratch_start);
             }
+            detail.extend(in failure.as_slice());
             return Option::None;
         },
     };
@@ -6753,6 +6899,9 @@ fn record_surface(
     inout catalogue: ChunkSeq[PackageSugarDefinition],
     inout spans: ChunkSeq[BootstrapDeclarationRange],
     inout imports: ChunkSeq[u8],
+    inout positions: ChunkSeq[u64],
+    inout marked: bool,
+    track_positions: bool,
 ) -> SugarUse {
     for row in surface.declarations.as_slice() {
         let mut name = ChunkSeq::new[u8]();
@@ -6768,6 +6917,17 @@ fn record_surface(
         catalogue.push(sink PackageSugarDefinition { module_index: module, name, declaration });
     }
     for row in surface.imports.as_slice() {
+        if track_positions {
+            positions.push(imports.len());
+            positions.push(row.start);
+            positions.push(row.end -% row.start);
+            if row.start <= row.target_start
+                && row.target_start <= row.end
+                && possible_syntax_import(in text[row.start..row.target_start])
+            {
+                marked = true;
+            }
+        }
         imports.extend(in text[row.start..row.end]);
         imports.push(NEWLINE);
     }
@@ -6807,20 +6967,327 @@ fn confirm_sugar_caller(in mods: Slice[ModEntry], inout uses: ChunkSeq[SugarUse]
     false
 }
 
-fn prepare_sugar_graph_in_scratch(
+// Keep source offsets only when the actual scanner found a marked import.
+// The normal compact import graph never pays this padding cost.
+fn original_import_positions(
+    in imports: ChunkSeq[ChunkSeq[u8]],
+    in positions: ChunkSeq[ChunkSeq[u64]],
+    in mods: ChunkSeq[ModEntry],
+) -> Option[ChunkSeq[ChunkSeq[u8]]] {
+    if imports.len() != positions.len() || imports.len() != mods.len() {
+        return Option::None;
+    }
+    let mut result = ChunkSeq::new[ChunkSeq[u8]]();
+    for m in 0..imports.len() {
+        match imports.try_get(m) {
+            Option::Some(text) => match positions.try_get(m) {
+                Option::Some(rows) => {
+                    if rows.len() % 3 != 0 {
+                        return Option::None;
+                    }
+                    let mut padded = ChunkSeq::new[u8]();
+                    match mods.try_get(m) {
+                        Option::Some(module) => {
+                            for row in 0..(rows.len() / 3) {
+                                let at = row *% 3;
+                                let compact = rows.try_get(at).unwrap_or(0);
+                                let start = rows.try_get(at +% 1).unwrap_or(0);
+                                let len = rows.try_get(at +% 2).unwrap_or(0);
+                                if start < padded.len()
+                                    || compact > text.len()
+                                    || len > text.len() -% compact
+                                    || start > module.text.len()
+                                    || len > module.text.len() -% start
+                                {
+                                    return Option::None;
+                                }
+                                // Trivia-only gaps retain original line boundaries
+                                // so a line comment cannot swallow a later import.
+                                for at in padded.len()..start {
+                                    let byte = byte_at(in module.text.as_slice(), at);
+                                    padded.push(if byte == 10 || byte == 13 { byte } else { 32 });
+                                }
+                                padded.extend(in text[compact..compact +% len]);
+                            }
+                        },
+                        Option::None => return Option::None,
+                    }
+                    result.push(sink padded);
+                },
+                Option::None => return Option::None,
+            },
+            Option::None => return Option::None,
+        }
+    }
+    Option::Some(result)
+}
+
+// The load's existing detail text is retained on failure. Byte ranges
+// here refer to the original file, never the concatenated imports.
+fn stage2_sugar_detail(
+    inout detail: ChunkSeq[u8],
+    in files: ChunkSeq[FileEntry],
+    file: u64,
+    start: u64,
+    end: u64,
+    in code: Slice[u8],
+    in message: Slice[u8],
+) {
+    detail.extend(in code);
+    detail.extend(in " ".as_bytes());
+    detail.extend(in message);
+    detail.extend(in " at ".as_bytes());
+    if let Option::Some(entry) = files.try_get(file) {
+        detail.extend(in entry.display.as_slice());
+    } else {
+        detail.extend(in "file ".as_bytes());
+        push_decimal(inout detail, file);
+    }
+    detail.extend(in " [".as_bytes());
+    push_decimal(inout detail, start);
+    detail.extend(in "..".as_bytes());
+    push_decimal(inout detail, end);
+    detail.extend(in "]\n".as_bytes());
+}
+
+fn stage2_horizon_error(
+    in h: TieredSugarHorizon,
+    in files: ChunkSeq[FileEntry],
+    inout failure: ChunkSeq[u8],
+) {
+    let rows = h.diagnostic_rows.as_slice();
+    if rows.len() < 6 {
+        return;
+    }
+    let len = rows.try_get(4).unwrap_or(0);
+    if len > h.diagnostic_text.len() {
+        return;
+    }
+    let mut code = ChunkSeq::new[u8]();
+    code.extend(in "E0".as_bytes());
+    push_decimal(inout code, rows.try_get(1).unwrap_or(0));
+    stage2_sugar_detail(
+        inout failure,
+        in files,
+        rows.try_get(0).unwrap_or(0),
+        rows.try_get(2).unwrap_or(0),
+        rows.try_get(3).unwrap_or(0),
+        in code.as_slice(),
+        in h.diagnostic_text[0..len],
+    );
+}
+
+fn tier_definition(
+    in keys: GraphKeys,
+    inout key: ChunkSeq[u8],
+    author: u64,
+    in name: Slice[u8],
+) -> Option[u64] {
+    key.clear();
+    put_u64(inout key, author);
+    key.extend(in name);
+    keys.find_row(in key.as_slice())
+}
+
+fn stage2_tier_bindings(
+    in edges: ChunkSeq[ResolvedSugarImport],
+    in keys: GraphKeys,
+    inout key: ChunkSeq[u8],
+    in mods: ChunkSeq[ModEntry],
+    inout uses: ChunkSeq[SugarUse],
+    inout bindings: ChunkSeq[PackageSugarBinding],
+) -> bool {
+    for i in 0..edges.len() {
+        match edges.try_get(i) {
+            Option::Some(edge) => {
+                let caller = widen_u64(edge.caller_module);
+                let author = widen_u64(edge.definition_module);
+                if !confirm_sugar_caller(in mods.as_slice(), inout uses, caller)
+                    || sugar_use(in uses.as_slice(), caller).shadowed
+                    || sugar_use(in uses.as_slice(), author).shadowed
+                {
+                    return false;
+                }
+                let Option::Some(definition) = tier_definition(
+                    in keys,
+                    inout key,
+                    author,
+                    in edge.definition_name.as_bytes(),
+                ) else {
+                    return false;
+                };
+                let mut alias = ChunkSeq::new[u8]();
+                alias.extend(in edge.local_name.as_bytes());
+                bindings.push(PackageSugarBinding { module_index: caller, alias, definition });
+                if let Option::Some(flags) = uses.try_get_mut(caller) {
+                    flags.imported = true;
+                } else {
+                    return false;
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    true
+}
+
+fn stage2_public_scope(in h: TieredSugarHorizon, module: u32) -> bool {
+    for scope in h.public_scopes.as_slice() {
+        if scope == module {
+            return true;
+        }
+    }
+    false
+}
+
+fn stage2_claim_span(in spans: ChunkSeq[u64], row: Option[u64]) -> (u64, u64) {
+    match row {
+        Option::Some(i) =>
+            (spans.try_get(i *% 2).unwrap_or(0), spans.try_get(i *% 2 +% 1).unwrap_or(0)),
+        Option::None => (0, 0),
+    }
+}
+
+fn stage2_public_catalog(
+    in h: TieredSugarHorizon,
+    in keys: GraphKeys,
+    inout key: ChunkSeq[u8],
+    in catalogue: ChunkSeq[PackageSugarDefinition],
+    in declaration_spans: ChunkSeq[BootstrapDeclarationRange],
+    in mods: ChunkSeq[ModEntry],
+    in files: ChunkSeq[FileEntry],
+    inout failure: ChunkSeq[u8],
+) -> bool {
+    if h.public_scopes.is_empty() {
+        return true;
+    }
+    let mut exports = ChunkSeq::new[PackageSugarBinding]();
+    let mut spans = ChunkSeq::new[u64]();
+    let mut local = ChunkSeq::new[bool]();
+    for i in 0..h.exports.len() {
+        match h.exports.try_get(i) {
+            Option::Some(edge) => {
+                if !stage2_public_scope(in h, edge.module) {
+                    continue;
+                }
+                let Option::Some(definition) = tier_definition(
+                    in keys,
+                    inout key,
+                    widen_u64(edge.definition_module),
+                    in edge.definition_name.as_bytes(),
+                ) else {
+                    return false;
+                };
+                let mut alias = ChunkSeq::new[u8]();
+                alias.extend(in edge.name.as_bytes());
+                exports.push(PackageSugarBinding {
+                    module_index: widen_u64(edge.module),
+                    alias,
+                    definition,
+                });
+                if edge.imported {
+                    spans.push(widen_u64(edge.start));
+                    spans.push(widen_u64(edge.end));
+                    local.push(false);
+                } else if edge.module == edge.definition_module {
+                    let Option::Some(decl) = declaration_spans.try_get(definition) else {
+                        return false;
+                    };
+                    spans.push(decl.start);
+                    spans.push(decl.end);
+                    local.push(true);
+                } else {
+                    spans.push(0);
+                    spans.push(0);
+                    local.push(false);
+                }
+            },
+            Option::None => return false,
+        }
+    }
+    for scope in h.public_scopes.as_slice() {
+        let module = widen_u64(scope);
+        match validate_public_sugar_exports(module, mods.len(), in catalogue, in exports) {
+            Option::None => {},
+            Option::Some(issue) => {
+                let (start, end) = stage2_claim_span(in spans, issue.export);
+                let (lo, hi) = match issue.export {
+                    Option::Some(row) =>
+                        if issue.previous.is_none()
+                            && local.try_get(row).unwrap_or(false)
+                            && start <= end
+                            && issue.diagnostic.span_start <= issue.diagnostic.span_end
+                            && issue.diagnostic.span_end <= end -% start
+                    {
+                        (start +% issue.diagnostic.span_start, start +% issue.diagnostic.span_end)
+                    } else {
+                        (start, end)
+                    },
+                    Option::None => (0, 0),
+                };
+                let file = match mods.try_get(module) {
+                    Option::Some(entry) => entry.file,
+                    Option::None => return false,
+                };
+                stage2_sugar_detail(
+                    inout failure,
+                    in files,
+                    file,
+                    lo,
+                    hi,
+                    in issue.diagnostic.code.as_slice(),
+                    in issue.diagnostic.msg.as_slice(),
+                );
+                if issue.previous.is_some() {
+                    let (p, q) = stage2_claim_span(in spans, issue.previous);
+                    stage2_sugar_detail(
+                        inout failure,
+                        in files,
+                        file,
+                        p,
+                        q,
+                        in "related".as_bytes(),
+                        in "previous public sugar export".as_bytes(),
+                    );
+                }
+                return false;
+            },
+        }
+    }
+    true
+}
+
+// The actual source scan and resolver own these canonical rows. Keeping
+// them together also lets the expansion phase reuse the legacy graph
+// storage without reconstructing a second import horizon.
+struct Stage2SugarHorizon {
+    active: bool,
+    tiered: bool,
+    catalogue: ChunkSeq[PackageSugarDefinition],
+    imports: ChunkSeq[ChunkSeq[u8]],
+    declaration_spans: ChunkSeq[BootstrapDeclarationRange],
+    uses: ChunkSeq[SugarUse],
+    scopes: ChunkSeq[ChunkSeq[PackageSugarBinding]],
+    explicit: ChunkSeq[PackageSugarBinding],
+    rest: ChunkSeq[PackageSugarBinding],
+    storage: ChunkSeq[u64],
+}
+
+// Collect the actual source catalog and original import positions. This
+// stage does not invent resolved bindings; the shared horizon is next.
+fn stage2_collect_surfaces(
     in pkgs: ChunkSeq[PkgNode],
-    inout files: ChunkSeq[FileEntry],
     inout mods: ChunkSeq[ModEntry],
     possible_sugar: bool,
-    wire_projected: bool,
-    inout result: ChunkSeq[u8],
-) -> Option[u64] {
+    possible_marked: bool,
+) -> (Stage2SugarHorizon, ChunkSeq[ChunkSeq[u64]], bool) {
     let mut catalogue = ChunkSeq::new[PackageSugarDefinition]();
 
     let mut imports = ChunkSeq::new[ChunkSeq[u8]]();
+    let mut import_positions = ChunkSeq::new[ChunkSeq[u64]]();
+    let mut marked_hint = false;
     let mut uses = ChunkSeq::new[SugarUse]();
     let mut declaration_spans = ChunkSeq::new[BootstrapDeclarationRange]();
-    let mut source_segments = ChunkSeq::new[BootstrapSourceSegment]();
     // The dependency queue is dead once the reachable packages are known.
     // Keep its capacity for encoding the policies of the expanded modules.
     let (near_sugar, storage) = if possible_sugar {
@@ -6828,12 +7295,11 @@ fn prepare_sugar_graph_in_scratch(
     } else {
         (ChunkSeq::new[bool](), ChunkSeq::new[u64]())
     };
-    let mut sugar_policy_words = storage;
-    let mut sugar_scopes = ChunkSeq::new[u8]();
     if possible_sugar {
         let (surfaces, ceiling) = inspect_modules(inout mods, in near_sugar.as_slice());
         for module in 0..mods.len() {
             let mut import_text = ChunkSeq::new[u8]();
+            let mut positions = ChunkSeq::new[u64]();
             let mut usage = SugarUse { surface: false, imported: false, shadowed: false };
             if let Option::Some(source) = mods.try_get(module) {
                 if source.inspect {
@@ -6847,6 +7313,9 @@ fn prepare_sugar_graph_in_scratch(
                                 inout catalogue,
                                 inout declaration_spans,
                                 inout import_text,
+                                inout positions,
+                                inout marked_hint,
+                                possible_marked,
                             );
                             done = true;
                         }
@@ -6860,232 +7329,352 @@ fn prepare_sugar_graph_in_scratch(
                                 inout catalogue,
                                 inout declaration_spans,
                                 inout import_text,
+                                inout positions,
+                                inout marked_hint,
+                                possible_marked,
                             );
                         }
                     }
                 }
             }
             imports.push(sink import_text);
+            if possible_marked {
+                import_positions.push(sink positions);
+            }
             uses.push(usage);
         }
         if ceiling != 0 {
             stage2_release_map(ceiling);
         }
-        if !catalogue.is_empty() {
-            let mut index = ChunkSeq::new[u8]();
-            encode_package_graph(
-                inout index,
-                in pkgs.as_slice(),
-                in files.as_slice(),
-                in mods.as_slice(),
-                true,
-                in imports.as_slice(),
-                in catalogue.as_slice(),
-                in declaration_spans.as_slice(),
-                in source_segments.as_slice(),
-                in sugar_policy_words.as_slice(),
-                in sugar_scopes,
-            );
-            let resolved = resolve_sugar_imports_bytes(in index.as_slice());
-            // Resolution picks the last definition with this module and
-            // spelling. Index in reverse so first-row lookup preserves it.
-            let mut declarations = graph_keys();
-            let mut key = ChunkSeq::new[u8]();
-            let mut cursor = catalogue.len();
-            while cursor != 0 {
-                cursor = cursor -% 1;
-                if let Option::Some(definition) = catalogue.try_get(cursor) {
-                    key.clear();
-                    put_u64(inout key, definition.module_index);
-                    key.extend(in definition.name.as_slice());
-                    declarations.index_row(in key.as_slice(), cursor);
-                }
-            }
-            // Preserve the resolver's order within each caller's own
-            // horizon. Expansion and free-name replay visit only its edges.
-            let mut scopes = ChunkSeq::with_capacity[ChunkSeq[PackageSugarBinding]](mods.len());
-            for _module in 0..mods.len() {
-                scopes.push(sink ChunkSeq::new[PackageSugarBinding]());
-            }
+    }
+    let active = !catalogue.is_empty() || marked_hint;
+    (
+        Stage2SugarHorizon {
+            active,
+            tiered: false,
+            catalogue,
+            imports,
+            declaration_spans,
+            uses,
+            scopes: ChunkSeq::new[ChunkSeq[PackageSugarBinding]](),
+            explicit: ChunkSeq::new[PackageSugarBinding](),
+            rest: ChunkSeq::new[PackageSugarBinding](),
+            storage,
+        },
+        import_positions,
+        marked_hint,
+    )
+}
 
-            for i in 0..resolved.len() {
-                match resolved.try_get(i) {
-                    Option::Some(edge) => {
-                        let author = widen_u64(edge.definition_module);
-                        let caller = widen_u64(edge.caller_module);
-                        if !confirm_sugar_caller(in mods.as_slice(), inout uses, caller) {
-                            continue;
-                        }
-                        if sugar_use(in uses.as_slice(), caller).shadowed
-                            || sugar_use(in uses.as_slice(), author).shadowed
-                        {
+fn stage2_source_horizon(
+    in pkgs: ChunkSeq[PkgNode],
+    in files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    possible_sugar: bool,
+    possible_marked: bool,
+    inout failure: ChunkSeq[u8],
+) -> Option[Stage2SugarHorizon] {
+    let (collected, import_positions, marked_hint) = stage2_collect_surfaces(
+        in pkgs,
+        inout mods,
+        possible_sugar,
+        possible_marked,
+    );
+    let mut horizon = collected;
+    let source_segments = ChunkSeq::new[BootstrapSourceSegment]();
+    let sugar_scopes = ChunkSeq::new[u8]();
+    if horizon.active {
+        let mut index = ChunkSeq::new[u8]();
+        // For marked imports, padding retains exact original byte
+        // positions in the compact resolver graph. Legacy-only
+        // graphs keep the existing concatenated import fast path.
+        let padded = if marked_hint {
+            original_import_positions(in horizon.imports, in import_positions, in mods)?
+        } else {
+            ChunkSeq::new[ChunkSeq[u8]]()
+        };
+        let source_imports = if marked_hint {
+            padded.as_slice()
+        } else {
+            horizon.imports.as_slice()
+        };
+        encode_package_graph(
+            inout index,
+            in pkgs.as_slice(),
+            in files.as_slice(),
+            in mods.as_slice(),
+            true,
+            in source_imports,
+            in horizon.catalogue.as_slice(),
+            in horizon.declaration_spans.as_slice(),
+            in source_segments.as_slice(),
+            in horizon.storage.as_slice(),
+            in sugar_scopes,
+        );
+        // Resolution picks the last definition with this module and
+        // spelling. Index in reverse so first-row lookup preserves it.
+        let mut declarations = graph_keys();
+        let mut key = ChunkSeq::new[u8]();
+        let mut cursor = horizon.catalogue.len();
+        while cursor != 0 {
+            cursor = cursor -% 1;
+            if let Option::Some(definition) = horizon.catalogue.try_get(cursor) {
+                key.clear();
+                put_u64(inout key, definition.module_index);
+                key.extend(in definition.name.as_slice());
+                declarations.index_row(in key.as_slice(), cursor);
+            }
+        }
+        let resolved = if marked_hint {
+            let resolved_horizon = resolve_tiered_sugar_imports_bytes(in index.as_slice());
+            if resolved_horizon.marked {
+                horizon.tiered = true;
+                if !resolved_horizon.diagnostic_rows.is_empty() {
+                    stage2_horizon_error(in resolved_horizon, in files, inout failure);
+                    return Option::None;
+                }
+                if !stage2_public_catalog(
+                    in resolved_horizon,
+                    in declarations,
+                    inout key,
+                    in horizon.catalogue,
+                    in horizon.declaration_spans,
+                    in mods,
+                    in files,
+                    inout failure,
+                )
+                    || !stage2_tier_bindings(
+                        in resolved_horizon.explicit,
+                        in declarations,
+                        inout key,
+                        in mods,
+                        inout horizon.uses,
+                        inout horizon.explicit,
+                    )
+                    || !stage2_tier_bindings(
+                        in resolved_horizon.rest,
+                        in declarations,
+                        inout key,
+                        in mods,
+                        inout horizon.uses,
+                        inout horizon.rest,
+                    )
+                {
+                    return Option::None;
+                }
+                ChunkSeq::new[ResolvedSugarImport]()
+            } else {
+                resolve_sugar_imports_bytes(in index.as_slice())
+            }
+        } else {
+            resolve_sugar_imports_bytes(in index.as_slice())
+        };
+        // Preserve the legacy resolver's order within each caller's
+        // own horizon. Marked graphs instead use the actual global
+        // canonical explicit/rest rows for reachable author scopes.
+        horizon.scopes = ChunkSeq::with_capacity[ChunkSeq[PackageSugarBinding]](mods.len());
+        for _module in 0..mods.len() {
+            horizon.scopes.push(sink ChunkSeq::new[PackageSugarBinding]());
+        }
+
+        for i in 0..resolved.len() {
+            match resolved.try_get(i) {
+                Option::Some(edge) => {
+                    let author = widen_u64(edge.definition_module);
+                    let caller = widen_u64(edge.caller_module);
+                    if !confirm_sugar_caller(in mods.as_slice(), inout horizon.uses, caller) {
+                        continue;
+                    }
+                    if sugar_use(in horizon.uses.as_slice(), caller).shadowed
+                        || sugar_use(in horizon.uses.as_slice(), author).shadowed
+                    {
+                        return Option::None;
+                    }
+                    key.clear();
+                    put_u64(inout key, author);
+                    key.extend(in edge.definition_name.as_bytes());
+                    if let Option::Some(definition_index) = declarations
+                        .find_row(in key.as_slice())
+                    {
+                        let mut alias = ChunkSeq::new[u8]();
+                        alias.extend(in edge.local_name.as_bytes());
+                        if let Option::Some(bindings) = horizon.scopes.try_get_mut(caller) {
+                            bindings.push(sink PackageSugarBinding {
+                                module_index: caller,
+                                alias,
+                                definition: definition_index,
+                            });
+                            if let Option::Some(flags) = horizon.uses.try_get_mut(caller) {
+                                flags.imported = true;
+                            }
+                        } else {
                             return Option::None;
                         }
-                        key.clear();
-                        put_u64(inout key, author);
-                        key.extend(in edge.definition_name.as_bytes());
-                        if let Option::Some(definition_index) = declarations
-                            .find_row(in key.as_slice())
-                        {
-                            let mut alias = ChunkSeq::new[u8]();
-                            alias.extend(in edge.local_name.as_bytes());
-                            if let Option::Some(bindings) = scopes.try_get_mut(caller) {
-                                bindings.push(sink PackageSugarBinding {
-                                    module_index: caller,
-                                    alias,
-                                    definition: definition_index,
-                                });
-                                if let Option::Some(flags) = uses.try_get_mut(caller) {
-                                    flags.imported = true;
-                                }
-                            } else {
-                                return Option::None;
-                            }
-                        }
-                    },
-                    Option::None => {},
-                }
-            }
-            let mut pending = ChunkSeq::new[Option[Expansion]]();
-            let mut effects = effect_names();
-            for module in 0..mods.len() {
-                if let Option::Some(source) = mods.try_get(module) {
-                    add_effect_names(inout effects, in source.text.as_slice());
-                }
-            }
-            for module in 0..mods.len() {
-                let flags = sugar_use(in uses.as_slice(), module);
-                if flags.surface && flags.imported {
-                    let source_len = match mods.try_get(module) {
-                        Option::Some(source) => source.text.len(),
-                        Option::None => return Option::None,
-                    };
-                    let reserve_source = source_len *% 2 +% SUGAR_MODULE_SOURCE_SLACK_BYTES;
-                    let mut kept_source = ChunkSeq::with_capacity[u8](reserve_source);
-                    let mut words = ExpansionWords {
-                        mappings: ChunkSeq::with_capacity[u64](SUGAR_MODULE_MAPPINGS_RESERVE),
-                        policy: ChunkSeq::with_capacity[u64](SUGAR_MODULE_POLICY_RESERVE),
-                    };
-                    let mut extra = ChunkSeq::with_capacity[u8](SUGAR_MODULE_EXTRA_RESERVE);
-                    let mut mod_scopes = ChunkSeq::with_capacity[u8](SUGAR_MODULE_SCOPES_RESERVE);
-                    let mod_mark = stage2_heap_mark();
-                    let expanded = match scopes.try_get(module) {
-                        Option::Some(bindings) =>
-                            match expand_graph_module(
-                                module,
-                                inout pending,
-                                in pkgs,
-                                in mods,
-                                in bindings,
-                                in catalogue,
-                                in effects,
-                                in declaration_spans,
-                                inout words.policy,
-                                inout mod_scopes,
-                                inout extra,
-                            )
-                        {
-                            Option::Some(expanded) => expanded,
-                            Option::None => {
-                                if mod_mark != 0 {
-                                    stage2_heap_reset(mod_mark);
-                                }
-                                return Option::None;
-                            },
-                        },
-                        Option::None => return Option::None,
-                    };
-                    kept_source.extend(in expanded.source.as_slice());
-                    words.mappings.extend(in expanded.mappings.as_slice());
-                    if mod_mark != 0
-                        && kept_source.len() <= reserve_source
-                        && words.mappings.len() <= SUGAR_MODULE_MAPPINGS_RESERVE
-                        && extra.len() <= SUGAR_MODULE_EXTRA_RESERVE
-                        && words.policy.len() <= SUGAR_MODULE_POLICY_RESERVE
-                        && mod_scopes.len() <= SUGAR_MODULE_SCOPES_RESERVE
-                    {
-                        stage2_heap_reset(mod_mark);
                     }
-                    sugar_policy_words.extend(in words.policy.as_slice());
-                    if mod_scopes.len() > SUGAR_SCOPE_HEADER_BYTES {
-                        let prev = sugar_scopes.try_read_u64_le(0).unwrap_or(0);
-                        if prev == 0 {
-                            put_u64(inout sugar_scopes, 0);
-                        }
-                        let _ = sugar_scopes.try_write_u64_le(
-                            0,
-                            prev +% mod_scopes.try_read_u64_le(0).unwrap_or(0),
-                        );
-                        for i in SUGAR_SCOPE_HEADER_BYTES..mod_scopes.len() {
-                            sugar_scopes.push(mod_scopes.try_get(i).unwrap_or(0));
-                        }
-                    }
-                    match mods.try_get_mut(module) {
-                        Option::Some(source) => {
-                            copy_bootstrap_mappings(
-                                source.file,
-                                in words.mappings.as_slice(),
-                                inout source_segments,
-                            );
-                            // The source map holds the expansion in place of
-                            // the written text (and the original at the end of
-                            // its list), so the file's length is the expanded
-                            // length without the derived tail.
-                            let tail = source.text.len() -% source.rust_len;
-                            source.text = kept_source;
-                            source.rust_len = source.text.len() -% tail;
-                            source.text.extend(in extra.as_slice());
-                            if wire_projected {
-                                append_wire_decoders(inout source.text);
-                            }
-                        },
-                        Option::None => return Option::None,
-                    }
-                }
+                },
+                Option::None => {},
             }
-            // A declaration-only dependency still has ordinary functions.
-            // Remove its sugar declarations in place before the core parse,
-            // preserving every original byte offset and line break.
-            for index in 0..declaration_spans.len() {
-                let row = match declaration_spans.try_get(index) {
-                    Option::Some(row) => row,
-                    Option::None => continue,
+        }
+    }
+    Option::Some(horizon)
+}
+
+fn expand_stage2_graph(
+    in pkgs: ChunkSeq[PkgNode],
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    sink planned: Stage2SugarHorizon,
+    wire_projected: bool,
+    inout result: ChunkSeq[u8],
+    inout failure: ChunkSeq[u8],
+) -> Option[u64] {
+    let mut horizon = planned;
+    let mut sugar_policy_words = replace(inout horizon.storage, sink ChunkSeq::new[u64]());
+    let mut source_segments = ChunkSeq::new[BootstrapSourceSegment]();
+    let mut sugar_scopes = ChunkSeq::new[u8]();
+    if horizon.active {
+        let mut pending = ChunkSeq::new[Option[Expansion]]();
+        let mut effects = effect_names();
+        for module in 0..mods.len() {
+            if let Option::Some(source) = mods.try_get(module) {
+                add_effect_names(inout effects, in source.text.as_slice());
+            }
+        }
+        for module in 0..mods.len() {
+            let flags = sugar_use(in horizon.uses.as_slice(), module);
+            if flags.surface && flags.imported {
+                let source_len = match mods.try_get(module) {
+                    Option::Some(source) => source.text.len(),
+                    Option::None => return Option::None,
                 };
-                let flags = sugar_use(in uses.as_slice(), row.module_index);
-                if flags.surface && flags.imported {
-                    continue;
-                }
-                match mods.try_get_mut(row.module_index) {
-                    Option::Some(source) => {
-                        for position in row.start..row.end {
-                            if source.text.try_get(position) != Option::Some(10)
-                                && source.text.try_get(position) != Option::Some(13)
-                            {
-                                source.text.try_set(position, 32);
+                let reserve_source = source_len *% 2 +% SUGAR_MODULE_SOURCE_SLACK_BYTES;
+                let mut kept_source = ChunkSeq::with_capacity[u8](reserve_source);
+                let mut words = ExpansionWords {
+                    mappings: ChunkSeq::with_capacity[u64](SUGAR_MODULE_MAPPINGS_RESERVE),
+                    policy: ChunkSeq::with_capacity[u64](SUGAR_MODULE_POLICY_RESERVE),
+                };
+                let mut extra = ChunkSeq::with_capacity[u8](SUGAR_MODULE_EXTRA_RESERVE);
+                let mut mod_scopes = ChunkSeq::with_capacity[u8](SUGAR_MODULE_SCOPES_RESERVE);
+                let mod_mark = stage2_heap_mark();
+                let expanded = match horizon.scopes.try_get(module) {
+                    Option::Some(bindings) =>
+                        match expand_graph_module(
+                            module,
+                            inout pending,
+                            in pkgs,
+                            in mods,
+                            in bindings,
+                            in horizon.catalogue,
+                            in effects,
+                            in horizon.declaration_spans,
+                            inout words.policy,
+                            inout mod_scopes,
+                            inout extra,
+                            horizon.tiered,
+                            in horizon.explicit,
+                            in horizon.rest,
+                            in files,
+                            inout failure,
+                        )
+                    {
+                        Option::Some(expanded) => expanded,
+                        Option::None => {
+                            if mod_mark != 0 && !horizon.tiered {
+                                stage2_heap_reset(mod_mark);
                             }
-                        }
-                        // The declaration is replaced with one space, so the
-                        // source map is shorter by the declaration's bytes.
-                        let removed = (row.end -% row.start) -% 1;
-                        source.rust_len = source.rust_len -% removed;
+                            return Option::None;
+                        },
                     },
-                    Option::None => {},
+                    Option::None => return Option::None,
+                };
+                kept_source.extend(in expanded.source.as_slice());
+                words.mappings.extend(in expanded.mappings.as_slice());
+                if mod_mark != 0
+                    && kept_source.len() <= reserve_source
+                    && words.mappings.len() <= SUGAR_MODULE_MAPPINGS_RESERVE
+                    && extra.len() <= SUGAR_MODULE_EXTRA_RESERVE
+                    && words.policy.len() <= SUGAR_MODULE_POLICY_RESERVE
+                    && mod_scopes.len() <= SUGAR_MODULE_SCOPES_RESERVE
+                {
+                    stage2_heap_reset(mod_mark);
+                }
+                sugar_policy_words.extend(in words.policy.as_slice());
+                if mod_scopes.len() > SUGAR_SCOPE_HEADER_BYTES {
+                    let prev = sugar_scopes.try_read_u64_le(0).unwrap_or(0);
+                    if prev == 0 {
+                        put_u64(inout sugar_scopes, 0);
+                    }
+                    let _ = sugar_scopes
+                        .try_write_u64_le(0, prev +% mod_scopes.try_read_u64_le(0).unwrap_or(0));
+                    for i in SUGAR_SCOPE_HEADER_BYTES..mod_scopes.len() {
+                        sugar_scopes.push(mod_scopes.try_get(i).unwrap_or(0));
+                    }
+                }
+                match mods.try_get_mut(module) {
+                    Option::Some(source) => {
+                        copy_bootstrap_mappings(
+                            source.file,
+                            in words.mappings.as_slice(),
+                            inout source_segments,
+                        );
+                        // The source map holds the expansion in place of
+                        // the written text (and the original at the end of
+                        // its list), so the file's length is the expanded
+                        // length without the derived tail.
+                        let tail = source.text.len() -% source.rust_len;
+                        source.text = kept_source;
+                        source.rust_len = source.text.len() -% tail;
+                        source.text.extend(in extra.as_slice());
+                        if wire_projected {
+                            append_wire_decoders(inout source.text);
+                        }
+                    },
+                    Option::None => return Option::None,
                 }
             }
-            // File bases must follow the executable text, not overlap when
-            // a new template is longer than the original source.
-            let mut next_base: u64 = 0;
-            for module in 0..mods.len() {
-                match mods.try_get(module) {
-                    Option::Some(source) => {
-                        match files.try_get_mut(source.file) {
-                            Option::Some(file) => file.base = next_base,
-                            Option::None => {},
+        }
+        // A declaration-only dependency still has ordinary functions.
+        // Remove its sugar declarations in place before the core parse,
+        // preserving every original byte offset and line break.
+        for index in 0..horizon.declaration_spans.len() {
+            let row = match horizon.declaration_spans.try_get(index) {
+                Option::Some(row) => row,
+                Option::None => continue,
+            };
+            let flags = sugar_use(in horizon.uses.as_slice(), row.module_index);
+            if flags.surface && flags.imported {
+                continue;
+            }
+            match mods.try_get_mut(row.module_index) {
+                Option::Some(source) => {
+                    for position in row.start..row.end {
+                        if source.text.try_get(position) != Option::Some(10)
+                            && source.text.try_get(position) != Option::Some(13)
+                        {
+                            source.text.try_set(position, 32);
                         }
-                        next_base = next_base +% (source.text.len() +% 1);
-                    },
-                    Option::None => {},
-                }
+                    }
+                    // The declaration is replaced with one space, so the
+                    // source map is shorter by the declaration's bytes.
+                    let removed = (row.end -% row.start) -% 1;
+                    source.rust_len = source.rust_len -% removed;
+                },
+                Option::None => {},
+            }
+        }
+        // File bases must follow the executable text, not overlap when
+        // a new template is longer than the original source.
+        let mut next_base: u64 = 0;
+        for module in 0..mods.len() {
+            match mods.try_get(module) {
+                Option::Some(source) => {
+                    match files.try_get_mut(source.file) {
+                        Option::Some(file) => file.base = next_base,
+                        Option::None => {},
+                    }
+                    next_base = next_base +% (source.text.len() +% 1);
+                },
+                Option::None => {},
             }
         }
     }
@@ -7096,14 +7685,43 @@ fn prepare_sugar_graph_in_scratch(
         in files.as_slice(),
         in mods.as_slice(),
         false,
-        in imports.as_slice(),
-        in catalogue.as_slice(),
-        in declaration_spans.as_slice(),
+        in horizon.imports.as_slice(),
+        in horizon.catalogue.as_slice(),
+        in horizon.declaration_spans.as_slice(),
         in source_segments.as_slice(),
         in sugar_policy_words.as_slice(),
         in sugar_scopes,
     );
     Option::Some(result.len())
+}
+
+fn prepare_sugar_graph_in_scratch(
+    in pkgs: ChunkSeq[PkgNode],
+    inout files: ChunkSeq[FileEntry],
+    inout mods: ChunkSeq[ModEntry],
+    possible_sugar: bool,
+    possible_marked: bool,
+    wire_projected: bool,
+    inout result: ChunkSeq[u8],
+    inout failure: ChunkSeq[u8],
+) -> Option[u64] {
+    let horizon = stage2_source_horizon(
+        in pkgs,
+        in files,
+        inout mods,
+        possible_sugar,
+        possible_marked,
+        inout failure,
+    )?;
+    expand_stage2_graph(
+        in pkgs,
+        inout files,
+        inout mods,
+        sink horizon,
+        wire_projected,
+        inout result,
+        inout failure,
+    )
 }
 
 fn declaration_public(in declarations: Slice[BootstrapDeclarationRange], i: u64) -> bool {
@@ -7539,8 +8157,10 @@ test {
         assembly_begin_bytes,
         assemble_all_bytes,
         assemble_next_bytes,
+        assembly_has_diagnostics,
         assembly_metadata,
         assembly_parse_errors,
+        assembly_root_source,
         resolve_sugar_effect_row,
     };
     use @vesper/ast::{EffectNode, EffectsNode, FnNode, list_at, lit_at};
@@ -7622,6 +8242,31 @@ test {
         in declaration: Str,
         in peer: Str,
     ) -> Option[ChunkSeq[u8]] {
+        let mut detail = ChunkSeq::new[u8]();
+        fixture_tiered_graph(in caller_text, in declaration, in peer, inout detail)
+    }
+
+    fn fixture_tiered_graph(
+        in caller_text: Str,
+        in declaration: Str,
+        in peer: Str,
+        inout detail: ChunkSeq[u8],
+    ) -> Option[ChunkSeq[u8]] {
+        let (pkgs, fixture_files, fixture_mods) = fixture_stage2_inputs(
+            in caller_text,
+            in declaration,
+            in peer,
+        );
+        let mut files = fixture_files;
+        let mut mods = fixture_mods;
+        prepare_sugar_graph_with_detail(in pkgs, inout files, inout mods, false, inout detail)
+    }
+
+    fn fixture_stage2_inputs(
+        in caller_text: Str,
+        in declaration: Str,
+        in peer: Str,
+    ) -> (ChunkSeq[PkgNode], ChunkSeq[FileEntry], ChunkSeq[ModEntry]) {
         let mut pkgs = ChunkSeq::new[PkgNode]();
         let mut caller = fixture_package(in "@fixture/caller");
         caller.dep_names.push(sink fixture_bytes(in "@fixture/dep"));
@@ -7644,7 +8289,158 @@ test {
             path.push(sink fixture_bytes(in "peer"));
             mods.push(sink module_entry(0, sink path, 2, fixture_bytes(in peer)));
         }
-        prepare_sugar_graph(in pkgs, inout files, inout mods, false)
+        (pkgs, files, mods)
+    }
+
+    fn detail_has(in detail: ChunkSeq[u8], in text: Str) -> bool {
+        let needle = text.as_bytes();
+        if needle.len() > detail.len() {
+            return false;
+        }
+        for start in 0..(detail.len() -% needle.len() +% 1) {
+            if detail[start..start +% needle.len()].eq(in needle) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn tiered_closed_policy(in bytes: ChunkSeq[u8], author: u64, modules: u64, rows: u64) -> bool {
+        let mut assembly = assembly_begin_bytes(in bytes.as_slice());
+        if assembly_parse_errors(in assembly) != 0 {
+            return false;
+        }
+        let assembled = assemble_all_bytes(inout assembly, in bytes.as_slice());
+        if assembled.len() != modules || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let meta = assembly_metadata(sink assembly);
+        let words = meta.sugar_policy_words.as_slice();
+        if meta.sugar_policy_truncated
+            || words.try_get(0) != Option::Some(0)
+            || words.try_get(2) != Option::Some(0)
+            || words.try_get(3) != Option::Some(rows)
+        {
+            return false;
+        }
+        for i in 0..rows {
+            if words.try_get(4 +% i) != Option::Some(author) {
+                return false;
+            }
+        }
+        match decode(in words, meta.file_base.len(), modules) {
+            Option::Some(policies) => policies.regions.len() == 1,
+            Option::None => false,
+        }
+    }
+
+    fn test_stage2_tiered_named_and_public_facade_policy() -> bool {
+        let rule = "pub sugar helper: tag { rule (helper{}) => {42u64} }";
+        let mut detail = ChunkSeq::new[u8]();
+        let Option::Some(named) = fixture_tiered_graph(
+            in "use sugar @fixture/dep::helper as renamed; pub fn main() -> u64 {renamed{}}",
+            in rule,
+            in "",
+            inout detail,
+        ) else {
+            return false;
+        };
+        if !detail.is_empty() || !tiered_closed_policy(in named, 1, 2, 2) {
+            return false;
+        }
+        let expanded = assembly_root_source(in named.as_slice());
+        if !detail_has(in expanded, in "42u64") || detail_has(in expanded, in "renamed{}") {
+            return false;
+        }
+        let Option::Some(facade) = fixture_tiered_graph(
+            in "pub use sugar self::peer::..; pub fn main() -> u64 {helper{}}",
+            in "",
+            in rule,
+            inout detail,
+        ) else {
+            return false;
+        };
+        let expanded_facade = assembly_root_source(in facade.as_slice());
+        detail.is_empty()
+            && tiered_closed_policy(in facade, 2, 3, 1)
+            && detail_has(in expanded_facade, in "42u64")
+            && !detail_has(in expanded_facade, in "helper{}")
+    }
+
+    fn test_stage2_tiered_zero_catalogue_keeps_original_error_span() -> bool {
+        let root = "fn earlier() {}\nuse /* domain */ sugar @fixture/dep::plain;\nfn main() -> u64 {42}";
+        let mut detail = ChunkSeq::new[u8]();
+        match fixture_tiered_graph(in root, in "pub fn plain() {}", in "", inout detail) {
+            Option::Some(_) => false,
+            Option::None =>
+                starts_with(in detail.as_slice(), in "E0114".as_bytes())
+                    && detail_has(in detail, in "sugar imports require a public sugar export")
+                    && detail_has(in detail, in "caller.ves [")
+                    && detail_has(in detail, in "[53..58]"),
+        }
+    }
+
+    fn test_stage2_tiered_private_dormant_and_demanded_overlap() -> bool {
+        let dep = "pub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }";
+        let peer = "pub sugar add_two: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l -% $r } }";
+        let mut detail = ChunkSeq::new[u8]();
+        let Option::Some(dormant) = fixture_tiered_graph(
+            in "use sugar @fixture/dep::..; use sugar self::peer::..; pub fn main() -> u64 {42}",
+            in dep,
+            in peer,
+            inout detail,
+        ) else {
+            return false;
+        };
+        let mut assembly = assembly_begin_bytes(in dormant.as_slice());
+        if !detail.is_empty() || assembly_parse_errors(in assembly) != 0 {
+            return false;
+        }
+        let assembled = assemble_all_bytes(inout assembly, in dormant.as_slice());
+        if assembled.len() != 3 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        match fixture_tiered_graph(
+            in "use sugar @fixture/dep::..; use sugar self::peer::..; pub fn main() -> u64 {40u64 .+ 2u64}",
+            in dep,
+            in peer,
+            inout detail,
+        ) {
+            Option::Some(_) => false,
+            Option::None =>
+                starts_with(in detail.as_slice(), in "E0113".as_bytes())
+                    && detail_has(in detail, in "caller.ves ["),
+        }
+    }
+
+    fn test_stage2_tiered_public_overlap_eager_no_invocation() -> bool {
+        let peer = "pub sugar add_two: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l -% $r } }";
+        let root = "fn earlier() {}\npub sugar add_one: infix(`.+`, additive, left) { rule ($l:expr .+ $r:expr) => { $l +% $r } }\npub use sugar self::peer::..; pub fn main() -> u64 {42}";
+        let mut detail = ChunkSeq::new[u8]();
+        match fixture_tiered_graph(in root, in "", in peer, inout detail) {
+            Option::Some(_) => false,
+            Option::None =>
+                starts_with(in detail.as_slice(), in "E0113".as_bytes())
+                    && detail_has(in detail, in "duplicate sugar binding for `.+`")
+                    && detail_has(in detail, in "caller.ves [")
+                    && detail_has(in detail, in "previous public sugar export"),
+        }
+    }
+
+    fn test_stage2_tiered_cross_author_nested_still_refuses_conservatively() -> bool {
+        let mut detail = ChunkSeq::new[u8]();
+        match fixture_tiered_graph(
+            in "use sugar @fixture/dep::outer; pub fn main() -> u64 {outer{40u64}}",
+            in "sugar helper: tag { rule (helper{ $x:expr }) => { $x +% 2u64 } } pub sugar outer: tag { rule (outer{ $x:expr }) => { helper{ $x } } }",
+            in "",
+            inout detail,
+        ) {
+            Option::Some(_) => false,
+            Option::None => detail_has(
+                in detail,
+                in "an imported sugar template calls sugar in its defining module's scope",
+            ),
+        }
     }
 
     fn package_vector_diagnostic(
