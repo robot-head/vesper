@@ -479,6 +479,13 @@ const NO_TAG: u64 = 18446744073709551614;
 const RECORD_PAYLOAD: i64 = 8;
 // A re-raised error copied by words (`/codegen-scalar`).
 const AGGREGATE_ERROR: u64 = 18446744073709551615;
+
+// Whether the plan's scalar-kind word marks an error copied by words.
+@allow(adhoc_sentinel_protocol, reason = "the plan's scalar-kind word")
+fn copied_by_words(kind: u64) -> bool {
+    kind == AGGREGATE_ERROR
+}
+
 const INST_FAIL_CALL: u64 = 41;
 // An explicit `Fail::raise` of a value (#2657).
 const INST_RAISE: u64 = 44;
@@ -1616,14 +1623,16 @@ const FOREIGN_PARAM_USERDATA: u64 = 20;
 const FOREIGN_PARAM_OWNED_ENV_FUNCTION: u64 = 22;
 const FOREIGN_PARAM_KEPT_ENV_FUNCTION: u64 = 23;
 const FOREIGN_PARAM_DESTROY: u64 = 24;
-// The words of one entry of `record_codes`: the argument position, the
-// record's code and, for a record C keeps whose captures own memory, the
-// function that releases it (`NO_RELEASE` else).
-const RECORD_CODE_WORDS: u64 = 3;
+// The words of one entry of `record_codes`: the argument position and the
+// record's code. `record_releases` holds, per entry, the function that releases
+// a record C keeps whose captures own memory.
+const RECORD_CODE_WORDS: u64 = 2;
 const RECORD_CODE_POSITION: u64 = 0;
 const RECORD_CODE_FUNCTION: u64 = 1;
-const RECORD_CODE_RELEASE: u64 = 2;
-const NO_RELEASE: u64 = 18446744073709551615;
+// The words `drop_from` keeps per slot that holds something: its entry in
+// `drops` and the value read.
+const HELD_WORDS: u64 = 2;
+const HELD_VALUE: u64 = 1;
 // The name of that function, before a hash of its captures.
 const RECORD_RELEASE_PREFIX: Str = "__vesper_release_record_";
 // The words of one capture's release in `releases`: the bytes of its storage
@@ -3186,6 +3195,7 @@ pub struct Body {
     // The code of each record `INST_FN_ARGS` made for the call being emitted:
     // its argument's position, then the function's id.
     record_codes: ChunkSeq[u64],
+    record_releases: ChunkSeq[Option[u64]],
     // The marks of `Pulse::scope` arms (`INST_FORK_MARK`): the sites numbered
     // so far, and `FORK_OPEN_WORDS` words for each fork whose arms are being
     // emitted.
@@ -3330,19 +3340,19 @@ fn recycle[T](inout pool: ChunkSeq[ChunkSeq[T]], sink buffer: ChunkSeq[T]) {
 }
 
 impl Body {
-    // The position in `field_slots` of struct slot `local`, or NO_LOCAL.
-    fn field_slot(in self, local: u64) -> u64 {
+    // The position in `field_slots` of struct slot `local`.
+    fn field_slot(in self, local: u64) -> Option[u64] {
         let mut at: u64 = 0;
         loop {
             if at >= self.field_slots.len() {
                 break;
             }
             if at64(in self.field_slots.as_slice(), at) == local {
-                return at;
+                return Option::Some(at);
             }
             at = at +% FIELD_SLOT_WORDS;
         }
-        NO_LOCAL
+        Option::None
     }
 
     fn is_drop_slot(in self, local: u64) -> bool {
@@ -3357,26 +3367,27 @@ impl Body {
     // The function's drop slot that graph local `local` stands for, as the
     // index `drop_free` takes (the function's own graph's): `local` itself
     // in the function's own graph; in a nested graph, whose locals are its
-    // own, the drop slot sharing its variable. NO_LOCAL when it is none.
-    fn drop_slot_of(in self, local: u64) -> u64 {
+    // own, the drop slot sharing its variable. The plan's `NO_LOCAL` is none.
+    fn drop_slot_of(in self, local: u64) -> Option[u64] {
         if local == NO_LOCAL {
-            return NO_LOCAL;
+            return Option::None;
         }
         if self.join == invalid() {
             return if self.is_drop_slot(local) {
-                local
+                let own: Option[u64] = Option::Some(local);
+                own
             } else {
-                NO_LOCAL
+                Option::None
             };
         }
         let var = at32(in self.locals.as_slice(), local);
         for k in 0..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
             if slot < REGION_DROP_BASE && at32(in self.fn_locals.as_slice(), slot) == var {
-                return slot;
+                return Option::Some(slot);
             }
         }
-        NO_LOCAL
+        Option::None
     }
 
     // Whether the struct slot at `at` is a sequence's: a tree headed by
@@ -3389,18 +3400,19 @@ impl Body {
 
     // Only a slot with its own storage copies a binding. The function's
     // owned parameters and sequence handles take the incoming value directly.
-    fn binding_storage(in self, dropped: u64) -> u64 {
-        if dropped == NO_LOCAL {
-            return NO_LOCAL;
-        }
-        let at = self.field_slot(dropped);
-        if at == NO_LOCAL
-            || at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) == OWNED_SLOT_SIZE
+    fn binding_storage(in self, dropped: Option[u64]) -> Option[u64] {
+        let Option::Some(slot) = dropped else {
+            return Option::None;
+        };
+        let Option::Some(at) = self.field_slot(slot) else {
+            return Option::None;
+        };
+        if at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) == OWNED_SLOT_SIZE
             || self.field_slot_is_seq(at)
         {
-            return NO_LOCAL;
+            return Option::None;
         }
-        at
+        Option::Some(at)
     }
 
     // Whether the struct slot at `at` is a string's: a tree of the one
@@ -3428,13 +3440,17 @@ impl Body {
         // parameter's slot has no storage of its own (`OWNED_SLOT_SIZE`):
         // its variable is the header's pointer, read like an owned
         // aggregate parameter's.
-        if at != NO_LOCAL
-            && self.field_slot_is_string(at)
-            && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE
-        {
-            return Value {
-                id: wrapping_u32(at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_STORAGE)),
-            };
+        if let Option::Some(at) = at {
+            if self.field_slot_is_string(at)
+                && at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE) != OWNED_SLOT_SIZE
+            {
+                return Value {
+                    id: wrapping_u32(at64(
+                        in self.field_slots.as_slice(),
+                        at +% FIELD_SLOT_STORAGE,
+                    )),
+                };
+            }
         }
         self.slot_value(inout b, local)
     }
@@ -3442,8 +3458,7 @@ impl Body {
     // `drop_free` of slot `local`, whose `drop_value` is `value`.
     fn drop_free_value(inout self, inout b: Builder, inout m: Module, local: u64, value: Value) {
         self.ensure_runtime(inout m);
-        let at = self.field_slot(local);
-        if at != NO_LOCAL {
+        if let Option::Some(at) = self.field_slot(local) {
             // `DROP_FREE_GUARD` of a struct slot: its drop tree unless it
             // is empty (0).
             let start = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_TREE);
@@ -4324,24 +4339,21 @@ impl Body {
         let mut held = checkout(inout self.free_words);
         for k in from..self.drops.len() {
             let slot = at64(in self.drops.as_slice(), k);
-            held.push(
-                if slot >= REGION_DROP_BASE {
-                    // A region's entry is its record variable.
-                    let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
-                    widen_u64(use_var(inout b, var).id)
-                } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
-                    widen_u64(self.drop_value(inout b, slot).id)
-                } else {
-                    NO_LOCAL
-                }
-            );
-        }
-        for k in from..self.drops.len() {
-            let word = at64(in held.as_slice(), k -% from);
-            if word == NO_LOCAL {
-                continue;
+            if slot >= REGION_DROP_BASE {
+                // A region's entry is its record variable.
+                let var = Var { id: wrapping_u32(slot -% REGION_DROP_BASE) };
+                held.push(k);
+                held.push(widen_u64(use_var(inout b, var).id));
+            } else if self.unbound.try_get(slot).unwrap_or(0) == 0 {
+                held.push(k);
+                held.push(widen_u64(self.drop_value(inout b, slot).id));
             }
-            let value = Value { id: wrapping_u32(word) };
+        }
+        for pair in 0..held.len() / HELD_WORDS {
+            let k = at64(in held.as_slice(), pair *% HELD_WORDS);
+            let value = Value {
+                id: wrapping_u32(at64(in held.as_slice(), pair *% HELD_WORDS +% HELD_VALUE)),
+            };
             let done = self.unless_resumed(inout b, FRAME_DROPS, k);
             let entry = at64(in self.drops.as_slice(), k);
             if entry >= REGION_DROP_BASE {
@@ -4497,20 +4509,20 @@ impl Body {
         self.drop_from(inout b, inout m, 0);
     }
 
-    // The position in `self.fused` of value index `v`'s fused read, or
-    // NO_LOCAL when `v` is not one.
-    fn fused_at(in self, v: u64) -> u64 {
+    // The position in `self.fused` of value index `v`'s fused read; none when
+    // `v` is not one.
+    fn fused_at(in self, v: u64) -> Option[u64] {
         let mut k: u64 = 0;
         loop {
             if k >= self.fused.len() {
                 break;
             }
             if at64(in self.fused.as_slice(), k) == v {
-                return k;
+                return Option::Some(k);
             }
             k = k +% FUSED_WORDS;
         }
-        NO_LOCAL
+        Option::None
     }
 
     fn is_invariant(in self, v: Value) -> bool {
@@ -5094,8 +5106,8 @@ impl Body {
         }
         let target = FuncId { id: code };
         let held = self.record_release(position);
-        let release = if owned && held != NO_RELEASE {
-            Option::Some(FuncId { id: wrapping_u32(held) })
+        let release = if owned && held.is_some() {
+            Option::Some(FuncId { id: wrapping_u32(held.unwrap_or(0)) })
         } else if owned {
             let sig = sig_new(inout m, call_conv_default());
             sig_param_ext(inout m, sig, ty_i64(), ext_unextended());
@@ -5114,16 +5126,16 @@ impl Body {
         }
     }
 
-    // The function that releases the record at argument `position`, or
-    // `NO_RELEASE` when freeing the block does.
-    fn record_release(in self, position: u64) -> u64 {
+    // The function that releases the record at argument `position`; none when
+    // freeing the block does.
+    fn record_release(in self, position: u64) -> Option[u64] {
         for k in 0..self.record_codes.len() / RECORD_CODE_WORDS {
             let entry = k *% RECORD_CODE_WORDS;
             if at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_POSITION) == position {
-                return at64(in self.record_codes.as_slice(), entry +% RECORD_CODE_RELEASE);
+                return self.record_releases.try_get(k).unwrap_or(Option::None);
             }
         }
-        NO_RELEASE
+        Option::None
     }
 
     // `size` bytes for a record C keeps, zeroed up to its last whole word.
@@ -5514,11 +5526,10 @@ impl Body {
                 // library's `free` releases it, unless its captures own
                 // memory: then the record's own release does. `scalar` is
                 // the argument of the function the record is of.
-                let held = self.record_release(scalar);
-                let free = if held != NO_RELEASE {
-                    m.import_function(inout b, FuncId { id: wrapping_u32(held) })
-                } else {
-                    self.libc(inout b, inout m, in FREE_SYMBOL, 1, false)
+                let free = match self.record_release(scalar) {
+                    Option::Some(held) =>
+                        m.import_function(inout b, FuncId { id: wrapping_u32(held) }),
+                    Option::None => self.libc(inout b, inout m, in FREE_SYMBOL, 1, false),
                 };
                 let address = ins_func_addr(inout b, module_pointer_type(in m), free);
                 sig_param_ext(inout m, sig, module_pointer_type(in m), ext_unextended());
@@ -7083,7 +7094,7 @@ impl Body {
             if index >= HANDLER_BASE {
                 // A handler in scope takes it (#2657): the payload's
                 // address, or its one word loaded.
-                let error = if scalar_kind == AGGREGATE_ERROR {
+                let error = if copied_by_words(scalar_kind) {
                     payload
                 } else {
                     ins_load(inout b, ty_i64(), PLAIN, payload, 0)
@@ -7092,7 +7103,7 @@ impl Body {
                 if is_invalid(self.perform(inout b, inout m, inout w, depth, error)) {
                     return false;
                 }
-            } else if scalar_kind == AGGREGATE_ERROR {
+            } else if copied_by_words(scalar_kind) {
                 let _ = self.fail_exit(inout b, inout m, index, payload, size);
             } else {
                 let error = ins_load(inout b, ty_i64(), PLAIN, payload, 0);
@@ -10222,8 +10233,7 @@ impl Body {
         // A drop slot whose binding's scope ends: freed, then left empty, so a
         // later rebind or the function's exit finds nothing in it.
         if kind == INST_FREE_SLOT {
-            let dropped = self.drop_slot_of(dest);
-            if dropped != NO_LOCAL {
+            if let Option::Some(dropped) = self.drop_slot_of(dest) {
                 self.drop_free(inout b, inout m, dropped);
                 let zero = ins_iconst(inout b, ty_i64(), 0);
                 self.def_local(inout b, dest, zero);
@@ -10347,13 +10357,12 @@ impl Body {
             let local = w.next();
             // Binding a drop slot frees what it held (`seq_drop_rebind`).
             let dropped = self.drop_slot_of(local);
-            if dropped != NO_LOCAL {
+            if let Option::Some(dropped) = dropped {
                 self.drop_free(inout b, inout m, dropped);
             }
             // A struct slot's value is copied into the slot's own storage,
             // which the binding then names (`DROP_REBIND_COPY`).
-            let at = self.binding_storage(dropped);
-            if at != NO_LOCAL {
+            if let Option::Some(at) = self.binding_storage(dropped) {
                 let size = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE);
                 let storage = Value {
                     id: wrapping_u32(at64(
@@ -10374,10 +10383,9 @@ impl Body {
             let stride = w.next();
             let lane = w.next();
             if local != NO_LOCAL {
-                let at = self.fused_at(at64(in ops.as_slice(), 0));
-                if at == NO_LOCAL {
+                let Option::Some(at) = self.fused_at(at64(in ops.as_slice(), 0)) else {
                     return false;
-                }
+                };
                 let addr_var = Var {
                     id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR)),
                 };
@@ -10437,10 +10445,9 @@ impl Body {
             let local = w.next();
             let stride = w.next();
             let lane = w.next();
-            let at = self.fused_at(at64(in ops.as_slice(), 0));
-            if at == NO_LOCAL {
+            let Option::Some(at) = self.fused_at(at64(in ops.as_slice(), 0)) else {
                 return false;
-            }
+            };
             let addr_var = Var {
                 id: wrapping_u32(at64(in self.fused.as_slice(), at +% FUSED_ADDR)),
             };
@@ -10488,8 +10495,7 @@ impl Body {
             let named = w.at;
             w.at = w.at +% count;
             for k in 0..count {
-                let dropped = self.drop_slot_of(w.arg(named +% k));
-                if dropped != NO_LOCAL {
+                if let Option::Some(dropped) = self.drop_slot_of(w.arg(named +% k)) {
                     self.drop_free(inout b, inout m, dropped);
                 }
             }
@@ -10498,8 +10504,7 @@ impl Body {
             }
             for k in 0..count {
                 let local = w.arg(named +% k);
-                let at = self.binding_storage(self.drop_slot_of(local));
-                if at != NO_LOCAL {
+                if let Option::Some(at) = self.binding_storage(self.drop_slot_of(local)) {
                     let size = at64(in self.field_slots.as_slice(), at +% FIELD_SLOT_SIZE);
                     let storage = Value {
                         id: wrapping_u32(at64(
@@ -10531,14 +10536,14 @@ impl Body {
             // Assigning a whole drop slot frees what it held
             // (`seq_drop_overwrite`).
             let dropped = self.drop_slot_of(local);
-            if dropped != NO_LOCAL {
+            if let Option::Some(dropped) = dropped {
                 self.drop_free(inout b, inout m, dropped);
             }
             // An `inout` sequence parameter frees the handle its address
             // holds (`drop_replaced`), and first the elements that own
             // something, unless an inlined call binds it to the caller's drop
             // slot, which the free above already covered.
-            if (free_old == WRITE_FREE_OLD || free_old == WRITE_DROP_TREE) && dropped == NO_LOCAL {
+            if (free_old == WRITE_FREE_OLD || free_old == WRITE_DROP_TREE) && dropped.is_none() {
                 self.ensure_runtime(inout m);
                 // The handle is read through the slot's address alone, as
                 // `drop_replaced` does: reading the local's variable too
@@ -10624,9 +10629,9 @@ impl Body {
                 let dropped = if nsteps == 0 {
                     self.drop_slot_of(local)
                 } else {
-                    NO_LOCAL
+                    Option::None
                 };
-                if dropped != NO_LOCAL {
+                if let Option::Some(dropped) = dropped {
                     self.drop_free(inout b, inout m, dropped);
                 }
                 let offsets = w.at;
@@ -11159,7 +11164,7 @@ impl Body {
             let read_back = body_operand(inout b, tv, read, self.optimize);
             // An aggregate error is read as a copy in fresh storage
             // (`Codegen::expr` of a name), a word at a time.
-            let error = if scalar_kind == AGGREGATE_ERROR {
+            let error = if copied_by_words(scalar_kind) {
                 let copy = self.storage(inout b, in m, size);
                 copy_bytes(inout b, read_back, copy, size);
                 copy
@@ -11173,7 +11178,7 @@ impl Body {
                     return false;
                 }
                 resumed
-            } else if scalar_kind == AGGREGATE_ERROR {
+            } else if copied_by_words(scalar_kind) {
                 self.fail_exit(inout b, inout m, index, error, size)
             } else {
                 self.fail_exit_scalar(inout b, inout m, index, error, scalar_kind)
@@ -13890,6 +13895,7 @@ impl Body {
     // the shape of its fields, which the instruction copies them into.
     fn fn_args(inout self, inout b: Builder, inout m: Module, inout w: Words, held: bool) -> bool {
         self.record_codes.clear();
+        self.record_releases.clear();
         let count = w.next();
         let mut values = checkout(inout self.free_words);
         let mut originals = checkout(inout self.free_ids);
@@ -13989,19 +13995,19 @@ impl Body {
             if code.id == invalid() {
                 return false;
             }
-            let release = if owning {
+            let release: Option[u64] = if owning {
                 let made = self.release_code(inout m, in w, in releases.as_slice(), stride);
                 if made.id == invalid() {
                     return false;
                 }
-                widen_u64(made.id)
+                Option::Some(widen_u64(made.id))
             } else {
-                NO_RELEASE
+                Option::None
             };
             if !held {
                 self.record_codes.push(position);
                 self.record_codes.push(widen_u64(code.id));
-                self.record_codes.push(release);
+                self.record_releases.push(release);
             }
             // Where the next copied storage goes in the record.
             let mut spare = size +% (captured *% RECORD_STRIDE);
@@ -14461,7 +14467,7 @@ impl Body {
         bytes: u64,
     ) -> Value {
         let held = self.use_local(inout b, local);
-        let slot = self.drop_slot_of(local) != NO_LOCAL;
+        let slot = self.drop_slot_of(local).is_some();
         if bytes == 0 {
             if slot {
                 let zero = ins_iconst(inout b, ty_i64(), 0);
@@ -16062,9 +16068,9 @@ impl Body {
                 }
                 let next = create_block(inout b);
                 let cond = if akind == MATCH_FUSED {
-                    if fused == NO_LOCAL {
+                    let Option::Some(fused) = fused else {
                         return false;
-                    }
+                    };
                     let valid_var = Var {
                         id: wrapping_u32(at64(in self.fused.as_slice(), fused +% FUSED_VALID)),
                     };
@@ -16232,6 +16238,7 @@ fn new_body(
         tags: 0,
         closures: ChunkSeq::new[u64](),
         record_codes: ChunkSeq::new[u64](),
+        record_releases: ChunkSeq::new[Option[u64]](),
         fork_sites: 0,
         fork_open: ChunkSeq::new[u64](),
         closure_homes: ChunkSeq::new[u64](),
