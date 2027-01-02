@@ -691,6 +691,8 @@ _DECISION_FUSED = {n: owner for n, owner in _DECISION_OWNERS.items() if owner in
 _DECISION_PARTIALS = sorted(_DECISION_BLOCKS.keys() + _DECISION_OWNERS.keys())
 _DECISION_TOTALITY = [name + ": fuel" for name in sorted(_DECISION_BLOCKS.keys())]
 
+_GHOST_MODULE = "GhostExtracted"
+_GHOST_REPORT = _GHOST_MODULE + ".report"
 _GENERATED = {
     "Exchange": struct(
         source = "tests/fixtures/lean_extract/swap_loop.ves", module = _EXCHANGE_MODULE,
@@ -732,7 +734,7 @@ _GENERATED = {
         proof = "packages/vesper-wasm-backend/proofs/ElementCorrespondence.lean",
     ),
     "GhostCorrespondence": struct(
-        source = "packages/vesper-check-diagnostics/src/ghost_transfer.ves", module = "GhostExtracted",
+        source = "packages/vesper-check-diagnostics/src/ghost_transfer.ves", module = _GHOST_MODULE,
         proof = "packages/vesper-check-diagnostics/GhostCorrespondence.lean",
     ),
     "CutCorrespondence": struct(
@@ -2261,6 +2263,255 @@ def _modal_input(ctx, root, artifacts, source):
     unit = "ModalRows.ves"
     ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts))
     return unit
+
+_GHOST_PURITY = "packages/vesper-check-diagnostics/src/ghost_purity.ves"
+_GHOST_ITEMS = "packages/vesper-check-diagnostics/src/ghost_items.ves"
+_MODAL_FLOW = "packages/vesper-check-diagnostics/src/modal_flow.ves"
+_MODAL_CAPSULE = "packages/vesper-check-diagnostics/src/capsule.ves"
+_GHOST_AST_RECORDS = ["ListRef", "ExprNode", "TypeNode", "StmtNode", "ArgNode", "ParamNode", "EffectsNode", "FnNode"]
+_GHOST_AST_TAGS = [
+    ("ABSENT_CHILD", "u32"), ("EX_NAME", "u8"), ("EX_BLOCK", "u8"), ("EX_CALL", "u8"),
+    ("EX_FIELD", "u8"), ("EX_UNARY", "u8"), ("EX_BINARY", "u8"), ("TYPE_TUPLE", "u8"),
+    ("TYPE_FUNCTION", "u8"),
+]
+_GHOST_FLOW_TAGS = ["EX_INDEX", "EX_TRY", "EX_ASSIGN", "EX_CLOSURE", "EX_HANDLE", "EX_LOOP", "EX_FOR", "EX_RANGE"]
+_GHOST_BLOCKS = {
+    "body_local_write": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 12],
+    "check_proof_calls": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 39],
+    "ghost_result_of_runtime": [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 25],
+    "kept_field_pairs": list(range(8)),
+    "local_receiver": [0, 1, 2, 3, 5, 6, 7, 8, 9, 10, 12],
+    "project_block_stmts": list(range(14)),
+    "project_call_args": list(range(8)),
+    "project_closure_params": list(range(8)),
+    "project_fn_params": list(range(8)),
+    "project_fn_type_slots": list(range(8)),
+    "proof_bodies": [i for i in range(93) if i not in [39, 52]],
+    "proof_reach": list(range(32)),
+    "receiver_root": [0, 1, 2, 3, 4, 5, 7, 8, 9],
+    "record_proof_call": list(range(28)),
+    "stripped": [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22],
+    "total": [0, 1, 2, 3, 4, 7, 8, 9, 11, 12, 13, 15, 16, 17, 19, 20, 21, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 36, 37, 38, 39],
+}
+_GHOST_LOOPS = sorted(
+    _GHOST_BLOCKS.keys() +
+    ["$block_" + owner + "_" + str(index) for owner, indices in _GHOST_BLOCKS.items() for index in indices]
+)
+_GHOST_TOTALITY = [owner + ": fuel" for owner in sorted(_GHOST_BLOCKS.keys())]
+_GHOST_FUSED = {}
+
+def _ghost_const_lines(text, specs):
+    lines = text.splitlines()
+    out = []
+    for prefix, name, ty in specs:
+        hit = [line for line in lines if line.startswith(prefix + " " + name + ": " + ty + " = ")]
+        _require(len(hit) == 1 and hit[0].endswith(";"), "Missing ghost constant " + name)
+        out.append(hit[0])
+    return out
+
+def _ghost_bindings(purity, flow, calls, ghost, items, capsule):
+    checks = [
+        (purity, "c.owner == owner && c.kind == ProofTarget::CheckedCallee"),
+        (purity, "let unrecorded = x.kind == EX_CALL && sites.try_get(i) != Option::Some(true);"),
+        (purity, "if x.start < f.start || x.end > f.end {"),
+        (purity, "if param_node(in a, list_at(in a, f.params, j)).name == target.a {"),
+        (purity, "if c.erased && !total(in a, c, in calls, in unproved, inout state) {"),
+        (purity, "if !proof_step(visit.active, pure_signature(in a, id)) {"),
+        (flow, "e.kind == EX_FOR && e.b != none() && expr_at(in a, e.b).kind == EX_RANGE"),
+        (calls, "let mut kind = proof_target("),
+        (calls, "kind = ProofTarget::CheckedIntrinsic;"),
+        (calls, "let receiver_ghost = self_arg && erased(in a, p.ty);"),
+        (calls, "if !ghost && !receiver_ghost && !proof_argument(proof, erased(in a, p.ty)) {"),
+        (ghost, "if runtime_slot(erased(in a, ty)) {"),
+        (ghost, "if runtime_slot(marked(in a, argument(in a, id).expr, GHOST_ARG_OPERATOR)) {"),
+        (ghost, "if runtime_slot(erased(in a, param_node(in a, id).ty)) {"),
+        (items, "if runtime_slot(erased(in a, param_node(in a, id).ty)) {"),
+        (items, "if !ghost_field(in declarations, owner, package_name(in a, in declarations, field)) {"),
+        (capsule, "if e.kind == EX_CALL && list_len(in a, e.c) == 1 {"),
+    ]
+    return all([text.count(snippet) == 1 for text, snippet in checks])
+
+def _test_ghost_bindings(ctx, root):
+    purity = ctx.std.fs.read_to_string(root + "/" + _GHOST_PURITY)
+    flow = ctx.std.fs.read_to_string(root + "/" + _MODAL_FLOW)
+    calls = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
+    ghost = ctx.std.fs.read_to_string(root + "/" + _MODAL_GHOST)
+    items = ctx.std.fs.read_to_string(root + "/" + _GHOST_ITEMS)
+    capsule = ctx.std.fs.read_to_string(root + "/" + _MODAL_CAPSULE)
+    _require(_ghost_bindings(purity, flow, calls, ghost, items, capsule), "Ghost bindings do not match production sources")
+    _require(not _ghost_bindings(purity.replace("c.owner == owner && ", ""), flow, calls, ghost, items, capsule), "Accepted mutated reach owner")
+    _require(not _ghost_bindings(purity.replace("if c.erased && !total(", "if !total("), flow, calls, ghost, items, capsule), "Accepted mutated root check")
+    _require(not _ghost_bindings(purity.replace("if x.start < f.start || x.end > f.end {", "if false {"), flow, calls, ghost, items, capsule), "Accepted mutated span containment")
+    _require(not _ghost_bindings(calls.replace("kind = ProofTarget::CheckedIntrinsic;", "kind = ProofTarget::UnprovedCall;"), flow, calls, ghost, items, capsule), "Accepted mutated call recording")
+    _require(not _ghost_bindings(ghost.replace("runtime_slot(erased(in a, ty))", "true"), flow, calls, ghost, items, capsule), "Accepted mutated fn type projection")
+    _require(not _ghost_bindings(items.replace("if !ghost_field(", "if true || !ghost_field("), flow, calls, ghost, items, capsule), "Accepted mutated field projection")
+
+def _ghost_loop_fn(header, body, ret_expr = "kept"):
+    return header + " {\n    let mut kept = ChunkSeq::new[u32]();\n" + body + "\n    " + ret_expr + "\n}"
+
+def _ghost_input(ctx, root, artifacts, source):
+    ast = ctx.std.fs.read_to_string(root + "/" + _AST_ROWS)
+    types = ctx.std.fs.read_to_string(root + "/" + _CHECK_TYPES_SOURCE)
+    util = ctx.std.fs.read_to_string(root + "/" + _CHECK_UTIL)
+    state = ctx.std.fs.read_to_string(root + "/" + _MODAL_STATE)
+    gate = ctx.std.fs.read_to_string(root + "/" + _MODAL_GATE)
+    unknown = ctx.std.fs.read_to_string(root + "/" + _MODAL_UNKNOWN)
+    flow = ctx.std.fs.read_to_string(root + "/" + _MODAL_FLOW)
+    calls = ctx.std.fs.read_to_string(root + "/" + _MODAL_CALLS)
+    ghost = ctx.std.fs.read_to_string(root + "/" + _MODAL_GHOST)
+    items = ctx.std.fs.read_to_string(root + "/" + _GHOST_ITEMS)
+    purity = ctx.std.fs.read_to_string(root + "/" + _GHOST_PURITY)
+    capsule = ctx.std.fs.read_to_string(root + "/" + _MODAL_CAPSULE)
+    _require(_ghost_bindings(purity, flow, calls, ghost, items, capsule), "Changed ghost checker or projection binding")
+    parts = [ctx.std.fs.read_to_string(root + "/" + source)]
+    parts.extend(_ghost_const_lines(ast, [("pub const", name, ty) for name, ty in _GHOST_AST_TAGS]))
+    parts.extend(_ghost_const_lines(flow, [("pub const", name, "u8") for name in _GHOST_FLOW_TAGS]))
+    parts.extend(_ghost_const_lines(ghost, [
+        ("pub const", "EX_STRUCT", "u8"),
+        ("const", "STMT_EXPR", "u8"),
+        ("pub const", "PAIR_WORDS", "u64"),
+    ]))
+    parts.extend(_projection_constants(ctx, root, _MODAL_AXES, ["ERASED"]))
+    parts.append("pub fn none() -> u32 { ABSENT_CHILD }")
+    parts.extend(_ast_records(ctx, root, _GHOST_AST_RECORDS))
+    parts.append(_checker_piece(types, "pub enum TyPass: _ {", "pub copy struct TypeNode {"))
+    parts.append(_checker_piece(util, "pub fn n32(", "pub fn same_bytes("))
+    parts.append(_checker_piece(state, "pub copy struct ProofCall {", "// Lexical binding identities"))
+    parts.append(_checker_piece(gate, "pub copy enum GateReason {", "// These signatures need the source CFG"))
+    parts.append(_checker_piece(gate, "pub fn reject_gate(", "pub fn reject_bound_marker("))
+    parts.append("""pub struct Ast {
+    exprs: ChunkSeq[ExprNode],
+    fns: ChunkSeq[FnNode],
+    params: ChunkSeq[ParamNode],
+    effects: ChunkSeq[EffectsNode],
+    lists: ChunkSeq[ListRef],
+    pool: ChunkSeq[u32],
+    args: ChunkSeq[ArgNode],
+    stmts: ChunkSeq[StmtNode],
+    annotations: ChunkSeq[u64],
+    runtime_ghost_calls: ChunkSeq[bool],
+    ghost_let_sym: u32,
+    ghost_arg_sym: u32,
+    ghost_expr_sym: u32,
+    mode_spec_sym: u32,
+    seal_sym: u32,
+    open_sym: u32,
+}""")
+    list_len = _checker_piece(ast, "pub fn list_len(", "// Word `i` of `list`.")
+    list_len = _arena_bind(list_len, "a.lists.get(idx_from_raw[ListRef](list))", "a.lists.try_get(widen_u64(list))")
+    list_at = _checker_piece(ast, "pub fn list_at(", "pub fn expr_at(")
+    list_at = _arena_bind(list_at, "a.lists.get(idx_from_raw[ListRef](list))", "a.lists.try_get(widen_u64(list))")
+    read_expr = _checker_piece(ast, "pub fn read_expr(", "pub fn pat_at(")
+    read_expr = _arena_bind(read_expr, "in exprs: Arena[ExprNode],", "in exprs: ChunkSeq[ExprNode],")
+    read_expr = _arena_bind(read_expr, "exprs.at(widen_u64(i))", "exprs.try_get(widen_u64(i))")
+    expr_at_orig = _checker_piece(ast, "pub fn expr_at(", "pub fn read_expr(")
+    parts.extend([list_len, list_at, expr_at_orig, read_expr])
+    fn_node = _checker_piece(unknown, "pub fn fn_node(", "pub fn param_node(")
+    fn_node = _arena_bind(fn_node, "a.fns.get_or(\n        idx_from_raw[FnNode](i),", "a.fns.try_get(widen_u64(i)).unwrap_or(")
+    param_node = _checker_piece(unknown, "pub fn param_node(", "pub fn variant_node(")
+    param_node = _arena_bind(param_node, "a.params.get_or(\n        idx_from_raw[ParamNode](i),", "a.params.try_get(widen_u64(i)).unwrap_or(")
+    stmt_node = _checker_piece(unknown, "pub fn stmt_node(", "// The names of every declared type site")
+    stmt_node = _arena_bind(stmt_node, "a.stmts.get_or(\n        idx_from_raw[StmtNode](i),", "a.stmts.try_get(widen_u64(i)).unwrap_or(")
+    argument = _checker_piece(ghost, "pub fn argument(", "fn stripped(")
+    argument = _arena_bind(argument, "a.args.get_or(\n        idx_from_raw[ArgNode](id),", "a.args.try_get(widen_u64(id)).unwrap_or(")
+    marked = _checker_piece(ghost, "pub fn marked(", "pub fn erased(")
+    marked = _arena_bind(marked, "in a: Ast, e: u32, in op: Str", "in a: Ast, e: u32, op: u32")
+    marked = _arena_bind(marked, "symbol(in a, op)", "op")
+    erased = _checker_piece(ghost, "pub fn erased(", "pub fn argument(")
+    erased = _arena_bind(erased, "annotation(in a, ty)", "a.annotations.try_get(widen_u64(ty)).unwrap_or(0)")
+    transfer = _checker_piece(capsule, "pub fn transfer(", "// The unspellable field")
+    transfer = _arena_bind(transfer, "symbol(in a, SEAL)", "a.seal_sym")
+    transfer = _arena_bind(transfer, "symbol(in a, OPEN)", "a.open_sym")
+    stripped = _checker_piece(ghost, "fn stripped(", "// Whether bound `id` of `a`")
+    stripped = _arena_bind(stripped, "fn stripped(", "pub fn stripped(")
+    stripped = _arena_bind(stripped, "GHOST_LET_OPERATOR", "a.ghost_let_sym")
+    stripped = _arena_bind(stripped, "GHOST_ARG_OPERATOR", "a.ghost_arg_sym")
+    stripped = _arena_bind(stripped, "GHOST_EXPR_OPERATOR", "a.ghost_expr_sym")
+    stripped = _arena_bind(stripped, "symbol(in a, MODE_SPEC_TYPE_NAME)", "a.mode_spec_sym")
+    parts.extend([fn_node, param_node, stmt_node, argument, marked, erased, transfer, stripped])
+    parts.append(_checker_piece(flow, "pub fn bounded_for(", "// A write to a ghost local"))
+    parts.append(_checker_piece(purity, "pub fn receiver_root(", "// The receiver path starts at a local"))
+    parts.append(_checker_piece(purity, "pub fn local_receiver(", "pub fn pure_signature("))
+    pure_sig = _checker_piece(purity, "pub fn pure_signature(", "// A function whose result is erased")
+    pure_sig = _arena_bind(pure_sig, "a.effects.at(widen_u64(f.effects))", "a.effects.try_get(widen_u64(f.effects))")
+    parts.append(pure_sig)
+    parts.append(_checker_piece(purity, "pub fn ghost_result_of_runtime(", "// `value` is `ghost <call>`"))
+    parts.append(_checker_piece(purity, "copy struct Visit {", "// Record every call during"))
+    parts.append(_checker_piece(purity, "pub fn check_proof_calls(", "// A proof function may update"))
+    parts.append(_checker_piece(purity, "fn body_local_write(", "// The functions a proof can reach"))
+    parts.append(_checker_piece(purity, "fn proof_reach(", "fn reach_one("))
+    parts.append(_checker_piece(purity, "fn reach_one(", "// One pass over the program"))
+    parts.append(_checker_piece(purity, "fn proof_bodies(", "fn total("))
+    parts.append(_checker_piece(purity, "fn total(", "test {"))
+    rec_body = _checker_piece(calls, "    let mut kind = proof_target(", "    if !ghost")
+    rec_body = _arena_bind(rec_body, "slot < s.locals.len()", "local_bound")
+    rec_body = _arena_bind(rec_body, "intrinsic(in a, name)", "is_intrinsic")
+    rec_body = _arena_bind(rec_body, "builtin_mutator(in a, method)", "is_mutator")
+    rec_body = _arena_bind(rec_body, "s.owner, target.a", "owner, target.a")
+    rec_body = _arena_bind(rec_body, "ghost_local(in s, receiver_root(in a, target.a))", "root_is_ghost")
+    rec_body = _arena_bind(rec_body, "pure_builtin_method(in a, method)", "is_pure_method")
+    rec_body = _arena_bind(rec_body, "constructor(in a, in g, name) != none()", "is_ctor")
+    rec_body = _arena_bind(rec_body, "s.proof_calls", "proof_calls")
+    rec_body = _arena_bind(rec_body, "owner: s.owner", "owner: owner")
+    parts.append(
+        "pub fn record_proof_call(\n" +
+        "    in a: Ast, owner: u32, site: u32, target: ExprNode, name: u32,\n" +
+        "    local_bound: bool, id: u32, alias: u32, receiver: u64,\n" +
+        "    is_intrinsic: bool, is_mutator: bool, root_is_ghost: bool,\n" +
+        "    is_pure_method: bool, is_ctor: bool, ghost: bool,\n" +
+        "    inout proof_calls: ChunkSeq[ProofCall],\n" +
+        ") {\n" + rec_body + "\n}"
+    )
+    slot_body = _checker_piece(calls, "        let proof = marked(", "        if id == none() {")
+    slot_body = _arena_bind(slot_body, "GHOST_ARG_OPERATOR", "a.ghost_arg_sym")
+    slot_body = _arena_bind(
+        slot_body,
+        "leak(inout s, expr_at(in a, arg.expr));",
+        "let le = expr_at(in a, arg.expr); reject_gate(inout error, GateReason::GhostLeak, widen_u64(le.start), widen_u64(le.end));",
+    )
+    slot_body = _arena_bind(
+        slot_body,
+        "let v = visit(in a, in g, inout s, arg.expr, ghost || proof, pass);",
+        "(proof, ghost || proof, pass)",
+    )
+    parts.append(
+        "pub fn check_call_slot(\n" +
+        "    in a: Ast, inout error: Option[GateDiagnostic], ghost: bool,\n" +
+        "    self_arg: bool, arg: ArgNode, p: ParamNode,\n" +
+        ") -> (bool, bool, u8) {\n" + slot_body + "\n}"
+    )
+    fn_ty_body = _checker_piece(ghost, "            for j in 0..(list_len(in a, t.a) / PAIR_WORDS) {", "            t.a = b.finish_list(ids_mark);")
+    fn_ty_body = fn_ty_body.replace("b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn project_fn_type_slots(in a: Ast, t: TypeNode) -> ChunkSeq[u32]", fn_ty_body))
+    blk_section = _checker_piece(ghost, "        if runtime && e.kind == EX_BLOCK {", "        } else if runtime && e.kind == EX_CALL {")
+    blk_body = _checker_piece(blk_section, "            for j in 0..list_len(in a, e.a) {", "            e.a = b.finish_list(ids_mark);")
+    blk_body = _arena_bind(blk_body, "runtime_ghost_call(in a, v)", "a.runtime_ghost_calls.try_get(widen_u64(v)) == Option::Some(true)")
+    blk_body = _arena_bind(blk_body, "b.stmts.set(\n                        idx_from_raw[StmtNode](id),", "let _ = stmts.try_set(\n                        widen_u64(id),")
+    blk_body = _arena_bind(blk_body, "GHOST_LET_OPERATOR", "a.ghost_let_sym")
+    blk_body = _arena_bind(blk_body, "GHOST_EXPR_OPERATOR", "a.ghost_expr_sym")
+    blk_body = blk_body.replace("b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn project_block_stmts(in a: Ast, e: ExprNode, inout stmts: ChunkSeq[StmtNode]) -> ChunkSeq[u32]", blk_body))
+    call_body = _checker_piece(ghost, "            for j in 0..list_len(in a, e.c) {", "            e.c = b.finish_list(ids_mark);")
+    call_body = _arena_bind(call_body, "GHOST_ARG_OPERATOR", "a.ghost_arg_sym")
+    call_body = _arena_bind(call_body, "b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn project_call_args(in a: Ast, e: ExprNode) -> ChunkSeq[u32]", call_body))
+    clos_section = _checker_piece(ghost, "        } else if runtime && e.kind == EX_CLOSURE {", "        } else if runtime && e.kind == EX_STRUCT {")
+    clos_body = _checker_piece(clos_section, "            for j in 0..list_len(in a, e.a) {", "            e.a = b.finish_list(ids_mark);")
+    clos_body = _arena_bind(clos_body, "b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn project_closure_params(in a: Ast, e: ExprNode) -> ChunkSeq[u32]", clos_body))
+    param_body = _checker_piece(items, "        for j in 0..list_len(in a, f.params) {", "        f.params = b.finish_list(params_mark);")
+    param_body = _arena_bind(param_body, "b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn project_fn_params(in a: Ast, f: FnNode) -> ChunkSeq[u32]", param_body))
+    field_body = _checker_piece(items, "    for i in 0..(list_len(in a, list) / PAIR_WORDS) {", "    b.finish_list(ids_mark)")
+    field_body = _arena_bind(field_body, "ghost_field(in declarations, owner, package_name(in a, in declarations, field))", "(ghost_fields.try_get(widen_u64(field)) == Option::Some(true))")
+    field_body = field_body.replace("b.list_word(", "kept.push(")
+    parts.append(_ghost_loop_fn("pub fn kept_field_pairs(in a: Ast, in ghost_fields: ChunkSeq[bool], list: u32) -> ChunkSeq[u32]", field_body))
+    unit = "GhostRows.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts) + "\n")
+    return unit
+
+def _ghost_module(report, generated):
+    return _proof_report(report, generated, _GHOST_LOOPS, _GHOST_TOTALITY, _GHOST_FUSED)
 
 _INDEX_ARENA = "packages/vesper-std/arena/src/lib.ves"
 
@@ -13310,6 +13561,9 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _MODAL_MODULE:
         source = _modal_input(ctx, root, artifacts, source)
         directory = artifacts
+    elif spec.module == _GHOST_MODULE:
+        source = _ghost_input(ctx, root, artifacts, source)
+        directory = artifacts
     elif spec.module == _LOAN_MODULE:
         source = _cut_input(ctx, root, artifacts, source)
         directory = artifacts
@@ -13337,7 +13591,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.module in [
         _DECISION_MODULE, _EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE,
         _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE,
-        _READER_EXTRACTION,
+        _READER_EXTRACTION, _GHOST_MODULE,
     ]:
         original = _emit(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
@@ -13345,6 +13599,9 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         report = _emit(ctx, tool, report_args, directory)
         unoptimized = _emit(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _GHOST_MODULE:
+            ctx.std.fs.write(artifacts + "/" + _GHOST_REPORT, report)
+            return _ghost_module(report, generated)
         if spec.module == _READER_EXTRACTION:
             proof = _reader_proof_report(report, generated)
             ctx.std.fs.write(artifacts + "/" + _READER_REPORT, report)
@@ -14305,6 +14562,7 @@ def _test(ctx):
         ("receiver = 1;", "receiver = 0;"),
     ]:
         _require(not _method_bindings(resolver.replace(original, changed)), "Accepted changed resolver binding " + changed)
+    _test_ghost_bindings(ctx, ctx.std.env.aspect_root_dir())
     _test_resume(ctx, ctx.std.env.aspect_root_dir())
     test_string_view(ctx, ctx.std.env.aspect_root_dir())
     read = lambda path: ctx.std.fs.read_to_string(ctx.std.env.aspect_root_dir() + "/" + path)
@@ -14343,7 +14601,7 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
-    for file in [_ARENA_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _QUEUE_REPORT]:
+    for file in [_ARENA_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _QUEUE_REPORT, _GHOST_REPORT]:
         _require(file in _EXTRACTION_FILES, "Missing bootstrap evidence " + file)
         with_file = original_hashes | {file: "c"}
         for observed in [original_hashes, original_hashes | {file: "d"}]:
@@ -24329,6 +24587,31 @@ _DEPENDENCIES = {
         _GHOST + "bounded_schedule": [_GHOST + "scheduled_budget", _GHOST + "prefix_budget", _GHOST + "finish_expansions"],
         _GHOST + "stream_equivalence": [_GHOST + "SourceStream", _GHOST + "bounded_schedule", _GHOST + "arguments"],
         _GHOST + "same_streams": [_GHOST + "stream_equivalence", _GHOST + "same_arguments", _GHOST + "SameRuntime.step"],
+        _GHOST + "pure_signature_exact": ["Vesper.pure_signature", "Vesper.proof_header"],
+        _GHOST + "receiver_root_exact": ["Vesper.receiver_root$fuel", _GHOST + "fieldChain"],
+        _GHOST + "local_receiver_exact": ["Vesper.local_receiver$fuel", _GHOST + "receiver_root_exact", _GHOST + "paramScanName"],
+        _GHOST + "emitted_record_call": ["Vesper.record_proof_call$fuel", "Vesper.local_receiver$fuel", "Vesper.proof_target"],
+        _GHOST + "ghost_result_runtime_exact": ["Vesper.ghost_result_of_runtime$fuel", "Vesper.pure_signature", _GHOST + "hasRuntimeMutParam"],
+        _GHOST + "reach_step_exact": ["Vesper.reach_one"],
+        _GHOST + "proof_reach_sound": ["Vesper.proof_reach$fuel", _GHOST + "reach_step_exact", _GHOST + "ProofReachable"],
+        _GHOST + "bounded_for_exact": ["Vesper.bounded_for"],
+        _GHOST + "local_write_exact": ["Vesper.body_local_write$fuel", _GHOST + "paramScanName"],
+        _GHOST + "proof_bodies_screens": ["Vesper.proof_bodies$fuel", "Vesper.proof_reach$fuel", "Vesper.bounded_for", _GHOST + "BodyScreened"],
+        _GHOST + "total_sound": ["Vesper.total$fuel", _GHOST + "pure_signature_exact", _GHOST + "astProgram"],
+        _GHOST + "no_root_gate": ["Vesper.check_proof_calls$fuel"],
+        _GHOST + "check_proof_calls_sound": ["Vesper.check_proof_calls$fuel", "Vesper.proof_bodies$fuel", _GHOST + "total_sound"],
+        _GHOST + "stripped_exact": ["Vesper.stripped$fuel", _GHOST + "stripChain"],
+        _GHOST + "call_slot_checked": ["Vesper.check_call_slot", "Vesper.proof_argument", "Vesper.runtime_leak"],
+        _GHOST + "project_call_exact": ["Vesper.project_call_args$fuel", _GHOST + "astList"],
+        _GHOST + "project_params_exact": ["Vesper.project_fn_params$fuel", _GHOST + "astList"],
+        _GHOST + "project_closure_exact": ["Vesper.project_closure_params$fuel", _GHOST + "astList"],
+        _GHOST + "project_fn_type_exact": ["Vesper.project_fn_type_slots$fuel", _GHOST + "astPairs", _GHOST + "flattenPairs"],
+        _GHOST + "kept_fields_exact": ["Vesper.kept_field_pairs$fuel", _GHOST + "astPairs", _GHOST + "flattenPairs"],
+        _GHOST + "project_block_exact": ["Vesper.project_block_stmts$fuel", _GHOST + "projectBlockSpec"],
+        _GHOST + "source_call_aligned": [_GHOST + "project_call_exact", _GHOST + "project_params_exact", _GHOST + "aligned"],
+        _GHOST + "source_call_relevance": [_GHOST + "project_call_exact", _GHOST + "relevance"],
+        _GHOST + "source_checked_traces": [_GHOST + "check_proof_calls_sound", _GHOST + "trace_equivalence"],
+        _GHOST + "source_checked_streams": [_GHOST + "check_proof_calls_sound", _GHOST + "stream_equivalence"],
     },
     "CutCorrespondence": {
         _CUT + "comparisons": ["Vesper.cut_edges"],
@@ -26611,7 +26894,7 @@ _CHAPTER_INPUTS = _MANUSCRIPT_TOOLS + ["VESPER"]
 _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 _EXTRACTION_FILES = [
-    _READER_REPORT, _QUEUE_REPORT,
+    _READER_REPORT, _QUEUE_REPORT, _GHOST_REPORT,
     _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
     _DECISION_REPORT,
     _LOOKUP_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
@@ -26933,6 +27216,12 @@ def _bootstrap_sources(ctx, root):
                 _MODAL_NAMES, _MODAL_COLLECT, _CHECK_UTIL, _CHECK_TYPES_SOURCE, _INTERNER, _MODAL_CALLS,
                 _MODAL_GATE, _MODAL_BUILTINS, _MODAL_GHOST, _GENERATED["GhostCorrespondence"].source,
                 _ESCROW_VIEWS, _ESCROW_DRIVER,
+            ]
+        if spec.module == _GHOST_MODULE:
+            sources = sources + [
+                _AST_ROWS, _CHECK_TYPES_SOURCE, _CHECK_UTIL, _MODAL_AXES,
+                _MODAL_STATE, _MODAL_GATE, _MODAL_UNKNOWN, _MODAL_FLOW,
+                _MODAL_CALLS, _MODAL_GHOST, _GHOST_PURITY, _GHOST_ITEMS, _MODAL_CAPSULE,
             ]
         for path in sources:
             inputs[path] = root + "/" + path
