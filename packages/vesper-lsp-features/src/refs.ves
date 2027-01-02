@@ -470,6 +470,20 @@ fn raw_use_token(in scan: Scan, in src: Slice[u8], i: u64, in word: Slice[u8]) -
 fn read_use(inout scan: Scan, in src: Slice[u8], i: u64, public: bool) -> u64 {
     let mut j = i +% 1;
     let root = j;
+    // The lexical provider table is for ordinary item identities, not the
+    // syntax-domain horizon. Mark these tokens as imports but create no
+    // ordinary bindings or rename targets until canonical syntax provenance
+    // is available. A module segment named sugar after self:: is ordinary.
+    if raw_use_token(in scan, in src, root, in "sugar".as_bytes()) {
+        while j < scan.kind.len() {
+            scan.role.try_set(j, ROLE_USE);
+            if kind_of(in scan, j) == TK_SEMI {
+                return j +% 1;
+            }
+            j = j +% 1;
+        }
+        return j;
+    }
     let mut module: Option[u64] = Option::None;
     let mut last: Option[u64] = Option::None;
     let external = kind_of(in scan, j) == TK_AT;
@@ -1938,6 +1952,34 @@ test {
             Option::Some(_) => true,
             Option::None => false,
         }
+    }
+
+    fn test_marked_syntax_imports_never_become_ordinary_providers() -> bool {
+        let text = "use sugar self::ops::{x as y, z as _, ..};\npub use sugar self::ops::x;\nuse sugar @demo/dev::..;\nuse self::sugar::ordinary;\nfn f() -> u64 { y() }\n";
+        let bytes = text.as_bytes();
+        let scan = refs_scan(in text, in "".as_bytes());
+        let mut providers = providers_new(in "ops".as_bytes(), in "x".as_bytes());
+        let mut spans = spans_new();
+        let mut item_name = ChunkSeq::new[u8]();
+        item_name.extend(in "x".as_bytes());
+        let mut item_module = ChunkSeq::new[u8]();
+        item_module.extend(in "ops".as_bytes());
+        let symbol = item_symbol(sink item_name, sink item_module);
+        refs_item_uses(in scan, in bytes, in symbol, in "".as_bytes(), in providers, inout spans);
+        // The syntax-only token's cursor has no ordinary symbol, even
+        // though an ordinary item of the same name is a known provider.
+        scan.use_name.len() == 1
+            && imported_name(in scan, in bytes, in "ordinary".as_bytes())
+            && !imported_name(in scan, in bytes, in "x".as_bytes())
+            && !imported_name(in scan, in bytes, in "y".as_bytes())
+            && !imported_name(in scan, in bytes, in "z".as_bytes())
+            && match refs_symbol(in scan, in bytes, 22, in "".as_bytes())
+        {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+        && spans.start.is_empty()
+            && !refs_reexports(in scan, in bytes, in "".as_bytes(), inout providers)
     }
 
     fn test_rest_imports_do_not_invent_ordinary_bindings() -> bool {
