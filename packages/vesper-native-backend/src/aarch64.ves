@@ -693,7 +693,7 @@ copy struct SavedRegisters {
     first: u32,
     offset: u64,
     frame_record: u64,
-    vmctx: u64,
+    vmctx: Option[u64],
     // The vector registers saved as doubles, at consecutive words from
     // `float_offset`.
     floats: u32,
@@ -3455,6 +3455,7 @@ fn rematerialized_constant(in r: Record) -> Option[u32] {
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "`REMATERIALIZED_ZERO` is one code of the home word")
 fn materialize(inout output: ChunkSeq[u8], assigned: u32, scratch: u32, frame_bytes: u64) -> u32 {
     let held = float_register(assigned);
     if held != UNASSIGNED {
@@ -3483,6 +3484,7 @@ fn materialize(inout output: ChunkSeq[u8], assigned: u32, scratch: u32, frame_by
     }
 }
 
+@allow(adhoc_sentinel_protocol, reason = "`REMATERIALIZED_ZERO` is one code of the home word")
 fn store_source(inout output: ChunkSeq[u8], assigned: u32, scratch: u32, frame_bytes: u64) -> u32 {
     if assigned == REMATERIALIZED_ZERO {
         ZERO
@@ -3611,25 +3613,19 @@ fn frame_registers_with_events(
     // The region pointer lives in x28, leaving the private frame word
     // available for the caller's x28. Even a leaf has this word, and
     // saving it here avoids reserving unused slots for x19 through x27.
-    if saved.vmctx != NO_VALUE {
+    if let Option::Some(vmctx) = saved.vmctx {
         memory_through(
             inout r#out,
             load,
             QWORD_BITS,
             SP,
             VMCTX_REGISTER,
-            saved.vmctx,
+            vmctx,
             offset_register,
             GENERAL_BANK,
         );
         if record {
-            cfi_event(
-                inout events,
-                EVENT_SAVE,
-                r#out.len(),
-                widen_u64(VMCTX_REGISTER),
-                saved.vmctx,
-            );
+            cfi_event(inout events, EVENT_SAVE, r#out.len(), widen_u64(VMCTX_REGISTER), vmctx);
         }
     }
     let mut remaining = saved.mask;
@@ -3841,7 +3837,7 @@ fn emit_call(
             first: 0,
             offset: save_base,
             frame_record: NO_VALUE,
-            vmctx: NO_VALUE,
+            vmctx: Option::None,
             floats: 0,
             float_offset: 0,
         },
@@ -3964,7 +3960,7 @@ fn emit_call(
             first: 0,
             offset: save_base,
             frame_record: NO_VALUE,
-            vmctx: NO_VALUE,
+            vmctx: Option::None,
             floats: 0,
             float_offset: 0,
         },
@@ -4360,7 +4356,7 @@ fn encode_pass(
         }
     }
     let vmctx = vmctx_offset(in words);
-    let mut frame_used = vmctx != NO_VALUE;
+    let mut frame_used = vmctx.is_some();
     let mut ends = ChunkSeq::with_capacity[u64](values);
     ends.resize(values, NEVER_READ);
     if result != NO_VALUE {
@@ -4727,7 +4723,7 @@ fn encode_pass(
         }
     }
     // Keep x28 out of both temporary and home allocation.
-    let available_saved = if vmctx == NO_VALUE {
+    let available_saved = if vmctx.is_none() {
         CALLEE_REGISTERS
     } else {
         CALLEE_REGISTERS -% 1
@@ -4829,10 +4825,9 @@ fn encode_pass(
         first: FIRST_CALLEE_REGISTER,
         offset: local_bytes,
         frame_record,
-        vmctx: if vmctx == NO_VALUE {
-            NO_VALUE
-        } else {
-            outgoing_bytes +% vmctx
+        vmctx: match vmctx {
+            Option::Some(offset) => Option::Some(outgoing_bytes +% offset),
+            Option::None => Option::None,
         },
         floats: saved_floats,
         float_offset: local_bytes +% (CALLEE_REGISTERS *% HOME_WORD_BYTES),

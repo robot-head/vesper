@@ -1350,24 +1350,27 @@ fn preserve_vector_homes(
     }
 }
 
-pub fn vmctx_offset(in words: Slice[u64]) -> u64 {
+// Where the frame keeps the region context, if the program pins one.
+pub fn vmctx_offset(in words: Slice[u64]) -> Option[u64] {
     if (word_at(in words, ARGUMENT_COUNT) & PIN_VMCTX) == 0 {
-        return NO_VALUE;
+        return Option::None;
     }
     let slot = read_record(in words, 0);
     if slot.op != STACK_SLOT || slot.left == 0 || slot.left % SPILL_SLOT_BYTES != 0 {
-        return NO_VALUE;
+        return Option::None;
     }
-    slot.left -% SPILL_SLOT_BYTES
+    Option::Some(slot.left -% SPILL_SLOT_BYTES)
 }
 
-pub fn vmctx_access(in r: Record, offset: u64) -> bool {
-    offset != NO_VALUE
-        && ((r.op == STACK_LOAD && r.left == 0 && r.right == offset && r.extra == QWORD_BITS)
-            || (r.op == STACK_STORE_QWORD && r.right == 0 && r.extra == offset))
+pub fn vmctx_access(in r: Record, vmctx: Option[u64]) -> bool {
+    let Option::Some(offset) = vmctx else {
+        return false;
+    };
+    (r.op == STACK_LOAD && r.left == 0 && r.right == offset && r.extra == QWORD_BITS)
+        || (r.op == STACK_STORE_QWORD && r.right == 0 && r.extra == offset)
 }
 
-fn promoted_home(in frame: FrameLayout, in record: Record, vmctx: u64) -> u8 {
+fn promoted_home(in frame: FrameLayout, in record: Record, vmctx: Option[u64]) -> u8 {
     if vmctx_access(in record, vmctx) {
         return VMCTX_REGISTER;
     }
@@ -2748,11 +2751,11 @@ fn computes_anywhere(op: u64) -> bool {
         || op == STACK_LOAD
 }
 
-fn gp_home_register(in frame: FrameLayout, in record: Record, vmctx: u64) -> u8 {
+fn gp_home_register(in frame: FrameLayout, in record: Record, vmctx: Option[u64]) -> u8 {
     let reg = promoted_home(in frame, in record, vmctx);
     // The region context is live across blocks and calls. A temporary
     // used to install it must not take its register before the store.
-    if vmctx != NO_VALUE && reg == VMCTX_REGISTER {
+    if vmctx.is_some() && reg == VMCTX_REGISTER {
         return UNASSIGNED;
     }
     if reg != UNASSIGNED && !is_xmm(reg) {
@@ -3068,7 +3071,7 @@ fn allocate(
         reserved = reserved | scratch;
         callee_save_mask = callee_save_mask | scratch;
     }
-    if vmctx_offset(in words) != NO_VALUE {
+    if vmctx_offset(in words).is_some() {
         reserved = reserved | register_bit(VMCTX_REGISTER);
         callee_save_mask = callee_save_mask | register_bit(VMCTX_REGISTER);
     }
@@ -4785,7 +4788,7 @@ fn encode_block_pass(
         }
         let count = home.size / SPILL_SLOT_BYTES;
         // Windows keeps CFG homes on the stack until the encoder can save XMM homes.
-        let available = if vmctx == NO_VALUE {
+        let available = if vmctx.is_none() {
             HOME_REGISTERS
         } else {
             HOME_REGISTERS -% 1
