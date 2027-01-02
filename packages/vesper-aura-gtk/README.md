@@ -47,7 +47,7 @@ The event loop applies it to the model and renders the view again.
 
 A `@view` function describes the same `View` as a tree of elements, and names
 the message of each event in place of a handler number (the manuscript, Section
-40.7). The guest list is written that way.
+40.12). The guest list is written that way.
 
 ```sh
 vesper build packages/vesper-aura-gtk/examples/guest-list -o guest-list

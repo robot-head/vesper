@@ -12268,7 +12268,7 @@ linear enum Msg {
 }
 
 // 1. Declarative view over shared `in` projections—compiles to WinUI 3, GTK 4, and SwiftUI!
-@view // expanded by the compiler; Section 40.7 gives the elements it accepts
+@view // expanded by the compiler; Section 40.12 gives the elements it accepts
 fn app_view(in app.{topics, selected_topic, filter_query, records}: InspectorApp)
     -> impl View[InspectorApp, Msg] eff [Theme]
 {
@@ -12808,8 +12808,8 @@ end Vesper.AuraWeb
 `@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
 
-=== 40.7 The `@view` Attribute
-<ch-37-7>
+=== 40.12 The `@view` Attribute
+<ch-37-12>
 `@view` turns a function whose body describes a window into ordinary code over `@vesper/aura::builder`. The compiler expands it, in a package that depends on `@vesper/aura`:
 
 ```vesper
