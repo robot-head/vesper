@@ -1,0 +1,132 @@
+// Guarded dynamic wide loads; two comparison edges are deliberately
+// separate so the interval proof observes both base <= len and room >= 12.
+const HEADER_BYTES: u64 = 12;
+const LEN_AT: u64 = 8;
+const ABSENT: u64 = 0x7f;
+
+pub fn pair(in bytes: Slice[u8], at: u64) -> u64 {
+    if at > bytes.len() {
+        return ABSENT;
+    }
+    let room = bytes.len() -% at;
+    if room < HEADER_BYTES {
+        return ABSENT;
+    }
+    let base = bytes.try_read_u64_be(at).unwrap_or(0);
+    let length = widen_u64(bytes.try_read_u32_be(at +% LEN_AT).unwrap_or(0));
+    base +% length
+}
+
+pub fn pair_or(in bytes: Slice[u8], at: u64) -> u64 {
+    let room = bytes.len() -% at;
+    if at > bytes.len() || room < HEADER_BYTES {
+        return ABSENT;
+    }
+    let base = bytes.try_read_u64_be(at).unwrap_or(0);
+    let length = widen_u64(bytes.try_read_u32_be(at +% LEN_AT).unwrap_or(0));
+    base +% length
+}
+
+pub fn pair_and(in bytes: Slice[u8], at: u64) -> u64 {
+    let room = bytes.len() -% at;
+    if at <= bytes.len() && room >= HEADER_BYTES {
+        let base = bytes.try_read_u64_be(at).unwrap_or(0);
+        let length = widen_u64(bytes.try_read_u32_be(at +% LEN_AT).unwrap_or(0));
+        return base +% length;
+    }
+    ABSENT
+}
+
+pub fn unsafe_or_side(in bytes: Slice[u8], at: u64) -> u64 {
+    let room = bytes.len() -% at;
+    if at > bytes.len() || room < HEADER_BYTES {
+        return bytes.try_read_u64_be(at).unwrap_or(ABSENT);
+    }
+    0
+}
+
+pub fn unsafe_and_side(in bytes: Slice[u8], at: u64) -> u64 {
+    let room = bytes.len() -% at;
+    if !(at <= bytes.len() && room >= HEADER_BYTES) {
+        return bytes.try_read_u64_be(at).unwrap_or(ABSENT);
+    }
+    0
+}
+
+pub fn missing_guard(in bytes: Slice[u8], at: u64) -> u64 {
+    let room = bytes.len() -% at;
+    if room < HEADER_BYTES {
+        return ABSENT;
+    }
+    let base = bytes.try_read_u64_be(at).unwrap_or(ABSENT);
+    let length = widen_u64(bytes.try_read_u32_be(at +% LEN_AT).unwrap_or(0));
+    base +% length
+}
+
+pub fn upper(in bytes: Slice[u8], at: u64) -> u64 eff [Fail[ArithOverflow]] {
+    if at + LEN_AT <= bytes.len() {
+        return bytes.try_read_u64_be(at).unwrap_or(ABSENT);
+    }
+    ABSENT
+}
+
+pub fn upper_wrapping(in bytes: Slice[u8], at: u64) -> u64 {
+    if at +% LEN_AT <= bytes.len() {
+        return bytes.try_read_u64_be(at).unwrap_or(ABSENT);
+    }
+    ABSENT
+}
+
+fn main() -> u64 {
+    let mut data = ChunkSeq::with_capacity[u8](13);
+    for i in 0..13 {
+        data.push(
+            if i == 8 {
+                17
+            } else if i == 12 {
+                25
+            } else {
+                0
+            }
+        );
+    }
+    let bytes = data.as_slice();
+    let exact = handle Fail[ArithOverflow] in {
+        upper(in bytes, 1)
+    } with {
+        return x => x,
+        raise(e, k) => ABSENT,
+    };
+    let overflow = handle Fail[ArithOverflow] in {
+        upper(in bytes, u64::MAX)
+    } with {
+        return x => x,
+        raise(e, k) => ABSENT,
+    };
+    if pair(in bytes, 1) == 42
+        && pair_or(in bytes, 1) == 42
+        && pair_and(in bytes, 1) == 42
+        && pair_and(in bytes, 2) == ABSENT
+        && pair_and(in bytes, u64::MAX) == ABSENT
+        && unsafe_or_side(in bytes, u64::MAX) == ABSENT
+        && unsafe_and_side(in bytes, u64::MAX) == ABSENT
+        && pair(in bytes, 2) == ABSENT
+        && pair(in bytes, u64::MAX) == ABSENT
+        && pair_or(in bytes, u64::MAX) == ABSENT
+        && missing_guard(in bytes, 100) == ABSENT
+        && upper_wrapping(in bytes, u64::MAX) == ABSENT
+        && exact == 17
+        && overflow == ABSENT
+    {
+        42
+    } else {
+        0
+    }
+}
+
+test {
+    @test
+    fn short_circuit_dynamic_wide_bounds() -> bool {
+        main() == 42
+    }
+}
