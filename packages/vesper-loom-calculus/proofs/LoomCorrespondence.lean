@@ -5,6 +5,9 @@ namespace Vesper.LoomCorrespondence
 
 open LoomBlocks ReleaseContract
 
+-- The largest word: no index into a table is this large.
+abbrev lastWord : UInt64 := 18446744073709551615
+
 -- The live arguments at each loop header. A step runs one emitted region
 -- up to the next header, or to the final return.
 inductive PC where
@@ -2923,7 +2926,7 @@ abbrev reportEntryCost : Nat := 4
 abbrev reportSkipCost : Nat := 3
 
 def diagnostic (code pkg so sl mo ml : UInt64) : Diag :=
-  ⟨0, code, pkg, Vesper.none, so, sl, mo, ml⟩
+  ⟨0, code, Option.some pkg, Option.none, so, sl, mo, ml⟩
 
 theorem report_loop (mo i code : UInt64) (b : L) (pkg sl so : UInt64) :
     ∃ (pool : Array UInt8) (ml : UInt64), b.pool.toList <+: pool.toList ∧ Both (fun f => reportLoop f mo i code b pkg sl so)
@@ -3011,8 +3014,8 @@ theorem nonempty_report (b : L) (code pkg so sl : UInt64) (start : String)
     exact cy (f + k) (by unfold k; omega)
 
 theorem warning_report (b : L) (code pkg : UInt64) (subject message : String) :
-    ∃ (pool : Array UInt8) (sl mo ml : UInt64), b.pool.toList <+: pool.toList ∧ Both (fun f => warning f b code pkg subject message)
-      (fun f => «emit_lit$fuel» f b code pkg subject message)
+    ∃ (pool : Array UInt8) (sl mo ml : UInt64), b.pool.toList <+: pool.toList ∧ Both (fun f => warning f b code (Option.some pkg) subject message)
+      (fun f => «emit_lit$fuel» f b code (Option.some pkg) subject message)
       ((), { b with pool, diags := b.diags.push (diagnostic code pkg (mark b) sl mo ml) }) := by
   obtain ⟨p, keep, sub⟩ := write_text b subject
   let withSubject := { b with pool := p }
@@ -3507,7 +3510,7 @@ def found (l : L) (base i n : UInt64) :=
 
 def foreignDecision (l out : L) (name base i n : UInt64) :=
   validColumns l i n →
-    (found l base i n → warningNames out = warningNames l ++ [name]) ∧
+    (found l base i n → warningNames out = warningNames l ++ [Option.some name]) ∧
     (¬ found l base i n → warningNames out = warningNames l)
 
 theorem foreign_test (l : L) (base i : UInt64) (v : Bool)
@@ -3562,9 +3565,9 @@ theorem report_result (v : L) (code pkg so sl : UInt64) (start : String)
       rcases esc with rfl | rfl <;> simp [diagnostic, packageEscape, edgeEscape, unsafeWarning]
 
 theorem warning_result (v : L) (pkg : UInt64) (subject message : String) :
-    ∃ out, Observed v out True ∧ warningNames out = warningNames v ++ [pkg] ∧
-      Both (fun f => warning f v unsafeWarning pkg subject message)
-        (fun f => «emit_lit$fuel» f v unsafeWarning pkg subject message) ((), out) := by
+    ∃ out, Observed v out True ∧ warningNames out = warningNames v ++ [Option.some pkg] ∧
+      Both (fun f => warning f v unsafeWarning (Option.some pkg) subject message)
+        (fun f => «emit_lit$fuel» f v unsafeWarning (Option.some pkg) subject message) ((), out) := by
   obtain ⟨pool, sl, mo, ml, keep, both⟩ := warning_report v unsafeWarning pkg subject message
   refine ⟨_, ?_, ?_, both⟩
   · refine ⟨rfl, keep, [diagnostic unsafeWarning pkg (mark v) sl mo ml], by simp, ?_⟩
@@ -3936,7 +3939,7 @@ def warns (v : L) (p name : UInt64) :=
 
 def listsWarnings (v l out : L) (policy : UInt64 → Prop) :=
   namedColumns v → v.pool.toList <+: l.pool.toList →
-    ∃ ns, warningNames out = warningNames l ++ ns ∧ ∀ name, name ∈ ns ↔ policy name
+    ∃ ns, warningNames out = warningNames l ++ List.map Option.some ns ∧ ∀ name, name ∈ ns ↔ policy name
 
 theorem package_names {v l mid out : L} {p : UInt64} {m : Man}
     (ap : active v p) (read : man v (sw v.psel p) = m)
@@ -3953,11 +3956,11 @@ theorem package_names {v l mid out : L} {p : UInt64} {m : Man}
     obtain ⟨hit, miss⟩ := after valid
     by_cases foundNow : found v (mul p v.nc) 0 v.nc
     · refine ⟨[m.name], ?_, ?_⟩
-      · rw [hit (eq.mpr foundNow), prior]
+      · simp [hit (eq.mpr foundNow), prior]
       · intro name
         simp [warns, read, flag, ap, foundNow, eq_comm]
     · refine ⟨[], ?_, ?_⟩
-      · rw [miss (mt eq.mp foundNow), prior, List.append_nil]
+      · simp [miss (mt eq.mp foundNow), prior]
       · simp [warns, read, foundNow]
 
 def warningRange (v : L) (i name : UInt64) :=
@@ -3971,7 +3974,7 @@ theorem combine_names {v l mid out : L} {i : UInt64} (lt : i < v.np)
   intro names keep
   obtain ⟨xs, first, one⟩ := now names keep
   obtain ⟨ys, second, two⟩ := next names (keep.trans pool)
-  refine ⟨xs ++ ys, by rw [second, first, List.append_assoc], ?_⟩
+  refine ⟨xs ++ ys, by rw [second, first, List.append_assoc, List.map_append], ?_⟩
   intro name
   rw [List.mem_append, one, two]
   have step := successor lt
@@ -4105,7 +4108,7 @@ def warnedPackages (ds : List Diag) :=
   (ds.filter (fun d => d.code == unsafeWarning)).map Diag.pkg
 
 def warningCoverage (b : L) (added : List Diag) :=
-  namedColumns b → ∀ name, name ∈ warnedPackages added ↔ warnsFor b name
+  namedColumns b → ∃ ns, warnedPackages added = List.map Option.some ns ∧ ∀ name, name ∈ ns ↔ warnsFor b name
 
 theorem warning_iff {b v : L} (ok : Declarations b) (view : dataView v = dataView b)
     (rows : ∀ p c, row b v p c ↔ Uses (declarationGraph b) p c) (name : UInt64) :
@@ -4141,7 +4144,7 @@ theorem warning_coverage {b v out : L} {added : List Diag}
     (rows : ∀ p c, row b v p c ↔ Uses (declarationGraph b) p c)
     (seen : listsWarnings v v out (warningRange v 0))
     (diag : out.diags.toList = v.diags.toList ++ added) : warningCoverage b added := by
-  intro valid name
+  intro valid
   have names : namedColumns v := by
     intro j lo hi
     have nc : v.nc = b.nc := congrArg (a₁ := dataView v) (a₂ := dataView b) L.nc view
@@ -4161,8 +4164,8 @@ theorem warning_coverage {b v out : L} {added : List Diag}
     exact ⟨by rwa [pool], fit⟩
   obtain ⟨ns, eq, policy⟩ := seen names (by simp)
   simp only [warningNames, diag, List.filter_append, List.map_append, List.append_cancel_left_eq] at eq
+  refine ⟨ns, eq, fun name => ?_⟩
   rw [← warning_iff ok view rows, ← policy]
-  exact iff_of_eq (congrArg (fun xs => name ∈ xs) eq)
 
 end
 
@@ -6648,14 +6651,22 @@ theorem checked_foreign {b : L} (ok : Declarations b) (space : roomForNodes b)
     ∃ added out s, produced b added ∧
       Both (fun f => runComplete o f b da) (fun f => «complete_snapshot$fuel» f b da) ((), out) ∧
       out.snaps = b.snaps.push s ∧ s.diag_at = da ∧
-      (∀ name, name ∈ warnedPackages added ↔ warnsFor b name) ∧
+      (∃ ns, warnedPackages added = List.map Option.some ns ∧ ∀ name, name ∈ ns ↔ warnsFor b name) ∧
       (unsafeWarning ∈ codes (shownDiags out s) ↔
         unsafeWarning ∈ codes (b.diags.toList.drop da.toNat) ∨ ∃ name, warnsFor b name) := by
   obtain ⟨added, out, s, reports, _, warnings, both, _, snaps, startAt, _, shown, _⟩ :=
     checked_complete ok space o da start room
   refine ⟨added, out, s, reports, both, snaps, startAt, warnings names, ?_⟩
   rw [shown, warned_code added]
-  exact or_congr Iff.rfl (exists_congr (warnings names))
+  obtain ⟨ns, listed, policy⟩ := warnings names
+  refine or_congr Iff.rfl ?_
+  rw [listed]
+  constructor
+  · rintro ⟨package, mem⟩
+    obtain ⟨name, inside, _⟩ := List.mem_map.mp mem
+    exact ⟨name, (policy name).mp inside⟩
+  · rintro ⟨name, warned⟩
+    exact ⟨Option.some name, List.mem_map.mpr ⟨name, (policy name).mpr warned, rfl⟩⟩
 
 end
 
@@ -8253,8 +8264,8 @@ def emitIdentity (f : Nat) := openidentity (writeText f)
 
 theorem identity_report (b : L) (code pkg subject : UInt64) (msg : String) :
     ∃ (pool : Array UInt8) (ml : UInt64), b.pool.toList <+: pool.toList ∧
-      Both (fun f => emitIdentity f b code pkg subject msg)
-        (fun f => «emit_id$fuel» f b code pkg subject msg)
+      Both (fun f => emitIdentity f b code (Option.some pkg) subject msg)
+        (fun f => «emit_id$fuel» f b code (Option.some pkg) subject msg)
         ((), { b with pool, diags := b.diags.push (diagnostic code pkg (soff b subject) (slen b subject) (mark b) ml) }) := by
   obtain ⟨pool, kept, ⟨k, run⟩, j, check⟩ := write_text b msg
   refine ⟨pool, since { b with pool } (mark b), kept, ⟨k, fun f => ?_⟩, j + 1, fun f => ?_⟩
@@ -8280,7 +8291,7 @@ structure Candidates (b : L) : Prop where
   width : b.pof.size = b.k.toNat
   empty : ∀ d, d < b.k → slot b.pof d = Option.none
   valid : ∀ j, j < b.work.size.toUInt64 →
-    candidate b j ≠ Vesper.none ∧ b.mans[(candidate b j).toNat]? = some (man b (candidate b j)) ∧
+    candidate b j ≠ lastWord ∧ b.mans[(candidate b j).toNat]? = some (man b (candidate b j)) ∧
     candidateName b j < b.k
 
 def earlierName (b : L) (i d : UInt64) := ∃ j, j < i ∧ candidateName b j = d
@@ -8440,8 +8451,8 @@ variable {validate : ManifestCode} {b l v : L} {i : UInt64}
 theorem winner_repeat (current : Winners b i l) (post : Winners b i v)
     (lt : i < b.work.size.toUInt64) (validation : validationRun validate l (candidate b i) v)
     (again : (slot v.pof (candidateName b i)).isSome = true) {w : L}
-    (report : Both (fun f => emitIdentity f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage)
-      (fun f => «emit_id$fuel» f v duplicatePackage (candidateName b i) (candidateName b i) duplicateMessage) ((), w))
+    (report : Both (fun f => emitIdentity f v duplicatePackage (Option.some (candidateName b i)) (candidateName b i) duplicateMessage)
+      (fun f => «emit_id$fuel» f v duplicatePackage (Option.some (candidateName b i)) (candidateName b i) duplicateMessage) ((), w))
     (next : winnerResult validate b (i + 1) (recordWinner w (candidateName b i) (candidate b i))) :
     winnerResult validate b i l := by
   obtain ⟨out, done, rest⟩ := next
@@ -8544,7 +8555,7 @@ theorem candidate_table (b : L) (length : b.work.size < UInt64.size)
   intro sentinel
   obtain ⟨index, _⟩ := Array.getElem?_eq_some_iff.mp read
   rw [sentinel] at index
-  have top : Vesper.none.toNat + 1 = UInt64.size := rfl
+  have top : lastWord.toNat + 1 = UInt64.size := rfl
   omega
 
 end
@@ -9851,7 +9862,7 @@ section
 def featureAt (b : L) (m : Man) (i : UInt64) := feat b (add m.feat_at i)
 
 structure FeatureOrder (b : L) (m : Man) : Prop where
-  valid : ∀ i, i < m.feat_n → add m.feat_at i ≠ Vesper.none
+  valid : ∀ i, i < m.feat_n → add m.feat_at i ≠ lastWord
   sorted : ∀ i j, i < j → j < m.feat_n → (featureAt b m i).name < (featureAt b m j).name
 
 def featureFound (b : L) (m : Man) (d : UInt64) (result : Option UInt64) :=
@@ -10304,8 +10315,8 @@ theorem feature_children {fi : UInt64} (ok : ExpansionInputs b p m) (q : Feature
 theorem feature_missing (ok : ExpansionInputs b p m) (q : FeatureQueue b p m i l)
     (lt : i < l.work.size.toUInt64) (found : featureFound b m (sw l.work i) Option.none) :
     ∃ v, FeatureQueue b p m (inc i) v ∧
-      Both (fun k => emitIdentity k l unknownSub m.name (sw l.work i) missingFeatureMessage)
-        (fun k => «emit_id$fuel» k l unknownSub m.name (sw l.work i) missingFeatureMessage) ((), v) := by
+      Both (fun k => emitIdentity k l unknownSub (Option.some m.name) (sw l.work i) missingFeatureMessage)
+        (fun k => «emit_id$fuel» k l unknownSub (Option.some m.name) (sw l.work i) missingFeatureMessage) ((), v) := by
   obtain ⟨pool, ml, _, ran⟩ :=
     identity_report l unknownSub m.name (sw l.work i) missingFeatureMessage
   let d := sw l.work i
@@ -13597,8 +13608,8 @@ theorem missing_report (l : L) (m : Man) (i : UInt64) (d : Dep) :
     let b := recordIndex l (depIndex m i)
     ∃ pool : Array UInt8,
       pool.toList = l.pool.toList ++ missingDependencyText.toUTF8.data.toList ∧
-      Both (fun f => emitIdentity f b missingDependency m.name d.name missingDependencyText)
-        (fun f => «emit_id$fuel» f b missingDependency m.name d.name missingDependencyText)
+      Both (fun f => emitIdentity f b missingDependency (Option.some m.name) d.name missingDependencyText)
+        (fun f => «emit_id$fuel» f b missingDependency (Option.some m.name) d.name missingDependencyText)
         ((), missingOutput l m i d pool (since { l with pool } (mark l))) := by
   let b := recordIndex l (depIndex m i)
   obtain ⟨pool, _, both⟩ := write_text b missingDependencyText
@@ -15148,8 +15159,8 @@ def absentSystem (l : L) (name : UInt64) (e : SEdge) (pool : Array UInt8) :=
 
 theorem missing_system_report (l : L) (name : UInt64) (e : SEdge) :
     ∃ pool : Array UInt8, pool.toList = l.pool.toList ++ missingSystemText.toUTF8.data.toList ∧
-      Both (fun f => emitIdentity f l missingSystem name e.name missingSystemText)
-        (fun f => «emit_id$fuel» f l missingSystem name e.name missingSystemText)
+      Both (fun f => emitIdentity f l missingSystem (Option.some name) e.name missingSystemText)
+        (fun f => «emit_id$fuel» f l missingSystem (Option.some name) e.name missingSystemText)
         ((), absentSystem l name e pool) := by
   obtain ⟨pool, _, both⟩ := write_text l missingSystemText
   have bytes := append_literal_bytes l missingSystemText pool both (by decide)
