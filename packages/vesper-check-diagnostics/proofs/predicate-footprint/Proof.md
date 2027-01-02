@@ -169,6 +169,64 @@ semantic bit valuation, actual linked SMT solver soundness, source/runtime
 equivalence or complete item 7. The earlier native fixture source and its
 controls are unchanged.
 
+## Inversion of actual successful ordinary source runs
+
+The ordinary loop inverse follows the original emitted branch and fuel
+schedule. `OrdinaryInverseCuts` extracts the actual recursive child return
+in block 64, rejects the unknown-child abandonment route on healthy
+success, and extracts the genuine next ordinal or terminal branch. The
+actual next iteration consumes five fuel units; the terminal consumes
+two. `OrdinaryInverseTrace` derives the complete ordered child trace from
+a healthy actual returned loop state by strong finite-fuel induction.
+Pending restoration, arena growth and custody for each actual returned
+child follow from the previous family proof; no admitted schedule is
+supplied. The inverse extracts the original make_product refusal guards
+as necessary conditions for healthy output.
+
+`OrdinaryInverseScalar` inverts the actual unsigned fresh_val return,
+including insufficient fuel and the unknown-return branch. It extracts
+the actual successful term, exact Context and intern result.
+`OrdinaryInversePublish` uses original pending order and representable
+fuel/size arithmetic to derive the natural-number row count, positive
+width and maximum width/store guards. The actual terminal's prepublication
+store representability follows from the final returned store size, since
+the actual healthy publication appends rows. The exact returned root and
+stored row publication follow from the actual previous publication proof.
+
+`OrdinaryInversePrefix` extracts the successful original option/result
+metadata queries at their exact residual fuels, and follows the actual
+ordinary dispatch. Its read-only metadata exclusion concerns returned
+query values only; it does not require arbitrary low-fuel queries to
+return. `OrdinaryInverseBranch` inverts the actual leaf or product route,
+including the original product depth refusal.
+
+`OrdinaryInverseDomain` defines a finite independent static
+`OrdinaryDomain` over the actual Ast, written type and depth. It excludes
+Option, enum, sequence and Result, identifies the actual unsigned or
+ordinary direct product shape, and recursively classifies each real
+element type at its ordinal. It contains no Prover, returned descriptor,
+execution trace or realization premise. `ordinary_run_complete` in
+`OrdinaryInverseComplete` then uses strong induction on actual fuel to
+derive an existential `OrdinaryRun` certificate for any healthy actual
+returned fresh_typed result in this domain, under `PendingBudget p fuel`
+(aligned, representable input pending arrays) and `OrdinaryFits q`
+(final wire count at most 2^64 and stored kid count below 2^64). In the
+product case, the strictly smaller actual child fuel, returned child
+values, recursive static metadata classification and retained arena
+prefix discharge the child certificate obligations. No schedule, returned
+child realization, terminal row count or exact parent result is assumed.
+With input stored kid/label alignment, `ordinary_actual_realization`
+composes the inverse and previous soundness proof to derive recursive
+physical descriptor realization and final stored alignment.
+
+These 22 named audits prove completeness in the stated finite ordinary
+metadata domain, not arbitrary special types or arbitrary successful
+source typing. The source metadata exclusion and child domain remain
+external static facts; actual nominal metadata correctness, AIG semantic
+valuation, linked SMT solver truth, concrete source/runtime equivalence and
+complete item 7 are not asserted. The previous native fixture and controls
+are unchanged.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -421,6 +479,14 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `OrdinaryDescriptorSound.lean`
 - `OrdinaryDescriptorIndex.lean`
 - `OrdinaryDescriptorOrigin.lean`
+- `OrdinaryInverseCuts.lean`
+- `OrdinaryInverseTrace.lean`
+- `OrdinaryInverseScalar.lean`
+- `OrdinaryInversePublish.lean`
+- `OrdinaryInversePrefix.lean`
+- `OrdinaryInverseBranch.lean`
+- `OrdinaryInverseDomain.lean`
+- `OrdinaryInverseComplete.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
