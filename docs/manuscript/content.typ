@@ -15483,7 +15483,7 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [From valid forward records, initial rows and declaration spans, the emitted reverse index, worklist and scans recover finite-path uses and the ceiling and budget decision.],
   [#_evidence("LoomCorrespondence", "inactive_node", "inactive_edge", "node_call", "edge_call", "NodeRun.unique", "EdgeRun.unique")],
   [At the report boundary, inactive checks leave the state unchanged and live checks invoke the collector with the selected row and span. Each result is unique.],
-  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "live_name", "selected_dependency", "live_link")],
+  [#_evidence("LoomCorrespondence", "declaration_input", "view_eq", "manifest_read", "selected_dependency", "live_link")],
   [For valid packed records, the emitted selectors recover each chosen manifest and every live occurrence of a dependency.],
   [#_evidence("LoomCorrespondence", "view_span", "view_scratch", "view_active", "view_accept")],
   [Indexing and propagation preserve the declaration data, scratch space and meaning of a successful scan.],
