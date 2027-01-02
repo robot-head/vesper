@@ -22,7 +22,9 @@ use @vesper/ast::{
     Ast,
     BoundNode,
     EX_BLOCK,
+    EX_CALL,
     EX_LITERAL,
+    EX_NAME,
     GHOST_DECL_NAME,
     GHOST_TEST_NAME,
     GenericNode,
@@ -49,6 +51,7 @@ use @vesper/check-data::pack_text;
 use @vesper/check-data::util::{return_vector, take_vector};
 pub use self::state::{
     ReferenceRow,
+    RestImportOrigin,
     REFERENCE_BOUND,
     REFERENCE_NAMED_IMPORT,
     REFERENCE_REST,
@@ -1596,6 +1599,461 @@ test {
                 kind_value(),
             )
                 .is_none()
+    }
+
+    fn unique_rest_marker(
+        in snapshot: ReferenceSnapshot,
+        in graph: Slice[u8],
+        in source: Str,
+        start: u32,
+        end: u32,
+        row: u64,
+        target: u32,
+        marker: u32,
+    ) -> bool {
+        let Option::Some(origin) = reference_rest_at(
+            in snapshot,
+            in graph,
+            in source.as_bytes(),
+            start,
+            end,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        origin.use_row == row
+            && origin.target_module == target
+            && origin.written_enum_owner == none()
+            && !origin.public
+            && origin.marker_start == marker
+            && origin.marker_end == marker +% 2
+            && origin.declaration_start <= origin.marker_start
+            && origin.declaration_end >= origin.marker_end
+            && source.as_bytes()[w(origin.marker_start)..w(origin.marker_end)]
+                .eq(in "..".as_bytes())
+    }
+
+    fn test_reference_snapshot_attributes_actual_rest_row_not_named_or_stale() -> bool {
+        let root = "use self::b::{omit as _, exact, ..}; fn main() -> u64 { rest() +% exact() }";
+        let b = "pub fn rest() -> u64 { 41 } pub fn exact() -> u64 { 1 } pub fn omit() -> u64 { 9 }";
+        let graph = public_rest_graph(in root, in b, in "", in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        let Option::Some(named) = reference_at(
+            in snapshot,
+            in graph.as_slice(),
+            in root.as_bytes(),
+            66,
+            71,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        let stale_graph = public_rest_graph(
+            in root,
+            in "pub fn rest() -> u64 { 42 } pub fn exact() -> u64 { 1 } pub fn omit() -> u64 { 9 }",
+            in "",
+            in "",
+        );
+        let mut stale_source = ChunkSeq::new[u8]();
+        stale_source.extend(in root.as_bytes());
+        stale_source.try_set(0, b'x');
+        observed_reference(
+            in snapshot,
+            in graph.as_slice(),
+            in root,
+            56,
+            60,
+            REFERENCE_REST,
+            1,
+            in "rest",
+        )
+            && unique_rest_marker(in snapshot, in graph.as_slice(), in root, 56, 60, 0, 1, 32)
+            && named.origin == REFERENCE_NAMED_IMPORT
+            && !named.shared_rest
+            && named.rest.is_none()
+            && reference_rest_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                66,
+                71,
+                kind_value(),
+            )
+                .is_none()
+            && reference_rest_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                14,
+                18,
+                kind_value(),
+            )
+                .is_none()
+            && reference_rest_at(
+                in snapshot,
+                in stale_graph.as_slice(),
+                in root.as_bytes(),
+                56,
+                60,
+                kind_value(),
+            )
+                .is_none()
+            && reference_rest_at(
+                in snapshot,
+                in graph.as_slice(),
+                in stale_source.as_slice(),
+                56,
+                60,
+                kind_value(),
+            )
+                .is_none()
+    }
+
+    fn shared_rest_row(in root: Str, in b: Str, in c: Str) -> bool {
+        let graph = public_rest_graph(in root, in b, in c, in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        let Option::Some(row) = reference_at(
+            in snapshot,
+            in graph.as_slice(),
+            in root.as_bytes(),
+            53,
+            54,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        row.origin == REFERENCE_REST
+            && hi(row.definition) == 1
+            && snapshot.names.symbol_eq(symbol_from_id(lo(row.definition)), in "f")
+            && row.shared_rest
+            && row.rest.is_none()
+            && reference_rest_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                53,
+                54,
+                kind_value(),
+            )
+                .is_none()
+    }
+
+    fn test_reference_snapshot_never_chooses_arbitrary_shared_row() -> bool {
+        let b = "pub fn f() -> u64 { 42 }";
+        let excluded = "use self::b::{f as _, ..}; use self::c::..; fn main() -> u64 { f() }";
+        let graph = public_rest_graph(in excluded, in "pub fn f() -> u64 { 1 }", in b, in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        shared_rest_row(
+            in "use self::b::..; use self::c::..; fn main() -> u64 { f() }",
+            in b,
+            in "pub use super::b::f;",
+        )
+            && shared_rest_row(
+                in "use self::b::..; use self::b::..; fn main() -> u64 { f() }",
+                in b,
+                in "",
+            )
+            && observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in excluded,
+                63,
+                64,
+                REFERENCE_REST,
+                2,
+                in "f",
+            )
+            && unique_rest_marker(in snapshot, in graph.as_slice(), in excluded, 63, 64, 1, 2, 40)
+    }
+
+    fn test_reference_snapshot_keeps_enum_rest_row_and_owner_distinct() -> bool {
+        let b = "pub enum E: u64 { A = 1, B = 42 }";
+        let group = "use self::b::..; fn main() -> u64 { E::A }";
+        let graph = public_rest_graph(in group, in b, in "", in "");
+        let Option::Some(one) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        let member = "use self::b::E::{A as _, ..}; fn main() -> u64 { B }";
+        let direct = public_rest_graph(in member, in b, in "", in "");
+        let Option::Some(two) = reference_snapshot(in direct.as_slice(), 0) else {
+            return false;
+        };
+        let Option::Some(origin) = reference_rest_at(
+            in two,
+            in direct.as_slice(),
+            in member.as_bytes(),
+            49,
+            50,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        observed_reference(
+            in one,
+            in graph.as_slice(),
+            in group,
+            36,
+            40,
+            REFERENCE_REST_MEMBER,
+            1,
+            in "E::A",
+        )
+            && unique_rest_marker(in one, in graph.as_slice(), in group, 36, 40, 0, 1, 13)
+            && observed_reference(
+                in two,
+                in direct.as_slice(),
+                in member,
+                49,
+                50,
+                REFERENCE_REST,
+                1,
+                in "E::B",
+            )
+            && origin.use_row == 0
+            && origin.target_module == 1
+            && two.names.symbol_eq(symbol_from_id(origin.written_enum_owner), in "E")
+            && origin.marker_start == 25
+            && origin.marker_end == 27
+    }
+
+    fn test_reference_snapshot_public_and_constructor_rest_rows() -> bool {
+        let public_source = "pub use self::b::..; fn main() -> u64 { rest() }";
+        let public_graph = public_rest_graph(
+            in public_source,
+            in "pub fn rest() -> u64 { 42 }",
+            in "",
+            in "",
+        );
+        let Option::Some(one) = reference_snapshot(in public_graph.as_slice(), 0) else {
+            return false;
+        };
+        let Option::Some(public_origin) = reference_rest_at(
+            in one,
+            in public_graph.as_slice(),
+            in public_source.as_bytes(),
+            40,
+            44,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        if !public_origin.public
+            || public_origin.target_module != 1
+            || public_origin.use_row != 0
+            || public_origin.marker_start != 17
+            || public_origin.marker_end != 19
+        {
+            return false;
+        }
+        let source = "use self::b::Color::..; fn f(x: self::b::Color) -> u64 { match x { Red => 1, Blue => 2 } } fn main() -> self::b::Color { Red }";
+        let graph = public_rest_graph(
+            in source,
+            in "pub copy enum Color { Red, Blue }",
+            in "",
+            in "",
+        );
+        let Option::Some(two) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        for bounds in [(67u32, 70u32), (77u32, 81u32), (121u32, 124u32)] {
+            let (start, end) = bounds;
+            let Option::Some(origin) = reference_rest_at(
+                in two,
+                in graph.as_slice(),
+                in source.as_bytes(),
+                start,
+                end,
+                kind_value(),
+            ) else {
+                return false;
+            };
+            if origin.use_row != 0
+                || origin.target_module != 1
+                || origin.marker_start != 20
+                || origin.marker_end != 22
+                || origin.public
+                || !two.names.symbol_eq(symbol_from_id(origin.written_enum_owner), in "Color")
+            {
+                return false;
+            }
+        }
+        observed_reference(
+            in two,
+            in graph.as_slice(),
+            in source,
+            67,
+            70,
+            REFERENCE_REST,
+            1,
+            in "Color::Red",
+        )
+            && observed_reference(
+                in two,
+                in graph.as_slice(),
+                in source,
+                77,
+                81,
+                REFERENCE_REST,
+                1,
+                in "Color::Blue",
+            )
+            && observed_reference(
+                in two,
+                in graph.as_slice(),
+                in source,
+                121,
+                124,
+                REFERENCE_REST,
+                1,
+                in "Color::Red",
+            )
+    }
+
+    // This is deliberately a completeness counterexample, not a new edit action.
+    // The canonical owner must be read from the actual renamed callee AST,
+    // not another pass through the positive-only observation table.
+    fn answer_callee_is(in graph: Slice[u8], in expected: Str) -> bool {
+        let mut assembly = assembly_begin_bytes(in graph);
+        let Option::Some(module) = assemble_next_bytes(inout assembly, in graph) else {
+            return false;
+        };
+        if module.file != 0 || module.ast.fns.len() != 1 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let mut at = fn_at(in module.ast, 0).body;
+        loop {
+            let node = expr_at(in module.ast, at);
+            if node.kind == EX_BLOCK && node.a == 0 {
+                at = node.b;
+                continue;
+            }
+            if node.kind != EX_CALL {
+                return false;
+            }
+            let callee = expr_at(in module.ast, node.a);
+            return callee.kind == EX_NAME
+                && module.ast.names.symbol_eq(symbol_from_id(callee.a), in expected);
+        }
+    }
+
+    fn test_rest_reference_absence_is_not_safe_to_rebind() -> bool {
+        let b = "pub copy struct Choice { unused: u64 } impl Choice { pub fn answer() -> u64 { 42 } }";
+        let c = "pub copy struct Choice { unused: u64 } impl Choice { pub fn answer() -> u64 { 11 } }";
+        let source = "use self::b::..; fn main() -> u64 { Choice::answer() }";
+        let explicit = "use self::b::Choice; fn main() -> u64 { Choice::answer() }";
+        let wrong = "use self::c::Choice; fn main() -> u64 { Choice::answer() }";
+        let graph = public_rest_graph(in source, in b, in c, in "");
+        let same = public_rest_graph(in explicit, in b, in c, in "");
+        let changed = public_rest_graph(in wrong, in b, in c, in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        // A qualified associated call resolves its head with the whole path
+        // span. Exact-byte recording must not pretend that this proves a
+        // reference to the short written head, or invent a full-path key.
+        if !source.as_bytes()[36..50].eq(in "Choice::answer".as_bytes()) {
+            return false;
+        }
+        for row in snapshot.rows.as_slice() {
+            if row.start < 50 && row.end > 36 {
+                return false;
+            }
+        }
+        public_codes(in graph.as_slice(), 0)
+            && public_codes(in same.as_slice(), 0)
+            && public_codes(in changed.as_slice(), 0)
+            && answer_callee_is(in graph.as_slice(), in "fixture__pkg__b__Choice::answer")
+            && answer_callee_is(in same.as_slice(), in "fixture__pkg__b__Choice::answer")
+            && answer_callee_is(in changed.as_slice(), in "fixture__pkg__c__Choice::answer")
+            && !answer_callee_is(in changed.as_slice(), in "fixture__pkg__b__Choice::answer")
+    }
+
+    fn diamond_root_dump(in graph: Slice[u8]) -> ChunkSeq[u8] {
+        let mut assembly = assembly_begin_bytes(in graph);
+        let mut dump = ChunkSeq::new[u8]();
+        let Option::Some(m) = assemble_next_bytes(inout assembly, in graph) else {
+            return dump;
+        };
+        if assembly_has_diagnostics(in assembly) || m.file != 0 {
+            return dump;
+        }
+        let mut module = m;
+        module.ast.m_uses.clear();
+        dump_ast(in module.ast, inout dump);
+        dump
+    }
+
+    // The shared item f alone cannot license removing either declaration.
+    // g is an independently exercised reference that only b can supply.
+    fn test_rest_shared_diamond_has_a_unique_additional_use() -> bool {
+        let b = "pub fn f() -> u64 { 40 } pub fn g() -> u64 { 2 }";
+        let c = "pub use super::b::f;";
+        let source = "use self::b::..; use self::c::..; fn main() -> u64 { f() +% g() }";
+        let explicit = "use self::b::{f,g};               fn main() -> u64 { f() +% g() }";
+        let without_c = "use self::b::..;                  fn main() -> u64 { f() +% g() }";
+        let graph = public_rest_graph(in source, in b, in c, in "");
+        let named = public_rest_graph(in explicit, in b, in c, in "");
+        let reduced = public_rest_graph(in without_c, in b, in c, in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        let Option::Some(f) = reference_at(
+            in snapshot,
+            in graph.as_slice(),
+            in source.as_bytes(),
+            53,
+            54,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        let actual = diamond_root_dump(in graph.as_slice());
+        let same = diamond_root_dump(in named.as_slice());
+        let smaller = diamond_root_dump(in reduced.as_slice());
+        f.shared_rest
+            && f.rest.is_none()
+            && observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in source,
+                53,
+                54,
+                REFERENCE_REST,
+                1,
+                in "f",
+            )
+            && reference_rest_at(
+                in snapshot,
+                in graph.as_slice(),
+                in source.as_bytes(),
+                53,
+                54,
+                kind_value(),
+            )
+                .is_none()
+            && observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in source,
+                60,
+                61,
+                REFERENCE_REST,
+                1,
+                in "g",
+            )
+            && unique_rest_marker(in snapshot, in graph.as_slice(), in source, 60, 61, 0, 1, 13)
+            && public_codes(in graph.as_slice(), 0)
+            && public_codes(in named.as_slice(), 0)
+            && public_codes(in reduced.as_slice(), 0)
+            && !actual.is_empty()
+            && actual.as_slice().eq(in same.as_slice())
+            && actual.as_slice().eq(in smaller.as_slice())
     }
 
     fn no_reference_snapshot(in graph: Slice[u8], module: u32) -> bool {
@@ -4258,6 +4716,8 @@ pub fn reference_at(
             if previous.definition != row.definition
                 || previous.spelling != row.spelling
                 || previous.origin != row.origin
+                || previous.shared_rest != row.shared_rest
+                || !equal_rest_origins(previous.rest, row.rest)
             {
                 return Option::None;
             }
@@ -4266,6 +4726,48 @@ pub fn reference_at(
         }
     }
     found
+}
+
+fn equal_rest_origins(a: Option[RestImportOrigin], b: Option[RestImportOrigin]) -> bool {
+    match (a, b) {
+        (Option::None, Option::None) => true,
+        (Option::Some(x), Option::Some(y)) =>
+            x.use_row == y.use_row
+                && x.target_module == y.target_module
+                && x.written_enum_owner == y.written_enum_owner
+                && x.public == y.public
+                && x.declaration_start == y.declaration_start
+                && x.declaration_end == y.declaration_end
+                && x.marker_start == y.marker_start
+                && x.marker_end == y.marker_end,
+        _ => false,
+    }
+}
+
+/// Return a uniquely contributing rest import row for a positive reference
+/// in the exact same graph and document. Shared canonical references and
+/// unverified marker spans deliberately have no unique row. This does not
+/// establish completeness or authorize expanding the import.
+pub fn reference_rest_at(
+    in snapshot: ReferenceSnapshot,
+    in current_graph: Slice[u8],
+    in current_source: Slice[u8],
+    start: u32,
+    end: u32,
+    namespace: u8,
+) -> Option[RestImportOrigin] {
+    let row = reference_at(
+        in snapshot,
+        in current_graph,
+        in current_source,
+        start,
+        end,
+        namespace,
+    )?;
+    if row.shared_rest || (row.origin != REFERENCE_REST && row.origin != REFERENCE_REST_MEMBER) {
+        return Option::None;
+    }
+    row.rest
 }
 
 // A caller can precede a callee or live in another module. Forward the
