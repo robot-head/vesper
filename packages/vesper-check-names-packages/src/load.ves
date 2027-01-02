@@ -286,6 +286,186 @@ fn decode_bytes_with_buffers(inout loader: St, in input: Slice[u8], inout path: 
     }
 }
 
+// A strict layout witness for the ordinary, one-file-per-module envelope
+// emitted by driver-front's assembly_envelope / assembly_input. Unlike the
+// general compatibility decoder (whose absent suffix words default to zero),
+// the variable-size comparison must know exactly which raw words may change.
+pub struct PlainRootEnvelope {
+    file_base_words: ChunkSeq[u64],
+    root_length_word: u64,
+    root_start: u64,
+    root_end: u64,
+    root_padded_end: u64,
+}
+
+copy struct PlainWireText {
+    start: u64,
+    end: u64,
+    padded_end: u64,
+}
+
+const PLAIN_WIRE_BYTES: u64 = 4194304;
+const PLAIN_WIRE_ROWS: u64 = 4096;
+
+fn plain_wire_word(in input: Slice[u8], inout pos: u64) -> Option[u64] {
+    let value = input.try_read_u64_le(pos)?;
+    pos = pos +% 8;
+    Option::Some(value)
+}
+
+fn plain_wire_count(in input: Slice[u8], inout pos: u64) -> Option[u64] {
+    let count = plain_wire_word(in input, inout pos)?;
+    if count > PLAIN_WIRE_ROWS || pos > input.len() || count > (input.len() -% pos) / 8 {
+        return Option::None;
+    }
+    Option::Some(count)
+}
+
+fn plain_wire_text(in input: Slice[u8], inout pos: u64) -> Option[PlainWireText] {
+    let length = plain_wire_word(in input, inout pos)?;
+    if pos > input.len() || length > input.len() -% pos {
+        return Option::None;
+    }
+    // length is bounded by PLAIN_WIRE_BYTES before entering this reader.
+    let padded = (length +% 7) & 18446744073709551608;
+    if padded > input.len() -% pos {
+        return Option::None;
+    }
+    let start = pos;
+    let end = start +% length;
+    let padded_end = start +% padded;
+    for i in end..padded_end {
+        if input.try_get(i) != Option::Some(0) {
+            return Option::None;
+        }
+    }
+    pos = padded_end;
+    Option::Some(PlainWireText { start, end, padded_end })
+}
+
+/// Validate only the ordinary producer layout, never source-map rebasing.
+/// Root must be module and file zero. Every file is used once, and its base
+/// is exactly the preceding file's base plus source byte length plus one
+/// separator. Preserve all other wire bytes in the caller's comparison.
+/// Foreign-name rows are supported unchanged. Sugar declarations and
+/// mapping/policy/region suffixes must be absent or explicit empty records.
+pub fn plain_root_envelope(in input: Slice[u8]) -> Option[PlainRootEnvelope] {
+    if input.len() > PLAIN_WIRE_BYTES || input.len() % 8 != 0 {
+        return Option::None;
+    }
+    let mut pos: u64 = 0;
+    let packages = plain_wire_count(in input, inout pos)?;
+    if packages == 0 {
+        return Option::None;
+    }
+    for _ in 0..packages {
+        let _ = plain_wire_text(in input, inout pos)?;
+        let deps = plain_wire_count(in input, inout pos)?;
+        for _ in 0..deps {
+            let _ = plain_wire_text(in input, inout pos)?;
+            if plain_wire_word(in input, inout pos)? >= packages {
+                return Option::None;
+            }
+        }
+        let options = plain_wire_count(in input, inout pos)?;
+        for _ in 0..options {
+            let _ = plain_wire_text(in input, inout pos)?;
+        }
+    }
+    let files = plain_wire_count(in input, inout pos)?;
+    if files == 0 {
+        return Option::None;
+    }
+    let mut bases = ChunkSeq::new[u64]();
+    for _ in 0..files {
+        let _ = plain_wire_text(in input, inout pos)?;
+        bases.push(pos);
+        let _ = plain_wire_word(in input, inout pos)?;
+    }
+    let modules = plain_wire_count(in input, inout pos)?;
+    if modules != files {
+        return Option::None;
+    }
+    let mut lengths = ChunkSeq::new[u64]();
+    lengths.resize(files, 18446744073709551615);
+    let mut root_start: u64 = 0;
+    let mut root_end: u64 = 0;
+    let mut root_padded_end: u64 = 0;
+    for module in 0..modules {
+        let owner = plain_wire_word(in input, inout pos)?;
+        let package = module_package_index(owner);
+        let segments = plain_wire_count(in input, inout pos)?;
+        if package >= packages
+            || owner >= 34359738368
+            || (module == 0
+                && (package != 0 || segments != 0 || (owner & PACKAGE_PRIVATE_MODULE) != 0))
+            || (module != 0 && package == 0 && segments == 0)
+        {
+            return Option::None;
+        }
+        for _ in 0..segments {
+            let _ = plain_wire_text(in input, inout pos)?;
+        }
+        let file = plain_wire_word(in input, inout pos)?;
+        if file >= files
+            || (module == 0 && file != 0)
+            || lengths.try_get(file) != Option::Some(18446744073709551615)
+        {
+            return Option::None;
+        }
+        let text = plain_wire_text(in input, inout pos)?;
+        let _ = lengths.try_set(file, text.end -% text.start);
+        if module == 0 {
+            root_start = text.start;
+            root_end = text.end;
+            root_padded_end = text.padded_end;
+        }
+    }
+    let foreign = plain_wire_count(in input, inout pos)?;
+    for _ in 0..foreign {
+        if plain_wire_word(in input, inout pos)? >= packages {
+            return Option::None;
+        }
+        let _ = plain_wire_text(in input, inout pos)?;
+    }
+    // The ordinary driver emits the sugar-declaration count even when zero.
+    if plain_wire_word(in input, inout pos)? != 0 {
+        return Option::None;
+    }
+    // A compatibility envelope may append zero counts for maps, policy and
+    // regions. Nonzero or unrecognized trailers are deliberately rejected.
+    let remaining = input.len() -% pos;
+    if remaining > 24 || remaining % 8 != 0 {
+        return Option::None;
+    }
+    while pos < input.len() {
+        if plain_wire_word(in input, inout pos)? != 0 {
+            return Option::None;
+        }
+    }
+    let mut base: u64 = 0;
+    for i in 0..files {
+        let position = bases.try_get(i)?;
+        let length = lengths.try_get(i)?;
+        if length == 18446744073709551615
+            || base > 4294967295
+            || input.try_read_u64_le(position) != Option::Some(base)
+        {
+            return Option::None;
+        }
+        // Each text is a disjoint wire field and the envelope is bounded;
+        // this sum is at most input.len() plus the bounded file count.
+        base = base +% length +% 1;
+    }
+    Option::Some(PlainRootEnvelope {
+        file_base_words: bases,
+        root_length_word: root_start -% 8,
+        root_start,
+        root_end,
+        root_padded_end,
+    })
+}
+
 // Whether `count` rows of `width` words fit in the input after `pos`.
 fn fits(in input: Slice[u8], pos: u64, count: u64, width: u64) -> bool {
     if pos > input.len() {

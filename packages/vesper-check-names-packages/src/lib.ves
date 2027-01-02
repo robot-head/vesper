@@ -110,6 +110,7 @@ use self::load::{
     fn_at,
     item_at,
     item_name,
+    plain_root_envelope,
     tr,
 };
 use self::rename::{
@@ -2259,6 +2260,292 @@ test {
             && !plain_rest_pair_coverage(
                 in sugar_a.as_slice(),
                 in sugar_b.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+    }
+
+    // Exact ordinary assembly_envelope shape: package dependency/optional
+    // tables, three one-to-one files/modules, cumulative unpadded source
+    // bases with a one-byte separator, a genuine foreign-name suffix and
+    // zero sugar-declaration count.
+    fn variable_plain_graph(in root: Str, in dep: Str, in foreign: Str) -> ChunkSeq[u8] {
+        let b = "pub fn f() {} pub fn g() {}";
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/dep");
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/optional");
+        fixture_string(inout graph, in "@fixture/dep");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 3);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, root.as_bytes().len() +% 1);
+        fixture_string(inout graph, in "dep/lib.ves");
+        fixture_word(inout graph, root.as_bytes().len() +% 1 +% b.as_bytes().len() +% 1);
+        fixture_word(inout graph, 3);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(inout graph, 1, in "b", in b);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in dep);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in foreign);
+        fixture_word(inout graph, 0);
+        graph
+    }
+
+    fn variable_plain_pair(in source: Str, in named: Str, crosses_word: bool) -> bool {
+        let old = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let new = variable_plain_graph(in named, in "pub fn dep() {}", in "Foreign");
+        let Option::Some(a) = plain_root_envelope(in old.as_slice()) else {
+            return false;
+        };
+        let Option::Some(b) = plain_root_envelope(in new.as_slice()) else {
+            return false;
+        };
+        source.as_bytes().len() != named.as_bytes().len()
+            && (a.root_padded_end != b.root_padded_end) == crosses_word
+            && a.root_end -% a.root_start == source.as_bytes().len()
+            && b.root_end -% b.root_start == named.as_bytes().len()
+            && plain_rest_pair_coverage(
+                in old.as_slice(),
+                in new.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+    }
+
+    fn test_variable_plain_rest_pair_grows_and_shrinks_both_padding_cases() -> bool {
+        variable_plain_pair(
+            in "use self::b::..; fn main() { f(); g(); }",
+            in "use self::b::{f,g}; fn main() { f(); g(); }",
+            true,
+        )
+            && variable_plain_pair(
+                in "use self::b::..;            fn main() { f(); g(); }",
+                in "use self::b::{f,g}; fn main() { f(); g(); }",
+                true,
+            )
+            && variable_plain_pair(
+                in "use self::b::..;      fn main() { f(); }",
+                in "use self::b::{f}; fn main() { f(); }",
+                false,
+            )
+            && variable_plain_pair(
+                in "use self::b::..; fn main() { f(); }",
+                in "use self::b::{f}; fn main() { f(); }",
+                false,
+            )
+    }
+
+    fn variable_patch_word(in bytes: Slice[u8], position: u64, value: u64) -> ChunkSeq[u8] {
+        let mut result = ChunkSeq::new[u8]();
+        result.extend(in bytes);
+        let _ = result.try_write_u64_le(position, value);
+        result
+    }
+
+    fn test_variable_plain_rest_pair_refuses_forged_file_bases_and_length() -> bool {
+        let source = "use self::b::..; fn main() { f(); g(); }";
+        let named = "use self::b::{f,g}; fn main() { f(); g(); }";
+        let old = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let new = variable_plain_graph(in named, in "pub fn dep() {}", in "Foreign");
+        let Option::Some(a) = plain_root_envelope(in old.as_slice()) else {
+            return false;
+        };
+        let Option::Some(b) = plain_root_envelope(in new.as_slice()) else {
+            return false;
+        };
+        if a.file_base_words.len() != 3 || b.file_base_words.len() != 3 {
+            return false;
+        }
+        for i in 0..3 {
+            let position = b.file_base_words.try_get(i).unwrap_or(0);
+            let base = new.as_slice().try_read_u64_le(position).unwrap_or(0);
+            let altered = variable_patch_word(in new.as_slice(), position, base +% 1);
+            if plain_rest_pair_coverage(
+                in old.as_slice(),
+                in altered.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            ) {
+                return false;
+            }
+            // Forge the old file table by the same amount. A mere equal
+            // delta comparison would accept the pair; the actual canonical
+            // cumulative old layout must fail independently.
+            let before = a.file_base_words.try_get(i).unwrap_or(0);
+            let old_base = old.as_slice().try_read_u64_le(before).unwrap_or(0);
+            let forged_old = variable_patch_word(in old.as_slice(), before, old_base +% 1);
+            if plain_rest_pair_coverage(
+                in forged_old.as_slice(),
+                in altered.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            ) {
+                return false;
+            }
+        }
+        let forged_length = variable_patch_word(
+            in new.as_slice(),
+            b.root_length_word,
+            named.as_bytes().len() +% 1,
+        );
+        let mut padding = ChunkSeq::new[u8]();
+        padding.extend(in new.as_slice());
+        if b.root_end >= b.root_padded_end {
+            return false;
+        }
+        padding.try_set(b.root_end, 1);
+        // The expected file relocation is in unpadded source bytes (+3),
+        // not the underlying word-aligned payload growth (+8).
+        let b_file = b.file_base_words.try_get(1).unwrap_or(0);
+        let a_file = a.file_base_words.try_get(1).unwrap_or(0);
+        let old_file_base = old.as_slice().try_read_u64_le(a_file).unwrap_or(0);
+        let wire_delta = b.root_padded_end -% a.root_padded_end;
+        let wire_based = variable_patch_word(
+            in new.as_slice(),
+            b_file,
+            old_file_base +% wire_delta,
+        );
+        !plain_rest_pair_coverage(
+            in old.as_slice(),
+            in forged_length.as_slice(),
+            in source.as_bytes(),
+            in named.as_bytes(),
+        )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in padding.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in wire_based.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+    }
+
+    fn test_variable_plain_rest_pair_refuses_changed_dependency_and_metadata() -> bool {
+        let source = "use self::b::..; fn main() { f(); g(); }";
+        let named = "use self::b::{f,g}; fn main() { f(); g(); }";
+        let old = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let new = variable_plain_graph(in named, in "pub fn dep() {}", in "Foreign");
+        let changed_dep = variable_plain_graph(in named, in "pub fn xyz() {}", in "Foreign");
+        let changed_foreign = variable_plain_graph(in named, in "pub fn dep() {}", in "Another");
+        let Option::Some(layout) = plain_root_envelope(in new.as_slice()) else {
+            return false;
+        };
+        // Root module header owner word is three words before length:
+        // owner, zero path segment count, file zero. Scope flags may not
+        // change merely because the file table and source lengths relocate.
+        let changed_owner = variable_patch_word(
+            in new.as_slice(),
+            layout.root_length_word -% 24,
+            4294967296,
+        );
+        let changed_body = "use self::b::{f,g}; fn main() { g(); f(); }";
+        let wrong_body = variable_plain_graph(in changed_body, in "pub fn dep() {}", in "Foreign");
+        !plain_rest_pair_coverage(
+            in old.as_slice(),
+            in changed_dep.as_slice(),
+            in source.as_bytes(),
+            in named.as_bytes(),
+        )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in changed_foreign.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in changed_owner.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in wrong_body.as_slice(),
+                in source.as_bytes(),
+                in changed_body.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in old.as_slice(),
+                in new.as_slice(),
+                in source.as_bytes(),
+                in source.as_bytes(),
+            )
+    }
+
+    fn variable_mapped_graph(in root: Str) -> ChunkSeq[u8] {
+        let mut graph = variable_plain_graph(in root, in "pub fn dep() {}", in "Foreign");
+        // Ordinary graph's suffix ended in zero sugar declarations. A real
+        // one-row map is legal decoder metadata, but not eligible here.
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        graph
+    }
+
+    fn test_variable_plain_rest_pair_refuses_malformed_and_mapped_envelopes() -> bool {
+        let source = "use self::b::..; fn main() { f(); g(); }";
+        let named = "use self::b::{f,g}; fn main() { f(); g(); }";
+        let old = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let new = variable_plain_graph(in named, in "pub fn dep() {}", in "Foreign");
+        let Option::Some(layout) = plain_root_envelope(in old.as_slice()) else {
+            return false;
+        };
+        let huge_count = variable_patch_word(in old.as_slice(), 0, 18446744073709551615);
+        // The second module path is exactly one one-byte segment: owner,
+        // segment count, one padded string, then file index. Duplicate file
+        // zero is invalid even if every source byte remains unchanged.
+        let duplicate_file = variable_patch_word(
+            in old.as_slice(),
+            layout.root_padded_end +% 32,
+            0,
+        );
+        let mapped_old = variable_mapped_graph(in source);
+        let mapped_new = variable_mapped_graph(in named);
+        let mut decoded = st_new();
+        decode_bytes(inout decoded, in mapped_old.as_slice());
+        decoded.source_segments.len() == 1
+            && !plain_rest_pair_coverage(
+                in mapped_old.as_slice(),
+                in mapped_new.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in huge_count.as_slice(),
+                in new.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in duplicate_file.as_slice(),
+                in new.as_slice(),
+                in source.as_bytes(),
+                in named.as_bytes(),
+            )
+            && !plain_rest_pair_coverage(
+                in old.as_slice()[0..old.len() -% 1],
+                in new.as_slice(),
                 in source.as_bytes(),
                 in named.as_bytes(),
             )
@@ -4978,18 +5265,26 @@ pub fn reference_rest_at(
     row.rest
 }
 
-// Raw graph text must differ only in the exact root source payload, with
-// no file-table relocation or dependency/metadata/source-map substitution.
+// The same-size route still compares all graph bytes outside the exact
+// root source payload, including the entire existing file table.
 fn plain_pair_graph_range(
     in old_graph: Slice[u8],
     in new_graph: Slice[u8],
     in old_source: Slice[u8],
     in new_source: Slice[u8],
 ) -> bool {
-    if old_graph.len() != new_graph.len()
-        || old_graph.len() > MAX_REFERENCE_GRAPH_BYTES
-        || old_source.len() != new_source.len()
-    {
+    if old_graph.len() > MAX_REFERENCE_GRAPH_BYTES || new_graph.len() > MAX_REFERENCE_GRAPH_BYTES {
+        return false;
+    }
+    if old_source.len() != new_source.len() {
+        return plain_variable_pair_graph_range(
+            in old_graph,
+            in new_graph,
+            in old_source,
+            in new_source,
+        );
+    }
+    if old_graph.len() != new_graph.len() {
         return false;
     }
     let mut loader = st_new();
@@ -5004,6 +5299,92 @@ fn plain_pair_graph_range(
         && new_graph[start..end].eq(in new_source)
         && old_graph[0..start].eq(in new_graph[0..start])
         && old_graph[end..old_graph.len()].eq(in new_graph[end..new_graph.len()])
+}
+
+// Variable-length pairs require the strict ordinary wire envelope. Prove
+// byte equality around the file-base words and root length/text/padding,
+// and recompute the only offset changes from the actual unpadded root
+// byte lengths. No parser-provided range can silently exempt other bytes.
+fn plain_variable_pair_graph_range(
+    in old_graph: Slice[u8],
+    in new_graph: Slice[u8],
+    in old_source: Slice[u8],
+    in new_source: Slice[u8],
+) -> bool {
+    if old_graph.len() > MAX_REFERENCE_GRAPH_BYTES
+        || new_graph.len() > MAX_REFERENCE_GRAPH_BYTES
+        || old_source.len() > MAX_REFERENCE_SOURCE_BYTES
+        || new_source.len() > MAX_REFERENCE_SOURCE_BYTES
+    {
+        return false;
+    }
+    let Option::Some(layout) = plain_root_envelope(in old_graph) else {
+        return false;
+    };
+    if !old_graph[layout.root_start..layout.root_end].eq(in old_source) {
+        return false;
+    }
+    let new_length = new_source.len();
+    let new_end = layout.root_start +% new_length;
+    let new_padded_end = layout.root_start +% ((new_length +% 7) & 18446744073709551608);
+    if new_end > new_padded_end
+        || new_padded_end > new_graph.len()
+        || new_graph.len() != (old_graph.len() -% layout.root_padded_end) +% new_padded_end
+        || new_graph.try_read_u64_le(layout.root_length_word) != Option::Some(new_length)
+        || !new_graph[layout.root_start..new_end].eq(in new_source)
+    {
+        return false;
+    }
+    let mut previous: u64 = 0;
+    for i in 0..layout.file_base_words.len() {
+        let position = layout.file_base_words.try_get(i).unwrap_or(18446744073709551615);
+        if position < previous
+            || position > layout.root_length_word
+            || position > new_graph.len()
+            || new_graph.len() -% position < 8
+            || !old_graph[previous..position].eq(in new_graph[previous..position])
+        {
+            return false;
+        }
+        let old_base = old_graph.try_read_u64_le(position).unwrap_or(18446744073709551615);
+        let expected = if i == 0 {
+            0
+        } else {
+            if old_base < old_source.len() {
+                return false;
+            }
+            old_base -% old_source.len() +% new_length
+        };
+        if expected > 4294967295 || new_graph.try_read_u64_le(position) != Option::Some(expected) {
+            return false;
+        }
+        previous = position +% 8;
+    }
+    if previous > layout.root_length_word
+        || !old_graph[previous..layout.root_length_word]
+            .eq(in new_graph[previous..layout.root_length_word])
+    {
+        return false;
+    }
+    for i in new_end..new_padded_end {
+        if new_graph.try_get(i) != Option::Some(0) {
+            return false;
+        }
+    }
+    // This includes every other module's encoded owner, path, file index,
+    // source length, source bytes and zero padding, and the whole remaining
+    // foreign/empty metadata trailer. The comparison is unconditional.
+    old_graph[layout.root_padded_end..old_graph.len()]
+        .eq(in new_graph[new_padded_end..new_graph.len()])
+}
+
+fn plain_same_relative_site(a: PlainCallSite, a_body: u32, b: PlainCallSite, b_body: u32) -> bool {
+    a.start >= a_body
+        && a.end >= a.start
+        && b.start >= b_body
+        && b.end >= b.start
+        && a.start -% a_body == b.start -% b_body
+        && a.end -% a_body == b.end -% b_body
 }
 
 fn plain_same_site(a: PlainCallSite, b: PlainCallSite) -> bool {
@@ -5256,7 +5637,7 @@ fn plain_binding_stream(
 
 /// Narrow paired resolver evidence, not an edit action or a semantic checker.
 /// The caller provides both exact source/graph snapshots. Refuse everything
-/// except the explicit literal lexer census, same-size root-only replacement,
+/// except the explicit literal lexer census, exact root-only replacement,
 /// complete unique ordinary call observations, and independent actual renamed
 /// AST/key equality. No generated, mapped, public, sugar, or shared row access.
 pub fn plain_rest_pair_coverage(
@@ -5275,7 +5656,6 @@ pub fn plain_rest_pair_coverage(
         || new.rest
         || !plain_same_site(old.target, new.target)
         || old.import_start != new.import_start
-        || old.body_start != new.body_start
         || old.calls.len() != new.calls.len()
         || !old_source[0..w(old.target.end)].eq(in new_source[0..w(new.target.end)])
         || !old_source[w(old.body_start)..old_source.len()]
@@ -5286,10 +5666,13 @@ pub fn plain_rest_pair_coverage(
         return false;
     }
     for i in 0..old.calls.len() {
-        if !plain_same_site(
-            old.calls.try_get(i).unwrap_or(PlainCallSite { start: 0, end: 0 }),
-            new.calls.try_get(i).unwrap_or(PlainCallSite { start: 0, end: 0 }),
-        ) {
+        let Option::Some(a) = old.calls.try_get(i) else {
+            return false;
+        };
+        let Option::Some(b) = new.calls.try_get(i) else {
+            return false;
+        };
+        if !plain_same_relative_site(a, old.body_start, b, new.body_start) {
             return false;
         }
     }
