@@ -47,6 +47,13 @@ use @vesper/ast::merge::{ast_merge, ast_merge_public};
 use @vesper/ast::words::put_ast_words;
 use @vesper/check-data::pack_text;
 use @vesper/check-data::util::{return_vector, take_vector};
+pub use self::state::{
+    ReferenceRow,
+    REFERENCE_BOUND,
+    REFERENCE_NAMED_IMPORT,
+    REFERENCE_REST,
+    REFERENCE_REST_MEMBER,
+};
 use self::state::{
     Binding,
     St,
@@ -1394,6 +1401,227 @@ test {
             row = row +% 6;
         }
         true
+    }
+
+    fn observed_reference(
+        in snapshot: ReferenceSnapshot,
+        in graph: Slice[u8],
+        in source: Str,
+        start: u32,
+        end: u32,
+        origin: u8,
+        module: u32,
+        in item: Str,
+    ) -> bool {
+        let Option::Some(row) = reference_at(
+            in snapshot,
+            in graph,
+            in source.as_bytes(),
+            start,
+            end,
+            kind_value(),
+        ) else {
+            return false;
+        };
+        row.origin == origin
+            && hi(row.definition) == module
+            && snapshot.names.symbol_eq(symbol_from_id(lo(row.definition)), in item)
+    }
+
+    fn test_reference_snapshot_uses_actual_canonical_bindings_and_fresh_bytes() -> bool {
+        let root = "use self::b::{omit as _, exact, ..}; use self::c::other as named; fn own() -> u64 { 1 } fn shadow(rest: u64) -> u64 { rest } fn main() -> u64 { rest() +% exact() +% named() +% own() }";
+        let b = "pub fn rest() -> u64 { 1 } pub fn exact() -> u64 { 1 } pub fn omit() -> u64 { 9 }";
+        let graph = public_rest_graph(in root, in b, in "pub fn other() -> u64 { 39 }", in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        if !observed_reference(
+            in snapshot,
+            in graph.as_slice(),
+            in root,
+            144,
+            148,
+            REFERENCE_REST,
+            1,
+            in "rest",
+        )
+            || !observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in root,
+                154,
+                159,
+                REFERENCE_NAMED_IMPORT,
+                1,
+                in "exact",
+            )
+            || !observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in root,
+                165,
+                170,
+                REFERENCE_NAMED_IMPORT,
+                2,
+                in "other",
+            )
+            || !observed_reference(
+                in snapshot,
+                in graph.as_slice(),
+                in root,
+                176,
+                179,
+                REFERENCE_BOUND,
+                0,
+                in "own",
+            )
+        {
+            return false;
+        }
+        let stale_graph = public_rest_graph(
+            in root,
+            in b,
+            in "pub fn other() -> u64 { 38 }",
+            in "",
+        );
+        let mut stale_source = ChunkSeq::new[u8]();
+        stale_source.extend(in root.as_bytes());
+        stale_source.try_set(0, b'x');
+        // No source row for an exclusion, lexical parameter, or declaration.
+        reference_at(in snapshot, in graph.as_slice(), in root.as_bytes(), 14, 18, kind_value())
+            .is_none()
+            && reference_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                118,
+                122,
+                kind_value(),
+            )
+                .is_none()
+            && reference_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                69,
+                72,
+                kind_value(),
+            )
+                .is_none()
+            && reference_at(
+                in snapshot,
+                in graph.as_slice(),
+                in root.as_bytes(),
+                144,
+                148,
+                kind_type(),
+            )
+                .is_none()
+            && reference_at(
+                in snapshot,
+                in stale_graph.as_slice(),
+                in root.as_bytes(),
+                144,
+                148,
+                kind_value(),
+            )
+                .is_none()
+            && reference_at(
+                in snapshot,
+                in graph.as_slice(),
+                in stale_source.as_slice(),
+                144,
+                148,
+                kind_value(),
+            )
+                .is_none()
+    }
+
+    fn test_reference_snapshot_keeps_actual_enum_member_identity() -> bool {
+        let root = "use self::b::..; fn main() -> u64 { E::A }";
+        let graph = public_rest_graph(in root, in "pub enum E: u64 { A = 42 }", in "", in "");
+        let Option::Some(snapshot) = reference_snapshot(in graph.as_slice(), 0) else {
+            return false;
+        };
+        observed_reference(
+            in snapshot,
+            in graph.as_slice(),
+            in root,
+            36,
+            40,
+            REFERENCE_REST_MEMBER,
+            1,
+            in "E::A",
+        )
+    }
+
+    fn test_reference_snapshot_keeps_deduplication_and_exclusions_canonical() -> bool {
+        let dedup = "use self::b::..; use self::c::..; fn main() -> u64 { f() }";
+        let same = public_rest_graph(
+            in dedup,
+            in "pub fn f() -> u64 { 42 }",
+            in "pub use super::b::f;",
+            in "",
+        );
+        let Option::Some(one) = reference_snapshot(in same.as_slice(), 0) else {
+            return false;
+        };
+        let excluded = "use self::b::{f as _, ..}; use self::c::..; fn main() -> u64 { f() }";
+        let different = public_rest_graph(
+            in excluded,
+            in "pub fn f() -> u64 { 1 }",
+            in "pub fn f() -> u64 { 42 }",
+            in "",
+        );
+        let Option::Some(two) = reference_snapshot(in different.as_slice(), 0) else {
+            return false;
+        };
+        observed_reference(in one, in same.as_slice(), in dedup, 53, 54, REFERENCE_REST, 1, in "f")
+            && observed_reference(
+                in two,
+                in different.as_slice(),
+                in excluded,
+                63,
+                64,
+                REFERENCE_REST,
+                2,
+                in "f",
+            )
+            && reference_at(
+                in two,
+                in different.as_slice(),
+                in excluded.as_bytes(),
+                14,
+                15,
+                kind_value(),
+            )
+                .is_none()
+    }
+
+    fn no_reference_snapshot(in graph: Slice[u8], module: u32) -> bool {
+        match reference_snapshot(in graph, module) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_reference_snapshot_refuses_ambiguous_or_invalid_assembly() -> bool {
+        let graph = public_rest_graph(
+            in "use self::b::..; use self::c::..; fn main() -> u64 { f() }",
+            in "pub fn f() -> u64 { 1 }",
+            in "pub fn f() -> u64 { 2 }",
+            in "",
+        );
+        let bad = public_rest_graph(
+            in "use self::b::{.., f};",
+            in "pub fn f() -> u64 { 42 }",
+            in "",
+            in "",
+        );
+        let ok = public_rest_graph(in "fn main() -> u64 { 42 }", in "", in "", in "");
+        no_reference_snapshot(in graph.as_slice(), 0)
+            && no_reference_snapshot(in bad.as_slice(), 0)
+            && no_reference_snapshot(in ok.as_slice(), 99)
     }
 
     fn test_public_rest_delayed_diamond_and_distinct_late_conflict() -> bool {
@@ -3933,6 +4161,111 @@ pub fn assembly_has_scope(in assembly: Assembly) -> bool {
         }
     }
     false
+}
+
+// The snapshot deliberately retains exact graph and source bytes, rather
+// than permitting a stale key or a hash collision to identify an item.
+// This observational API is bounded and not a completeness certificate.
+const MAX_REFERENCE_GRAPH_BYTES: u64 = 4194304;
+const MAX_REFERENCE_SOURCE_BYTES: u64 = 131072;
+
+pub struct ReferenceSnapshot {
+    pub module: u32,
+    pub file: u32,
+    pub names: Interner,
+    pub rows: ChunkSeq[ReferenceRow],
+    graph: ChunkSeq[u8],
+    source: ChunkSeq[u8],
+}
+
+/// Observe exact-span, successful lookup paths during the real assembly of
+/// one ordinary module. Refuse generated or mapped source, diagnostics,
+/// incomplete assembly, and resource truncation. This does not observe all
+/// qualified, constant-folding, constructor, type, or sugar reference paths.
+/// Absence is not evidence of an unused import; no rewrite may depend on it.
+pub fn reference_snapshot(in input: Slice[u8], module: u32) -> Option[ReferenceSnapshot] {
+    if input.len() > MAX_REFERENCE_GRAPH_BYTES {
+        return Option::None;
+    }
+    let mut assembly = assembly_begin_bytes(in input);
+    if w(module) >= assembly.loader.mod_pkg.len()
+        || assembly.loader.merged.is_some()
+        || is_generated(in assembly.loader, module)
+        || assembly.loader.sugar_row.contains_key(module)
+        || assembly.loader.sugar_policy_truncated
+    {
+        return Option::None;
+    }
+    let file = assembly.loader.mod_file.try_get(w(module))?;
+    for segment in assembly.loader.source_segments.as_slice() {
+        if segment.file == file {
+            return Option::None;
+        }
+    }
+    let (start, end) = text_range(in assembly.loader, w(module));
+    if start > end || end > input.len() || (end -% start) > MAX_REFERENCE_SOURCE_BYTES {
+        return Option::None;
+    }
+    assembly.loader.reference_module = module;
+    assembly.loader.reference_source.extend(in input[start..end]);
+    for _ in 0..assembly.loader.mod_pkg.len() {
+        let Option::Some(_) = assemble_next_bytes(inout assembly, in input) else {
+            return Option::None;
+        };
+    }
+    if assembly.loader.reference_truncated
+        || !assembly.loader.diags.is_empty()
+        || !assembly.loader.parse_diag_rows.is_empty()
+    {
+        return Option::None;
+    }
+    let mut graph = ChunkSeq::new[u8]();
+    graph.extend(in input);
+    Option::Some(ReferenceSnapshot {
+        module,
+        file,
+        names: assembly.loader.interner,
+        rows: assembly.loader.reference_rows,
+        graph,
+        source: assembly.loader.reference_source,
+    })
+}
+
+/// Retrieve one positive reference observation only when both the graph and
+/// entire document match the captured bytes. An indistinguishable repeated
+/// observation is fine; contradictory keys at one span are not.
+pub fn reference_at(
+    in snapshot: ReferenceSnapshot,
+    in current_graph: Slice[u8],
+    in current_source: Slice[u8],
+    start: u32,
+    end: u32,
+    namespace: u8,
+) -> Option[ReferenceRow] {
+    if !snapshot.graph.as_slice().eq(in current_graph)
+        || !snapshot.source.as_slice().eq(in current_source)
+        || start >= end
+        || w(end) > current_source.len()
+    {
+        return Option::None;
+    }
+    let mut found: Option[ReferenceRow] = Option::None;
+    for row in snapshot.rows.as_slice() {
+        if row.start != start || row.end != end || row.namespace != namespace {
+            continue;
+        }
+        if let Option::Some(previous) = found {
+            if previous.definition != row.definition
+                || previous.spelling != row.spelling
+                || previous.origin != row.origin
+            {
+                return Option::None;
+            }
+        } else {
+            found = Option::Some(row);
+        }
+    }
+    found
 }
 
 // A caller can precede a callee or live in another module. Forward the
