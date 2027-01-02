@@ -124,6 +124,12 @@ pub struct Parser {
     // Which parameters of a word signature are Options of a word.
     option_params: u64,
     option_result: bool,
+    // The file's enums over words, which parameters of the signature are one,
+    // the enum of each of those in order, and the enum it returns.
+    sums: self::word_enum::WordSums,
+    sum_params: u64,
+    param_sums: ChunkSeq[u64],
+    sum_result: Option[u64],
     word_result_width: u64,
     mixed_word_result: bool,
     pact_receiver: bool,
@@ -1496,6 +1502,9 @@ pub fn signature_head(inout p: Parser, in src: Slice[u8]) -> Option[String] {
     p.mutable_params = 0;
     p.option_params = 0;
     p.option_result = false;
+    p.sum_params = 0;
+    p.param_sums.truncate(0);
+    p.sum_result = Option::None;
     p.word_result_width = 0;
     p.mixed_word_result = false;
     p.unit_result = false;
@@ -1548,6 +1557,19 @@ pub fn signature_head(inout p: Parser, in src: Slice[u8]) -> Option[String] {
     Option::Some(name)
 }
 
+// An enum the signature names whose payloads are words of this type.
+fn signature_sum(inout p: Parser, width: u64, signed: bool) -> Option[u64] {
+    if kind(in p) != @vesper/front::kinds::k_upper() {
+        return Option::None;
+    }
+    let index = self::word_enum::named(in p.sums, token_sym(in p.tokens, p.pos))?;
+    if !self::word_enum::fits(self::word_enum::at(in p.sums, index)?, width, signed) {
+        return Option::None;
+    }
+    advance(inout p);
+    Option::Some(index)
+}
+
 pub fn typed_signature(
     inout p: Parser,
     in src: Slice[u8],
@@ -1591,7 +1613,18 @@ pub fn typed_signature(
             if !take(inout p, k_colon()) {
                 return Option::None;
             }
-            let typed = if width != 0 {
+            let sum = if width != 0 && !proof {
+                signature_sum(inout p, width, signed)
+            } else {
+                Option::None
+            };
+            let typed = if let Option::Some(index) = sum {
+                let position = shl(1, p.params.len() -% 1);
+                p.sum_params = p.sum_params | position;
+                p.param_sums.push(index);
+                p.sequence_params.push(false);
+                (p.mutable_params & position) == 0
+            } else if width != 0 {
                 let optional = !proof && take_word(inout p, in src, in self::word_option::OPTION);
                 let slice = !proof
                     && !optional
@@ -1644,8 +1677,11 @@ pub fn typed_signature(
             p.unit_result = true;
         } else if !(
             if width != 0 {
+                p.sum_result = signature_sum(inout p, width, signed);
                 p.option_result = take_word(inout p, in src, in self::word_option::OPTION);
-                if p.option_result {
+                if p.sum_result != Option::None {
+                    true
+                } else if p.option_result {
                     take(inout p, @vesper/front::kinds::k_l_bracket())
                         && self::word_contract::take_type(inout p, in src, width, signed)
                         && take(inout p, @vesper/front::kinds::k_r_bracket())
@@ -2513,7 +2549,7 @@ pub fn spec_parser(in src: Slice[u8], induction_query: bool) -> Option[Parser] {
     if tokens.rejected || tokens.limited || !d.code.is_empty() {
         return Option::None;
     }
-    Option::Some(Parser {
+    let mut parser = Parser {
         work: work_vectors(),
         edge_work: ChunkSeq::new[ChunkSeq[Edge]](),
         step_work: ChunkSeq::new[ChunkSeq[Step]](),
@@ -2528,6 +2564,10 @@ pub fn spec_parser(in src: Slice[u8], induction_query: bool) -> Option[Parser] {
         mutable_params: 0,
         option_params: 0,
         option_result: false,
+        sums: self::word_enum::empty(),
+        sum_params: 0,
+        param_sums: ChunkSeq::new[u64](),
+        sum_result: Option::None,
         word_result_width: 0,
         mixed_word_result: false,
         pact_receiver: false,
@@ -2562,7 +2602,10 @@ pub fn spec_parser(in src: Slice[u8], induction_query: bool) -> Option[Parser] {
         locals: ChunkSeq::new[Local](),
         rows: 1,
         domain: 1,
-    })
+    };
+    let sums = self::word_enum::discover(inout parser, in src);
+    parser.sums = sums;
+    Option::Some(parser)
 }
 
 fn check_executable_file(
@@ -3560,7 +3603,7 @@ fn check_executable_file(
                 }
             } else if take_word(inout p, in src, in "proof") {
                 let before = receipts.audit_proofs;
-                let width = self::word_contract::signature_width(in p, in src);
+                let width = self::word_contract::signature_width(in p, in src, true);
                 let lemma_name = if self::boolean_set::detected(in p, in src) {
                     let (name, outcome) = self::boolean_set::check(
                         inout p,
@@ -3683,6 +3726,9 @@ fn check_executable_file(
             erase_span(inout erased, start, p.last_end);
             continue;
         }
+        if self::word_enum::consume_declaration(inout p, in src) {
+            continue;
+        }
         if self::record_layout::starts(inout p, in src) {
             if !self::record_layout::declaration(inout p, in src, inout shapes) {
                 return unlocated(INVALID);
@@ -3779,7 +3825,7 @@ fn check_executable_file(
             p.pos = saved;
             p.last_end = end;
         }
-        let width = self::word_contract::signature_width(in p, in src);
+        let width = self::word_contract::signature_width(in p, in src, false);
         if width != 0 {
             if let Option::Some(body) = plain_function(inout p, in src, true) {
                 bodies.push(body);

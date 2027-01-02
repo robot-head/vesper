@@ -1,0 +1,445 @@
+// A `copy enum` whose payload fields are words of one type is a sum of words.
+// The symbolic register file holds one word for each payload field of its
+// widest variant, then one tag bit for each variant. Exactly one tag bit is
+// set: a constructor sets its own, and a parameter assumes it.
+use @vesper/front::kinds::{
+    k_colon_colon,
+    k_comma,
+    k_enum,
+    k_eof,
+    k_l_brace,
+    k_l_paren,
+    k_r_brace,
+    k_r_paren,
+    k_upper,
+};
+use @vesper-std/bytes::views::find;
+use @vesper/check-data::types::TyKind;
+use @vesper/front::lex::{token_end, token_sym, trivia_kind};
+use @vesper/front::util::w32;
+use @vesper/place-ir-lower::lower::L;
+use @vesper/sundance::bitvec::Builder;
+use @vesper/sundance::word_proof::{conjunction, input_bit, opposite};
+use self::boolean_contract::{Parser, advance, kind, spells, take, take_word};
+use self::word_contract::{word_signed, word_width};
+
+const COPY_MODE: Str = "copy";
+const PUBLIC_MODE: Str = "pub";
+const LINE_END: Str = "\n";
+const PATH_SEPARATOR: Str = "::";
+const MAX_VARIANTS: u64 = 8;
+pub const MAX_FIELDS: u64 = 8;
+
+// One declared enum: its declaration in the source, its name in `WordSums.text`,
+// its variants in `WordSums.cases`, and the payload word type, with width 0 where
+// no variant has a payload.
+pub copy struct WordSum {
+    pub symbol: u32,
+    pub declared_from: u64,
+    pub declared_to: u64,
+    start: u64,
+    end: u64,
+    pub first: u64,
+    pub variants: u64,
+    pub slots: u64,
+    pub width: u64,
+    pub signed: bool,
+}
+
+// One variant: its qualified name in `WordSums.text` and its payload fields.
+pub copy struct WordCase {
+    pub symbol: u32,
+    start: u64,
+    end: u64,
+    pub fields: u64,
+}
+
+pub struct WordSums {
+    sums: ChunkSeq[WordSum],
+    cases: ChunkSeq[WordCase],
+    text: ChunkSeq[u8],
+}
+
+// The enums a function's signature names: which of its parameters are one, the
+// enum of each of those in order, and the enum it returns.
+pub struct EnumSignature {
+    sums: WordSums,
+    parameters: u64,
+    ordinals: ChunkSeq[u64],
+    result: Option[u64],
+}
+
+// The signature of a function that names no enum, with the file's enums.
+pub fn unnamed(in sums: WordSums) -> EnumSignature {
+    EnumSignature {
+        sums: copied(in sums),
+        parameters: 0,
+        ordinals: ChunkSeq::new[u64](),
+        result: Option::None,
+    }
+}
+
+pub fn named_signature(
+    in sums: WordSums,
+    parameters: u64,
+    in ordinals: Slice[u64],
+    result: Option[u64],
+) -> EnumSignature {
+    let mut held = ChunkSeq::new[u64]();
+    held.extend(in ordinals);
+    EnumSignature { sums: copied(in sums), parameters, ordinals: held, result }
+}
+
+pub fn empty() -> WordSums {
+    WordSums {
+        sums: ChunkSeq::new[WordSum](),
+        cases: ChunkSeq::new[WordCase](),
+        text: ChunkSeq::new[u8](),
+    }
+}
+
+// The number of symbolic bits a value of `sum` has in a function of `width`.
+pub fn bits(sum: WordSum, width: u64) -> u64 {
+    (sum.slots *% width) +% sum.variants
+}
+
+// Whether a function over words of this type can hold the payloads of `sum`.
+pub fn fits(sum: WordSum, width: u64, signed: bool) -> bool {
+    sum.width == 0 || sum.width == width && sum.signed == signed
+}
+
+pub fn copied(in sums: WordSums) -> WordSums {
+    let mut held = empty();
+    held.sums.extend(in sums.sums.as_slice());
+    held.cases.extend(in sums.cases.as_slice());
+    held.text.extend(in sums.text.as_slice());
+    held
+}
+
+pub fn len(in sums: WordSums) -> u64 {
+    sums.sums.len()
+}
+
+// The input bits an enum parameter adds after the parameter words and the
+// Option tags. Its first payload word is its own parameter word.
+fn appended(sum: WordSum, width: u64) -> u64 {
+    if sum.slots == 0 {
+        sum.variants
+    } else {
+        bits(sum, width) -% width
+    }
+}
+
+// The input bits the enum parameters before the one of ordinal `before` add.
+pub fn preceding_bits(
+    in sums: WordSums,
+    in parameter_sums: Slice[u64],
+    before: u64,
+    width: u64,
+) -> Option[u64] {
+    let mut total = 0u64;
+    for ordinal in 0..before {
+        let sum = sums.sums.try_get(parameter_sums.try_get(ordinal)?)?;
+        total = total +% appended(sum, width);
+    }
+    Option::Some(total)
+}
+
+// The wires of the enum parameter at position `parameter`, the one of ordinal
+// `ordinal` among the enum parameters.
+pub fn parameter_wires(
+    in sums: WordSums,
+    in parameter_sums: Slice[u64],
+    ordinal: u64,
+    parameter: u64,
+    arity: u64,
+    option_parameters: u64,
+    width: u64,
+) -> Option[ChunkSeq[u64]] {
+    let sum = sums.sums.try_get(parameter_sums.try_get(ordinal)?)?;
+    let own = if sum.slots == 0 { 0 } else { width };
+    let words = (arity *% width) +% self::word_option::count(option_parameters);
+    let first = words +% preceding_bits(in sums, in parameter_sums, ordinal, width)?;
+    let mut wires = ChunkSeq::new[u64]();
+    for bit in 0..own {
+        wires.push(input_bit((parameter *% width) +% bit));
+    }
+    for bit in 0..appended(sum, width) {
+        wires.push(input_bit(first +% bit));
+    }
+    Option::Some(wires)
+}
+
+// Whether the lowered type `ty` is the enum at `index`.
+pub fn typed(in l: L, ty: u32, in sums: WordSums, index: u64) -> bool {
+    if widen_u64(ty) >= l.ctx.types.nodes.len() {
+        return false;
+    }
+    let node = l.ctx.types.node(ty);
+    if node.kind != TyKind::Named || node.n != 0 {
+        return false;
+    }
+    match sums.sums.try_get(index) {
+        Option::Some(sum) =>
+            l.ctx.names.spells(node.name, in sums.text.as_slice()[sum.start..sum.end]),
+        Option::None => false,
+    }
+}
+
+// The enum a lowered type is, if a word function of `width` can hold it.
+pub fn typed_in(in l: L, ty: u32, in sums: WordSums, width: u64, signed: bool) -> Option[u64] {
+    for index in 0..sums.sums.len() {
+        if typed(in l, ty, in sums, index) && fits(sums.sums.try_get(index)?, width, signed) {
+            return Option::Some(index);
+        }
+    }
+    Option::None
+}
+
+// The variant, counted across all enums, that a lowered name spells.
+pub fn spelled(in l: L, name: u32, in sums: WordSums) -> Option[u64] {
+    for index in 0..sums.cases.len() {
+        let case = sums.cases.try_get(index)?;
+        // The constructor is lowered under its qualified name, `Name::Variant`.
+        if l.ctx.names.spells(name, in sums.text.as_slice()[case.start..case.end]) {
+            return Option::Some(index);
+        }
+    }
+    Option::None
+}
+
+pub fn at(in sums: WordSums, index: u64) -> Option[WordSum] {
+    sums.sums.try_get(index)
+}
+
+pub fn case_at(in sums: WordSums, index: u64) -> Option[WordCase] {
+    sums.cases.try_get(index)
+}
+
+// The enum the source names `symbol`, where exactly one declaration does.
+pub fn named(in sums: WordSums, symbol: u32) -> Option[u64] {
+    let mut found: Option[u64] = Option::None;
+    for index in 0..sums.sums.len() {
+        let sum = sums.sums.try_get(index)?;
+        if sum.symbol == symbol {
+            if let Option::Some(_) = found {
+                return Option::None;
+            }
+            found = Option::Some(index);
+        }
+    }
+    found
+}
+
+// The variant of `sum` the source names `symbol`, counted from its first.
+pub fn variant(in sums: WordSums, sum: WordSum, symbol: u32) -> Option[u64] {
+    for index in 0..sum.variants {
+        if sums.cases.try_get(sum.first +% index)?.symbol == symbol {
+            return Option::Some(index);
+        }
+    }
+    Option::None
+}
+
+// What a parameter of `sum` holds, over its `wires`: exactly one variant's tag
+// is set, and the payload words its variant has no field for are zero, so that
+// equal values have equal bits.
+pub fn canonical(
+    inout g: Builder,
+    in sums: WordSums,
+    sum: WordSum,
+    in wires: ChunkSeq[u64],
+    falsity: u64,
+) -> Option[u64] {
+    let tags = sum.slots *% sum.width;
+    let mut any = falsity;
+    let mut holds = opposite(falsity);
+    for index in 0..sum.variants {
+        let tag = wires.try_get(tags +% index)?;
+        let both = conjunction(inout g, any, tag)?;
+        holds = conjunction(inout g, holds, opposite(both))?;
+        any = opposite(conjunction(inout g, opposite(any), opposite(tag))?);
+        let fields = sums.cases.try_get(sum.first +% index)?.fields;
+        for bit in (fields *% sum.width)..(sum.slots *% sum.width) {
+            let wire = wires.try_get(bit)?;
+            let stray = conjunction(inout g, tag, wire)?;
+            holds = conjunction(inout g, holds, opposite(stray))?;
+        }
+    }
+    conjunction(inout g, holds, any)
+}
+
+// Add the declaration of each enum whose name `text` spells, so that the
+// projection of a function declares the enums it uses.
+pub fn declare(
+    in sums: WordSums,
+    in src: Slice[u8],
+    in text: Slice[u8],
+    inout declarations: ChunkSeq[u8],
+) {
+    for index in 0..sums.sums.len() {
+        let Option::Some(sum) = sums.sums.try_get(index) else {
+            return;
+        };
+        if find(in text, in sums.text.as_slice()[sum.start..sum.end]) != Option::None {
+            declarations.extend(in src[sum.declared_from..sum.declared_to]);
+            declarations.extend(in LINE_END.as_bytes());
+        }
+    }
+}
+
+fn append_token(in p: Parser, in src: Slice[u8], inout text: ChunkSeq[u8]) {
+    let first = w32(in p.tokens.start, p.pos);
+    let last = token_end(in p.tokens, p.pos);
+    for at in first..last {
+        text.extend(in src[at..at +% 1]);
+    }
+}
+
+// `{ Unit, Payload(W, W), ... }` after an enum's name. Any other variant form,
+// or payloads of more than one word type, leaves the enum out.
+fn variants(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout table.{cases, text}: WordSums,
+    head: WordSum,
+) -> Option[WordSum] {
+    let mut sum = head;
+    if !take(inout p, k_l_brace()) {
+        return Option::None;
+    }
+    while !take(inout p, k_r_brace()) {
+        if kind(in p) != k_upper() || sum.variants >= MAX_VARIANTS {
+            return Option::None;
+        }
+        let symbol = token_sym(in p.tokens, p.pos);
+        let start = table.text.len();
+        for at in sum.start..sum.end {
+            let byte = table.text.try_get(at)?;
+            table.text.push(byte);
+        }
+        table.text.extend(in PATH_SEPARATOR.as_bytes());
+        append_token(in p, in src, inout table.text);
+        advance(inout p);
+        let mut fields = 0u64;
+        if take(inout p, k_l_paren()) {
+            while !take(inout p, k_r_paren()) {
+                if fields >= MAX_FIELDS {
+                    return Option::None;
+                }
+                let first = w32(in p.tokens.start, p.pos);
+                let spelling = src[first..token_end(in p.tokens, p.pos)];
+                let width = word_width(in spelling);
+                let signed = word_signed(in spelling);
+                if width == 0 || sum.width != 0 && (width != sum.width || signed != sum.signed) {
+                    return Option::None;
+                }
+                sum.width = width;
+                sum.signed = signed;
+                fields = fields +% 1;
+                advance(inout p);
+                if !take(inout p, k_comma()) && kind(in p) != k_r_paren() {
+                    return Option::None;
+                }
+            }
+        }
+        for prior in sum.first..table.cases.len() {
+            if table.cases.try_get(prior)?.symbol == symbol {
+                return Option::None;
+            }
+        }
+        table.cases.push(WordCase { symbol, start, end: table.text.len(), fields });
+        sum.variants = sum.variants +% 1;
+        if fields > sum.slots {
+            sum.slots = fields;
+        }
+        if !take(inout p, k_comma()) && kind(in p) != k_r_brace() {
+            return Option::None;
+        }
+    }
+    if sum.variants == 0 {
+        Option::None
+    } else {
+        Option::Some(sum)
+    }
+}
+
+// Step over the declaration of one of these enums, which a word function's
+// projection declares for itself. A name declared twice is left to be refused.
+pub fn consume_declaration(inout p: Parser, in src: Slice[u8]) -> bool {
+    let saved = p.pos;
+    let end = p.last_end;
+    let public = take_word(inout p, in src, in PUBLIC_MODE);
+    let start = w32(in p.tokens.start, p.pos);
+    for index in 0..p.sums.sums.len() {
+        let Option::Some(sum) = p.sums.sums.try_get(index) else {
+            break;
+        };
+        if sum.declared_from == start && named(in p.sums, sum.symbol) != Option::None {
+            while kind(in p) != k_eof() && w32(in p.tokens.start, p.pos) < sum.declared_to {
+                advance(inout p);
+            }
+            return true;
+        }
+    }
+    p.pos = saved;
+    p.last_end = end;
+    false
+}
+
+// The top-level `copy enum` declarations of the file which are sums of words.
+pub fn discover(inout p: Parser, in src: Slice[u8]) -> WordSums {
+    let mut table = empty();
+    let saved = p.pos;
+    let saved_end = p.last_end;
+    p.pos = 0;
+    while trivia_kind(kind(in p)) {
+        advance(inout p);
+    }
+    let mut depth = 0u64;
+    while kind(in p) != k_eof() {
+        if depth == 0 && spells(in p, in src, in COPY_MODE) {
+            let declared_from = w32(in p.tokens.start, p.pos);
+            advance(inout p);
+            if take(inout p, k_enum()) && kind(in p) == k_upper() {
+                let symbol = token_sym(in p.tokens, p.pos);
+                let start = table.text.len();
+                append_token(in p, in src, inout table.text);
+                advance(inout p);
+                let head = WordSum {
+                    symbol,
+                    declared_from,
+                    declared_to: declared_from,
+                    start,
+                    end: table.text.len(),
+                    first: table.cases.len(),
+                    variants: 0,
+                    slots: 0,
+                    width: 0,
+                    signed: false,
+                };
+                let entry = p.pos;
+                let end = p.last_end;
+                if let Option::Some(parsed) = variants(inout p, in src, inout table, head) {
+                    let mut sum = parsed;
+                    sum.declared_to = p.last_end;
+                    table.sums.push(sum);
+                    continue;
+                }
+                p.pos = entry;
+                p.last_end = end;
+            }
+            continue;
+        }
+        let token = kind(in p);
+        if token == k_l_brace() {
+            depth = depth +% 1;
+        } else if token == @vesper/front::kinds::k_r_brace() && depth != 0 {
+            depth = depth -% 1;
+        }
+        advance(inout p);
+    }
+    p.pos = saved;
+    p.last_end = saved_end;
+    table
+}

@@ -156,14 +156,14 @@ pub fn signed_type_width(in names: Names, symbol: u32) -> u64 {
     }
 }
 
-fn word_signed(in text: Slice[u8]) -> bool {
+pub fn word_signed(in text: Slice[u8]) -> bool {
     text.eq(in SIGNED_BYTE_TYPE.as_bytes())
         || text.eq(in SIGNED_HALF_TYPE.as_bytes())
         || text.eq(in SIGNED_SINGLE_TYPE.as_bytes())
         || text.eq(in SIGNED_DOUBLE_TYPE.as_bytes())
 }
 
-fn word_width(in text: Slice[u8]) -> u64 {
+pub fn word_width(in text: Slice[u8]) -> u64 {
     if text.eq(in BYTE_TYPE.as_bytes()) || text.eq(in SIGNED_BYTE_TYPE.as_bytes()) {
         BYTE_BITS
     } else if text.eq(in HALF_TYPE.as_bytes()) || text.eq(in SIGNED_HALF_TYPE.as_bytes()) {
@@ -320,7 +320,18 @@ copy struct WordType {
     signed: bool,
 }
 
-fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
+// The word type of the enum spelled at token `at`: that of its payloads, with
+// width 0 where no variant has one.
+fn enum_word(in p: Parser, at: u64) -> Option[WordType] {
+    if p.tokens.kind.try_get(at) != Option::Some(@vesper/front::kinds::k_upper()) {
+        return Option::None;
+    }
+    let index = self::word_enum::named(in p.sums, token_sym(in p.tokens, at))?;
+    let sum = self::word_enum::at(in p.sums, index)?;
+    Option::Some(WordType { width: sum.width, signed: sum.signed })
+}
+
+fn signature_word(in p: Parser, in src: Slice[u8], proof: bool) -> WordType {
     let missing = WordType { width: 0, signed: false };
     let mut colon = false;
     let mut sequence = false;
@@ -330,8 +341,11 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
     let mut has_contract = false;
     // The signature returns nothing: no arrow, or `-> Unit`.
     let mut unit = true;
-    // An Option parameter is read only where a contract states something of it.
+    // An Option or enum parameter is read only where a contract states
+    // something of it.
     let mut optional = false;
+    // A parameter of an enum without payloads has no word type of its own.
+    let mut bare = false;
     let mut stated = false;
     let mut i = p.pos;
     while i < p.tokens.kind.len() {
@@ -373,12 +387,20 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
             }
             if k == k_arrow() && width == 0 {
                 let close = preceding(in p.tokens, i);
-                if close < i
-                    && p.tokens.kind.try_get(close) == Option::Some(k_r_paren())
-                    && p.tokens.kind.try_get(preceding(in p.tokens, close))
-                        == Option::Some(k_l_paren())
+                if bare
+                    || close < i
+                        && p.tokens.kind.try_get(close) == Option::Some(k_r_paren())
+                        && p.tokens.kind.try_get(preceding(in p.tokens, close))
+                            == Option::Some(k_l_paren())
                 {
-                    zero_arg_result = return_word(in p.tokens, in src, i);
+                    zero_arg_result = match enum_word(in p, following(in p.tokens, i)) {
+                        Option::Some(ty) => if !proof && ty.width == 0 {
+                            WordType { width: DOUBLE_BITS, signed: false }
+                        } else {
+                            ty
+                        },
+                        Option::None => return_word(in p.tokens, in src, i),
+                    };
                 }
             }
             if zero_arg_result.width != 0
@@ -403,7 +425,7 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
                     at = following(in p.tokens, following(in p.tokens, i));
                 }
                 let spelling = src[w32(in p.tokens.start, at)..token_end(in p.tokens, at)];
-                let next = if spelling.eq(in self::slice_word::SLICE.as_bytes())
+                let mut next = if spelling.eq(in self::slice_word::SLICE.as_bytes())
                     || spelling.eq(in self::slice_word::CHUNK_SEQ.as_bytes())
                 {
                     sequence = true;
@@ -411,12 +433,24 @@ fn signature_word(in p: Parser, in src: Slice[u8]) -> WordType {
                 } else {
                     word_width(in spelling)
                 };
-                let sign = word_signed(in spelling);
-                if next == 0 || (width != 0 && (next != width || sign != signed)) {
-                    return missing;
+                let mut sign = word_signed(in spelling);
+                let mut payloadless = false;
+                if next == 0 && !proof {
+                    if let Option::Some(ty) = enum_word(in p, at) {
+                        optional = true;
+                        payloadless = ty.width == 0;
+                        bare = bare || payloadless;
+                        next = ty.width;
+                        sign = ty.signed;
+                    }
                 }
-                width = next;
-                signed = sign;
+                if !payloadless {
+                    if next == 0 || (width != 0 && (next != width || sign != signed)) {
+                        return missing;
+                    }
+                    width = next;
+                    signed = sign;
+                }
             }
             colon = k == k_colon();
         }
@@ -458,8 +492,8 @@ fn state_word(in tokens: @vesper/front::Tokens, in src: Slice[u8], open: u64) ->
     WordType { width: DOUBLE_BITS, signed: false }
 }
 
-pub fn signature_width(in p: Parser, in src: Slice[u8]) -> u64 {
-    signature_word(in p, in src).width
+pub fn signature_width(in p: Parser, in src: Slice[u8], proof: bool) -> u64 {
+    signature_word(in p, in src, proof).width
 }
 
 pub fn take_type(inout p: Parser, in src: Slice[u8], width: u64, signed: bool) -> bool {
@@ -713,10 +747,40 @@ pub struct WordGraph {
     falsity: u64,
     result_bits: ChunkSeq[u64],
     bound_index: u64,
-    payload_name: Option[u32],
+    // The names a contract arm binds, and their words in the same order.
+    payload_names: ChunkSeq[u32],
     payload_bits: ChunkSeq[u64],
     bound_guard: u64,
     allow_result: bool,
+}
+
+// What the enum parameter of ordinal `ordinal` is assumed to hold.
+fn canonical_parameter(
+    in p: Parser,
+    inout w.{falsity, g, width}: WordGraph,
+    ordinal: u64,
+) -> Option[u64] {
+    let sum = self::word_enum::at(in p.sums, p.param_sums.try_get(ordinal)?)?;
+    let mut seen = 0u64;
+    for index in 0..p.params.len() {
+        if (p.sum_params & wrapping_shl_u64(1, wrapping_u32(index))) == 0 {
+            continue;
+        }
+        if seen == ordinal {
+            let wires = self::word_enum::parameter_wires(
+                in p.sums,
+                in p.param_sums.as_slice(),
+                ordinal,
+                index,
+                p.params.len(),
+                p.option_params,
+                w.width,
+            )?;
+            return self::word_enum::canonical(inout w.g, in p.sums, sum, in wires, w.falsity);
+        }
+        seen = seen +% 1;
+    }
+    Option::None
 }
 
 fn cached_signed_product(
@@ -774,16 +838,26 @@ fn expression(
                 break;
             }
         }
-        if w.payload_name == Option::Some(sym) {
+        let mut bound = w.payload_names.len();
+        for i in 0..w.payload_names.len() {
+            if w.payload_names.try_get(i) == Option::Some(sym) {
+                bound = i;
+                break;
+            }
+        }
+        if bound < w.payload_names.len() {
             advance(inout p);
-            a.extend(in w.payload_bits.as_slice());
+            for b in (bound *% w.width)..((bound +% 1) *% w.width) {
+                a.push(w.payload_bits.try_get(b)?);
+            }
         } else if index < p.params.len()
-            && (p.option_params & wrapping_shl_u64(1, wrapping_u32(index))) != 0
+            && ((p.option_params | p.sum_params) & wrapping_shl_u64(1, wrapping_u32(index))) != 0
         {
-            // An Option parameter is read only by a `match` on it.
+            // An Option or enum parameter is read only by a `match` on it.
             return Option::None;
         } else if w.allow_result
             && !p.option_result
+            && p.sum_result == Option::None
             && !p.unit_result
             && take_word(inout p, in src, in RESULT_NAME)
         {
@@ -1350,7 +1424,7 @@ fn fresh_graph(width: u64, bits: u64, signed: bool, induction: bool) -> Option[W
         falsity,
         result_bits: ChunkSeq::new[u64](),
         bound_index: bits,
-        payload_name: Option::None,
+        payload_names: ChunkSeq::new[u32](),
         payload_bits: ChunkSeq::new[u64](),
         bound_guard: opposite(falsity),
         allow_result: false,
@@ -1627,7 +1701,7 @@ fn verify_with_joins(
         p.pos
     };
     let name_start = w32(in p.tokens.start, following(in p.tokens, declaration));
-    let signed = signature_word(in p, in src).signed;
+    let signed = signature_word(in p, in src, proof).signed;
     let Option::Some(name) = typed_signature(inout p, in src, proof, false, width, signed) else {
         return (String::new(), invalid);
     };
@@ -1639,8 +1713,20 @@ fn verify_with_joins(
         p.word_result_width
     };
     let mut bits = width *% p.params.len();
-    // The tag of each Option parameter follows the parameter words.
+    // The tag of each Option parameter follows the parameter words, and then
+    // the bits of each enum parameter.
     bits = bits +% self::word_option::count(p.option_params);
+    let enum_params = p.param_sums.len();
+    bits = match self::word_enum::preceding_bits(
+        in p.sums,
+        in p.param_sums.as_slice(),
+        enum_params,
+        width,
+    ) {
+        Option::Some(v) => bits +% v,
+        Option::None => return (name, invalid),
+    };
+    let enumerated = enum_params != 0 || p.sum_result != Option::None;
     let mut slice_params: u64 = 0;
     for i in 0..p.sequence_params.len() {
         if p.sequence_params.try_get(i) == Option::Some(true) {
@@ -1653,7 +1739,7 @@ fn verify_with_joins(
     {
         return (name, invalid);
     }
-    if p.option_params != 0 && (slice_params != 0 || proof) {
+    if (p.option_params != 0 || enumerated) && (slice_params != 0 || proof) {
         return (name, invalid);
     }
     if p.mixed_word_result
@@ -1811,7 +1897,7 @@ fn verify_with_joins(
         }
         let reads = self::word_memory::demand(in p, clauses_at, p.pos);
         let has_loop = !loops.is_empty();
-        if has_loop && p.option_params != 0 {
+        if has_loop && (p.option_params != 0 || enumerated) {
             return (name, invalid);
         }
         if loops.len() == 1 {
@@ -1887,6 +1973,17 @@ fn verify_with_joins(
                 after_body,
             );
         }
+        let mut spelled = take_vector[u8](inout p.work.bytes);
+        spelled.extend(in projected_declarations.as_slice());
+        spelled.extend(in erased[function_start..type_end]);
+        spelled.extend(in erased[body_byte..end_byte]);
+        self::word_enum::declare(
+            in p.sums,
+            in src,
+            in spelled.as_slice(),
+            inout projected_declarations,
+        );
+        return_vector[u8](inout p.work.bytes, sink spelled);
         let Option::Some(source) = self::word_effects::projection(
             in projected_declarations.as_slice(),
             in erased[function_start..type_end],
@@ -1916,6 +2013,12 @@ fn verify_with_joins(
             dump_program(in lowered.program, in lowered.ctx.types, in lowered.ctx.names, inout ir);
             bind_program(inout receipts, in ir.as_slice());
         }
+        let enums = self::word_enum::named_signature(
+            in p.sums,
+            p.sum_params,
+            in p.param_sums.as_slice(),
+            p.sum_result,
+        );
         outcomes = match self::place_word::return_paths(
             in lowered,
             in name.as_str(),
@@ -1933,6 +2036,7 @@ fn verify_with_joins(
             in p.sequence_params,
             p.chunk_sequence_params,
             p.option_params,
+            sink enums,
             inout slice_joins,
             sink mutable_bindings,
             sink loops,
@@ -1949,6 +2053,7 @@ fn verify_with_joins(
             && !signed
             && !p.option_result
             && p.option_params == 0
+            && !enumerated
             && !p.unit_result
             && replayable_slices
             && w.g.inputs == (if w.bound_index == 0 { 1 } else { w.bound_index })
@@ -1963,6 +2068,16 @@ fn verify_with_joins(
     }
     let mut pre = opposite(falsity);
     let mut requirements = take_vector[u64](inout p.work.words);
+    for ordinal in 0..p.param_sums.len() {
+        let Option::Some(premise) = canonical_parameter(in p, inout w, ordinal) else {
+            return (name, invalid);
+        };
+        requirements.push(premise);
+        pre = match conjunction(inout w.g, pre, premise) {
+            Option::Some(v) => v,
+            Option::None => return (name, invalid),
+        };
+    }
     let mut sorted_roots = ChunkSeq::new[SortedUse]();
     let safety_count = goals.len();
     let mut post_sites = ChunkSeq::new[PostReplay]();

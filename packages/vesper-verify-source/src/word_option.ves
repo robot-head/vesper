@@ -1,7 +1,18 @@
 // A word payload followed by a discriminator represents an Option word in
 // the symbolic register file. Only checked constructors introduce a tag.
 use @vesper/check-data::types::TyKind;
-use @vesper/front::kinds::{k_and, k_comma, k_l_brace, k_l_paren, k_lower, k_r_brace, k_r_paren};
+use @vesper/front::kinds::{
+    k_and,
+    k_colon_colon,
+    k_comma,
+    k_fat_arrow,
+    k_l_brace,
+    k_l_paren,
+    k_lower,
+    k_r_brace,
+    k_r_paren,
+    k_upper,
+};
 use @vesper/front::lex::token_sym;
 use @vesper/place-ir::{InstRow, Tag};
 use @vesper/place-ir-lower::lower::L;
@@ -15,6 +26,7 @@ pub const NONE: Str = "None";
 pub const SOME_CTOR: Str = "Option::Some";
 pub const NONE_CTOR: Str = "Option::None";
 const PAYLOAD_FIELD: Str = "0";
+const WILDCARD: Str = "_";
 const EMPTY_WORDS: u64 = 2;
 const PAYLOAD_WORDS: u64 = 4;
 const FIELD_OFFSET: u64 = 2;
@@ -82,8 +94,9 @@ pub fn count(parameters: u64) -> u64 {
 fn scrutinee(
     inout p: Parser,
     in src: Slice[u8],
-    inout w.{allow_result, payload_bits, result_bits, width}: WordGraph,
+    inout w.{allow_result, payload_bits, payload_names, result_bits, width}: WordGraph,
 ) -> Option[u64] {
+    w.payload_names.truncate(0);
     w.payload_bits.truncate(0);
     if take_word(inout p, in src, in RESULT_NAME) {
         if !w.allow_result || !p.option_result {
@@ -112,16 +125,240 @@ fn scrutinee(
     Option::None
 }
 
-// `match value { Option::Some(y) => ..., Option::None => ... }` in a contract.
+// The enum and the bits a `match` in a contract reads, when they are those of
+// a returned value or a parameter of an enum.
+fn enum_scrutinee(
+    inout p: Parser,
+    in src: Slice[u8],
+    in w: WordGraph,
+) -> Option[(u64, ChunkSeq[u64])] {
+    if p.sum_result != Option::None
+        && w.allow_result
+        && take_word(inout p, in src, in RESULT_NAME)
+    {
+        let mut bits = ChunkSeq::new[u64]();
+        bits.extend(in w.result_bits.as_slice());
+        return Option::Some((p.sum_result?, bits));
+    }
+    if kind(in p) != k_lower() {
+        return Option::None;
+    }
+    let symbol = token_sym(in p.tokens, p.pos);
+    let mut ordinal = 0u64;
+    for index in 0..p.params.len() {
+        if (p.sum_params & wrapping_shl_u64(1, wrapping_u32(index))) == 0 {
+            continue;
+        }
+        if p.params.try_get(index) == Option::Some(symbol) {
+            advance(inout p);
+            let enumeration = p.param_sums.try_get(ordinal)?;
+            let bits = self::word_enum::parameter_wires(
+                in p.sums,
+                in p.param_sums.as_slice(),
+                ordinal,
+                index,
+                p.params.len(),
+                p.option_params,
+                w.width,
+            )?;
+            return Option::Some((enumeration, bits));
+        }
+        ordinal = ordinal +% 1;
+    }
+    Option::None
+}
+
+// The conjunction of the properties after an arm's `=>`, added to `all` as
+// holding wherever the arm's `guard` does.
+fn arm_properties(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout w: WordGraph,
+    guard: u64,
+    all: u64,
+) -> Option[u64] {
+    let returning = w.bound_guard;
+    let mut holds = all;
+    w.bound_guard = match conjunction(inout w.g, returning, guard) {
+        Option::Some(v) => v,
+        Option::None => return Option::None,
+    };
+    loop {
+        let property = if w.payload_names.is_empty()
+            && self::boolean_contract::spells(in p, in src, in self::integer_binders::UNIVERSAL)
+        {
+            let locals = ChunkSeq::new[u32]();
+            let current = ChunkSeq::new[u64]();
+            let Option::Some(clause) = self::quantified_read::parse(
+                inout p,
+                in src,
+                in locals,
+            ) else {
+                return Option::None;
+            };
+            match self::quantified_read::formula(
+                inout w.g,
+                inout w.memory,
+                clause,
+                in current,
+                w.width,
+                w.falsity,
+                w.bound_index,
+            ) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        } else if take_word(inout p, in src, in "true") {
+            opposite(w.falsity)
+        } else if take_word(inout p, in src, in "false") {
+            w.falsity
+        } else {
+            match comparison(inout p, in src, inout w) {
+                Option::Some(v) => v,
+                Option::None => return Option::None,
+            }
+        };
+        let Option::Some(bad) = conjunction(inout w.g, guard, opposite(property)) else {
+            return Option::None;
+        };
+        holds = match conjunction(inout w.g, holds, opposite(bad)) {
+            Option::Some(v) => v,
+            Option::None => return Option::None,
+        };
+        if !take(inout p, k_and()) {
+            break;
+        }
+    }
+    w.payload_names.truncate(0);
+    w.payload_bits.truncate(0);
+    w.bound_guard = returning;
+    Option::Some(holds)
+}
+
+// `(a, _)`: the names an arm gives the fields of the variant it matches.
+fn arm_binders(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout w.{payload_bits, payload_names}: WordGraph,
+    fields: u64,
+    width: u64,
+    in value: Slice[u64],
+) -> bool {
+    if fields == 0 {
+        return true;
+    }
+    if !take(inout p, k_l_paren()) {
+        return false;
+    }
+    for field in 0..fields {
+        if field != 0 && !take(inout p, k_comma()) {
+            return false;
+        }
+        if take_word(inout p, in src, in WILDCARD) {
+            continue;
+        }
+        if kind(in p) != k_lower() {
+            return false;
+        }
+        let name = token_sym(in p.tokens, p.pos);
+        for prior in w.payload_names {
+            if prior == name {
+                return false;
+            }
+        }
+        w.payload_names.push(name);
+        w.payload_bits.extend(in value[(field *% width)..((field +% 1) *% width)]);
+        advance(inout p);
+    }
+    let trailing = take(inout p, k_comma());
+    take(inout p, k_r_paren())
+}
+
+// The arms of a contract's `match` on an enum: each variant once, or `_` last
+// for the ones not yet matched.
+fn enum_arms(
+    inout p: Parser,
+    in src: Slice[u8],
+    inout w: WordGraph,
+    enumeration: u64,
+    in value: Slice[u64],
+) -> Option[u64] {
+    let sum = self::word_enum::at(in p.sums, enumeration)?;
+    let tags = sum.slots *% sum.width;
+    if !take(inout p, k_l_brace()) || value.len() != self::word_enum::bits(sum, w.width) {
+        return Option::None;
+    }
+    let mut matched = ChunkSeq::new[bool]();
+    matched.resize(sum.variants, false);
+    let mut remaining = sum.variants;
+    let mut all = opposite(w.falsity);
+    while remaining != 0 {
+        let guard = if take_word(inout p, in src, in WILDCARD) {
+            let mut none = opposite(w.falsity);
+            for index in 0..sum.variants {
+                if matched.try_get(index) == Option::Some(true) {
+                    let tag = value.try_get(tags +% index)?;
+                    none = conjunction(inout w.g, none, opposite(tag))?;
+                }
+            }
+            remaining = 0;
+            none
+        } else {
+            if kind(in p) != k_upper() || token_sym(in p.tokens, p.pos) != sum.symbol {
+                return Option::None;
+            }
+            advance(inout p);
+            if !take(inout p, k_colon_colon()) || kind(in p) != k_upper() {
+                return Option::None;
+            }
+            let index = self::word_enum::variant(in p.sums, sum, token_sym(in p.tokens, p.pos))?;
+            advance(inout p);
+            if matched.try_get(index) != Option::Some(false) || !matched.try_set(index, true) {
+                return Option::None;
+            }
+            remaining = remaining -% 1;
+            let case = self::word_enum::case_at(in p.sums, sum.first +% index)?;
+            if !arm_binders(inout p, in src, inout w, case.fields, sum.width, in value) {
+                return Option::None;
+            }
+            value.try_get(tags +% index)?
+        };
+        if !take(inout p, k_fat_arrow()) {
+            return Option::None;
+        }
+        all = arm_properties(inout p, in src, inout w, guard, all)?;
+        if !take(inout p, k_comma()) && remaining != 0 {
+            return Option::None;
+        }
+    }
+    if take(inout p, k_r_brace()) {
+        Option::Some(all)
+    } else {
+        Option::None
+    }
+}
+
+// `match value { Option::Some(y) => ..., Option::None => ... }` in a contract,
+// or a `match` on an enum.
 pub fn match_clause(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> Option[u64] {
     if !take(inout p, @vesper/front::kinds::k_match()) {
         return Option::None;
     }
+    let saved = p.pos;
+    let end = p.last_end;
+    if let Option::Some((enumeration, value)) = enum_scrutinee(inout p, in src, in w) {
+        return enum_arms(inout p, in src, inout w, enumeration, in value.as_slice());
+    }
+    p.pos = saved;
+    p.last_end = end;
     let tag = scrutinee(inout p, in src, inout w)?;
     if !take(inout p, k_l_brace()) {
         return Option::None;
     }
-    let returning = w.bound_guard;
+    // `scrutinee` leaves the payload, which only a `Some` arm names.
+    let mut payload = ChunkSeq::new[u64]();
+    payload.extend(in w.payload_bits.as_slice());
+    w.payload_bits.truncate(0);
     let mut some = false;
     let mut none = false;
     let mut all = opposite(w.falsity);
@@ -129,16 +366,15 @@ pub fn match_clause(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> O
         if some && none {
             break;
         }
-        if !take_word(inout p, in src, in OPTION)
-            || !take(inout p, @vesper/front::kinds::k_colon_colon())
-        {
+        if !take_word(inout p, in src, in OPTION) || !take(inout p, k_colon_colon()) {
             return Option::None;
         }
         let guard = if !some && take_word(inout p, in src, in SOME) {
             if !take(inout p, k_l_paren()) || kind(in p) != k_lower() {
                 return Option::None;
             }
-            w.payload_name = Option::Some(token_sym(in p.tokens, p.pos));
+            w.payload_names.push(token_sym(in p.tokens, p.pos));
+            w.payload_bits.extend(in payload.as_slice());
             advance(inout p);
             if !take(inout p, k_r_paren()) {
                 return Option::None;
@@ -151,61 +387,10 @@ pub fn match_clause(inout p: Parser, in src: Slice[u8], inout w: WordGraph) -> O
         } else {
             return Option::None;
         };
-        if !take(inout p, @vesper/front::kinds::k_fat_arrow()) {
+        if !take(inout p, k_fat_arrow()) {
             return Option::None;
         }
-        w.bound_guard = match conjunction(inout w.g, returning, guard) {
-            Option::Some(v) => v,
-            Option::None => return Option::None,
-        };
-        loop {
-            let property = if w.payload_name == Option::None
-                && self::boolean_contract::spells(in p, in src, in self::integer_binders::UNIVERSAL)
-            {
-                let locals = ChunkSeq::new[u32]();
-                let current = ChunkSeq::new[u64]();
-                let Option::Some(clause) = self::quantified_read::parse(
-                    inout p,
-                    in src,
-                    in locals,
-                ) else {
-                    return Option::None;
-                };
-                match self::quantified_read::formula(
-                    inout w.g,
-                    inout w.memory,
-                    clause,
-                    in current,
-                    w.width,
-                    w.falsity,
-                    w.bound_index,
-                ) {
-                    Option::Some(v) => v,
-                    Option::None => return Option::None,
-                }
-            } else if take_word(inout p, in src, in "true") {
-                opposite(w.falsity)
-            } else if take_word(inout p, in src, in "false") {
-                w.falsity
-            } else {
-                match comparison(inout p, in src, inout w) {
-                    Option::Some(v) => v,
-                    Option::None => return Option::None,
-                }
-            };
-            let Option::Some(bad) = conjunction(inout w.g, guard, opposite(property)) else {
-                return Option::None;
-            };
-            all = match conjunction(inout w.g, all, opposite(bad)) {
-                Option::Some(v) => v,
-                Option::None => return Option::None,
-            };
-            if !take(inout p, k_and()) {
-                break;
-            }
-        }
-        w.payload_name = Option::None;
-        w.bound_guard = returning;
+        all = arm_properties(inout p, in src, inout w, guard, all)?;
         if !take(inout p, k_comma()) && !(some && none) {
             return Option::None;
         }
