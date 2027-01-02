@@ -30,6 +30,29 @@ and pending prefix rollback by the actual product routines. The fresh
 producer's recursive full-state theorem and arbitrary field summary
 correctness are not established.
 
+The finite field-name scan follows the actual field_decl generated loop
+and its selected read-only row and refinement-query results at precise
+residual fuel. The terminal classification checks zero matching refinements
+before distinguishing one matching field from an ambiguous name. The
+`FieldNameModel` list count/last-field lemmas describe the finite accumulator
+separately; a complete arbitrary source interner-to-scan correspondence is
+not established. `BoxCheckPartJoin` proves the actual boxed check preserves
+the same protected projection, including its full recursive check callback.
+
+`FreshFieldBind` distinguishes actual full-state child calls from the
+restricted ctx/wires tag response. `FreshMulti` gives the actual
+predecessor-fuel Option, Result (both recursive child states), and ordinary
+child successor obligations. These individual obligations use their
+predecessor family theorems as explicit premises, not a completed proof of
+arbitrary recursive fresh_typed. For admitted ordinary row traces with
+actual child responses, append-only arena prefix, pending prefix and custody
+premises, `FreshOrdinaryLoop` derives the actual next source state and
+ordered pending rows. `FreshOrdinaryTerminal` replays the actual projected
+make_product publication and failed-child pending rollback, preserving
+original pending rows and retaining earlier child allocations. The
+complete arbitrary field-assumption and special fresh producer families
+remain separate obligations.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -127,6 +150,19 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `CheckCommonSteps7.lean`
 - `CheckCommonJoin.lean`
 - `FreshPublish.lean`
+- `FieldScanCuts.lean`
+- `FieldScanTrace.lean`
+- `FieldScanTerminal.lean`
+- `FieldNameModel.lean`
+- `FreshFieldBind.lean`
+- `FreshMulti.lean`
+- `FreshOrdinaryLoop.lean`
+- `FreshOrdinaryTerminal.lean`
+- `BoxCheckPartSpec.lean`
+- `BoxCheckPartSteps0.lean`
+- `BoxCheckPartSteps1.lean`
+- `BoxCheckPartSteps2.lean`
+- `BoxCheckPartJoin.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
