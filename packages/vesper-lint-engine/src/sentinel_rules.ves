@@ -531,6 +531,9 @@ fn absence_value(
     if names_measure(in name) && !is_extreme(in ast, value) && !fills_type(in ast, ty, value) {
         return;
     }
+    if is_code(in ast, ty, value, in name) {
+        return;
+    }
     // An integer by its declared type, or by what an untyped one is given.
     if reserved_of(in ast, ty).is_none() && !is_integer_value(in ast, value) {
         return;
@@ -538,6 +541,101 @@ fn absence_value(
     let e = expr_at(in ast, value);
     let (from, to) = (widen_u64(e.start), widen_u64(e.end));
     add_finding(inout r#out, ADHOC_SENTINEL, fi, from, to, VARIANT_DECLARED);
+}
+
+// Whether the constant `name` is one code of a family, as `ORDER_NONE` is
+// beside `ORDER_RELAXED`: other codes of its type start with its first word,
+// and its value is no greater than their count, so the numbers run together.
+fn is_code(in ast: Ast, ty: u32, value: u32, in name: Slice[u8]) -> bool {
+    if is_extreme(in ast, value) || fills_type(in ast, ty, value) {
+        return false;
+    }
+    let Option::Some(number) = small_number(in ast, value) else {
+        return false;
+    };
+    let from = words_from(in name);
+    let mut end = from;
+    while end < name.len() && name.try_get(end) != Option::Some(ASCII_UNDERSCORE) {
+        end = end +% 1;
+    }
+    // A name that starts with its absence word, as `NO_PARENT` does, has no
+    // family to belong to.
+    if end == name.len() || spells_absence(in name, from, without_digits(in name, from, end)) {
+        return false;
+    }
+    // The family's first word and the `_` after it.
+    let length = (end +% 1) -% from;
+    let mut declared: u64 = 0;
+    for i in 0..ast.constants.len() {
+        if let Option::Some(other) = ast.constants.try_get(i) {
+            let spelled = lint_name_bytes(in ast, other.name);
+            if same_type(in ast, ty, other.ty)
+                && is_sibling(in spelled.as_slice(), in name, from, length)
+                && is_integer_value(in ast, other.initializer)
+            {
+                declared = declared +% 1;
+            }
+        }
+    }
+    let mut bound: u64 = 0;
+    for i in 0..ast.fns.len() {
+        let f = lint_fn_node(in ast, wrapping_u32(i));
+        if f.body == none() || !same_type(in ast, ty, f.result) {
+            continue;
+        }
+        let spelled = lint_name_bytes(in ast, f.name);
+        if is_constant(in spelled.as_slice())
+            && is_sibling(in spelled.as_slice(), in name, from, length)
+            && is_integer_value(in ast, constant_value(in ast, f.body))
+        {
+            bound = bound +% 1;
+        }
+    }
+    // A lone file holds its constants in one list, a package graph in the other.
+    let count = if declared > bound { declared } else { bound };
+    count != 0 && number <= count
+}
+
+// The value of `id` when it is a written integer that is not negative.
+fn small_number(in ast: Ast, id: u32) -> Option[u64] {
+    let e = expr_at(in ast, untyped_literal(in ast, id));
+    if e.kind != EX_LITERAL {
+        return Option::None;
+    }
+    let lit = lit_at(in ast, e.a);
+    if lit.kind != LIT_INT || lit.hi != 0 || lit.neg {
+        return Option::None;
+    }
+    Option::Some(lit.bits)
+}
+
+// Whether `sibling` starts with the `length` bytes of `name` at `from`, and is
+// not itself named for an absence or a limit.
+fn is_sibling(in sibling: Slice[u8], in name: Slice[u8], from: u64, length: u64) -> bool {
+    let start = words_from(in sibling);
+    for i in 0..length {
+        if sibling.try_get(start +% i) != name.try_get(from +% i) {
+            return false;
+        }
+    }
+    !has_word(in sibling, WORDS_ABSENCE) && !has_word(in sibling, WORDS_MAXIMUM)
+}
+
+fn spells_absence(in name: Slice[u8], start: u64, end: u64) -> bool {
+    spells_word(in name, start, end, in NO_WORD.as_bytes())
+        || spells_word(in name, start, end, in NONE_WORD.as_bytes())
+        || spells_word(in name, start, end, in NIL_WORD.as_bytes())
+        || spells_word(in name, start, end, in MISSING_WORD.as_bytes())
+        || spells_word(in name, start, end, in ABSENT_WORD.as_bytes())
+        || spells_word(in name, start, end, in UNSET_WORD.as_bytes())
+}
+
+fn same_type(in ast: Ast, left: u32, right: u32) -> bool {
+    if left == none() || right == none() {
+        return left == right;
+    }
+    let (a, b) = (type_at(in ast, left), type_at(in ast, right));
+    a.kind == TYPE_NAMED && b.kind == TYPE_NAMED && a.a == b.a
 }
 
 // The same for a function of no arguments that answers an integer.
