@@ -3,7 +3,6 @@
 // Preserves surviving DOM node identities, active keyboard focus, and scroll state.
 
 use @vesper-std/collections::flat_table::{FlatTable, flat_table_new};
-use self::codes::SLOT_NONE;
 
 pub const KEYED_OP_REMOVE: u8 = 1;
 pub const KEYED_OP_INSERT: u8 = 2;
@@ -20,7 +19,8 @@ pub copy struct KeyedEdit {
     pub kind: u8,
     pub key: u64,
     pub slot: u32,
-    pub anchor_slot: u32,
+    // The slot to insert before; a move without one appends.
+    pub anchor_slot: Option[u32],
 }
 
 // Maps each key of `items[lo..hi]` to its first position, so that matching the
@@ -38,27 +38,23 @@ fn index_keys(in items: Slice[KeyedItem], lo: u64, hi: u64) -> FlatTable[u64, u6
 }
 
 // Patience-sorting binary search over `tails` (indices into `seq`), ignoring
-// unmounted sentinel entries (`SLOT_NONE`).
-pub fn compute_lis_mask(in seq: Slice[u32]) -> ChunkSeq[bool] {
+// the empty entries, which stand for unmounted items.
+pub fn compute_lis_mask(in seq: Slice[Option[u32]]) -> ChunkSeq[bool] {
     let n = seq.len();
     let mut keep = ChunkSeq::with_capacity[bool](n);
     keep.resize(n, false);
-    let mut predecessors = ChunkSeq::with_capacity[u32](n);
-    predecessors.resize(n, SLOT_NONE);
+    let mut predecessors = ChunkSeq::with_capacity[Option[u32]](n);
+    predecessors.resize(n, Option::None);
     let mut tails = ChunkSeq::new[u32]();
 
     for i in 0..n {
-        let cur_val = match seq.try_get(i) {
-            Option::Some(v) => v,
-            Option::None => SLOT_NONE,
-        };
-        if cur_val != SLOT_NONE {
+        if let Option::Some(cur_val) = seq.try_get(i).unwrap_or(Option::None) {
             let mut low: u64 = 0;
             let mut high = tails.len();
             while low < high {
                 let mid = low +% ((high -% low) / BISECT_DIVISOR);
                 let mid_pos = (tails.try_get(mid)).unwrap_or(0);
-                let mid_val = (seq.try_get(widen_u64(mid_pos))).unwrap_or(0);
+                let mid_val = seq.try_get(widen_u64(mid_pos)).unwrap_or(Option::None).unwrap_or(0);
                 if mid_val < cur_val {
                     low = mid +% 1;
                 } else {
@@ -67,14 +63,14 @@ pub fn compute_lis_mask(in seq: Slice[u32]) -> ChunkSeq[bool] {
             }
             if low > 0 {
                 if let Option::Some(prev_tail) = tails.try_get(low -% 1) {
-                    let _ = predecessors.try_set(i, prev_tail);
+                    let _ = predecessors.try_set(i, Option::Some(prev_tail));
                 }
             }
             if low == tails.len() {
                 tails.push(wrapping_u32(i));
             } else {
                 let lo_pos = (tails.try_get(low)).unwrap_or(0);
-                let lo_val = (seq.try_get(widen_u64(lo_pos))).unwrap_or(0);
+                let lo_val = seq.try_get(widen_u64(lo_pos)).unwrap_or(Option::None).unwrap_or(0);
                 if cur_val < lo_val {
                     let _ = tails.try_set(low, wrapping_u32(i));
                 }
@@ -83,10 +79,13 @@ pub fn compute_lis_mask(in seq: Slice[u32]) -> ChunkSeq[bool] {
     }
 
     if !tails.is_empty() {
-        let mut walk = (tails.try_get(tails.len() -% 1)).unwrap_or(SLOT_NONE);
-        while walk != SLOT_NONE {
-            let _ = keep.try_set(widen_u64(walk), true);
-            walk = (predecessors.try_get(widen_u64(walk))).unwrap_or(SLOT_NONE);
+        let mut walk = tails.try_get(tails.len() -% 1);
+        loop {
+            let Option::Some(at) = walk else {
+                break;
+            };
+            let _ = keep.try_set(widen_u64(at), true);
+            walk = predecessors.try_get(widen_u64(at)).unwrap_or(Option::None);
         }
     }
     keep
@@ -145,7 +144,7 @@ pub fn plan_keyed_edits(
                     kind: KEYED_OP_REMOVE,
                     key: old_it.key,
                     slot: old_it.slot,
-                    anchor_slot: SLOT_NONE,
+                    anchor_slot: Option::None,
                 });
             }
         }
@@ -157,8 +156,8 @@ pub fn plan_keyed_edits(
         return edits;
     }
 
-    // 2. Map new middle slots back to old indices (or SLOT_NONE for newly inserted keys).
-    let mut old_indices = ChunkSeq::with_capacity[u32](mid_len);
+    // 2. Map new middle slots back to old indices; newly inserted keys have none.
+    let mut old_indices = ChunkSeq::with_capacity[Option[u32]](mid_len);
     let mut resolved_slots = ChunkSeq::with_capacity[u32](mid_len);
     let old_positions = index_keys(in old_items, prefix, old_end);
     let mut ni = prefix;
@@ -166,7 +165,7 @@ pub fn plan_keyed_edits(
         if let Option::Some(new_it) = new_items.try_get(ni) {
             match old_positions.get(new_it.key) {
                 Option::Some(found_old) => {
-                    old_indices.push(wrapping_u32(found_old));
+                    old_indices.push(Option::Some(wrapping_u32(found_old)));
                     let kept_slot = match old_items.try_get(found_old) {
                         Option::Some(orig) => orig.slot,
                         Option::None => new_it.slot,
@@ -174,7 +173,7 @@ pub fn plan_keyed_edits(
                     resolved_slots.push(kept_slot);
                 },
                 Option::None => {
-                    old_indices.push(SLOT_NONE);
+                    old_indices.push(Option::None);
                     resolved_slots.push(new_it.slot);
                 },
             }
@@ -189,26 +188,25 @@ pub fn plan_keyed_edits(
     // had in the old list.
     let mut next_anchor = if new_end < new_len {
         match old_items.try_get(old_end) {
-            Option::Some(suffix_head) => suffix_head.slot,
-            Option::None => SLOT_NONE,
+            Option::Some(suffix_head) => Option::Some(suffix_head.slot),
+            Option::None => Option::None,
         }
     } else {
-        SLOT_NONE
+        Option::None
     };
 
     let mut rev = mid_len;
     while rev > 0 {
         let m_idx = rev -% 1;
         let new_pos = prefix +% m_idx;
-        let cur_item = match new_items.try_get(new_pos) {
-            Option::Some(it) => it,
-            Option::None => KeyedItem { key: 0, slot: SLOT_NONE },
+        let Option::Some(cur_item) = new_items.try_get(new_pos) else {
+            break;
         };
         let cur_slot = (resolved_slots.try_get(m_idx)).unwrap_or(cur_item.slot);
-        let old_pos = (old_indices.try_get(m_idx)).unwrap_or(SLOT_NONE);
+        let old_pos = old_indices.try_get(m_idx).unwrap_or(Option::None);
         let in_lis = (stationary.try_get(m_idx)).unwrap_or(false);
 
-        if old_pos == SLOT_NONE {
+        if old_pos.is_none() {
             edits.push(KeyedEdit {
                 kind: KEYED_OP_INSERT,
                 key: cur_item.key,
@@ -224,7 +222,7 @@ pub fn plan_keyed_edits(
             });
         }
 
-        next_anchor = cur_slot;
+        next_anchor = Option::Some(cur_slot);
         rev = rev -% 1;
     }
 
@@ -268,7 +266,10 @@ test {
         }
         match edits.try_get(0) {
             Option::Some(ed) =>
-                ed.kind == KEYED_OP_MOVE && ed.key == 40 && ed.slot == 4 && ed.anchor_slot == 1,
+                ed.kind == KEYED_OP_MOVE
+                    && ed.key == 40
+                    && ed.slot == 4
+                    && ed.anchor_slot == Option::Some(1),
             Option::None => false,
         }
     }
