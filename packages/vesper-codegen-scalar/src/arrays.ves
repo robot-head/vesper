@@ -203,21 +203,21 @@ impl Gen {
         inout ops: ChunkSeq[u64],
         inout extra: ChunkSeq[u64],
     ) -> bool {
-        let write_op = self.array_write_op(n32(self.program.op(add(i.a, WRITE_ASSIGN))));
-        if write_op == NONE64 {
+        let Option::Some(write_op) = self.array_write_op(n32(
+            self.program.op(add(i.a, WRITE_ASSIGN))
+        )) else {
             return false;
-        }
+        };
         let mut offsets = self.take_words();
         let mut local_ty: u32 = 0;
-        let k = self.array_written_place(
+        let Option::Some(k) = self.array_written_place(
             in h,
             n32(self.program.op(i.a)),
             inout offsets,
             inout local_ty,
-        );
-        if k == NONE64 {
+        ) else {
             return false;
-        }
+        };
         let f = self.program.function(self.fi);
         let pair = self.program.op(add(i.a, WRITE_VALUE));
         let at = self.table_def(f, pair);
@@ -300,7 +300,11 @@ impl Gen {
             return true;
         }
         if form == AW_OP {
-            let assign = self.array_write_assign(n32(self.program.op(add(i.a, WRITE_ASSIGN))));
+            let Option::Some(assign) = self.array_write_assign(n32(
+                self.program.op(add(i.a, WRITE_ASSIGN))
+            )) else {
+                return false;
+            };
             let mut tail = self.take_words();
             let wop = self.body_compound_op(in h, i, assign, elem_ty, value_ty, inout tail);
             extra.push(wop);
@@ -376,15 +380,18 @@ impl Gen {
             let op = n32(self.program.op(x.a));
             let a = self.array_literal(f, d, self.program.op(add(x.a, BINARY_LEFT)));
             let b = self.array_literal(f, d, self.program.op(add(x.a, BINARY_RIGHT)));
-            if op == self.ops.amp && ((a != NONE64 && a < len) || (b != NONE64 && b < len)) {
+            let a_below = match a {
+                Option::Some(mask) => mask < len,
+                Option::None => false,
+            };
+            let (b_below, b_divides) = match b {
+                Option::Some(value) => (value < len, value != 0 && value <= len),
+                Option::None => (false, false),
+            };
+            if op == self.ops.amp && (a_below || b_below) {
                 return INDEX_UNCHECKED;
             }
-            if op == self.ops.percent
-                && kind_unsigned(self.kind_of(x.ty))
-                && b != NONE64
-                && b != 0
-                && b <= len
-            {
+            if op == self.ops.percent && kind_unsigned(self.kind_of(x.ty)) && b_divides {
                 return INDEX_UNCHECKED;
             }
         }
@@ -425,21 +432,28 @@ impl Gen {
     }
 }
 
+// A struct field an element write's place goes through: its byte offset and
+// type.
+copy struct ArrayField {
+    offset: u64,
+    ty: u32,
+}
+
 impl Gen {
     // The local an element write's place names (`Op::Write`'s place, its
     // root and field names joined by dots, split as the walk splits it),
     // with the offsets of its path's fields appended to `offsets` and the
-    // place's type in `ty`; NONE64 for a place the plan cannot follow.
+    // place's type in `ty`; none for a place the plan cannot follow.
     fn array_written_place(
         inout self,
         in h: Header,
         place: u32,
         inout offsets: ChunkSeq[u64],
         inout ty: u32,
-    ) -> u64 {
+    ) -> Option[u64] {
         let total = self.ctx.names.size(place);
         let mut start: u64 = 0;
-        let mut k = NONE64;
+        let mut k: Option[u64] = Option::None;
         for j in 0..inc(total) {
             let is_end = j == total;
             if !is_end && self.ctx.names.byte(place, j) != PATH_DOT {
@@ -447,21 +461,21 @@ impl Gen {
             }
             let name = self.ctx.names.lookup_sub(place, start, j -% start);
             if name == NONE32 {
-                return NONE64;
+                return Option::None;
             }
-            if k == NONE64 {
-                k = self.body_local(in h, widen_u64(name));
-                if k == NONE64 {
-                    return NONE64;
+            if k.is_none() {
+                let local = self.body_local(in h, widen_u64(name));
+                if local == NONE64 {
+                    return Option::None;
                 }
-                ty = self.body_local_type(in h, k);
+                ty = self.body_local_type(in h, local);
+                k = Option::Some(local);
             } else {
-                let (offset, next) = self.array_field(ty, name);
-                if next == NONE32 {
-                    return NONE64;
-                }
-                offsets.push(offset);
-                ty = next;
+                let Option::Some(field) = self.array_field(ty, name) else {
+                    return Option::None;
+                };
+                offsets.push(field.offset);
+                ty = field.ty;
             }
             start = inc(j);
         }
@@ -469,12 +483,12 @@ impl Gen {
     }
 
     // The offset and type of field `name` of product type `ty`
-    // (`Layout::field`), or NONE32 for its type when it has none.
+    // (`Layout::field`), if it has one.
     fn array_field(
         inout self.{ctx.names, ctx.types, layouts, ctx.world},
         ty: u32,
         name: u32,
-    ) -> (u64, u32) {
+    ) -> Option[ArrayField] {
         let mark = self.layouts.mark();
         let d = default_type(inout self.ctx.types, ty);
         let l = layout_of(
@@ -484,13 +498,16 @@ impl Gen {
             in self.ctx.world,
             d,
         );
-        let mut found: (u64, u32) = (0, NONE32);
+        let mut found: Option[ArrayField] = Option::None;
         if l != NONE32 && self.layouts.node(l).kind == L_PRODUCT {
             let node = self.layouts.node(l);
             for fi in 0..widen_u64(node.n) {
                 let lf = self.layouts.lfield(add(widen_u64(node.a), fi));
                 if lf.name == name {
-                    found = (wrapping_u64(widen_i64(lf.offset)), lf.ty);
+                    found = Option::Some(ArrayField {
+                        offset: wrapping_u64(widen_i64(lf.offset)),
+                        ty: lf.ty,
+                    });
                 }
             }
         }
@@ -577,39 +594,41 @@ impl Gen {
     }
 
     // The value of value `id` when an integer literal in the block of the
-    // instruction at program index `at` defines it, else NONE64.
-    fn array_literal(in self, f: FnRow, at: u64, id: u64) -> u64 {
+    // instruction at program index `at` defines it.
+    fn array_literal(in self, f: FnRow, at: u64, id: u64) -> Option[u64] {
         let d = self.table_def(f, id);
         if d == NONE64 || !self.array_same_block(f, d, at) {
-            return NONE64;
+            return Option::None;
         }
         let x = self.program.inst(d);
         if x.op != Op::Const || self.program.op(x.a) != Lit::Int {
-            return NONE64;
+            return Option::None;
         }
-        self.program.op(inc(x.a))
+        Option::Some(self.program.op(inc(x.a)))
     }
 }
 
 impl Gen {
     // The arithmetic of an element write with operator `op`
     // (`arrays::WRITE_PREFIX` then `=` or a compound assignment): `AW_*`,
-    // or NONE64 for one the plan does not cover.
-    fn array_write_op(in self, op: u32) -> u64 {
+    // if the plan covers it.
+    fn array_write_op(in self, op: u32) -> Option[u64] {
         let ops_s = self.ops;
         if op == ops_s.array_assign {
-            return AW_STORE;
+            return Option::Some(AW_STORE);
         }
         if !self.array_prefixed(op) {
-            return NONE64;
+            return Option::None;
         }
-        let assign = self.array_write_assign(op);
+        let Option::Some(assign) = self.array_write_assign(op) else {
+            return Option::None;
+        };
         if assign == ops_s.plus_eq {
-            AW_ADD
+            Option::Some(AW_ADD)
         } else if assign == ops_s.minus_eq {
-            AW_SUB
+            Option::Some(AW_SUB)
         } else if assign == ops_s.star_eq {
-            AW_MUL
+            Option::Some(AW_MUL)
         } else if assign == ops_s.slash_eq
             || assign == ops_s.percent_eq
             || assign == ops_s.amp_eq
@@ -618,15 +637,15 @@ impl Gen {
             || assign == ops_s.shl_eq
             || assign == ops_s.shr_eq
         {
-            AW_OP
+            Option::Some(AW_OP)
         } else {
-            NONE64
+            Option::None
         }
     }
 
     // The assignment operator of a prefixed element write's operator `op`,
-    // NONE32 when it cannot be read.
-    fn array_write_assign(in self, op: u32) -> u32 {
+    // if it can be read.
+    fn array_write_assign(in self, op: u32) -> Option[u32] {
         let mut text: ChunkSeq[u8] = ChunkSeq::new[u8]();
         self.ctx.names.write(op, inout text);
         let mut prefix: ChunkSeq[u8] = ChunkSeq::new[u8]();
@@ -635,9 +654,14 @@ impl Gen {
         for k in prefix.len()..text.len() {
             match text.try_get(k) {
                 Option::Some(x) => rest.push(x),
-                Option::None => return NONE32,
+                Option::None => return Option::None,
             }
         }
-        self.ctx.names.lookup(in rest.as_slice())
+        let found = self.ctx.names.lookup(in rest.as_slice());
+        if found != NONE32 {
+            Option::Some(found)
+        } else {
+            Option::None
+        }
     }
 }

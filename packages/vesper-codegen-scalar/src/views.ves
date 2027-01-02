@@ -210,25 +210,23 @@ fn graph_views_from_rows_ids(
         r#out.push(nr);
         k = k +% VIEW_ROW_HEADER_WORDS;
         for _ in 0..nr {
-            let index = position(in ids, at64(in rows.as_slice(), k));
-            if index == NONE64 {
+            let Option::Some(index) = position(in ids, at64(in rows.as_slice(), k)) else {
                 return VIEW_UNMAPPED;
-            }
+            };
             r#out.push(index);
             k = k +% 1;
         }
         // A preheader view's root (#3132), named: its index among the
         // graph's locals, and its type for the fields below.
-        let mut ty = NONE32;
+        let mut ty: Option[u32] = Option::None;
         if (word & PREHEADER_VIEW) != 0 {
             let root = row_name(in rows, inout k);
             let sym = c.names.lookup(in root.as_slice());
-            let (local, local_ty) = local_of(in p, fi, sym);
-            if local == NONE64 {
+            let Option::Some(local) = local_of(in p, fi, sym) else {
                 return VIEW_UNMAPPED;
-            }
+            };
             let ok = r#out.try_set(word_at, word | PREHEADER_NAMED | widen_u64(sym));
-            ty = local_ty;
+            ty = local.ty;
         } else {
             ty = param_type(in p, fi, word & VIEW_PARAM_MASK);
         }
@@ -236,16 +234,15 @@ fn graph_views_from_rows_ids(
         // offset, from the root's type down (`Layout::field`).
         for _ in 0..steps {
             let name = row_name(in rows, inout k);
-            if ty == NONE32 {
+            let Option::Some(have) = ty else {
                 return VIEW_UNMAPPED;
-            }
+            };
             let sym = c.names.lookup(in name.as_slice());
-            let (off, next) = field_of_with(inout c, inout ls, ty, sym);
-            if off == NONE64 {
+            let Option::Some(field) = field_of_with(inout c, inout ls, have, sym) else {
                 return VIEW_UNMAPPED;
-            }
-            r#out.push(off);
-            ty = next;
+            };
+            r#out.push(field.offset);
+            ty = Option::Some(field.ty);
         }
         // A preheader view's block.
         if (word & PREHEADER_VIEW) != 0 {
@@ -338,30 +335,54 @@ pub fn graph_views(
     graph_views_from_rows(inout c, in p, fi, in rows, inout r#out)
 }
 
-// The byte offset and type of field `sym` of struct type `ty`, or NONE64.
+// A struct field a view reads through: its byte offset and type.
+copy struct ViewField {
+    offset: u64,
+    ty: u32,
+}
+
+// A header local a preheader view reads: its index and its type, if known.
+copy struct ViewLocal {
+    index: u64,
+    ty: Option[u32],
+}
+
+// A checker type word of a graph header, if it names a type.
+fn header_type(word: u32) -> Option[u32] {
+    if word != NONE32 {
+        Option::Some(word)
+    } else {
+        Option::None
+    }
+}
+
+// Field `sym` of struct type `ty`, if it has one.
 fn field_of_with(
     inout c.{names, types, world}: Ctx,
     inout ls: Layouts,
     ty: u32,
     sym: u32,
-) -> (u64, u32) {
+) -> Option[ViewField] {
     let d = default_type(inout c.types, ty);
     let l = layout_of(inout ls, inout c.types, inout c.names, in c.world, d);
     if l == NONE32 || ls.node(l).kind != L_PRODUCT {
-        return (NONE64, NONE32);
+        return Option::None;
     }
     let node = ls.node(l);
     for j in 0..widen_u64(node.n) {
         let lf = ls.lfield(widen_u64(node.a) +% j);
         if lf.name == sym {
-            return (wrapping_u64(widen_i64(lf.offset)), lf.ty);
+            return Option::Some(ViewField {
+                offset: wrapping_u64(widen_i64(lf.offset)),
+                ty: lf.ty,
+            });
         }
     }
-    (NONE64, NONE32)
+    Option::None
 }
 
-// The type of parameter `index` of graph `fi`, or NONE32.
-fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
+// The type of parameter `index` of graph `fi`, if the graph has one.
+fn param_type(in p: Program, fi: u64, index: u64) -> Option[u32] {
     let ops_s = p.ops.as_slice();
     let f = p.function(fi);
     let mut i = f.ha;
@@ -370,7 +391,7 @@ fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
         Option::None => 0,
     };
     if index >= np {
-        return NONE32;
+        return Option::None;
     }
     i = i +% HEADER_PARAM_COUNT_WORDS;
     for k in 0..np {
@@ -379,18 +400,18 @@ fn param_type(in p: Program, fi: u64, index: u64) -> u32 {
             Option::None => 0,
         };
         if k == index {
-            return wrapping_u32(
+            return header_type(wrapping_u32(
                 (
                     match ops_s.try_get((i +% HEADER_PARAM_TYPE_AT) +% nproj) {
                         Option::Some(val) => val,
                         Option::None => 0,
                     }
                 ),
-            );
+            ));
         }
         i = (i +% HEADER_PARAM_WORDS) +% nproj;
     }
-    NONE32
+    Option::None
 }
 
 // The value ids of graph `fi`'s header, in its order (the walk's value
@@ -442,8 +463,8 @@ fn value_ids_into(in p: Program, fi: u64, inout ids: ChunkSeq[u64]) {
 
 // The index and type of local `sym` among graph `fi`'s header locals, in
 // its order (the walk's `FunctionIr::locals`, which the plan lists in the
-// same order), or NONE64 and NONE32.
-fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
+// same order).
+fn local_of(in p: Program, fi: u64, sym: u32) -> Option[ViewLocal] {
     let ops_s = p.ops.as_slice();
     let f = p.function(fi);
     let mut i = f.ha;
@@ -487,21 +508,19 @@ fn local_of(in p: Program, fi: u64, sym: u32) -> (u64, u32) {
             Option::None => 0,
         };
         if name == sym_w {
-            return (
-                k,
-                wrapping_u32(
-                    (
-                        match ops_s.try_get(i +% 1) {
-                            Option::Some(val) => val,
-                            Option::None => 0,
-                        }
-                    ),
+            let word = wrapping_u32(
+                (
+                    match ops_s.try_get(i +% 1) {
+                        Option::Some(val) => val,
+                        Option::None => 0,
+                    }
                 ),
             );
+            return Option::Some(ViewLocal { index: k, ty: header_type(word) });
         }
         i = i +% LOCAL_WORDS;
     }
-    (NONE64, NONE32)
+    Option::None
 }
 
 // A name in a view row at `k`, its byte count then its bytes; `k` moves
@@ -517,12 +536,12 @@ fn row_name(in rows: ChunkSeq[u64], inout k: u64) -> ChunkSeq[u8] {
     name
 }
 
-// The index of `x` in `ids`, or NONE64.
-fn position(in ids: ChunkSeq[u64], x: u64) -> u64 {
+// The index of `x` in `ids`, if it is there.
+fn position(in ids: ChunkSeq[u64], x: u64) -> Option[u64] {
     for k in 0..ids.len() {
         if at64(in ids.as_slice(), k) == x {
-            return k;
+            return Option::Some(k);
         }
     }
-    NONE64
+    Option::None
 }
