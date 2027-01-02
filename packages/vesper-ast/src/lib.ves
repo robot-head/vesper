@@ -427,8 +427,13 @@ pub copy struct BoundNode {
     owner: u32,
 }
 
+// A reserved lowered path marker for the separate syntax-prelude domain.
+// It is impossible to spell this as an ordinary module segment.
+pub const USE_SUGAR_DOMAIN_NAME: Str = "$sugar_import";
+
 // `UseDecl`: `package` a name or NONE, `path` a list of names, `names` a
-// list of UseName.
+// list of UseName. A syntax import has USE_SUGAR_DOMAIN_NAME in path[0];
+// the marker keeps the existing packed AST layout and is not a module.
 pub copy struct UseNode {
     package: u32,
     supers: u32,
@@ -437,6 +442,17 @@ pub copy struct UseNode {
     public: bool,
     start: u32,
     end: u32,
+}
+
+// Whether this lowered import belongs to the explicit syntax domain.
+pub fn use_sugar_domain(in a: Ast, node: UseNode) -> bool {
+    list_len(in a, node.path) > 0
+        && symbol_eq(in a, list_at(in a, node.path, 0), in USE_SUGAR_DOMAIN_NAME)
+}
+
+// The first authored module/enum path segment; skip the reserved domain.
+pub fn use_path_start(in a: Ast, node: UseNode) -> u64 {
+    if use_sugar_domain(in a, node) { 1 } else { 0 }
 }
 
 pub copy struct UseNameNode {
@@ -2993,6 +3009,132 @@ pub fn lower_wire_fields(inout a: Ast) {
 }
 
 test {
+    use self::lower::{lower_source, lower_surface_source};
+    use self::words::{put_ast_words, read_ast_words, word_reader};
+
+    fn import_row(in a: Ast, i: u64) -> UseNode {
+        let id = a.m_uses.try_get(i).unwrap_or(none());
+        a.uses.get_or(
+            idx_from_raw[UseNode](id),
+            UseNode {
+                package: none(),
+                supers: 0,
+                path: 0,
+                names: 0,
+                public: false,
+                start: 0,
+                end: 0,
+            },
+        )
+    }
+
+    fn import_member(in a: Ast, node: UseNode, i: u64) -> UseNameNode {
+        a.use_names.get_or(
+            idx_from_raw[UseNameNode](list_at(in a, node.names, i)),
+            UseNameNode { name: none(), alias: none(), start: 0, end: 0 },
+        )
+    }
+
+    fn sugar_domain_rows(in a: Ast) -> bool {
+        if a.m_uses.len() != 5 {
+            return false;
+        }
+        let ordinary = import_row(in a, 0);
+        let syntax = import_row(in a, 1);
+        let local = import_row(in a, 2);
+        let sys = import_row(in a, 3);
+        let enum_member = import_row(in a, 4);
+        if use_sugar_domain(in a, ordinary)
+            || use_path_start(in a, ordinary) != 0
+            || !symbol_eq(in a, list_at(in a, ordinary.path, 0), in "sugar")
+            || !use_sugar_domain(in a, syntax)
+            || use_path_start(in a, syntax) != 1
+            || list_len(in a, syntax.path) != 1
+            || !symbol_eq(in a, syntax.package, in "@vesper-std/sugar")
+            || list_len(in a, syntax.names) != 3
+            || !use_sugar_domain(in a, local)
+            || !local.public
+            || local.supers != 2
+            || list_len(in a, local.path) != 2
+            || !symbol_eq(in a, list_at(in a, local.path, 1), in "control")
+            || !use_sugar_domain(in a, sys)
+            || !symbol_eq(in a, list_at(in a, sys.path, 1), in "sys")
+            || !symbol_eq(in a, list_at(in a, sys.path, 2), in "os")
+            || use_sugar_domain(in a, enum_member)
+            || !symbol_eq(in a, list_at(in a, enum_member.path, 0), in "Color")
+        {
+            return false;
+        }
+        let renamed = import_member(in a, syntax, 0);
+        let excluded = import_member(in a, syntax, 1);
+        let rest = import_member(in a, syntax, 2);
+        symbol_eq(in a, renamed.name, in "errdefer")
+            && symbol_eq(in a, renamed.alias, in "on_fail")
+            && symbol_eq(in a, excluded.name, in "defer")
+            && symbol_eq(in a, excluded.alias, in "_")
+            && symbol_eq(in a, rest.name, in "..")
+            && rest.alias == none()
+            && symbol_eq(in a, import_member(in a, local, 0).name, in "..")
+            && symbol_eq(in a, import_member(in a, sys, 0).name, in "..")
+    }
+
+    fn test_sugar_import_domain_is_distinct_in_real_core_and_surface_lowering() -> bool {
+        let source = "use self::sugar::..; use sugar @vesper-std/sugar::{errdefer as on_fail, defer as _, ..}; pub use sugar super::super::control::..; use sugar sys::os::..; use self::Color::Red; fn main() -> u64 { 42 }";
+        let core = lower_source(in source);
+        let surface = lower_surface_source(in source);
+        if !core.p.d.code.is_empty()
+            || core.desync != 0
+            || !surface.p.d.code.is_empty()
+            || surface.desync != 0
+            || !sugar_domain_rows(in core.ast)
+            || !sugar_domain_rows(in surface.ast)
+        {
+            return false;
+        }
+        let cloned = ast_clone_in_heap(in core.ast);
+        let mut words = ChunkSeq::new[u64]();
+        put_ast_words(inout words, in core.ast);
+        let mut bytes = ChunkSeq::new[u8]();
+        bytes.resize(words.len() *% 8, 0);
+        for i in 0..words.len() {
+            let _ = bytes.try_write_u64_le(i *% 8, words.try_get(i).unwrap_or(0));
+        }
+        let mut reader = word_reader();
+        let replay = read_ast_words(inout reader, in bytes.as_slice());
+        sugar_domain_rows(in cloned) && sugar_domain_rows(in replay)
+    }
+
+    fn valid_sugar_import(in source: Str) -> bool {
+        let lowered = lower_source(in source);
+        lowered.p.d.code.is_empty()
+            && lowered.desync == 0
+            && lowered.ast.m_uses.len() == 1
+            && use_sugar_domain(in lowered.ast, import_row(in lowered.ast, 0))
+    }
+
+    fn invalid_sugar_import(in source: Str) -> bool {
+        let lowered = lower_source(in source);
+        !lowered.p.d.code.is_empty()
+    }
+
+    fn test_sugar_import_rest_grammar_and_semantic_refusal_inputs() -> bool {
+        valid_sugar_import(in "use sugar self::..;")
+            && valid_sugar_import(in "use sugar self::{..,};")
+            && valid_sugar_import(in "use sugar self::{plain as _, ..};")
+            && valid_sugar_import(in "use sugar self::plain as alias;")
+            && valid_sugar_import(in "use sugar self::Plain;")
+            && valid_sugar_import(in "use sugar self::{plain as Upper};")
+            && valid_sugar_import(in "use sugar sys::os::..;")
+            && invalid_sugar_import(in "use sugar self::Color::..;")
+            && invalid_sugar_import(in "use sugar self::{.., plain};")
+            && invalid_sugar_import(in "use sugar self::{.., ..};")
+            && invalid_sugar_import(in "use sugar self::.. as alias;")
+            && invalid_sugar_import(in "use sugar self::{};")
+            && invalid_sugar_import(in "use sugar missing::kw;")
+            && invalid_sugar_import(in "use self::$sugar_import::..;")
+            && invalid_sugar_import(in "use self::r#$sugar_import::..;")
+    }
+
     fn test_nested_list_builders_keep_order_and_recycle_empty_buffers() -> bool {
         let mut ast = ast_new();
         let outer = ast.list_mark();

@@ -344,6 +344,7 @@ use self::{
     TraitRefNode,
     TypeAliasNode,
     TypeNode,
+    USE_SUGAR_DOMAIN_NAME,
     UseNameNode,
     UseNode,
     VariantNode,
@@ -2804,6 +2805,14 @@ fn import_root(in l: L, n: u64) -> bool {
         || (at_word(in l, n, w_sys()) && nth(in l, n +% 1) == k_colon_colon())
 }
 
+fn sugar_import_head(in l: L, n: u64) -> bool {
+    nth(in l, n) == k_lower() && at_text(in l, n, in "sugar")
+}
+
+fn import_head(in l: L, n: u64) -> bool {
+    import_root(in l, n) || sugar_import_head(in l, n)
+}
+
 // The item's name for `public_items`, or NONE.
 fn item_name(in l: L, it: u32) -> u32 {
     let node = l.ast.items.get_or(idx_from_raw[ItemNode](it), ItemNode { kind: 0, node: 0 });
@@ -2895,11 +2904,11 @@ fn declaration(inout l: L) -> u32 {
         use_model(inout l, 0, n);
         return none();
     }
-    if at_word(in l, 0, w_use()) && import_root(in l, 1) {
+    if at_word(in l, 0, w_use()) && import_head(in l, 1) {
         use_item(inout l, false);
         return none();
     }
-    if at_word(in l, 0, w_pub()) && at_word(in l, 1, w_use()) && import_root(in l, 2) {
+    if at_word(in l, 0, w_pub()) && at_word(in l, 1, w_use()) && import_head(in l, 2) {
         bump(inout l);
         use_item(inout l, true);
         return none();
@@ -7161,11 +7170,15 @@ fn effect_row(inout l: L) -> u32 {
 // `ExprNode.kind` of a `handle` or `region` expression.
 pub const HANDLER_EXPR_KIND: u8 = 16;
 
-// `use (@scope/name | self | super .. | sys) :: .. ;` (a `pub` has been
+// `use sugar? (@scope/name | self | super .. | sys) :: .. ;` (a `pub` has been
 // consumed).
 fn use_item(inout l: L, public: bool) {
     let start = cur_start(in l);
     bump(inout l);
+    let syntax_import = sugar_import_head(in l, 0);
+    if syntax_import {
+        bump(inout l);
+    }
     let mut supers: u32 = 0;
     // `sys` names a module of the package root, so it stays in the path.
     let sys_root = at_word(in l, 0, w_sys());
@@ -7193,12 +7206,19 @@ fn use_item(inout l: L, public: bool) {
     let mut names_list: u32 = 0;
     let mut path_list: u32 = 0;
     // Path segments go on the stack first; the names follow them.
+    // The domain marker is not an authored path segment and is never
+    // produced by an ordinary import. Keep existing UseNode row layout.
     let mut segs: u64 = 0;
+    if syntax_import {
+        let domain = l.ast.names.intern(in USE_SUGAR_DOMAIN_NAME).id();
+        push(inout l, domain);
+        segs = inc(segs);
+    }
     if sys_root {
         let i = bump(inout l);
         let s = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
         push(inout l, s);
-        segs = 1;
+        segs = inc(segs);
     }
     let mut member_path = false;
     loop {
@@ -7222,10 +7242,12 @@ fn use_item(inout l: L, public: bool) {
             break;
         }
         if !member_path
-            && (at(in l, k_lower()) || at(in l, k_upper()) || at_contextual_name(in l))
+            && (at(in l, k_lower())
+                || (!syntax_import && at(in l, k_upper()))
+                || at_contextual_name(in l))
             && nth(in l, 1) == k_colon_colon()
         {
-            member_path = at(in l, k_upper());
+            member_path = !syntax_import && at(in l, k_upper());
             let i = bump(inout l);
             let s = tok_name(inout l, token_name(in l.p.t, in l.symmap, i));
             push(inout l, s);
