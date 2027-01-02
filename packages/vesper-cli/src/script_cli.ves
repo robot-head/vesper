@@ -1,10 +1,11 @@
-// Lower a script's `@cli` struct and `main(config)` entry point as
-// `src/packages/script/cli.rs` does (#7643, part of #6624).
-use @vesper-std/sugar::guard;
+// Derive the native argument parser and zero-argument entry of a script.
+// Keep source offsets intact while checking the struct, its bounds and main.
 use @vesper-std/hash::blake3::{blake3_new, digest_hex};
 use @vesper-std/sugar::guard;
 use @vesper/ast::{
     Ast,
+    TYPE_NAMED,
+    TYPE_TUPLE,
     adt_at,
     effect_node_at,
     effects_at,
@@ -29,6 +30,8 @@ use @vesper/front::kinds::{
     k_affine,
     k_at,
     k_colon,
+    k_colon_colon,
+    k_comma,
     k_copy,
     k_dot_dot_eq,
     k_fn,
@@ -42,21 +45,29 @@ use @vesper/front::kinds::{
     k_r_brace,
     k_r_bracket,
     k_r_paren,
+    k_self_kw,
     k_slash,
     k_struct,
     k_upper,
 };
 use @vesper/front::lex::{
     hard_source_bytes,
-    lex,
+    lex_raw,
     max_source_bytes,
     max_tokens,
     token_end,
     trivia_kind,
 };
+use @vesper/front::parse::{contextual_name, integer_wide};
+use @vesper/front::util::{
+    WIDE_KIND_BITS,
+    integer_kind_bits,
+    integer_suffix_end,
+    suffixed_magnitude_fits,
+};
 use self::script_cmd::CmdLowering;
 
-const ANNOTATION_CLI: Str = "@cli";
+pub const ANNOTATION_CLI: Str = "@cli";
 const RANGE_WORD: Str = "is";
 const INVALID_CLI: Str = "E0117";
 // The parser's codes are one digit: E0001, E0002 and E0003.
@@ -76,40 +87,12 @@ const FFI_EFFECT: Str = "Ffi";
 const IT_ADT: u8 = 1;
 const IT_FUNCTION: u8 = 2;
 
-const TY_NAMED: u8 = 1;
-const TY_TUPLE: u8 = 2;
-const TY_FN: u8 = 3;
-
 const PASS_IN: u8 = 0;
-const PASS_INOUT: u8 = 1;
 const PASS_SINK: u8 = 2;
 
-const INT_I8: u8 = 1;
-const INT_I16: u8 = 2;
-const INT_I32: u8 = 3;
-const INT_I64: u8 = 4;
-const INT_ISIZE: u8 = 5;
-const INT_U8: u8 = 6;
-const INT_U16: u8 = 7;
-const INT_U32: u8 = 8;
-const INT_U64: u8 = 9;
-const INT_USIZE: u8 = 10;
-
-// What a `@cli` field holds: a switch, a string, or a machine integer of
-// one of the `INT_*` kinds.
-copy enum CliValue {
-    CliSwitch,
-    CliText,
-    CliOsString,
-    CliInteger(u8),
-}
-
-// A `@cli` field's type: its value, and whether the type is an `Option`.
-copy struct CliFieldType {
-    value: CliValue,
-    optional: bool,
-}
-
+const RAW_PREFIX: Str = "r#";
+const SIGNED_PREFIX: u8 = 105;
+const WORD_BITS: u32 = 64;
 const SPACE: u8 = 32;
 const TAB: u8 = 9;
 const NEWLINE: u8 = 10;
@@ -120,59 +103,36 @@ const UNDERSCORE: u8 = 95;
 const DASH: u8 = 45;
 const DIGIT_ZERO: u8 = 48;
 const DIGIT_NINE: u8 = 57;
-const UPPER_A: u8 = 65;
-const UPPER_Z: u8 = 90;
 const LOWER_A: u8 = 97;
 const LOWER_Z: u8 = 122;
-const LOWER_F: u8 = 102;
-const UPPER_F: u8 = 70;
-const LOWER_X: u8 = 120;
-const UPPER_X: u8 = 88;
-const HEX_DIGIT_OFFSET: u64 = 10;
-const HEX_BASE: u64 = 16;
 const DECIMAL_BASE: u64 = 10;
-const NIBBLE_BITS: u8 = 4;
-const NIBBLE_MASK: u8 = 15;
-const HEX_CHARS: Str = "0123456789abcdef";
-
-const I8_MIN_MAG: u64 = 128;
-const I8_MAX_MAG: u64 = 127;
-const I16_MIN_MAG: u64 = 32768;
-const I16_MAX_MAG: u64 = 32767;
-const I32_MIN_MAG: u64 = 2147483648;
-const I32_MAX_MAG: u64 = 2147483647;
-const I64_MIN_MAG: u64 = 9223372036854775808;
-const I64_MAX_MAG: u64 = 9223372036854775807;
-const U8_MAX_MAG: u64 = 255;
-const U16_MAX_MAG: u64 = 65535;
-const U32_MAX_MAG: u64 = 4294967295;
-const U64_MAX_MAG: u64 = 18446744073709551615;
+const RADIX_PREFIX_BYTES: u64 = 2;
 const MAX_PREFIX_TRIES: u64 = 64;
-const ALIAS_COUNT: u64 = 10;
 const WORD_BYTES: u64 = 8;
 const BYTE_BITS: u64 = 8;
 const BYTE_MASK: u64 = 255;
 
 const MAX_TYPE_DEPTH: u64 = 32;
 
+// Signed magnitude covers the union of all integer types, including
+// i128::MIN and u128::MAX. A negative zero is canonicalized on input.
 copy struct BoundVal {
     neg: bool,
-    mag: u64,
-    valid: bool,
+    mag: u128,
+}
+
+copy struct Bounds {
+    low: BoundVal,
+    high: BoundVal,
 }
 
 copy struct FieldSource {
     name_start: u64,
     name_end: u64,
-    span_start: u64,
-    span_end: u64,
+    raw: bool,
     doc_start: u64,
     doc_end: u64,
-    has_range: bool,
-    min_neg: bool,
-    min_mag: u64,
-    max_neg: bool,
-    max_mag: u64,
+    bounds: Option[Bounds],
 }
 
 copy struct SpanRange {
@@ -180,25 +140,41 @@ copy struct SpanRange {
     end: u64,
 }
 
-copy struct CliField {
-    name_sym: u32,
-    value: CliValue,
-    optional: bool,
-    short_byte: u8,
-    has_range: bool,
-    min_neg: bool,
-    min_mag: u64,
-    max_neg: bool,
-    max_mag: u64,
-    doc_start: u64,
-    doc_end: u64,
+copy enum RangeError {
+    CliRangeSyntax,
+    CliRangeOverflow(SpanRange),
 }
 
-copy struct EditSpan {
-    start: u64,
-    end: u64,
-    rep_start: u64,
-    rep_end: u64,
+copy struct IntegerKind {
+    name: u32,
+    bits: u64,
+    signed: bool,
+}
+
+// The runtime parsers a script needs, one bit per distinct import.
+enum ParserAlias: u64 {
+    SignedWord = 1,
+    UnsignedWord = 2,
+    SignedWide = 4,
+    UnsignedWide = 8,
+}
+
+copy enum FieldKind {
+    CliSwitch,
+    CliText,
+    CliNative,
+    CliInteger(IntegerKind),
+}
+
+copy struct CliField {
+    name_sym: u32,
+    raw: bool,
+    kind: FieldKind,
+    optional: bool,
+    short_byte: u8,
+    bounds: Option[Bounds],
+    doc_start: u64,
+    doc_end: u64,
 }
 
 fn push_str(inout r#out: ChunkSeq[u8], in text: Str) {
@@ -303,123 +279,59 @@ fn parse_failure(in d: Diags) -> CmdLowering {
 }
 
 fn alias_name(index: u64) -> Str {
-    if index == 0 {
-        "Arguments"
-    } else if index == 1 {
-        "FieldSpec"
-    } else if index == 2 {
-        "field_spec"
-    } else if index == 3 {
-        "collect"
-    } else if index == 4 {
-        "field_bytes"
-    } else if index == 5 {
-        "supplied"
-    } else if index == 6 {
-        "show_help"
-    } else if index == 7 {
-        "usage_error"
-    } else if index == 8 {
-        "parse_i64"
+    match index {
+        ParserAlias::SignedWord => "parse_i64",
+        ParserAlias::UnsignedWord => "parse_u64",
+        ParserAlias::SignedWide => "parse_i128",
+        ParserAlias::UnsignedWide => "parse_u128",
+        _ => "",
+    }
+}
+
+// Recognize exactly the integer kinds the lexer accepts as suffixes.
+fn integer_kind_of(in a: Ast, sym: u32) -> Option[IntegerKind] {
+    let mut name = ChunkSeq::new[u8]();
+    push_symbol(in a, sym, inout name);
+    let bytes = name.as_slice();
+    if bytes.is_empty() || integer_suffix_end(in bytes, 0) != bytes.len() {
+        return Option::None;
+    }
+    Option::Some(IntegerKind {
+        name: sym,
+        bits: integer_kind_bits(in bytes, 0, bytes.len()),
+        signed: byte_at(in bytes, 0) == SIGNED_PREFIX,
+    })
+}
+
+fn fits(bound: BoundVal, kind: IntegerKind) -> bool {
+    suffixed_magnitude_fits(
+        kind.bits,
+        kind.signed,
+        bound.neg,
+        wrapping_u64(bound.mag >> WORD_BITS),
+        wrapping_u64(bound.mag),
+    )
+}
+
+fn ordered(low: BoundVal, high: BoundVal) -> bool {
+    if low.neg != high.neg {
+        low.neg
+    } else if low.neg {
+        low.mag >= high.mag
     } else {
-        "parse_u64"
+        low.mag <= high.mag
     }
 }
 
-fn integer_kind_of(in a: Ast, sym: u32) -> Option[u8] {
-    if symbol_eq(in a, sym, in "i8") {
-        Option::Some(INT_I8)
-    } else if symbol_eq(in a, sym, in "i16") {
-        Option::Some(INT_I16)
-    } else if symbol_eq(in a, sym, in "i32") {
-        Option::Some(INT_I32)
-    } else if symbol_eq(in a, sym, in "i64") {
-        Option::Some(INT_I64)
-    } else if symbol_eq(in a, sym, in "isize") {
-        Option::Some(INT_ISIZE)
-    } else if symbol_eq(in a, sym, in "u8") {
-        Option::Some(INT_U8)
-    } else if symbol_eq(in a, sym, in "u16") {
-        Option::Some(INT_U16)
-    } else if symbol_eq(in a, sym, in "u32") {
-        Option::Some(INT_U32)
-    } else if symbol_eq(in a, sym, in "u64") {
-        Option::Some(INT_U64)
-    } else if symbol_eq(in a, sym, in "usize") {
-        Option::Some(INT_USIZE)
-    } else {
-        Option::None
-    }
-}
-
-fn integer_name(kind: u8) -> Str {
-    if kind == INT_I8 {
-        "i8"
-    } else if kind == INT_I16 {
-        "i16"
-    } else if kind == INT_I32 {
-        "i32"
-    } else if kind == INT_I64 {
-        "i64"
-    } else if kind == INT_ISIZE {
-        "isize"
-    } else if kind == INT_U8 {
-        "u8"
-    } else if kind == INT_U16 {
-        "u16"
-    } else if kind == INT_U32 {
-        "u32"
-    } else if kind == INT_U64 {
-        "u64"
-    } else {
-        "usize"
-    }
-}
-
-fn integer_is_signed(kind: u8) -> bool {
-    kind >= INT_I8 && kind <= INT_ISIZE
-}
-
-fn integer_bounds(kind: u8) -> (bool, u64, u64) {
-    if kind == INT_I8 {
-        (true, I8_MIN_MAG, I8_MAX_MAG)
-    } else if kind == INT_I16 {
-        (true, I16_MIN_MAG, I16_MAX_MAG)
-    } else if kind == INT_I32 {
-        (true, I32_MIN_MAG, I32_MAX_MAG)
-    } else if kind == INT_I64 || kind == INT_ISIZE {
-        (true, I64_MIN_MAG, I64_MAX_MAG)
-    } else if kind == INT_U8 {
-        (false, 0, U8_MAX_MAG)
-    } else if kind == INT_U16 {
-        (false, 0, U16_MAX_MAG)
-    } else if kind == INT_U32 {
-        (false, 0, U32_MAX_MAG)
-    } else {
-        (false, 0, U64_MAX_MAG)
-    }
-}
-
-// Compare two signed-magnitude values `a <= b`.
-fn bound_le(a_neg: bool, a_mag: u64, b_neg: bool, b_mag: u64) -> bool {
-    if a_neg && !b_neg {
-        return true;
-    }
-    if !a_neg && b_neg {
-        return false;
-    }
-    if a_neg {
-        a_mag >= b_mag
-    } else {
-        a_mag <= b_mag
-    }
-}
-
-fn push_bound(inout r#out: ChunkSeq[u8], neg: bool, mag: u64) {
-    if neg && mag != 0 {
+fn push_bound(inout r#out: ChunkSeq[u8], bound: BoundVal) {
+    if bound.neg {
         r#out.push(DASH);
     }
-    push_decimal(inout r#out, mag);
+    @vesper/check-data::util::push_u128_decimal(
+        inout r#out,
+        wrapping_u64(bound.mag >> WORD_BITS),
+        wrapping_u64(bound.mag),
+    );
 }
 
 fn push_decimal(inout r#out: ChunkSeq[u8], value: u64) {
@@ -522,178 +434,93 @@ fn extract_preceding_docs(
     (start_out, docs.len())
 }
 
-fn parse_bound_int(in source: Slice[u8], in tokens: Tokens, inout at: u64) -> BoundVal {
-    let n = tokens.slots.len();
-    if at >= n {
-        return BoundVal { neg: false, mag: 0, valid: false };
+fn take_range_token(
+    in tokens: Tokens,
+    in significant: Slice[u64],
+    inout at: u64,
+    expected: u8,
+) -> Option[SpanRange] {
+    let tok = significant.try_get(at)?;
+    if tokens.kind.try_get(tok) != Option::Some(expected) {
+        return Option::None;
     }
-    let mut neg = false;
-    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) == Option::Some(k_minus()) {
-        neg = true;
-        at = at +% 1;
-        if at >= n {
-            return BoundVal { neg: false, mag: 0, valid: false };
-        }
-    }
-    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) != Option::Some(k_int()) {
-        return BoundVal { neg: false, mag: 0, valid: false };
-    }
-    let tok = tokens.slots.try_get(at).unwrap_or(0);
-    let s = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
-    let e = token_end(in tokens, tok);
+    let start = widen_u64(tokens.start.try_get(tok)?);
     at = at +% 1;
-    let bytes = source[s..e];
-    let mut base = DECIMAL_BASE;
-    let mut idx: u64 = 0;
-    while idx < bytes.len() && byte_at(in bytes, idx) == UNDERSCORE {
-        idx = idx +% 1;
-    }
-    if idx < bytes.len() && byte_at(in bytes, idx) == DIGIT_ZERO {
-        let mut prefix = idx +% 1;
-        while prefix < bytes.len() && byte_at(in bytes, prefix) == UNDERSCORE {
-            prefix = prefix +% 1;
+    Option::Some(SpanRange { start, end: token_end(in tokens, tok) })
+}
+
+fn parse_bound_int(
+    in source: Slice[u8],
+    in tokens: Tokens,
+    in significant: Slice[u64],
+    inout at: u64,
+) -> Result[BoundVal, RangeError] {
+    let neg = take_range_token(in tokens, in significant, inout at, k_minus()).is_some();
+    guard let Option::Some(span) = take_range_token(
+        in tokens,
+        in significant,
+        inout at,
+        k_int(),
+    ) else {
+        return Result::Err(RangeError::CliRangeSyntax);
+    };
+    guard let Option::Some(mag) = integer_wide(in source, span.start, span.end) else {
+        // The lexer can include only separators after 0x. The decoder
+        // rejects both that missing magnitude and an overflowing one.
+        let digits = span.start +% RADIX_PREFIX_BYTES;
+        for i in digits..span.end {
+            if byte_at(in source, i) != UNDERSCORE {
+                return Result::Err(RangeError::CliRangeOverflow(span));
+            }
         }
-        if prefix < bytes.len()
-            && (byte_at(in bytes, prefix) == LOWER_X || byte_at(in bytes, prefix) == UPPER_X)
-        {
-            base = HEX_BASE;
-            idx = prefix +% 1;
-        }
-    }
-    let mut saw_digit = false;
-    let mut mag: u64 = 0;
-    while idx < bytes.len() {
-        let b = byte_at(in bytes, idx);
-        if b == UNDERSCORE {
-            idx = idx +% 1;
-            continue;
-        }
-        saw_digit = true;
-        let mut digit: u64 = 0;
-        if b >= DIGIT_ZERO && b <= DIGIT_NINE {
-            digit = widen_u64(b -% DIGIT_ZERO);
-        } else if base == HEX_BASE && b >= LOWER_A && b <= LOWER_F {
-            digit = widen_u64(b -% LOWER_A) +% HEX_DIGIT_OFFSET;
-        } else if base == HEX_BASE && b >= UPPER_A && b <= UPPER_F {
-            digit = widen_u64(b -% UPPER_A) +% HEX_DIGIT_OFFSET;
-        } else {
-            return BoundVal { neg: false, mag: 0, valid: false };
-        }
-        if digit >= base {
-            return BoundVal { neg: false, mag: 0, valid: false };
-        }
-        let limit = (U64_MAX_MAG -% digit) / base;
-        if mag > limit {
-            return BoundVal { neg: false, mag: 0, valid: false };
-        }
-        mag = (mag *% base) +% digit;
-        idx = idx +% 1;
-    }
-    if !saw_digit {
-        return BoundVal { neg: false, mag: 0, valid: false };
-    }
-    if mag == 0 {
-        neg = false;
-    }
-    BoundVal { neg, mag, valid: true }
+        return Result::Err(RangeError::CliRangeSyntax);
+    };
+    Result::Ok(BoundVal { neg: neg && mag != 0, mag })
 }
 
 fn parse_bounds(
     in source: Slice[u8],
     in tokens: Tokens,
+    in significant: Slice[u64],
     inout at: u64,
-) -> (bool, BoundVal, BoundVal) {
-    let lower = parse_bound_int(in source, in tokens, inout at);
-    if !lower.valid || at >= tokens.slots.len() {
-        return (false, lower, lower);
+) -> Result[Bounds, RangeError] {
+    let low = parse_bound_int(in source, in tokens, in significant, inout at)?;
+    if take_range_token(in tokens, in significant, inout at, k_dot_dot_eq()).is_none() {
+        return Result::Err(RangeError::CliRangeSyntax);
     }
-    if tokens.kind.try_get(tokens.slots.try_get(at).unwrap_or(0)) != Option::Some(k_dot_dot_eq()) {
-        return (false, lower, lower);
-    }
-    at = at +% 1;
-    let upper = parse_bound_int(in source, in tokens, inout at);
-    (upper.valid, lower, upper)
+    let high = parse_bound_int(in source, in tokens, in significant, inout at)?;
+    Result::Ok(Bounds { low, high })
 }
 
-fn find_field_source(
-    in sources: Slice[FieldSource],
-    in source: Slice[u8],
-    in a: Ast,
-    sym: u32,
-) -> Option[FieldSource] {
-    for i in 0..sources.len() {
-        let fs = sources.try_get(i)
-            .unwrap_or(FieldSource {
-                name_start: 0,
-                name_end: 0,
-                span_start: 0,
-                span_end: 0,
-                doc_start: 0,
-                doc_end: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-            });
-        let got = source[fs.name_start..fs.name_end];
-        if symbol_eq_bytes(in a, sym, in got) {
-            return Option::Some(fs);
-        }
-    }
-    Option::None
-}
-
-fn field_type_of(in a: Ast, ty: u32) -> Option[CliFieldType] {
-    let node = type_at(in a, ty);
-    if node.kind != TY_NAMED {
+fn field_kind_of(in a: Ast, ty: u32) -> Option[(FieldKind, bool)] {
+    let outer = type_at(in a, ty);
+    if outer.kind != TYPE_NAMED {
         return Option::None;
     }
-    let argc = list_len(in a, node.b);
-    if argc == 0 {
-        if symbol_eq(in a, node.a, in "bool") {
-            return Option::Some(CliFieldType { value: CliValue::CliSwitch, optional: false });
-        }
-        if symbol_eq(in a, node.a, in "String") {
-            return Option::Some(CliFieldType { value: CliValue::CliText, optional: false });
-        }
-        if symbol_eq(in a, node.a, in "OsStr") {
-            return Option::Some(CliFieldType { value: CliValue::CliOsString, optional: false });
-        }
-        let Option::Some(kind) = integer_kind_of(in a, node.a) else {
-            return Option::None;
-        };
-        return Option::Some(CliFieldType { value: CliValue::CliInteger(kind), optional: false });
+    let optional = symbol_eq(in a, outer.a, in "Option") && list_len(in a, outer.b) == 1;
+    let node = if optional {
+        type_at(in a, list_at(in a, outer.b, 0))
+    } else {
+        outer
+    };
+    if node.kind != TYPE_NAMED || list_len(in a, node.b) != 0 {
+        return Option::None;
     }
-    if argc == 1 && symbol_eq(in a, node.a, in "Option") {
-        let inner = list_at(in a, node.b, 0);
-        let Option::Some(found) = field_type_of(in a, inner) else {
-            return Option::None;
-        };
-        if !found.optional && !is_switch(found.value) {
-            return Option::Some(CliFieldType { value: found.value, optional: true });
-        }
-    }
-    Option::None
+    let kind = if !optional && symbol_eq(in a, node.a, in "bool") {
+        FieldKind::CliSwitch
+    } else if symbol_eq(in a, node.a, in "String") {
+        FieldKind::CliText
+    } else if symbol_eq(in a, node.a, in "OsStr") {
+        FieldKind::CliNative
+    } else {
+        FieldKind::CliInteger(integer_kind_of(in a, node.a)?)
+    };
+    Option::Some((kind, optional))
 }
 
-fn integer_of(value: CliValue) -> Option[u8] {
-    match value {
-        CliValue::CliInteger(kind) => Option::Some(kind),
-        _ => Option::None,
-    }
-}
-
-fn is_os_string(value: CliValue) -> bool {
-    match value {
-        CliValue::CliOsString => true,
-        _ => false,
-    }
-}
-
-fn is_switch(value: CliValue) -> bool {
-    match value {
-        CliValue::CliSwitch => true,
+fn is_switch(kind: FieldKind) -> bool {
+    match kind {
+        FieldKind::CliSwitch => true,
         _ => false,
     }
 }
@@ -709,25 +536,21 @@ fn is_valid_snake_name(in name: Slice[u8]) -> bool {
     if first < LOWER_A || first > LOWER_Z {
         return false;
     }
-    if byte_at(in name, name.len() -% 1) == UNDERSCORE {
-        return false;
-    }
     let mut prev_under = false;
-    for i in 0..name.len() {
-        let b = byte_at(in name, i);
-        if b >= UPPER_A && b <= UPPER_Z {
-            return false;
-        }
+    for b in name {
         if b == UNDERSCORE {
             if prev_under {
                 return false;
             }
             prev_under = true;
         } else {
+            if !(b >= LOWER_A && b <= LOWER_Z) && !(b >= DIGIT_ZERO && b <= DIGIT_NINE) {
+                return false;
+            }
             prev_under = false;
         }
     }
-    true
+    !prev_under
 }
 
 fn push_type_text(in a: Ast, ty: u32, depth: u64, inout r#out: ChunkSeq[u8]) -> bool {
@@ -736,7 +559,7 @@ fn push_type_text(in a: Ast, ty: u32, depth: u64, inout r#out: ChunkSeq[u8]) -> 
     }
     let node = type_at(in a, ty);
     let next_depth = depth +% 1;
-    if node.kind == TY_NAMED {
+    if node.kind == TYPE_NAMED {
         push_symbol(in a, node.a, inout r#out);
         let argc = list_len(in a, node.b);
         if argc > 0 {
@@ -753,7 +576,7 @@ fn push_type_text(in a: Ast, ty: u32, depth: u64, inout r#out: ChunkSeq[u8]) -> 
         }
         return true;
     }
-    if node.kind == TY_TUPLE {
+    if node.kind == TYPE_TUPLE {
         push_str(inout r#out, in "(");
         let argc = list_len(in a, node.a);
         for i in 0..argc {
@@ -772,10 +595,10 @@ fn push_type_text(in a: Ast, ty: u32, depth: u64, inout r#out: ChunkSeq[u8]) -> 
 
 fn type_is_unit(in a: Ast, ty: u32) -> bool {
     let node = type_at(in a, ty);
-    if node.kind == TY_TUPLE && list_len(in a, node.a) == 0 {
+    if node.kind == TYPE_TUPLE && list_len(in a, node.a) == 0 {
         return true;
     }
-    node.kind == TY_NAMED && list_len(in a, node.b) == 0 && symbol_eq(in a, node.a, in "Unit")
+    node.kind == TYPE_NAMED && list_len(in a, node.b) == 0 && symbol_eq(in a, node.a, in "Unit")
 }
 
 fn push_long_flag(in a: Ast, sym: u32, inout r#out: ChunkSeq[u8]) {
@@ -814,28 +637,14 @@ fn build_help(
     push_str(inout help, in ", --");
     push_str(inout help, in HELP_NAME);
     push_str(inout help, in "\tShow this help.\n");
-    for i in 0..fields.len() {
-        let f = fields.try_get(i)
-            .unwrap_or(CliField {
-                name_sym: 0,
-                value: CliValue::CliSwitch,
-                optional: false,
-                short_byte: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-                doc_start: 0,
-                doc_end: 0,
-            });
+    for f in fields {
         push_str(inout help, in "  ");
         if f.short_byte != 0 {
             push_short_flag(f.short_byte, inout help);
             push_str(inout help, in ", ");
         }
         push_long_flag(in a, f.name_sym, inout help);
-        if !is_switch(f.value) {
+        if !is_switch(f.kind) {
             push_str(inout help, in " <");
             push_symbol(in a, f.name_sym, inout help);
             push_str(inout help, in ">");
@@ -843,11 +652,11 @@ fn build_help(
                 push_str(inout help, in " (required)");
             }
         }
-        if f.has_range {
+        if let Option::Some(bounds) = f.bounds {
             push_str(inout help, in " [");
-            push_bound(inout help, f.min_neg, f.min_mag);
+            push_bound(inout help, bounds.low);
             push_str(inout help, in "..=");
-            push_bound(inout help, f.max_neg, f.max_mag);
+            push_bound(inout help, bounds.high);
             push_str(inout help, in "]");
         }
         if f.doc_end > f.doc_start {
@@ -867,31 +676,104 @@ fn push_flag_message(in a: Ast, sym: u32, in message: Str, inout r#out: ChunkSeq
     r#out.push(QUOTE);
 }
 
+fn write_error(
+    in a: Ast,
+    in prefix: Slice[u8],
+    name: u32,
+    in message: Str,
+    inout r#out: ChunkSeq[u8],
+) {
+    push_str(inout r#out, in "return ");
+    r#out.extend(in prefix);
+    push_str(inout r#out, in "usage_error(in ");
+    push_flag_message(in a, name, in message, inout r#out);
+    push_str(inout r#out, in ")");
+}
+
+fn number_parser(kind: IntegerKind) -> u64 {
+    if kind.bits == WIDE_KIND_BITS {
+        if kind.signed {
+            ParserAlias::SignedWide
+        } else {
+            ParserAlias::UnsignedWide
+        }
+    } else {
+        if kind.signed {
+            ParserAlias::SignedWord
+        } else {
+            ParserAlias::UnsignedWord
+        }
+    }
+}
+
+// The parser checks overflow at the width it reads. A declared refinement
+// already fits the destination, so it subsumes the narrower type's check.
+fn write_number(
+    in a: Ast,
+    in prefix: Slice[u8],
+    f: CliField,
+    kind: IntegerKind,
+    inout r#out: ChunkSeq[u8],
+) {
+    push_str(inout r#out, in "{\n    let number = match ");
+    r#out.extend(in prefix);
+    push_str(inout r#out, in alias_name(number_parser(kind)));
+    push_str(
+        inout r#out,
+        in "(in raw.as_slice()) {\n        Result::Ok(n) => n,\n        Result::Err(_) => ",
+    );
+    write_error(in a, in prefix, f.name_sym, in "invalid value for ", inout r#out);
+    push_str(inout r#out, in ",\n    };\n");
+    let narrow = kind.bits < widen_u64(WORD_BITS);
+    if let Option::Some(bounds) = f.bounds {
+        push_str(inout r#out, in "    if number < (");
+        push_bound(inout r#out, bounds.low);
+        push_str(inout r#out, in ") || number > (");
+        push_bound(inout r#out, bounds.high);
+        push_str(inout r#out, in ")");
+    } else if narrow {
+        if kind.signed {
+            push_str(inout r#out, in "    if number < widen_i64(");
+            push_symbol(in a, kind.name, inout r#out);
+            push_str(inout r#out, in "::MIN) || number > widen_i64(");
+        } else {
+            push_str(inout r#out, in "    if number > widen_u64(");
+        }
+        push_symbol(in a, kind.name, inout r#out);
+        push_str(inout r#out, in "::MAX)");
+    }
+    if narrow || f.bounds.is_some() {
+        push_str(inout r#out, in " { ");
+        write_error(in a, in prefix, f.name_sym, in "invalid value for ", inout r#out);
+        push_str(inout r#out, in "; }\n");
+    }
+    // The value has passed both range checks. isize and usize use the
+    // word parser but are distinct types, so convert those too.
+    push_str(inout r#out, in "    wrapping_");
+    push_symbol(in a, kind.name, inout r#out);
+    push_str(inout r#out, in "(number)\n}");
+}
+
 fn write_field_code(
     in a: Ast,
     in prefix: Slice[u8],
-    in f: CliField,
+    f: CliField,
     index: u64,
-    in status: Slice[u8],
     inout r#out: ChunkSeq[u8],
 ) {
-    if is_switch(f.value) {
-        push_str(inout r#out, in "let ");
-        r#out.extend(in prefix);
-        push_str(inout r#out, in "field_");
-        push_decimal(inout r#out, index);
-        push_str(inout r#out, in " = ");
+    push_str(inout r#out, in "let ");
+    r#out.extend(in prefix);
+    push_str(inout r#out, in "field_");
+    push_decimal(inout r#out, index);
+    push_str(inout r#out, in " = ");
+    if is_switch(f.kind) {
         r#out.extend(in prefix);
         push_str(inout r#out, in "supplied(in values.as_slice(), ");
         push_decimal(inout r#out, index);
         push_str(inout r#out, in ");\n");
         return;
     }
-    push_str(inout r#out, in "let ");
-    r#out.extend(in prefix);
-    push_str(inout r#out, in "field_");
-    push_decimal(inout r#out, index);
-    push_str(inout r#out, in " = match ");
+    push_str(inout r#out, in "match ");
     r#out.extend(in prefix);
     push_str(inout r#out, in "field_bytes(in values.as_slice(), ");
     push_decimal(inout r#out, index);
@@ -899,87 +781,22 @@ fn write_field_code(
     if f.optional {
         push_str(inout r#out, in "Option::Some(");
     }
-    match f.value {
-        CliValue::CliSwitch => {},
-        CliValue::CliText => {
+    match f.kind {
+        FieldKind::CliText => {
             push_str(
                 inout r#out,
-                in "match String::from_utf8(in raw.as_slice()) {\n            Option::Some(text) => text,\n            Option::None => return ",
+                in "match String::from_utf8(in raw.as_slice()) {\n            Option::Some(text) => text,\n            Option::None => ",
             );
-            r#out.extend(in status);
-            push_str(inout r#out, in "(");
-            r#out.extend(in prefix);
-            push_str(inout r#out, in "usage_error(in ");
-            push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-            push_str(inout r#out, in ")),\n        }");
+            write_error(in a, in prefix, f.name_sym, in "invalid value for ", inout r#out);
+            push_str(inout r#out, in ",\n        }");
         },
-        CliValue::CliOsString => {
+        FieldKind::CliNative => {
             r#out.extend(in prefix);
             push_str(inout r#out, in "os_bytes(in raw.as_slice())");
         },
-        CliValue::CliInteger(int_kind) => {
-            let parse_fn = if integer_is_signed(int_kind) {
-                "parse_i64"
-            } else {
-                "parse_u64"
-            };
-            let (base_signed, base_min_mag, base_max_mag) = if integer_is_signed(int_kind) {
-                integer_bounds(INT_I64)
-            } else {
-                integer_bounds(INT_U64)
-            };
-            let (has_range, min_neg, min_mag, max_neg, max_mag) = if f.has_range {
-                (true, f.min_neg, f.min_mag, f.max_neg, f.max_mag)
-            } else {
-                let (s, lo, hi) = integer_bounds(int_kind);
-                (false, s, lo, false, hi)
-            };
-            let _ = has_range;
-            let cmp_min = min_neg != base_signed || min_mag != base_min_mag;
-            let cmp_max = max_neg || max_mag != base_max_mag;
-
-            push_str(inout r#out, in "{\n                let number = match ");
-            r#out.extend(in prefix);
-            push_str(inout r#out, in parse_fn);
-            push_str(
-                inout r#out,
-                in "(in raw.as_slice()) {\n                    Result::Ok(number) => number,\n                    Result::Err(_) => return ",
-            );
-            r#out.extend(in status);
-            push_str(inout r#out, in "(");
-            r#out.extend(in prefix);
-            push_str(inout r#out, in "usage_error(in ");
-            push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-            push_str(inout r#out, in ")),\n                };\n                ");
-            if cmp_min || cmp_max {
-                push_str(inout r#out, in "if ");
-                if cmp_min {
-                    push_str(inout r#out, in "number < (");
-                    push_bound(inout r#out, min_neg, min_mag);
-                    push_str(inout r#out, in ")");
-                    if cmp_max {
-                        push_str(inout r#out, in " || ");
-                    }
-                }
-                if cmp_max {
-                    push_str(inout r#out, in "number > (");
-                    push_bound(inout r#out, max_neg, max_mag);
-                    push_str(inout r#out, in ")");
-                }
-                push_str(inout r#out, in " { return ");
-                r#out.extend(in status);
-                push_str(inout r#out, in "(");
-                r#out.extend(in prefix);
-                push_str(inout r#out, in "usage_error(in ");
-                push_flag_message(in a, f.name_sym, in "invalid value for ", inout r#out);
-                push_str(inout r#out, in ")); }");
-            }
-            push_str(inout r#out, in "\n                wrapping_");
-            push_str(inout r#out, in integer_name(int_kind));
-            push_str(inout r#out, in "(number)\n            }");
-        },
+        FieldKind::CliInteger(kind) => write_number(in a, in prefix, f, kind, inout r#out),
+        FieldKind::CliSwitch => (),
     }
-
     if f.optional {
         push_str(inout r#out, in ")");
     }
@@ -987,13 +804,7 @@ fn write_field_code(
     if f.optional {
         push_str(inout r#out, in "Option::None");
     } else {
-        push_str(inout r#out, in "return ");
-        r#out.extend(in status);
-        push_str(inout r#out, in "(");
-        r#out.extend(in prefix);
-        push_str(inout r#out, in "usage_error(in ");
-        push_flag_message(in a, f.name_sym, in "missing ", inout r#out);
-        push_str(inout r#out, in "))");
+        write_error(in a, in prefix, f.name_sym, in "missing ", inout r#out);
     }
     push_str(inout r#out, in ",\n    };\n");
 }
@@ -1010,19 +821,9 @@ fn write_wrapper(
 ) -> bool {
     let entry = fn_node_at(in a, entry_node);
     let unit = type_is_unit(in a, entry.result);
-    let mut convert = ChunkSeq::new[u8]();
-    push_str(inout convert, in "wrapping_");
-    let name_start = convert.len();
-    if unit {
-        push_str(inout convert, in "i64");
-    } else {
-        push_symbol(in a, type_at(in a, entry.result).a, inout convert);
-    }
-    push_str(inout r#out, in "\nfn ");
-    push_str(inout r#out, in ENTRY);
-    push_str(inout r#out, in "() -> ");
-    r#out.extend(in convert.as_slice()[name_start..convert.len()]);
-    push_str(inout r#out, in " eff [");
+    // A native entry returns one status word, including for Unit and
+    // two-word integer script results.
+    push_str(inout r#out, in "\nfn main() -> i64 eff [");
     let effs = effects_at(in a, entry.effects);
     let eff_count = list_len(in a, effs.instances);
     let mut has_env = false;
@@ -1035,7 +836,7 @@ fn write_wrapper(
             && list_len(in a, en.args) == 1
         {
             let arg0 = type_at(in a, list_at(in a, en.args, 0));
-            if arg0.kind == TY_NAMED && list_len(in a, arg0.b) == 0 {
+            if arg0.kind == TYPE_NAMED && list_len(in a, arg0.b) == 0 {
                 if symbol_eq(in a, arg0.a, in ENV_EFFECT) {
                     has_env = true;
                 } else if symbol_eq(in a, arg0.a, in FS_EFFECT) {
@@ -1081,21 +882,7 @@ fn write_wrapper(
     push_str(inout r#out, in "] {\n        let mut specs = ChunkSeq::new[");
     r#out.extend(in type_prefix);
     push_str(inout r#out, in "FieldSpec]();\n");
-    for i in 0..fields.len() {
-        let f = fields.try_get(i)
-            .unwrap_or(CliField {
-                name_sym: 0,
-                value: CliValue::CliSwitch,
-                optional: false,
-                short_byte: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-                doc_start: 0,
-                doc_end: 0,
-            });
+    for f in fields {
         push_str(inout r#out, in "specs.push(");
         r#out.extend(in prefix);
         push_str(inout r#out, in "field_spec(");
@@ -1105,7 +892,7 @@ fn write_wrapper(
         push_short_flag(f.short_byte, inout r#out);
         r#out.push(QUOTE);
         push_str(inout r#out, in ", ");
-        if is_switch(f.value) {
+        if is_switch(f.kind) {
             push_str(inout r#out, in "true");
         } else {
             push_str(inout r#out, in "false");
@@ -1121,55 +908,32 @@ fn write_wrapper(
     push_str(inout r#out, in "\") {\n        ");
     r#out.extend(in type_prefix);
     push_str(inout r#out, in "Arguments::CliHelp => return ");
-    r#out.extend(in convert.as_slice());
-    push_str(inout r#out, in "(");
     r#out.extend(in prefix);
     push_str(inout r#out, in "show_help(in ");
     push_quoted(inout r#out, in help);
-    push_str(inout r#out, in ")),\n        ");
+    push_str(inout r#out, in "),\n        ");
     r#out.extend(in type_prefix);
     push_str(inout r#out, in "Arguments::CliInvalid(message) => return ");
-    r#out.extend(in convert.as_slice());
-    push_str(inout r#out, in "(");
     r#out.extend(in prefix);
-    push_str(inout r#out, in "usage_error(in message)),\n        ");
+    push_str(inout r#out, in "usage_error(in message),\n        ");
     r#out.extend(in type_prefix);
     push_str(inout r#out, in "Arguments::CliValues(values) => values,\n    };\n");
     for i in 0..fields.len() {
-        let f = fields.try_get(i)
-            .unwrap_or(CliField {
-                name_sym: 0,
-                value: CliValue::CliSwitch,
-                optional: false,
-                short_byte: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-                doc_start: 0,
-                doc_end: 0,
-            });
-        write_field_code(in a, in prefix, f, i, in convert.as_slice(), inout r#out);
+        guard let Option::Some(f) = fields.try_get(i) else {
+            return false;
+        };
+        write_field_code(in a, in prefix, f, i, inout r#out);
     }
     push_str(inout r#out, in "let config = ");
     r#out.extend(in config);
     push_str(inout r#out, in " {");
     for i in 0..fields.len() {
-        let f = fields.try_get(i)
-            .unwrap_or(CliField {
-                name_sym: 0,
-                value: CliValue::CliSwitch,
-                optional: false,
-                short_byte: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-                doc_start: 0,
-                doc_end: 0,
-            });
+        guard let Option::Some(f) = fields.try_get(i) else {
+            return false;
+        };
+        if f.raw {
+            push_str(inout r#out, in RAW_PREFIX);
+        }
         push_symbol(in a, f.name_sym, inout r#out);
         push_str(inout r#out, in ": ");
         r#out.extend(in prefix);
@@ -1179,18 +943,31 @@ fn write_wrapper(
     }
     let param0 = param_at(in a, list_at(in a, entry.params, 0));
     push_str(inout r#out, in "};\n");
+    if !unit {
+        push_str(inout r#out, in "wrapping_i64(");
+    }
     r#out.extend(in prefix);
     push_str(inout r#out, in ENTRY);
-    push_str(inout r#out, in "(");
     if param0.pass == PASS_IN {
-        push_str(inout r#out, in "in ");
+        push_str(inout r#out, in "(in config)");
+    } else {
+        push_str(inout r#out, in "(sink config)");
     }
-    push_str(inout r#out, in "config)");
     if unit {
         push_str(inout r#out, in ";\n0");
+    } else {
+        push_str(inout r#out, in ")");
     }
     push_str(inout r#out, in "\n}\n");
     true
+}
+
+fn add_alias(inout imports: ChunkSeq[u8], in prefix: Slice[u8], in name: Str) {
+    push_str(inout imports, in name);
+    push_str(inout imports, in " as ");
+    imports.extend(in prefix);
+    push_str(inout imports, in name);
+    push_str(inout imports, in ", ");
 }
 
 fn fresh_stem(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
@@ -1220,60 +997,62 @@ fn fresh_stem(in source: Slice[u8]) -> Option[ChunkSeq[u8]] {
     Option::None
 }
 
+// The adjacent tokens in a package name such as @cli/tool, @cli::tool
+// or @cli-tools/math never introduce a declaration.
+pub fn cli_attribute_at(in source: Slice[u8], in tokens: Tokens, index: u64) -> bool {
+    let name = index +% 1;
+    if tokens.kind.try_get(index) != Option::Some(k_at())
+        || tokens.kind.try_get(name) != Option::Some(k_lower())
+    {
+        return false;
+    }
+    let next = tokens.kind.try_get(name +% 1);
+    if next == Option::Some(k_slash())
+        || next == Option::Some(k_colon_colon())
+        || next == Option::Some(k_minus())
+    {
+        return false;
+    }
+    let start = widen_u64(tokens.start.try_get(index).unwrap_or(0));
+    slice_eq_str(in source[start..token_end(in tokens, name)], in ANNOTATION_CLI)
+}
+
 pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     if !has_bytes(in source, in ANNOTATION_CLI) {
         return CmdLowering::CmdNone;
     }
-    let text = match String::from_utf8(in source) {
-        Option::Some(s) => s,
-        Option::None => return CmdLowering::CmdDecline,
-    };
     let mut diags = diags_new();
-    let mut tokens = lex(in source, inout diags);
+    let tokens = lex_raw(in source, inout diags);
     if tokens.rejected || tokens.limited {
         return CmdLowering::CmdDecline;
     }
-    // Symbol lookup is finished. Reuse the interner's slot table as
-    // the index of significant tokens, keeping original end offsets.
-    tokens.slots.clear();
+    let mut significant = ChunkSeq::new[u64]();
     for i in 0..tokens.kind.len() {
         if !trivia_kind(tokens.kind.try_get(i).unwrap_or(0)) {
-            tokens.slots.push(i);
+            significant.push(i);
         }
     }
-    let sig_slice = tokens.slots.as_slice();
+    let sig_slice = significant.as_slice();
     let mut depth: u64 = 0;
     let mut attribute: Option[u64] = Option::None;
-    if sig_slice.len() >= 3 {
-        let limit = sig_slice.len() -% 2;
-        for i in 0..limit {
-            let t_at = sig_slice.try_get(i).unwrap_or(0);
-            let t_name = sig_slice.try_get(i +% 1).unwrap_or(0);
-            let t_next = sig_slice.try_get(i +% 2).unwrap_or(0);
-            let k0 = tokens.kind.try_get(t_at).unwrap_or(0);
-            if k0 == k_l_brace() || k0 == k_l_paren() || k0 == k_l_bracket() {
-                depth = depth +% 1;
-            } else if depth > 0 && (k0 == k_r_brace() || k0 == k_r_paren() || k0 == k_r_bracket()) {
-                depth = depth -% 1;
+    for i in 0..sig_slice.len() {
+        let tok = sig_slice.try_get(i).unwrap_or(0);
+        let kind = tokens.kind.try_get(tok).unwrap_or(0);
+        if kind == k_l_brace() || kind == k_l_paren() || kind == k_l_bracket() {
+            depth = depth +% 1;
+        } else if depth > 0
+            && (kind == k_r_brace() || kind == k_r_paren() || kind == k_r_bracket())
+        {
+            depth = depth -% 1;
+        } else if depth == 0 && cli_attribute_at(in source, in tokens, tok) {
+            if attribute.is_some() {
+                return invalid_cli(
+                    widen_u64(tokens.start.try_get(tok).unwrap_or(0)),
+                    token_end(in tokens, tok),
+                    in "a script can declare only one @cli struct",
+                );
             }
-            if depth == 0
-                && k0 == k_at()
-                && tokens.kind.try_get(t_name) == Option::Some(k_lower())
-                && tokens.kind.try_get(t_next) != Option::Some(k_slash())
-            {
-                let s0 = widen_u64(tokens.start.try_get(t_at).unwrap_or(0));
-                let e1 = token_end(in tokens, t_name);
-                if slice_eq_str(in source[s0..e1], in ANNOTATION_CLI) {
-                    if attribute.is_some() {
-                        return invalid_cli(
-                            s0,
-                            token_end(in tokens, t_at),
-                            in "a script can declare only one @cli struct",
-                        );
-                    }
-                    attribute = Option::Some(i);
-                }
-            }
+            attribute = Option::Some(i);
         }
     }
     let attr = match attribute {
@@ -1323,7 +1102,6 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     blank.push(SpanRange { start: attr_start, end: attr_end });
     let mut docs = ChunkSeq::new[u8]();
     let mut field_sources = ChunkSeq::new[FieldSource]();
-    let mut cur_field: i64 = -1;
     let mut at = decl +% 3;
     let mut brackets: u64 = 0;
     loop {
@@ -1341,103 +1119,76 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
             if brackets > 0 {
                 brackets = brackets -% 1;
             }
-        } else if k == k_lower() && brackets == 0 {
+        } else if brackets == 0 && (k == k_lower() || contextual_name(k) || k == k_self_kw()) {
             let ws = widen_u64(tokens.start.try_get(tok).unwrap_or(0));
             let we = token_end(in tokens, tok);
             let next_is_colon = (at +% 1) < sig_slice.len()
                 && tokens.kind.try_get(sig_slice.try_get(at +% 1).unwrap_or(0))
                     == Option::Some(k_colon());
             if next_is_colon {
-                let mut dup = false;
-                for fi in 0..field_sources.len() {
-                    let existing = field_sources
-                        .try_get(fi)
-                        .unwrap_or(FieldSource {
-                            name_start: 0,
-                            name_end: 0,
-                            span_start: 0,
-                            span_end: 0,
-                            doc_start: 0,
-                            doc_end: 0,
-                            has_range: false,
-                            min_neg: false,
-                            min_mag: 0,
-                            max_neg: false,
-                            max_mag: 0,
-                        });
-                    let es = source[existing.name_start..existing.name_end];
-                    let gs = source[ws..we];
-                    if es.len() == gs.len() {
-                        let mut eq = true;
-                        for j in 0..es.len() {
-                            if byte_at(in es, j) != byte_at(in gs, j) {
-                                eq = false;
-                                break;
-                            }
-                        }
-                        if eq {
-                            dup = true;
-                            break;
-                        }
+                let raw = we -% ws > RAW_PREFIX.len()
+                    && source[ws..(ws +% RAW_PREFIX.len())].eq(in RAW_PREFIX.as_bytes());
+                let name_start = if raw { ws +% RAW_PREFIX.len() } else { ws };
+                for existing in field_sources.as_slice() {
+                    if source[existing.name_start..existing.name_end]
+                        .eq(in source[name_start..we])
+                    {
+                        return invalid_cli(ws, we, in "repeated @cli field");
                     }
-                }
-                if dup {
-                    return invalid_cli(ws, we, in "repeated @cli field");
                 }
                 let mut doc_offset = ws;
-                if at > 0 {
-                    let prev_tok = sig_slice.try_get(at -% 1).unwrap_or(0);
+                let mut before = at;
+                while before > 0 {
+                    let prev_tok = sig_slice.try_get(before -% 1).unwrap_or(0);
+                    let prev = tokens.kind.try_get(prev_tok).unwrap_or(0);
                     let ps = widen_u64(tokens.start.try_get(prev_tok).unwrap_or(0));
                     let pe = token_end(in tokens, prev_tok);
-                    if slice_eq_str(in source[ps..pe], in PUB_KEYWORD) {
-                        doc_offset = ps;
+                    if prev != k_affine()
+                        && prev != k_copy()
+                        && prev != k_linear()
+                        && !slice_eq_str(in source[ps..pe], in PUB_KEYWORD)
+                    {
+                        break;
                     }
+                    doc_offset = ps;
+                    before = before -% 1;
                 }
                 let (ds, de) = extract_preceding_docs(in source, doc_offset, inout docs);
-                cur_field = wrapping_i64(field_sources.len());
                 field_sources.push(FieldSource {
-                    name_start: ws,
+                    name_start,
                     name_end: we,
-                    span_start: ws,
-                    span_end: we,
+                    raw,
                     doc_start: ds,
                     doc_end: de,
-                    has_range: false,
-                    min_neg: false,
-                    min_mag: 0,
-                    max_neg: false,
-                    max_mag: 0,
+                    bounds: Option::None,
                 });
-            } else if slice_eq_str(in source[ws..we], in RANGE_WORD) && cur_field >= 0 {
-                let mut end_at = at +% 1;
-                let (ok, lo, hi) = parse_bounds(in source, in tokens, inout end_at);
-                if !ok {
-                    return invalid_cli(ws, we, in "expected numeric refinement `is MIN..=MAX`");
+            } else if slice_eq_str(in source[ws..we], in RANGE_WORD) {
+                let previous = sig_slice.try_get(at -% 1).unwrap_or(0);
+                let kind = tokens.kind.try_get(previous).unwrap_or(0);
+                if field_sources.is_empty() || kind == k_comma() || kind == k_colon() {
+                    return invalid_cli(ws, we, in "an @cli refinement must follow a field type");
                 }
-                let cf = wrapping_u64(cur_field);
-                let mut meta = field_sources
-                    .try_get(cf)
-                    .unwrap_or(FieldSource {
-                        name_start: 0,
-                        name_end: 0,
-                        span_start: 0,
-                        span_end: 0,
-                        doc_start: 0,
-                        doc_end: 0,
-                        has_range: false,
-                        min_neg: false,
-                        min_mag: 0,
-                        max_neg: false,
-                        max_mag: 0,
-                    });
-                if meta.has_range {
+                let mut end_at = at +% 1;
+                let bounds = match parse_bounds(in source, in tokens, in sig_slice, inout end_at) {
+                    Result::Ok(range) => range,
+                    Result::Err(RangeError::CliRangeSyntax) =>
+                        return invalid_cli(ws, we, in "expected numeric refinement `is MIN..=MAX`"),
+                    Result::Err(RangeError::CliRangeOverflow(span)) =>
+                        return invalid_cli(
+                            span.start,
+                            span.end,
+                            in "@cli bound magnitude exceeds u128::MAX",
+                        ),
+                };
+                let cf = field_sources.len() -% 1;
+                guard let Option::Some(old) = field_sources.try_get(cf) else {
+                    return CmdLowering::CmdDecline;
+                };
+                if old.bounds.is_some() {
                     return invalid_cli(ws, we, in "repeated @cli refinement");
                 }
-                meta.has_range = true;
-                meta.min_neg = lo.neg;
-                meta.min_mag = lo.mag;
-                meta.max_neg = hi.neg;
-                meta.max_mag = hi.mag;
+                let mut meta = old;
+                meta.bounds = Option::Some(bounds);
                 let _ = field_sources.try_set(cf, meta);
                 let last_tok = sig_slice.try_get(end_at -% 1).unwrap_or(0);
                 let range_end = token_end(in tokens, last_tok);
@@ -1449,21 +1200,13 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         at = at +% 1;
     }
 
-    let mut stripped = ChunkSeq::new[u8]();
-    stripped.extend(in source);
-    for bi in 0..blank.len() {
-        let sp = blank.try_get(bi).unwrap_or(SpanRange { start: 0, end: 0 });
-        for pos in sp.start..sp.end {
-            if byte_at(in stripped.as_slice(), pos) != NEWLINE {
-                let _ = stripped.try_set(pos, SPACE);
-            }
-        }
-    }
-    guard let Option::Some(stripped_text) = String::from_utf8(in stripped.as_slice()) else {
+    // Check the original tokens. Removing script syntax first can turn an
+    // invalid field declaration into a valid one.
+    guard let Option::Some(text) = String::from_utf8(in source) else {
         return CmdLowering::CmdDecline;
     };
     let surface = lower_surface_source_limits(
-        in stripped_text.as_str(),
+        in text.as_str(),
         max_source_bytes(),
         max_tokens(),
         false,
@@ -1495,6 +1238,13 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         } else if item.kind == IT_FUNCTION {
             let f = fn_node_at(in a, item.node);
             if symbol_eq(in a, f.name, in ENTRY) {
+                if entry_node != none() {
+                    return invalid_cli(
+                        widen_u64(f.start),
+                        widen_u64(f.end),
+                        in "a script can declare only one main function",
+                    );
+                }
                 entry_node = item.node;
             }
         }
@@ -1511,18 +1261,17 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     if entry_param_ok {
         let p0 = param_at(in a, list_at(in a, entry.params, 0));
         let p0_ty = type_at(in a, p0.ty);
-        param_valid = p0_ty.kind == TY_NAMED
+        param_valid = p0_ty.kind == TYPE_NAMED
             && list_len(in a, p0_ty.b) == 0
             && symbol_eq(in a, p0_ty.a, in config_str.as_str())
             && list_len(in a, p0.projections) == 0
-            && p0.pass != PASS_INOUT
             && (p0.pass == PASS_IN || p0.pass == PASS_SINK);
     }
     let effs = effects_at(in a, entry.effects);
     let res_ty = type_at(in a, entry.result);
-    let res_ok = (res_ty.kind == TY_NAMED
+    let res_ok = (res_ty.kind == TYPE_NAMED
         && list_len(in a, res_ty.b) == 0
-        && integer_kind_of(in a, res_ty.a) != Option::None)
+        && integer_kind_of(in a, res_ty.a).is_some())
         || type_is_unit(in a, entry.result);
     if !param_valid || list_len(in a, entry.generics) != 0 || effs.tail != none() || !res_ok {
         return invalid_cli(
@@ -1534,22 +1283,7 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
 
     let mut seen: u64 = 0;
     let mut repeated: u64 = 0;
-    for fi in 0..field_sources.len() {
-        let fs = field_sources
-            .try_get(fi)
-            .unwrap_or(FieldSource {
-                name_start: 0,
-                name_end: 0,
-                span_start: 0,
-                span_end: 0,
-                doc_start: 0,
-                doc_end: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-            });
+    for fs in field_sources.as_slice() {
         let first = byte_at(in source, fs.name_start);
         if first >= LOWER_A && first <= LOWER_Z {
             let idx = widen_u64(first -% LOWER_A);
@@ -1563,47 +1297,51 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
     let variant = variant_at(in a, list_at(in a, adt.variants, 0));
     let mut cli_fields = ChunkSeq::new[CliField]();
     let fcount = list_len(in a, variant.fields);
+    if fcount != field_sources.len() {
+        return invalid_cli(attr_start, attr_end, in "could not locate @cli field");
+    }
     for fi in 0..fcount {
         let field = field_at(in a, list_at(in a, variant.fields, fi));
-        guard let Option::Some(meta) = find_field_source(
-            in field_sources.as_slice(),
-            in source,
-            in a,
-            field.name,
-        ) else {
-            return invalid_cli(attr_start, attr_end, in "could not locate @cli field");
-        };
-        let Option::Some(found) = field_type_of(in a, field.ty) else {
-            return invalid_cli(
-                meta.span_start,
-                meta.span_end,
-                in "@cli fields require bool, String, OsStr, a machine integer, or Option of a value type",
-            );
+        guard let Option::Some(meta) = field_sources.try_get(fi) else {
+            return CmdLowering::CmdDecline;
         };
         let fname = source[meta.name_start..meta.name_end];
+        if !symbol_eq_bytes(in a, field.name, in fname) {
+            return invalid_cli(attr_start, attr_end, in "could not locate @cli field");
+        }
+        let (kind, optional) = match field_kind_of(in a, field.ty) {
+            Option::Some(pair) => pair,
+            Option::None =>
+                return invalid_cli(
+                    meta.name_start,
+                    meta.name_end,
+                    in "@cli fields require bool, String, OsStr, an integer, or Option of a value type",
+                ),
+        };
         if !is_valid_snake_name(in fname) {
             return invalid_cli(
-                meta.span_start,
-                meta.span_end,
+                meta.name_start,
+                meta.name_end,
                 in "@cli field must have an unreserved snake_case name",
             );
         }
-        if meta.has_range {
-            let Option::Some(kind) = integer_of(found.value) else {
-                return invalid_cli(
-                    meta.span_start,
-                    meta.span_end,
-                    in "@cli range refinements require an integer field",
-                );
+        if let Option::Some(bounds) = meta.bounds {
+            let integer = match kind {
+                FieldKind::CliInteger(k) => k,
+                _ =>
+                    return invalid_cli(
+                        meta.name_start,
+                        meta.name_end,
+                        in "@cli range refinements require an integer field",
+                    ),
             };
-            let (signed, lo_mag, hi_mag) = integer_bounds(kind);
-            if !bound_le(meta.min_neg, meta.min_mag, meta.max_neg, meta.max_mag)
-                || !bound_le(signed, lo_mag, meta.min_neg, meta.min_mag)
-                || !bound_le(meta.max_neg, meta.max_mag, false, hi_mag)
+            if !ordered(bounds.low, bounds.high)
+                || !fits(bounds.low, integer)
+                || !fits(bounds.high, integer)
             {
                 return invalid_cli(
-                    meta.span_start,
-                    meta.span_end,
+                    meta.name_start,
+                    meta.name_end,
                     in "@cli range lies outside the field type or is reversed",
                 );
             }
@@ -1618,14 +1356,11 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         }
         cli_fields.push(CliField {
             name_sym: field.name,
-            value: found.value,
-            optional: found.optional,
+            raw: meta.raw,
+            kind,
+            optional,
             short_byte,
-            has_range: meta.has_range,
-            min_neg: meta.min_neg,
-            min_mag: meta.min_mag,
-            max_neg: meta.max_neg,
-            max_mag: meta.max_mag,
+            bounds: meta.bounds,
             doc_start: meta.doc_start,
             doc_end: meta.doc_end,
         });
@@ -1643,42 +1378,30 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
 
     let mut imports = ChunkSeq::new[u8]();
     push_str(inout imports, in "use @vesper-std/cli::{");
-    for ai in 0..ALIAS_COUNT {
-        let alias = alias_name(ai);
-        let first_b = byte_at(in alias.as_bytes(), 0);
-        push_str(inout imports, in alias);
-        push_str(inout imports, in " as ");
-        if first_b >= UPPER_A && first_b <= UPPER_Z {
-            imports.extend(in type_prefix.as_slice());
-        } else {
-            imports.extend(in prefix.as_slice());
+    add_alias(inout imports, in type_prefix.as_slice(), in "Arguments");
+    add_alias(inout imports, in type_prefix.as_slice(), in "FieldSpec");
+    add_alias(inout imports, in prefix.as_slice(), in "field_spec");
+    add_alias(inout imports, in prefix.as_slice(), in "collect");
+    add_alias(inout imports, in prefix.as_slice(), in "field_bytes");
+    add_alias(inout imports, in prefix.as_slice(), in "supplied");
+    add_alias(inout imports, in prefix.as_slice(), in "show_help");
+    add_alias(inout imports, in prefix.as_slice(), in "usage_error");
+    let mut parsers: u64 = 0;
+    let mut needs_os_bytes = false;
+    for f in cli_fields.as_slice() {
+        match f.kind {
+            FieldKind::CliNative => needs_os_bytes = true,
+            FieldKind::CliInteger(kind) => {
+                let parser = number_parser(kind);
+                if (parsers & parser) == 0 {
+                    add_alias(inout imports, in prefix.as_slice(), in alias_name(parser));
+                    parsers = parsers | parser;
+                }
+            },
+            _ => (),
         }
-        push_str(inout imports, in alias);
-        push_str(inout imports, in ", ");
     }
     push_str(inout imports, in "}; ");
-    let mut needs_os_bytes = false;
-    for fi in 0..cli_fields.len() {
-        let f = cli_fields
-            .try_get(fi)
-            .unwrap_or(CliField {
-                name_sym: 0,
-                value: CliValue::CliSwitch,
-                optional: false,
-                short_byte: 0,
-                has_range: false,
-                min_neg: false,
-                min_mag: 0,
-                max_neg: false,
-                max_mag: 0,
-                doc_start: 0,
-                doc_end: 0,
-            });
-        if is_os_string(f.value) {
-            needs_os_bytes = true;
-            break;
-        }
-    }
     if needs_os_bytes {
         push_str(inout imports, in "use @vesper-std/script::os_bytes as ");
         imports.extend(in prefix.as_slice());
@@ -1713,70 +1436,35 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         return CmdLowering::CmdDecline;
     }
 
-    let mut rep_buf = ChunkSeq::new[u8]();
-    let mut edits = ChunkSeq::new[EditSpan]();
-    let imp_start = rep_buf.len();
-    rep_buf.extend(in imports.as_slice());
-    edits.push(EditSpan {
-        start: header_end,
-        end: header_end,
-        rep_start: imp_start,
-        rep_end: rep_buf.len(),
-    });
-    for bi in 0..blank.len() {
-        let sp = blank.try_get(bi).unwrap_or(SpanRange { start: 0, end: 0 });
-        let rs = rep_buf.len();
-        rep_buf.extend(in stripped.as_slice()[sp.start..sp.end]);
-        edits.push(EditSpan {
-            start: sp.start,
-            end: sp.end,
-            rep_start: rs,
-            rep_end: rep_buf.len(),
-        });
+    // Stripping the attribute and refinements preserves every byte offset,
+    // so these two edits also work when main precedes the struct.
+    if header_end > main_name_start || header_end > attr_start {
+        return CmdLowering::CmdDecline;
     }
-    let mn_start = rep_buf.len();
-    rep_buf.extend(in prefix.as_slice());
-    push_str(inout rep_buf, in ENTRY);
-    edits.push(EditSpan {
-        start: main_name_start,
-        end: main_name_end,
-        rep_start: mn_start,
-        rep_end: rep_buf.len(),
-    });
-
-    // Insertion sort edits by (start, end).
-    for i in 1..edits.len() {
-        let key = edits.try_get(i)
-            .unwrap_or(EditSpan { start: 0, end: 0, rep_start: 0, rep_end: 0 });
-        let mut j = i;
-        while j > 0 {
-            let prev = edits.try_get(j -% 1)
-                .unwrap_or(EditSpan { start: 0, end: 0, rep_start: 0, rep_end: 0 });
-            if prev.start < key.start || (prev.start == key.start && prev.end <= key.end) {
-                break;
+    let mut stripped = ChunkSeq::new[u8]();
+    stripped.extend(in source);
+    for sp in blank.as_slice() {
+        for pos in sp.start..sp.end {
+            if byte_at(in stripped.as_slice(), pos) != NEWLINE {
+                let _ = stripped.try_set(pos, SPACE);
             }
-            let _ = edits.try_set(j, prev);
-            j = j -% 1;
         }
-        let _ = edits.try_set(j, key);
     }
-
     let mut lowered = ChunkSeq::new[u8]();
-    let mut pos: u64 = 0;
-    for ei in 0..edits.len() {
-        let ed = edits.try_get(ei)
-            .unwrap_or(EditSpan { start: 0, end: 0, rep_start: 0, rep_end: 0 });
-        if ed.start < pos {
-            return CmdLowering::CmdDecline;
-        }
-        lowered.extend(in source[pos..ed.start]);
-        lowered.extend(in rep_buf.as_slice()[ed.rep_start..ed.rep_end]);
-        pos = ed.end;
-    }
-    lowered.extend(in source[pos..source.len()]);
+    lowered.extend(in source[0..header_end]);
+    lowered.extend(in imports.as_slice());
+    lowered.extend(in stripped.as_slice()[header_end..main_name_start]);
+    lowered.extend(in prefix.as_slice());
+    push_str(inout lowered, in ENTRY);
+    lowered.extend(in stripped.as_slice()[main_name_end..stripped.len()]);
 
     let mut struct_docs = ChunkSeq::new[u8]();
-    let (sds, sde) = extract_preceding_docs(in source, attr_start, inout struct_docs);
+    // A byte order mark can directly precede the first doc comment.
+    let (sds, sde) = extract_preceding_docs(
+        in source[header_end..source.len()],
+        attr_start -% header_end,
+        inout struct_docs,
+    );
     let help = build_help(
         in a,
         in struct_docs.as_slice()[sds..sde],
@@ -1803,4 +1491,64 @@ pub fn lower_cli(in source: Slice[u8], header_end: u64) -> CmdLowering {
         );
     }
     CmdLowering::CmdText(lowered)
+}
+
+test {
+    fn test_cli_only_lowers_a_top_level_attribute() -> bool {
+        let text = "use @cli/tools::Thing;\nuse @cli::tools::Other;\nuse @cli-tools/math::square;\n/// @cli\nfn main() { let _ = \"@cli\"; }";
+        match lower_cli(in text.as_bytes(), 0) {
+            CmdLowering::CmdNone => true,
+            _ => false,
+        }
+    }
+
+    fn test_cli_uses_field_names_not_raw_identifier_escapes() -> bool {
+        let text = "fn main(in c: Args) {}\n@cli struct Args { r#out: String, state: bool }";
+        match lower_cli(in text.as_bytes(), 0) {
+            CmdLowering::CmdText(code) =>
+                has_bytes(in code.as_slice(), in "-o, --out")
+                    && has_bytes(in code.as_slice(), in "-s, --state")
+                    && !has_bytes(in code.as_slice(), in "--r#out"),
+            _ => false,
+        }
+    }
+
+    fn test_cli_help_includes_the_first_line_after_a_header() -> bool {
+        let header = "\u{feff}";
+        let text = "\u{feff}/// First line\n/// Second line\n@cli struct Args { x: i8 } fn main(in a: Args) {}";
+        match lower_cli(in text.as_bytes(), header.len()) {
+            CmdLowering::CmdText(code) =>
+                has_bytes(in code.as_slice(), in "First line Second line"),
+            _ => false,
+        }
+    }
+
+    // @case before_type(in "is 0..=2 u8", in "must follow a field type")
+    // @case after_comma(in "u8, is 0..=2 other: u8", in "must follow a field type")
+    // @case reversed(in "i16 is -1..=-2", in "or is reversed")
+    // @case unsigned_negative(in "u32 is -1..=1", in "outside the field type")
+    // @case too_wide(in "u128 is 0..=340282366920938463463374607431768211456", in "exceeds u128::MAX")
+    // @case too_negative(in "i128 is -0x100000000000000000000000000000000..=0", in "exceeds u128::MAX")
+    // @case signed_overflow(in "i128 is 0..=170141183460469231731687303715884105728", in "outside the field type")
+    // @case too_small(in "i8 is -129..=1", in "outside the field type")
+    // @case switch_range(in "bool is 0..=1", in "require an integer field")
+    // @case string_range(in "Option[String] is 0..=1", in "require an integer field")
+    // @case repeated_range(in "i8 is 1..=2 is 2..=3", in "repeated @cli refinement")
+    // @case exclusive(in "u8 is 0..3", in "expected numeric refinement")
+    // @case missing_dots(in "i16 is 1 2", in "expected numeric refinement")
+    // @case missing_digits(in "u16 is 0..=0x___", in "expected numeric refinement")
+    // @case nested(in "Option[Option[String]]", in "@cli fields require")
+    // @case unsupported(in "f32", in "@cli fields require")
+    fn test_cli_rejects_invalid_field_declarations(in ty: Str, in reason: Str) -> bool {
+        let mut text = ChunkSeq::new[u8]();
+        push_str(inout text, in "@cli struct Args { size: ");
+        push_str(inout text, in ty);
+        push_str(inout text, in " } fn main(in args: Args) {}");
+        match lower_cli(in text.as_slice(), 0) {
+            CmdLowering::CmdInvalid(fields) =>
+                has_bytes(in fields.as_slice(), in INVALID_CLI)
+                    && has_bytes(in fields.as_slice(), in reason),
+            _ => false,
+        }
+    }
 }
