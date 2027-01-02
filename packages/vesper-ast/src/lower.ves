@@ -145,6 +145,7 @@ use @vesper/front::kinds::{
     k_tilde,
     k_true,
     k_upper,
+    k_whitespace,
     k_with,
     k_wrap_add,
     k_wrap_add_eq,
@@ -163,6 +164,7 @@ use @vesper/front::lex::{
     max_source_bytes,
     max_tokens,
     token_end,
+    token_kind,
     token_start,
     token_sym,
     token_word,
@@ -634,6 +636,185 @@ fn upper_listed(in token: Slice[u8], in names: Str) -> bool {
         }
     }
     token.eq(in text[start..text.len()])
+}
+
+// A deliberately tiny, strict ordinary-source reference obligation census.
+// This uses the actual raw (non-sugar) lexer, not the lowered AST or positive
+// resolver observations. It is not a parser or proof of accepted bindings.
+// Only one private self::module import and one unit main with zero-argument,
+// unqualified, semicolon-terminated calls are admitted. Every other source
+// shape, including comments/test blocks/attributes/qualified paths, declines.
+pub copy struct PlainCallSite {
+    start: u32,
+    end: u32,
+}
+
+pub struct PlainCallCensus {
+    import_start: u32,
+    import_end: u32,
+    target: PlainCallSite,
+    body_start: u32,
+    rest: bool,
+    imported: ChunkSeq[PlainCallSite],
+    calls: ChunkSeq[PlainCallSite],
+}
+
+copy struct PlainCallToken {
+    kind: u8,
+    word: u8,
+    span: PlainCallSite,
+}
+
+const MAX_PLAIN_CALL_BYTES: u64 = 4096;
+const MAX_PLAIN_CALL_TOKENS: u64 = 1024;
+const MAX_PLAIN_CALL_SITES: u64 = 128;
+
+fn plain_call_take(
+    in tokens: Slice[PlainCallToken],
+    inout cursor: u64,
+    kind: u8,
+) -> Option[PlainCallToken] {
+    let token = tokens.try_get(cursor)?;
+    if token.kind != kind {
+        return Option::None;
+    }
+    cursor = cursor +% 1;
+    Option::Some(token)
+}
+
+fn plain_call_bytes(in source: Slice[u8], span: PlainCallSite, in expected: Str) -> bool {
+    source[w(span.start)..w(span.end)].eq(in expected.as_bytes())
+}
+
+fn plain_call_name(in source: Slice[u8], token: PlainCallToken) -> bool {
+    if token.kind != k_lower() || token.word != 0 || token.span.start >= token.span.end {
+        return false;
+    }
+    let bytes = source[w(token.span.start)..w(token.span.end)];
+    let first = bytes.try_get(0).unwrap_or(0);
+    if first < b'a' || first > b'z' {
+        return false;
+    }
+    for byte in bytes {
+        if !(byte >= b'a' && byte <= b'z') && !(byte >= b'0' && byte <= b'9') && byte != b'_' {
+            return false;
+        }
+    }
+    true
+}
+
+/// Return all authored call-name obligations for the strict coverage subset.
+/// This is a census of the complete token stream, not a success signal for
+/// the resolver; ordinary full parsing/assembly and all binding checks remain
+/// mandatory. Lexer failure, unsupported trivia, or resource limits decline.
+pub fn plain_call_census(in source: Slice[u8]) -> Option[PlainCallCensus] {
+    if source.len() > MAX_PLAIN_CALL_BYTES {
+        return Option::None;
+    }
+    let mut diagnostics = diags_new();
+    let tokens = lex(in source, inout diagnostics);
+    if tokens.limited || tokens.rejected || !diagnostics.code.is_empty() {
+        return Option::None;
+    }
+    let mut significant = ChunkSeq::new[PlainCallToken]();
+    let mut at: u64 = 0;
+    for i in 0..tokens.kind.len() {
+        let kind = token_kind(in tokens, i);
+        let start = token_start(in tokens, i);
+        let end = token_end(in tokens, i);
+        if start != at || end < start || end > source.len() {
+            return Option::None;
+        }
+        at = end;
+        if kind == k_whitespace() {
+            continue;
+        }
+        if trivia_kind(kind) || significant.len() >= MAX_PLAIN_CALL_TOKENS {
+            return Option::None;
+        }
+        if kind == k_eof()
+            && (i +% 1 != tokens.kind.len() || start != source.len() || end != start)
+        {
+            return Option::None;
+        }
+        if kind != k_eof() && start == end {
+            return Option::None;
+        }
+        significant.push(PlainCallToken {
+            kind,
+            word: token_word(in tokens, i),
+            span: PlainCallSite { start: n32(start), end: n32(end) },
+        });
+    }
+    if at != source.len() {
+        return Option::None;
+    }
+    let mut cursor: u64 = 0;
+    let use_token = plain_call_take(in significant.as_slice(), inout cursor, k_lower())?;
+    if use_token.word != w_use() {
+        return Option::None;
+    }
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_self_kw())?;
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_colon_colon())?;
+    let target = plain_call_take(in significant.as_slice(), inout cursor, k_lower())?;
+    if !plain_call_name(in source, target) {
+        return Option::None;
+    }
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_colon_colon())?;
+    let marker = significant.try_get(cursor)?;
+    let mut imported = ChunkSeq::new[PlainCallSite]();
+    let rest = marker.kind == k_dot_dot();
+    if rest {
+        cursor = cursor +% 1;
+    } else {
+        let _ = plain_call_take(in significant.as_slice(), inout cursor, k_l_brace())?;
+        loop {
+            let name = plain_call_take(in significant.as_slice(), inout cursor, k_lower())?;
+            if !plain_call_name(in source, name) || imported.len() >= MAX_PLAIN_CALL_SITES {
+                return Option::None;
+            }
+            imported.push(name.span);
+            if significant.try_get(cursor)?.kind != k_comma() {
+                break;
+            }
+            cursor = cursor +% 1;
+        }
+        let _ = plain_call_take(in significant.as_slice(), inout cursor, k_r_brace())?;
+    }
+    let semi = plain_call_take(in significant.as_slice(), inout cursor, k_semi())?;
+    let function = plain_call_take(in significant.as_slice(), inout cursor, k_fn())?;
+    let name = plain_call_take(in significant.as_slice(), inout cursor, k_lower())?;
+    if !plain_call_bytes(in source, name.span, in "main") {
+        return Option::None;
+    }
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_l_paren())?;
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_r_paren())?;
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_l_brace())?;
+    let mut calls = ChunkSeq::new[PlainCallSite]();
+    while significant.try_get(cursor)?.kind != k_r_brace() {
+        let call = plain_call_take(in significant.as_slice(), inout cursor, k_lower())?;
+        if !plain_call_name(in source, call) || calls.len() >= MAX_PLAIN_CALL_SITES {
+            return Option::None;
+        }
+        let _ = plain_call_take(in significant.as_slice(), inout cursor, k_l_paren())?;
+        let _ = plain_call_take(in significant.as_slice(), inout cursor, k_r_paren())?;
+        let _ = plain_call_take(in significant.as_slice(), inout cursor, k_semi())?;
+        calls.push(call.span);
+    }
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_r_brace())?;
+    let _ = plain_call_take(in significant.as_slice(), inout cursor, k_eof())?;
+    if cursor != significant.len() || calls.is_empty() {
+        return Option::None;
+    }
+    Option::Some(PlainCallCensus {
+        import_start: use_token.span.start,
+        import_end: semi.span.end,
+        target: target.span,
+        body_start: function.span.start,
+        rest,
+        imported,
+        calls,
+    })
 }
 
 // Confirm candidate type or effect names with the source lexer. The AST
