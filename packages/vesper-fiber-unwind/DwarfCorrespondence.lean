@@ -38,7 +38,6 @@ def dwR14 : UInt8 := 14
 def dwR15 : UInt8 := 15
 -- `callee_saved_registers` in `x86_64.ves`: bits 3 (rbx) and 12..15 (r12..r15).
 def calleeSavedMask : UInt32 := 0xf008
-def unassignedReg : UInt8 := 255
 def byteRadix : Nat := UInt8.size
 def lebPayload : UInt64 := 127
 def lebContinue : UInt64 := 128
@@ -959,8 +958,8 @@ theorem x86_dwarf_columns :
     (∀ k : UInt64, k.toNat < 16 →
       «dwarf_register» (x86Xmm0Hw + k) = dwXmm0 + k.toUInt8) ∧
     «callee_saved_registers» = calleeSavedMask ∧
-    «find_callee_saved_register$fuel» (m := Option) 60 0 = some 3 ∧
-    «find_callee_saved_register$fuel» (m := Option) 100 calleeSavedMask = some unassignedReg ∧
+    «find_callee_saved_register$fuel» (m := Option) 60 0 = some (some 3) ∧
+    «find_callee_saved_register$fuel» (m := Option) 100 calleeSavedMask = some none ∧
     «register_index$fuel» (m := Option) 40 abiSysvX64 dwRbp.toUInt64 = some (some (1 : UInt64)) ∧
     «register_index$fuel» (m := Option) 40 abiWindowsX64 dwRsi.toUInt64 = some (some (2 : UInt64)) ∧
     «register_index$fuel» (m := Option) 40 abiWindowsX64 dwRdi.toUInt64 = some (some (3 : UInt64)) := by
