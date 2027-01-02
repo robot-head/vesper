@@ -93,7 +93,6 @@ where the C toolchain's linker is `clang-cl`, which does not read the
 
 On Windows the Stage 2 driver links the shipped compiler and tools with the
 installed Visual Studio (C++ x64 tools), not a toolchain that Bazel downloads.
-`//:vesper_shipped` leaves out `vesper-anvil` and `vesper-fetch` there.
 
 ### Continuation workers on real hardware
 

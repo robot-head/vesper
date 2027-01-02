@@ -9,7 +9,7 @@
 // dependencies of a script with no fence); the front end of that build is
 // the check. Whatever does not build is a decline.
 use @vesper-std/sugar::guard;
-use @vesper-std/env::{current_dir_bytes, current_exe_bytes, var_bytes};
+use @vesper-std/env::{current_dir_bytes, current_exe_bytes, os, os_windows, var_bytes};
 use @vesper-std/fs::{IoError, is_file_path, remove_file};
 use @vesper-std/process::{
     arg_bytes,
@@ -74,6 +74,7 @@ const DEPENDENCY_CLOSE: Str = "\" }\n";
 const NAME_QUOTE: u8 = 34;
 const SEPARATOR: u8 = 47;
 const BACKSLASH: u8 = 92;
+const COLON: u8 = 58;
 const DASH: u8 = 45;
 const UNDERSCORE: u8 = 95;
 const DIGIT_ZERO: u8 = 48;
@@ -206,8 +207,29 @@ fn push_str(inout target: ChunkSeq[u8], in text: Str) {
     target.extend(in text.as_bytes());
 }
 
-fn is_absolute(in path: Slice[u8]) -> bool {
-    path.len() > 0 && path.try_get(0).unwrap_or(0) == SEPARATOR
+// Windows spells paths with backslashes, which neither the search for a
+// library nor the scratch manifest takes, and accepts `/` in their place.
+fn forward_slashes(in path: Slice[u8], windows: bool) -> ChunkSeq[u8] {
+    let mut spelled: ChunkSeq[u8] = ChunkSeq::new[u8]();
+    for i in 0..path.len() {
+        let c = path.try_get(i).unwrap_or(0);
+        spelled.push(
+            if windows && c == BACKSLASH {
+                SEPARATOR
+            } else {
+                c
+            }
+        );
+    }
+    spelled
+}
+
+// `/...`, or on Windows `C:/...` too, of a path spelled with `/`.
+fn is_absolute(in path: Slice[u8], windows: bool) -> bool {
+    if path.try_get(0).unwrap_or(0) == SEPARATOR {
+        return true;
+    }
+    windows && path.try_get(1).unwrap_or(0) == COLON && path.try_get(2).unwrap_or(0) == SEPARATOR
 }
 
 fn plain_path(in path: Slice[u8]) -> bool {
@@ -307,13 +329,16 @@ fn exe() -> Option[ChunkSeq[u8]] eff [NativeEnv] {
 // above the executable, in the source checkout, or above the working
 // directory. Absolute, or None when it cannot be found.
 fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[StdEnv]] {
+    let windows = os() == os_windows();
     match var_bytes(in STD_OVERRIDE) {
-        Option::Some(base) => {
+        Option::Some(raw) => {
+            let base = forward_slashes(in raw.as_slice(), windows);
             let mut dir: ChunkSeq[u8] = ChunkSeq::new[u8]();
-            if !is_absolute(in base.as_slice()) {
+            if !is_absolute(in base.as_slice(), windows) {
                 match cwd() {
                     Option::Some(here) => {
-                        dir.extend(in here.as_slice());
+                        let from = forward_slashes(in here.as_slice(), windows);
+                        dir.extend(in from.as_slice());
                         dir.push(SEPARATOR);
                     },
                     Option::None => return Option::None,
@@ -334,21 +359,30 @@ fn standard_path(in library: Str) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs], Ffi[S
         Option::None => (),
     }
     match exe() {
-        Option::Some(path) => match library_above(in path.as_slice(), in library) {
-            Option::Some(dir) => return Option::Some(dir),
-            Option::None => (),
+        Option::Some(path) => {
+            let from = forward_slashes(in path.as_slice(), windows);
+            match library_above(in from.as_slice(), in library) {
+                Option::Some(dir) => return Option::Some(dir),
+                Option::None => (),
+            }
         },
         Option::None => (),
     }
     match var_bytes(in SOURCE_CHECKOUT) {
-        Option::Some(base) => match library_under(in base.as_slice(), in library) {
-            Option::Some(dir) => return Option::Some(dir),
-            Option::None => (),
+        Option::Some(raw) => {
+            let base = forward_slashes(in raw.as_slice(), windows);
+            match library_under(in base.as_slice(), in library) {
+                Option::Some(dir) => return Option::Some(dir),
+                Option::None => (),
+            }
         },
         Option::None => (),
     }
     match cwd() {
-        Option::Some(here) => library_above(in here.as_slice(), in library),
+        Option::Some(here) => {
+            let from = forward_slashes(in here.as_slice(), windows);
+            library_above(in from.as_slice(), in library)
+        },
         Option::None => Option::None,
     }
 }
@@ -582,6 +616,17 @@ test {
                     in "E0115: script manifest requests Fail outside its capability ceiling"
                         .as_bytes()
                 )
+    }
+
+    fn test_windows_paths_are_spelled_with_forward_slashes() -> bool {
+        let windows = forward_slashes(in "C:\\tools\\vesper.exe".as_bytes(), true);
+        let unix = forward_slashes(in "/opt/a\\b".as_bytes(), false);
+        windows.as_slice().eq(in "C:/tools/vesper.exe".as_bytes())
+            && unix.as_slice().eq(in "/opt/a\\b".as_bytes())
+            && is_absolute(in windows.as_slice(), true)
+            && !is_absolute(in windows.as_slice(), false)
+            && is_absolute(in unix.as_slice(), false)
+            && !is_absolute(in "C:tools".as_bytes(), true)
     }
 
     fn test_foreign_names_are_found_however_they_are_spelled() -> bool {
