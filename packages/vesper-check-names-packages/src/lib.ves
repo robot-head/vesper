@@ -113,6 +113,7 @@ use self::resolve::{
     ItemKey,
     absent_rest,
     ambiguous,
+    claim_public_sugar,
     collect_module_aliases,
     enum_member_key,
     enum_source,
@@ -322,7 +323,208 @@ test {
             && invalid_tiered_sugar(in "use sugar self::b::private_rule;", 112)
             && invalid_tiered_sugar(in "use sugar self::b::inc as Upper;", 114)
             && invalid_tiered_sugar(in "use sugar self::sys::..;", 114)
-            && invalid_tiered_sugar(in "pub use sugar self::b::..;", 114)
+            && invalid_tiered_sugar(in "pub use sugar self::sys::..;", 114)
+            && invalid_tiered_sugar(in "pub use sugar self::b::private_rule;", 112)
+            && invalid_tiered_sugar(in "pub use sugar self::b::plain;", 114)
+    }
+
+    fn public_syntax_graph(in root: Str, in d: Str, in e: Str, root_sugar: bool) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 5);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "b.ves");
+        fixture_word(inout graph, 512);
+        fixture_string(inout graph, in "c.ves");
+        fixture_word(inout graph, 1024);
+        fixture_string(inout graph, in "d.ves");
+        fixture_word(inout graph, 1536);
+        fixture_string(inout graph, in "e.ves");
+        fixture_word(inout graph, 2048);
+        fixture_word(inout graph, 5);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_module(inout graph, 1, in "b", in "pub fn plain() {}");
+        fixture_module(inout graph, 2, in "c", in "");
+        fixture_module(inout graph, 3, in "d", in d);
+        fixture_module(inout graph, 4, in "e", in e);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, if root_sugar { 5 } else { 4 });
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "inc");
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "omit");
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "private_rule");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "inc");
+        fixture_word(inout graph, 1);
+        if root_sugar {
+            fixture_word(inout graph, 0);
+            fixture_string(inout graph, in "inc");
+            fixture_word(inout graph, 1);
+        }
+        graph
+    }
+
+    fn syntax_export_count(
+        in exports: ChunkSeq[SugarExport],
+        module: u32,
+        definition: u32,
+        in local: Str,
+        in name: Str,
+    ) -> u64 {
+        let mut count: u64 = 0;
+        for i in 0..exports.len() {
+            if let Option::Some(edge) = exports.try_get(i) {
+                if edge.module == module
+                    && edge.definition_module == definition
+                    && edge.name.as_bytes().eq(in local.as_bytes())
+                    && edge.definition_name.as_bytes().eq(in name.as_bytes())
+                {
+                    count = count +% 1;
+                }
+            }
+        }
+        count
+    }
+
+    fn test_public_syntax_delayed_diamond_and_order() -> bool {
+        let first = public_syntax_graph(
+            in "pub use sugar self::b::..; pub use sugar self::d::..;",
+            in "pub use sugar self::e::..;",
+            in "pub use sugar self::b::..;",
+            false,
+        );
+        let reversed = public_syntax_graph(
+            in "pub use sugar self::d::..; pub use sugar self::b::..;",
+            in "pub use sugar self::e::..;",
+            in "pub use sugar self::b::..;",
+            false,
+        );
+        let a = resolve_tiered_sugar_imports_bytes(in first.as_slice());
+        let b = resolve_tiered_sugar_imports_bytes(in reversed.as_slice());
+        a.diagnostic_rows.is_empty()
+            && b.diagnostic_rows.is_empty()
+            && syntax_export_count(in a.exports, 0, 1, in "inc", in "inc") == 1
+            && syntax_export_count(in b.exports, 0, 1, in "inc", in "inc") == 1
+            && syntax_export_count(in a.exports, 0, 1, in "omit", in "omit") == 1
+            && syntax_export_count(in b.exports, 0, 1, in "omit", in "omit") == 1
+            && sugar_edge_count(in a.rest, 0, 1, in "inc", in "inc") == 1
+    }
+
+    fn test_public_syntax_late_distinct_claim_is_eager() -> bool {
+        let graph = public_syntax_graph(
+            in "pub use sugar self::b::..; pub use sugar self::d::..;",
+            in "pub use sugar self::e::..;",
+            in "pub use sugar self::c::..;",
+            false,
+        );
+        let h = resolve_tiered_sugar_imports_bytes(in graph.as_slice());
+        if h.diagnostic_rows.len() != 6 || at64(in h.diagnostic_rows, 1) != 113 {
+            return false;
+        }
+        let local = public_syntax_graph(in "pub use sugar self::b::..;", in "", in "", true);
+        let h = resolve_tiered_sugar_imports_bytes(in local.as_slice());
+        h.diagnostic_rows.len() == 6 && at64(in h.diagnostic_rows, 1) == 113
+    }
+
+    fn test_public_syntax_cycles_and_legacy_consumer() -> bool {
+        let graph = public_syntax_graph(
+            in "use self::d::inc as local;",
+            in "pub use sugar self::e::..;",
+            in "pub use sugar self::d::..; pub use sugar self::b::..;",
+            false,
+        );
+        let h = resolve_tiered_sugar_imports_bytes(in graph.as_slice());
+        if !h.diagnostic_rows.is_empty()
+            || syntax_export_count(in h.exports, 3, 1, in "inc", in "inc") != 1
+            || syntax_export_count(in h.exports, 4, 1, in "inc", in "inc") != 1
+            || sugar_edge_count(in h.explicit, 0, 1, in "local", in "inc") != 1
+        {
+            return false;
+        }
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        let modules = assemble_all_bytes(inout assembly, in graph.as_slice());
+        modules.len() == 5 && !assembly_has_diagnostics(in assembly)
+    }
+
+    fn test_public_syntax_alias_exclusion_and_ordinary_domain() -> bool {
+        let graph = public_syntax_graph(
+            in "pub use sugar self::b::..; pub use sugar self::b::{inc as renamed, omit as _}; pub fn renamed() -> u64 {42}",
+            in "",
+            in "",
+            false,
+        );
+        let h = resolve_tiered_sugar_imports_bytes(in graph.as_slice());
+        if !h.diagnostic_rows.is_empty()
+            || syntax_export_count(in h.exports, 0, 1, in "renamed", in "inc") != 1
+            || syntax_export_count(in h.exports, 0, 1, in "inc", in "inc") != 0
+            || syntax_export_count(in h.exports, 0, 1, in "omit", in "omit") != 0
+        {
+            return false;
+        }
+        let mut assembly = assembly_begin_bytes(in graph.as_slice());
+        let modules = assemble_all_bytes(inout assembly, in graph.as_slice());
+        if modules.len() != 5 || assembly_has_diagnostics(in assembly) {
+            return false;
+        }
+        let names = assembly_public_names(in assembly);
+        if names.len() != 1 {
+            return false;
+        }
+        match names.try_get(0) {
+            Option::Some(name) => name.as_str() == "renamed",
+            Option::None => false,
+        }
+    }
+
+    fn external_syntax_graph(in root: Str) -> ChunkSeq[u8] {
+        let mut graph = ChunkSeq::new[u8]();
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "@fixture/pkg");
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "@other/pkg");
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "@other/pkg");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 2);
+        fixture_string(inout graph, in "lib.ves");
+        fixture_word(inout graph, 0);
+        fixture_string(inout graph, in "other/lib.ves");
+        fixture_word(inout graph, 512);
+        fixture_word(inout graph, 2);
+        fixture_module(inout graph, 0, in "", in root);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "");
+        fixture_word(inout graph, 0);
+        fixture_word(inout graph, 1);
+        fixture_word(inout graph, 1);
+        fixture_string(inout graph, in "inc");
+        fixture_word(inout graph, 1);
+        graph
+    }
+
+    fn test_public_syntax_external_named_not_rest() -> bool {
+        let named = external_syntax_graph(in "pub use sugar @other/pkg::inc as chosen;");
+        let rest = external_syntax_graph(in "pub use sugar @other/pkg::..;");
+        let a = resolve_tiered_sugar_imports_bytes(in named.as_slice());
+        let b = resolve_tiered_sugar_imports_bytes(in rest.as_slice());
+        a.diagnostic_rows.is_empty()
+            && syntax_export_count(in a.exports, 0, 1, in "chosen", in "inc") == 1
+            && sugar_edge_count(in a.explicit, 0, 1, in "chosen", in "inc") == 1
+            && b.diagnostic_rows.len() == 6
+            && at64(in b.diagnostic_rows, 1) == 114
     }
 
     fn fixture_word(inout graph: ChunkSeq[u8], value: u64) {
@@ -2040,7 +2242,7 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
     for use_index in 0..use_count {
         let use_row = use_first +% use_index;
         if sugar_use(in loader, use_row) {
-            validate_private_sugar_row(inout loader, module, use_row, file, inout module_shown);
+            validate_sugar_row(inout loader, module, use_row, file, inout module_shown);
             continue;
         }
         let public_rest = at8(in loader.use_public, use_row) != 0
@@ -2154,6 +2356,15 @@ pub fn bind(inout loader: St, module: u32, inout exported: ChunkSeq[u32]) {
             let found = match found {
                 Option::Some(found) => found,
                 Option::None => {
+                    if loader.err_code == unknown_import()
+                        && loader.sugar_export_key.contains_key(pair(target_module, source))
+                    {
+                        // A syntax-only facade has no ordinary value/ABI name.
+                        // The pre-enforestation horizon already bound its
+                        // legacy explicit syntax import.
+                        loader.err_code = 0;
+                        continue;
+                    }
                     if loader.err_code == unknown_import()
                         && imported_module(in loader, target_module, use_row, name_row) != none()
                     {
@@ -2713,6 +2924,7 @@ pub fn resolve_sugar_imports_bytes(in input: Slice[u8]) -> ChunkSeq[ResolvedSuga
     decode_bytes(inout loader, in input);
     collect_imports_bytes(inout loader, in input);
     reexports(inout loader);
+    prepare_public_sugar_exports(inout loader);
     sugar_imports(inout loader)
 }
 
@@ -2723,6 +2935,9 @@ pub struct SugarExport {
     pub name: String,
     pub definition_module: u32,
     pub definition_name: String,
+    pub imported: bool,
+    pub start: u32,
+    pub end: u32,
 }
 
 pub struct SugarHorizon {
@@ -2735,7 +2950,49 @@ fn sugar_export(in loader: St, exposed: u64, definition: u64) -> SugarExport {
     push_sym(in loader, lo(exposed), inout name);
     let mut definition_name = String::new();
     push_sym(in loader, lo(definition), inout definition_name);
-    SugarExport { module: hi(exposed), name, definition_module: hi(definition), definition_name }
+    let origin = loader.sugar_export_origin.get(exposed);
+    let imported = exposed != definition && origin.is_some();
+    let row = origin.unwrap_or(0);
+    SugarExport {
+        module: hi(exposed),
+        name,
+        definition_module: hi(definition),
+        definition_name,
+        imported,
+        start: if imported {
+            at32(in loader.import_start, row)
+        } else {
+            0
+        },
+        end: if imported {
+            at32(in loader.import_end, row)
+        } else {
+            0
+        },
+    }
+}
+
+fn collect_sugar_exports(in loader: St, caller: u32) -> ChunkSeq[SugarExport] {
+    let mut exports = ChunkSeq::new[SugarExport]();
+    for m in 0..loader.mod_pkg.len() {
+        let module = n32(m);
+        if module == caller {
+            continue;
+        }
+        let names = sugar_export_names(in loader, module);
+        let mut seen = flat_table_new[u32, u8]();
+        for name in names.as_slice() {
+            if seen.contains_key(name) {
+                continue;
+            }
+            seen.insert(name, 1);
+            let keys = visible_sugar_keys(in loader, module, name);
+            for key in keys.as_slice() {
+                exports.push(sink sugar_export(in loader, pair(module, name), key));
+            }
+        }
+    }
+    exports
 }
 
 pub fn assembly_sugar_helper_identity(
@@ -2752,6 +3009,9 @@ pub fn assembly_sugar_helper_identity(
 // declaration without making that transitive package importable by name.
 pub fn assembly_sugar_horizon(inout assembly.{loader}: Assembly, caller: u32) -> SugarHorizon {
     let imports = sugar_imports_for(inout assembly.loader, caller);
+    if !assembly.loader.sugar_public_scopes.is_empty() {
+        return SugarHorizon { imports, exports: collect_sugar_exports(in assembly.loader, caller) };
+    }
     let mut exports = ChunkSeq::new[SugarExport]();
     for i in 0..assembly.loader.sugar_mod.len() {
         let module = at32(in assembly.loader.sugar_mod, i);
@@ -2811,6 +3071,16 @@ fn sugar_imports_for(inout loader: St, caller: u32) -> ChunkSeq[ResolvedSugarImp
                 // for every ordinary import missing from those shells.
                 let name = at32(in loader.import_name, name_row);
                 let item = pair(target, name);
+                if let Option::Some(key) = loader.sugar_export_key.get(item) {
+                    add_sugar_edge(
+                        in loader,
+                        inout resolved,
+                        n32(module),
+                        local_of(in loader, name_row),
+                        key,
+                    );
+                    continue;
+                }
                 if loader.item_kind.get(item) != Option::Some(kind_sugar())
                     && loader.reexport_kind.get(item) != Option::Some(kind_sugar())
                     && !loader.constant_items.contains_key(item)
@@ -2855,6 +3125,8 @@ pub struct TieredSugarHorizon {
     pub marked: bool,
     pub explicit: ChunkSeq[ResolvedSugarImport],
     pub rest: ChunkSeq[ResolvedSugarImport],
+    pub exports: ChunkSeq[SugarExport],
+    pub public_scopes: ChunkSeq[u32],
     pub diagnostic_rows: ChunkSeq[u64],
     pub diagnostic_text: ChunkSeq[u8],
 }
@@ -2938,24 +3210,19 @@ fn sugar_suppressed(
     false
 }
 
-// Private rows are the first coherent phase; public marked rows remain
-// refused until their eager, domain-specific fixed point is implemented.
-pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHorizon {
-    let mut loader = st_new();
-    decode_bytes(inout loader, in input);
-    collect_imports_bytes(inout loader, in input);
-    reexports(inout loader);
-    let mut explicit = sugar_imports(inout loader);
-    // Ordinary graph diagnostics remain the responsibility of full assembly.
-    loader.diag_rows.clear();
-    loader.diag_text.clear();
-    loader.diags.clear();
-    let mut marked_rows = false;
-    let mut rest = ChunkSeq::new[ResolvedSugarImport]();
+fn marked_sugar_rows(in loader: St) -> bool {
+    for row in 0..loader.use_package.len() {
+        if sugar_use(in loader, row) {
+            return true;
+        }
+    }
+    false
+}
+
+fn resolve_sugar_targets(inout loader: St, report: bool) -> ChunkSeq[u32] {
     let mut targets = ChunkSeq::new[u32]();
     targets.resize(loader.use_package.len(), none());
     let mut display = String::new();
-
     // Resolve the whole caller's explicit source set before rest discovery,
     // independent of statement order and written path aliases.
     for m in 0..loader.mod_pkg.len() {
@@ -2964,11 +3231,8 @@ pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHor
         let count = w(at32(in loader.mod_use_len, m));
         for row in first..(first +% count) {
             let marked = sugar_use(in loader, row);
-            if marked {
-                marked_rows = true;
-            }
             if at32(in loader.use_enum_owner, row) != none() {
-                if marked {
+                if marked && report {
                     sugar_row_error(
                         inout loader,
                         module,
@@ -2978,13 +3242,16 @@ pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHor
                 }
                 continue;
             }
-            if marked && at8(in loader.use_public, row) != 0 {
-                sugar_row_error(
-                    inout loader,
-                    module,
-                    row,
-                    in "public sugar imports require a public sugar horizon",
-                );
+            let public_rest = at8(in loader.use_public, row) != 0 && has_rest_row(in loader, row);
+            if public_rest && !public_rest_allowed(in loader, module, row, none()) {
+                if marked && report {
+                    sugar_row_error(
+                        inout loader,
+                        module,
+                        row,
+                        in "public sugar rest imports require an intra-package self or super module",
+                    );
+                }
                 continue;
             }
             let target = if marked {
@@ -2993,16 +3260,142 @@ pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHor
                 use_module(inout loader, module, n32(row), inout display)
             };
             if target == none() {
-                if marked {
+                if marked && report {
                     emit(inout loader, at32(in loader.mod_file, m));
                 } else {
                     loader.err_code = 0;
                 }
                 continue;
             }
+            if public_rest && !public_rest_allowed(in loader, module, row, target) {
+                if marked && report {
+                    sugar_row_error(
+                        inout loader,
+                        module,
+                        row,
+                        in "public sugar rest imports cannot forward a sys module",
+                    );
+                }
+                continue;
+            }
             targets.try_set(row, target);
         }
     }
+    targets
+}
+
+// Public syntax rows are a separate, monotonic fixed point over canonical
+// authored keys. Named ordinary public sugar aliases continue to forward
+// those keys when a marked facade is upstream or in the same module.
+// No syntax row enters the primary value/type or native-export tables.
+fn public_sugar_fixed_point(inout loader: St, in targets: ChunkSeq[u32]) {
+    for m in 0..loader.mod_pkg.len() {
+        let module = n32(m);
+        let first = w(at32(in loader.mod_use_first, m));
+        let count = w(at32(in loader.mod_use_len, m));
+        for row in first..(first +% count) {
+            if sugar_use(in loader, row) && at8(in loader.use_public, row) != 0 {
+                loader.sugar_public_scopes.insert(module, 1);
+            }
+        }
+    }
+    if loader.sugar_public_scopes.is_empty() {
+        return;
+    }
+    loop {
+        let mut changed = false;
+        for m in 0..loader.mod_pkg.len() {
+            let module = n32(m);
+            let first = w(at32(in loader.mod_use_first, m));
+            let count = w(at32(in loader.mod_use_len, m));
+            for row in first..(first +% count) {
+                if at8(in loader.use_public, row) == 0 {
+                    continue;
+                }
+                let target = at32(in targets, row);
+                if target == none() {
+                    continue;
+                }
+                let marked = sugar_use(in loader, row);
+                if !marked
+                    && !loader.sugar_public_scopes.contains_key(module)
+                    && !loader.sugar_public_scopes.contains_key(target)
+                {
+                    continue;
+                }
+                let first_name = w(at32(in loader.use_names_first, row));
+                let len = w(at32(in loader.use_names_len, row));
+                for n in first_name..(first_name +% len) {
+                    if excluded_import(in loader, n) || rest_import(in loader, n) {
+                        continue;
+                    }
+                    let source = at32(in loader.import_name, n);
+                    let local = local_of(in loader, n);
+                    if marked && !sugar_lower_alias(in loader, local) {
+                        continue;
+                    }
+                    let keys = visible_sugar_keys(in loader, target, source);
+                    for key in keys.as_slice() {
+                        if !loader.sugar_public_scopes.contains_key(module) {
+                            loader.sugar_public_scopes.insert(module, 1);
+                            changed = true;
+                        }
+                        if claim_public_sugar(inout loader, module, local, key, n) {
+                            changed = true;
+                        }
+                    }
+                }
+                // Ordinary module rest is never a syntax prelude.
+                if !marked || !has_rest_row(in loader, row) {
+                    continue;
+                }
+                let candidates = sugar_export_names(in loader, target);
+                let origin = first_name +% len -% 1;
+                for source in candidates.as_slice() {
+                    if sugar_suppressed(in loader, in targets, module, target, source) {
+                        continue;
+                    }
+                    let keys = visible_sugar_keys(in loader, target, source);
+                    for key in keys.as_slice() {
+                        if claim_public_sugar(inout loader, module, source, key, origin) {
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+fn prepare_public_sugar_exports(inout loader: St) {
+    if !marked_sugar_rows(in loader) {
+        return;
+    }
+    let targets = resolve_sugar_targets(inout loader, false);
+    public_sugar_fixed_point(inout loader, in targets);
+}
+
+// Resolve public syntax exports before private and public lexical rows so
+// later discoveries in a cyclic facade are visible at either tier.
+pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHorizon {
+    let mut loader = st_new();
+    decode_bytes(inout loader, in input);
+    collect_imports_bytes(inout loader, in input);
+    reexports(inout loader);
+    // Ordinary graph diagnostics remain the responsibility of full assembly.
+    loader.diag_rows.clear();
+    loader.diag_text.clear();
+    loader.diags.clear();
+    let marked_rows = marked_sugar_rows(in loader);
+    let targets = resolve_sugar_targets(inout loader, true);
+    if marked_rows {
+        public_sugar_fixed_point(inout loader, in targets);
+    }
+    let mut explicit = sugar_imports(inout loader);
+    let mut rest = ChunkSeq::new[ResolvedSugarImport]();
     for m in 0..loader.mod_pkg.len() {
         let module = n32(m);
         let first = w(at32(in loader.mod_use_first, m));
@@ -3071,10 +3464,19 @@ pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHor
             }
         }
     }
+    let exports = collect_sugar_exports(in loader, none());
+    let mut public_scopes = ChunkSeq::new[u32]();
+    for m in 0..loader.mod_pkg.len() {
+        if loader.sugar_public_scopes.contains_key(n32(m)) {
+            public_scopes.push(n32(m));
+        }
+    }
     TieredSugarHorizon {
         marked: marked_rows,
         explicit,
         rest,
+        exports,
+        public_scopes,
         diagnostic_rows: loader.diag_rows,
         diagnostic_text: loader.diag_text,
     }
@@ -3083,26 +3485,36 @@ pub fn resolve_tiered_sugar_imports_bytes(in input: Slice[u8]) -> TieredSugarHor
 // Full assembly also checks each marked import. It never puts a sugar
 // prelude into ordinary type/value bindings or module aliases. The actual
 // pre-enforestation loader validates the same rows before dispatch.
-fn validate_private_sugar_row(
-    inout loader: St,
-    module: u32,
-    row: u64,
-    file: u32,
-    inout display: String,
-) {
-    if at8(in loader.use_public, row) != 0 || at32(in loader.use_enum_owner, row) != none() {
+fn validate_sugar_row(inout loader: St, module: u32, row: u64, file: u32, inout display: String) {
+    let public_rest = at8(in loader.use_public, row) != 0 && has_rest_row(in loader, row);
+    if at32(in loader.use_enum_owner, row) != none()
+        || (public_rest && !public_rest_allowed(in loader, module, row, none()))
+    {
         err(
             inout loader,
             invalid_rest(),
             at32(in loader.use_start, row),
             at32(in loader.use_end, row),
         );
-        loader.err_msg.push_str(in "sugar imports require a private module target");
+        loader.err_msg.push_str(
+            in "sugar imports require a module target; public rest must be intra-package"
+        );
         binding_error(inout loader, file);
         return;
     }
     let target = sugar_use_module(inout loader, module, n32(row), inout display);
     if target == none() {
+        binding_error(inout loader, file);
+        return;
+    }
+    if public_rest && !public_rest_allowed(in loader, module, row, target) {
+        err(
+            inout loader,
+            invalid_rest(),
+            at32(in loader.use_start, row),
+            at32(in loader.use_end, row),
+        );
+        loader.err_msg.push_str(in "public sugar rest imports cannot forward a sys module");
         binding_error(inout loader, file);
         return;
     }
@@ -3234,6 +3646,7 @@ fn assembly_begin_with(
     collect_all_bytes(inout loader, in input);
     prepare_rest(inout loader);
     reexports(inout loader);
+    prepare_public_sugar_exports(inout loader);
     overrides(inout loader);
     collect_module_aliases(inout loader);
     hidden_and_variants(inout loader);
