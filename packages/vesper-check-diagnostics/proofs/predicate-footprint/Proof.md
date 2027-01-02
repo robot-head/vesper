@@ -227,6 +227,65 @@ valuation, linked SMT solver truth, concrete source/runtime equivalence and
 complete item 7 are not asserted. The previous native fixture and controls
 are unchanged.
 
+## Derived ordinary arena capacity and raw static table domain
+
+`OrdinaryGrowthTrace` derives the healthy actual terminal's positive
+count, count at most 256, exact returned wire size and stored kid growth
+from the actual ordered pending trace and original publication guards,
+without a final-store representability premise. Its ordered child
+growth lemma uses actual child returns and smaller-fuel induction.
+The conservative depth allocation bound is
+`OrdinaryAllocBound depth = 128 * 512^(6 - depth.toNat)`. Evaluator
+fuel is reused among siblings, so a linear bound in that fuel would
+not account for their total allocations. Instead, healthy actual scalar
+construction allocates at most 128 wires, and the original product
+depth and direct-child guards allow at most 256 child allocations plus
+256 parent rows. The depth bound accommodates that growth and the
+nonwrapping child-depth increment.
+
+`ordinary_actual_growth` in `OrdinaryGrowthComplete` proves the actual
+healthy ordinary source producer's returned wire and stored kid growth
+by strong finite-fuel induction. Under conservative initial wire and
+kid room and the original aligned representable pending budget,
+`ordinary_actual_fits` derives final `OrdinaryFits`; that returned-state
+capacity is no longer a separate assumption. With the static ordinary
+domain and initial stored alignment,
+`ordinary_actual_realization_bounded` composes actual completeness and
+soundness to derive recursive physical descriptor realization and final
+stored alignment. The five empty selected arena arrays imply initial
+alignment, input pending budget with representable finite fuel, and
+allocation room at depth zero (the bound there is 2^61). This is a
+projection fact about the actual five empty fields, not a proof that the
+entire production verify_pass initializer has been formally transported
+into the common fixture.
+
+`OrdinaryPlainQueries` derives the original normally emitted
+option_payload and result_arg/result_type non-special results for a
+nonnamed or zero-argument actual type row, using their actual arity and
+return guards even when the named callback's result is unconstrained.
+Fuel exhaustion may return no result. No returned option or result
+query fact is assumed. In the explicit common read-only metadata
+interface, `OrdinaryTableDomain` proves exact widened UInt32 row indices,
+present shape/query/enum table reads and derives the sequence query
+from the actual present metadata row. Its finite static table tree
+induces the ordinary domain.
+
+`OrdinaryRawTableDomain` proves original emitted read-only list
+row/count and actual pool word lookup, with present raw rows, bounded
+ordinal and no fallback lookup. Ordered raw type and label lists
+establish actual element_count, element_type and element_label; the finite
+raw metadata table tree then induces `OrdinaryDomain` without assumed
+child query results or a returned descriptor.
+
+These 24 named audits concern the actual emitted producer and its
+explicit read-only metadata interface. The production collector, source
+alias/type-shape/enum/sequence classification to those common adapter
+rows, and the formal link from the actual verify_pass literal to the
+common initial projection, remain separate. No arbitrary special or
+nominal metadata correctness, AIG valuation, linked SMT solver truth,
+concrete source/runtime equivalence or complete item 7 is asserted.
+The prior native fixture and controls are unchanged.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -487,6 +546,11 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `OrdinaryInverseBranch.lean`
 - `OrdinaryInverseDomain.lean`
 - `OrdinaryInverseComplete.lean`
+- `OrdinaryGrowthTrace.lean`
+- `OrdinaryGrowthComplete.lean`
+- `OrdinaryPlainQueries.lean`
+- `OrdinaryTableDomain.lean`
+- `OrdinaryRawTableDomain.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
