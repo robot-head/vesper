@@ -2551,6 +2551,68 @@ test {
             )
     }
 
+    fn no_plain_rest_candidate(in graph: Slice[u8], in source: Str) -> bool {
+        match plain_rest_candidate(in graph, in source.as_bytes()) {
+            Option::None => true,
+            Option::Some(_) => false,
+        }
+    }
+
+    fn test_plain_rest_candidate_uses_exact_marker_and_unique_names() -> bool {
+        let source = "use self::b::..; fn main() { g(); f(); g(); }";
+        let graph = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let Option::Some(candidate) = plain_rest_candidate(
+            in graph.as_slice(),
+            in source.as_bytes(),
+        ) else {
+            return false;
+        };
+        let named = "use self::b::{g, f}; fn main() { g(); f(); g(); }";
+        let paired = variable_plain_graph(in named, in "pub fn dep() {}", in "Foreign");
+        candidate.marker_start == 13
+            && candidate.marker_end == 15
+            && candidate.declaration.as_slice().eq(in "use self::b::{g, f};".as_bytes())
+            && candidate.source.as_slice().eq(in named.as_bytes())
+            && plain_rest_pair_coverage(
+                in graph.as_slice(),
+                in paired.as_slice(),
+                in source.as_bytes(),
+                in candidate.source.as_slice(),
+            )
+    }
+
+    fn test_plain_rest_candidate_declines_stale_and_unsupported_sources() -> bool {
+        let source = "use self::b::..; fn main() { f(); }";
+        let graph = variable_plain_graph(in source, in "pub fn dep() {}", in "Foreign");
+        let Option::Some(layout) = plain_root_envelope(in graph.as_slice()) else {
+            return false;
+        };
+        let first_later = layout.file_base_words.try_get(1).unwrap_or(0);
+        let noncanonical = variable_patch_word(in graph.as_slice(), first_later, 123);
+        let missing = "use self::b::..; fn main() { h(); }";
+        let missing_graph = variable_plain_graph(in missing, in "pub fn dep() {}", in "Foreign");
+        let qualified = "use self::b::..; fn main() { E::A(); }";
+        let qualified_graph = variable_plain_graph(
+            in qualified,
+            in "pub fn dep() {}",
+            in "Foreign",
+        );
+        let shared = "use self::b::..; use self::c::..; fn main() { f(); }";
+        let shared_graph = public_rest_graph(
+            in shared,
+            in "pub fn f() {}",
+            in "pub use super::b::f;",
+            in "",
+        );
+        let mapped = variable_mapped_graph(in source);
+        no_plain_rest_candidate(in graph.as_slice(), in "use self::b::..; fn main() { g(); }")
+            && no_plain_rest_candidate(in noncanonical.as_slice(), in source)
+            && no_plain_rest_candidate(in missing_graph.as_slice(), in missing)
+            && no_plain_rest_candidate(in qualified_graph.as_slice(), in qualified)
+            && no_plain_rest_candidate(in shared_graph.as_slice(), in shared)
+            && no_plain_rest_candidate(in mapped.as_slice(), in source)
+    }
+
     fn no_reference_snapshot(in graph: Slice[u8], module: u32) -> bool {
         match reference_snapshot(in graph, module) {
             Option::None => true,
@@ -5689,6 +5751,107 @@ pub fn plain_rest_pair_coverage(
         return false;
     };
     !left.is_empty() && left.as_slice().eq(in right.as_slice())
+}
+
+/// Proposed text only. This is not an edit or an accepted suggestion:
+/// an independently produced candidate graph must pass plain_rest_pair_coverage.
+pub struct PlainRestCandidate {
+    pub source: ChunkSeq[u8],
+    pub declaration: ChunkSeq[u8],
+    pub marker_start: u32,
+    pub marker_end: u32,
+}
+
+/// Produce an exact named candidate from the same complete, narrow call
+/// census and actual accepted unique-row resolver evidence. Never infer an
+/// unused name from missing observations, and never rewrite graph bytes.
+pub fn plain_rest_candidate(
+    in graph: Slice[u8],
+    in source: Slice[u8],
+) -> Option[PlainRestCandidate] {
+    let census = plain_call_census(in source)?;
+    if !census.rest {
+        return Option::None;
+    }
+    // The proposed replacement is larger than the two-byte marker. Require
+    // the strict ordinary producer envelope before generating any candidate.
+    let layout = plain_root_envelope(in graph)?;
+    if !graph[layout.root_start..layout.root_end].eq(in source) {
+        return Option::None;
+    }
+    let snapshot = reference_snapshot(in graph, 0)?;
+    let Option::Some(_) = plain_binding_stream(in graph, in source, in census, in snapshot) else {
+        return Option::None;
+    };
+    let mut actual: Option[RestImportOrigin] = Option::None;
+    let mut names = ChunkSeq::new[PlainCallSite]();
+    for site in census.calls.as_slice() {
+        let origin = reference_rest_at(
+            in snapshot,
+            in graph,
+            in source,
+            site.start,
+            site.end,
+            kind_value(),
+        )?;
+        if let Option::Some(previous) = actual {
+            if !equal_rest_origins(Option::Some(previous), Option::Some(origin)) {
+                return Option::None;
+            }
+        } else {
+            actual = Option::Some(origin);
+        }
+        let mut duplicate = false;
+        for name in names.as_slice() {
+            if plain_source_site_eq(in source, site, in source, name) {
+                duplicate = true;
+            }
+        }
+        if !duplicate {
+            names.push(site);
+        }
+    }
+    let origin = actual?;
+    if names.is_empty()
+        || origin.public
+        || origin.written_enum_owner != none()
+        || origin.declaration_start != census.import_start
+        || origin.declaration_end != census.import_end
+        || origin.marker_start < census.target.end
+        || origin.marker_end > census.import_end
+        || origin.marker_end < origin.marker_start
+        || !source[w(origin.marker_start)..w(origin.marker_end)].eq(in "..".as_bytes())
+    {
+        return Option::None;
+    }
+    let mut replacement = ChunkSeq::new[u8]();
+    replacement.push(b'{');
+    for i in 0..names.len() {
+        if i != 0 {
+            replacement.extend(in ", ".as_bytes());
+        }
+        let site = names.try_get(i)?;
+        replacement.extend(in source[w(site.start)..w(site.end)]);
+    }
+    replacement.push(b'}');
+    let mut proposed = ChunkSeq::new[u8]();
+    proposed.extend(in source[0..w(origin.marker_start)]);
+    proposed.extend(in replacement.as_slice());
+    proposed.extend(in source[w(origin.marker_end)..source.len()]);
+    let mut declaration = ChunkSeq::new[u8]();
+    declaration.extend(in source[w(census.import_start)..w(origin.marker_start)]);
+    declaration.extend(in replacement.as_slice());
+    declaration.extend(in source[w(origin.marker_end)..w(census.import_end)]);
+    let named = plain_call_census(in proposed.as_slice())?;
+    if named.rest || !plain_explicit_names(in proposed.as_slice(), in named) {
+        return Option::None;
+    }
+    Option::Some(PlainRestCandidate {
+        source: proposed,
+        declaration,
+        marker_start: origin.marker_start,
+        marker_end: origin.marker_end,
+    })
 }
 
 // A caller can precede a callee or live in another module. Forward the
