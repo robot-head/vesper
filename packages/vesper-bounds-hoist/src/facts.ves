@@ -67,6 +67,8 @@ const B_GT: u64 = 3;
 const B_GE: u64 = 4;
 const B_ADD: u64 = 5;
 const B_WADD: u64 = 6;
+const B_SUB: u64 = 7;
+const B_WSUB: u64 = 8;
 
 // Term kinds.
 // Constants below this compare in `wide_fits` (`1 << 62`).
@@ -79,10 +81,12 @@ const K_SLOT: u8 = 3;
 const K_ADD: u8 = 4;
 const K_PARAM: u8 = 5;
 const K_VALUE: u8 = 6;
+const K_SUB: u8 = 7;
 
 // Const: a = low, b = high word. Len: a = place, (b, c) = point. Fixed:
 // a = place. Slot: a = root, (b, c) = point. Add: a = base term, (b, c) =
-// k's words, `exact`. Param, Value: a = value.
+// k's words, `exact`. Sub: a = minuend term, b = subtrahend term,
+// `exact`. Param, Value: a = value.
 pub copy struct TermNode {
     kind: u8,
     a: u64,
@@ -708,6 +712,16 @@ impl Facts {
             }
             return self.mk(K_VALUE, w(v), 0, 0, false);
         }
+        if i.op == OP_BINARY
+            && (i.sub == B_SUB || i.sub == B_WSUB)
+            && unsigned_word(in f, v)
+            && unsigned_word(in f, i.a)
+            && unsigned_word(in f, i.b)
+        {
+            let x = self.term_at(in f, i.a, inc(depth));
+            let y = self.term_at(in f, i.b, inc(depth));
+            return self.mk(K_SUB, w(x), w(y), 0, i.sub == B_SUB);
+        }
         self.mk(K_VALUE, w(v), 0, 0, false)
     }
 
@@ -723,6 +737,11 @@ impl Facts {
                 && x.c == y.c
                 && x.exact == y.exact
                 && self.term_eq(n32(x.a), n32(y.a));
+        }
+        if x.kind == K_SUB {
+            return x.exact == y.exact
+                && self.term_eq(n32(x.a), n32(y.a))
+                && self.term_eq(n32(x.b), n32(y.b));
         }
         x.a == y.a && x.b == y.b && x.c == y.c
     }
@@ -923,6 +942,11 @@ impl Facts {
                 && x.exact == y.exact
                 && self.same(in f, n32(x.a), n32(y.a));
         }
+        if x.kind == K_SUB && y.kind == K_SUB {
+            return x.exact == y.exact
+                && self.same(in f, n32(x.a), n32(y.a))
+                && self.same(in f, n32(x.b), n32(y.b));
+        }
         if x.kind == K_LEN && y.kind == K_LEN {
             return x.a == y.a && self.length_kept(in f, n32(x.a), n32(x.b), x.c, n32(y.b), y.c);
         }
@@ -979,25 +1003,40 @@ impl Facts {
         false
     }
 
-    // `wide_fits`: whether a fixed-width access of `bytes` bytes at the
-    // constant `t` fits in `place` (read at (tb, tk)) wherever block `at`
-    // runs: a comparison `k <= r` (or `k < r`) of a constant `k` with a
-    // value `r` at most the length, and `t + bytes <= k` (or `<= k + 1`).
-    pub fn wide_fits(
+    // For a remainder bound, a dominating comparison of the same base
+    // and end establishes that wrapping subtraction is nonnegative.
+    fn at_most(inout self, in f: Fun, lhs: u32, rhs: u32, at: u32) -> bool {
+        for ei in 0..self.edges.len() {
+            let e = self.edge(ei);
+            if self.holds(e, at) {
+                let l = self.term(in f, e.lhs);
+                let r = self.term(in f, e.rhs);
+                if self.same(in f, lhs, l) && self.same(in f, rhs, r) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    // A guard k <= end - base (or k < end - base) covers offset + bytes
+    // only when the subtraction cannot wrap and end is at most the same
+    // receiver's actual length. Once these hold, base + offset cannot wrap.
+    fn remainder_fits(
         inout self,
         in f: Fun,
-        t: u32,
+        base: u32,
+        offset: u64,
         bytes: u64,
         place: u32,
         tb: u32,
         tk: u64,
         at: u32,
     ) -> bool {
-        let x = self.node(t);
-        if x.kind != K_CONST || x.b != 0 || x.a >= SMALL_CONST {
+        if offset >= SMALL_CONST || bytes >= SMALL_CONST {
             return false;
         }
-        let need = add(x.a, bytes);
+        let need = add(offset, bytes);
         for ei in 0..self.edges.len() {
             let e = self.edge(ei);
             if !self.holds(e, at) {
@@ -1009,14 +1048,77 @@ impl Facts {
                 continue;
             }
             let room = if e.strict { inc(l.a) } else { l.a };
-            if need <= room {
+            if need > room {
+                continue;
+            }
+            let rt = self.term(in f, e.rhs);
+            let r = self.node(rt);
+            if r.kind != K_SUB || !self.same(in f, base, n32(r.b)) {
+                continue;
+            }
+            if !r.exact && !self.at_most(in f, n32(r.b), n32(r.a), at) {
+                continue;
+            }
+            if self.at_most_len(in f, n32(r.a), place, tb, tk, e.from, 1) {
+                return true;
+            }
+        }
+        false
+    }
+
+    // `wide_fits`: a fixed-width access fits under dominating comparison
+    // bounds on the same receiver length. Constant indices use a constant
+    // lower bound; dynamic indices use an exact upper addition or a
+    // nonnegative remainder bound.
+    pub fn wide_fits(
+        inout self,
+        in f: Fun,
+        t: u32,
+        bytes: u64,
+        place: u32,
+        tb: u32,
+        tk: u64,
+        at: u32,
+    ) -> bool {
+        let x = self.node(t);
+        if bytes >= SMALL_CONST {
+            return false;
+        }
+        for ei in 0..self.edges.len() {
+            let e = self.edge(ei);
+            if !self.holds(e, at) {
+                continue;
+            }
+            let lt = self.term(in f, e.lhs);
+            let l = self.node(lt);
+            let enough = if x.kind == K_CONST
+                && x.b == 0
+                && x.a < SMALL_CONST
+                && l.kind == K_CONST
+                && l.b == 0
+                && l.a < SMALL_CONST
+            {
+                let room = if e.strict { inc(l.a) } else { l.a };
+                add(x.a, bytes) <= room
+            } else if l.kind == K_ADD && l.exact && l.c == 0 && l.b < SMALL_CONST {
+                let room = if e.strict { inc(l.b) } else { l.b };
+                bytes <= room && self.same(in f, n32(l.a), t)
+            } else {
+                false
+            };
+            if enough {
                 let r = self.term(in f, e.rhs);
                 if self.at_most_len(in f, r, place, tb, tk, e.from, 1) {
                     return true;
                 }
             }
         }
-        false
+        if self.remainder_fits(in f, t, 0, bytes, place, tb, tk, at) {
+            return true;
+        }
+        x.kind == K_ADD
+            && x.c == 0
+            && self.remainder_fits(in f, n32(x.a), x.b, bytes, place, tb, tk, at)
     }
 
     // `at_most_len`: whether `t` is at most the length of `place`
