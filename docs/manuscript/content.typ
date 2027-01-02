@@ -12805,7 +12805,7 @@ end Vesper.AuraWeb
 ```
 ]
 
-`@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
+`@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2` with `--entry` exports `aura_web_init`, `aura_web_resume_slot`, `aura_web_alloc_event`, `aura_web_dispatch_event`, `aura_web_batch_ptr`, `aura_web_batch_len`, and `aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
 
 === 40.12 The `@view` Attribute
@@ -15803,6 +15803,16 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [With checked grants and bounds, every permutation of a valid worker schedule reaches the same private states and memory, including when later requests depend on earlier reads.],
   [#_evidence("ScopedMemory", "Workers.byte_grants_apart", "Workers.access_execution", "Workers.reschedule_access")],
   [A predicate on the requests a worker may issue determines byte grants. Independence of requests across workers suffices to replay a successful schedule in any order.],
+  [#_evidence("WorkerScheduleCorrespondence", "Wasm.slab_fuel", "Wasm.slab_bounds", "Wasm.wide_heap_iff", "Wasm.lane_globals")],
+  [For the threaded Wasm backend, the extracted slab sizing routine terminates within its fuel budget and aligns each worker slab to 64 KiB within the 4 MiB to 256 MiB bounds. The wide-heap predicate matches heaps above 65,536 pages, and the fast-limit and lane globals stay distinct after the heap globals when indices do not wrap.],
+  [#_evidence("WorkerScheduleCorrespondence", "Wasm.regions_separate", "Wasm.drain_claims_nodup", "Wasm.barrier_perm_range", "Wasm.schedule_equivalent")],
+  [Given an ordered pool layout, the control region, return areas, per-worker cells and heaps, and mapped sequence slots stay pairwise disjoint. Atomic index draining issues unique indices across workers, covers the full iteration range at the barrier, and composes with `ScopedMemory.Workers.reschedule_access` to preserve final state across permutations of independent accesses.],
+  [#_evidence("WorkerScheduleCorrespondence", "Native.append_record_exact", "Native.record_matches_append", "Native.init_fallback_exact", "Native.view_length_exact", "Native.read_byte_text_exact", "Native.read_byte_slice_exact")],
+  [For the self-hosted native backend, the extracted record appender matches `Function::record` and emits the exact SSA records for fallback header initialization, view length loads, and bounds-checked byte reads across both text and slice views when fuel suffices.],
+  [#_evidence("WorkerScheduleCorrespondence", "Native.read_byte_witness", "Native.checked_word_witness", "Native.separate_sound", "Native.worker_roles", "Native.has_value_iff", "Native.reserve_storage_layout", "Native.schedule_equivalent")],
+  [On non-wrapping backing storage, the native byte and word guards keep every in-bounds access inside its slice and route out-of-bounds loads to the fallback address. The extracted `separate` test implies byte-level independence under `Allows`, role classification separates owner, schedule and callback parameters, `has_value` decides membership within its fuel bound, `reserve_worker_storage` aligns atomic and job homes into disjoint slots, and checked sequence-loan schedules preserve final state under permutation.],
+  [#_evidence("WorkerScheduleCorrespondence", "ScopeFork.context_disjoint", "ScopeFork.slots_apart_iff", "ScopeFork.slots_apart_separate", "ScopeFork.fork_serializable")],
+  [For Cranelift scope-fork lowering, `context_at` assigns distinct 16-byte aligned entries strictly above the header block, and `slots_apart` terminates within its fuel budget to decide pairwise conflict-freedom over 4-word touch records. When no conflict exists across bounded touch slices on disjoint slots, the corresponding loans are separate and two-branch executions serialize via `ScopedMemory.serializable`.],
   [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitch", "decoded_switch", "switch_refines", "changed_instruction_refuted", "short_release_refuted", "round_trip", chapter: 1)],
   [On valid disjoint frames, the AArch64 switch saves and restores the register banks, stack pointer and floating-point environment. Exchanging control and status or releasing too little space breaks the contract.],
   [#_matrix-citations("", "StateExports", "VesperProofs.FiberSwitchX86", "decode_switch", "accesses_safe", "switch_correct", "resume_saved", "missing_ret", "wrong_spill_detected", "missing_argument_detected", chapter: 1)],

@@ -251,6 +251,9 @@ _LOOM_HOST = "packages/vesper-loom-host/"
 _LOOM_CONFIG = _LOOM_HOST + "src/config.ves"
 _ELEMENT_MODULE = "ElementExtracted"
 _ELEMENT_REPORT = _ELEMENT_MODULE + ".report"
+_WORKER_SCHEDULE_PROOF = "WorkerScheduleCorrespondence"
+_WORKER_SCHEDULE_MODULE = "WorkerScheduleExtracted"
+_WORKER_SCHEDULE_REPORT = _WORKER_SCHEDULE_MODULE + ".report"
 _WASM_LOWER = "packages/vesper-wasm-backend/src/lower.ves"
 _WASM_ENC = "packages/vesper-wasm-backend/src/enc.ves"
 _WASM_PLAN = "packages/vesper-wasm-backend/src/plan.ves"
@@ -754,6 +757,10 @@ _GENERATED = {
     _DECISION_PROOF: struct(
         source = "packages/vesper-check-diagnostics/src/fission_views.ves", module = _DECISION_MODULE,
         proof = _DECISION_FAMILIES[_DECISION_PROOF],
+    ),
+    _WORKER_SCHEDULE_PROOF: struct(
+        source = "packages/vesper-stage2-native/src/borrowed_bytes.ves", module = _WORKER_SCHEDULE_MODULE,
+        proof = "packages/vesper-stage2-native/proofs/WorkerScheduleCorrespondence.lean",
     ),
 }
 
@@ -13307,6 +13314,239 @@ def _reader_input(ctx, root, artifacts, source):
     ctx.std.fs.write(artifacts + "/" + path, "\n\n".join([_reader_source(abi, stack).rstrip(), copies.rstrip(), rows]))
     return path
 
+_WS_WASM_MODULE = "packages/vesper-wasm-backend/src/module.ves"
+_WS_WASM_HOST = "packages/vesper-wasm-backend/src/host.ves"
+_WS_WASM_THREADS = "packages/vesper-wasm-backend/src/threads.ves"
+_WS_SCALAR = "packages/vesper-native-backend/src/scalar.ves"
+_WS_X86 = "packages/vesper-native-backend/src/x86_64.ves"
+_WS_BORROWED_BYTES = "packages/vesper-stage2-native/src/borrowed_bytes.ves"
+_WS_BORROWED_ACCESS = "packages/vesper-stage2-native/src/borrowed_access.ves"
+_WS_SEQUENCE = "packages/vesper-stage2-native/src/sequence.ves"
+_WS_SEQUENCE_LOANS = "packages/vesper-stage2-native/src/sequence_loans.ves"
+_WS_ABI = "packages/vesper-stage2-native/src/abi.ves"
+_WS_NATIVE = "packages/vesper-stage2-native/src/native.ves"
+_WS_ATOMICS = "packages/vesper-stage2-native/src/atomics.ves"
+_WS_WORKER_SEQ = "packages/vesper-stage2-native/src/worker_sequence.ves"
+_WS_WORKER_JOB = "packages/vesper-stage2-native/src/worker_job.ves"
+_WS_WORKERS = "packages/vesper-stage2-native/src/workers.ves"
+_WS_CLIF_FORK = "packages/vesper-cranelift-native/src/clif_fork.ves"
+_WS_CODEGEN_BODY = "packages/vesper-codegen-scalar/src/body.ves"
+_WS_PRELUDE = "packages/vesper-preludes/preludes/workers.ves"
+
+_WS_BORROWED_IMPORTS = """//! Checked reads from the native borrowed String/Str and byte Slice ABI.
+use @vesper/native-backend::scalar::{
+    ADD,
+    AND,
+    COMPARE,
+    CONSTANT,
+    HEADER_WORDS,
+    LOAD,
+    NOT_EQUAL,
+    RECORD_WORDS,
+    SELECT,
+    STORE_QWORD,
+    SUB,
+    UNSIGNED_LESS,
+    UNSIGNED_LESS_EQUAL,
+};
+use @vesper/native-backend::x86_64::{BYTE_BITS, QWORD_BITS};
+"""
+
+_WS_DECLARATIONS = [
+    (_WS_WASM_MODULE, [
+        "pub const PAGE_BYTES: u64 = ",
+        "pub const WASM32_MAX_PAGES: u64 = ",
+        "pub const THREADED_DATA_START: u64 = ",
+        "const WORKER_SLAB_MIN_BYTES: u64 = ",
+        "const WORKER_SLAB_MAX_BYTES: u64 = ",
+        "const WORKER_SLABS_SHARE_BITS: u32 = ",
+        "const PAGE_SHIFT: u32 = ",
+        "pub fn wide_heap(",
+        "pub fn worker_slab_bytes(",
+    ]),
+    (_WS_WASM_HOST, ["pub const RET_AREA_BYTES: u64 = "]),
+    (_WS_WASM_THREADS, [
+        "const CTL_INIT_STATE: i64 = ",
+        "const CTL_EPOCH: i64 = ",
+        "const CTL_ACTIVE_WORKERS: i64 = ",
+        "const CTL_TRAP_FLAG: i64 = ",
+        "const CTL_NEXT_IDX: i64 = ",
+        "const CTL_JOB_TOTAL_N: i64 = ",
+        "const CTL_JOB_CALLABLE: i64 = ",
+        "const CTL_JOB_DATA: i64 = ",
+        "const CTL_POOL_STARTED: i64 = ",
+        "const CTL_STOP: i64 = ",
+        "const CTL_MAP_SLOTS: i64 = ",
+        "const CTL_MAP_BASE: i64 = ",
+        "const CTL_MAP_BYTES: i64 = ",
+        "const CTL_MAP_WIDTH: i64 = ",
+        "const CTL_MAP_ITEMS: i64 = ",
+        "const SEQUENCE_HEADER_BYTES: u64 = ",
+        "const SEQUENCE_SLOT_SHIFT: i64 = ",
+        "const MIN_PARALLEL_ITERATIONS: i64 = ",
+        "const WORKER_CELL_BYTES: u64 = ",
+        "const POOL_AFTER_ALLOC: u32 = ",
+        "const DRAIN_AFTER_ALLOC: u32 = ",
+        "const WORKER_AFTER_ALLOC: u32 = ",
+        "const STOP_AFTER_ALLOC: u32 = ",
+        "const HEAP_LIMIT_AFTER_HEAP: u32 = ",
+        "const IN_JOB_AFTER_HEAP: u32 = ",
+        "const SLAB_BASE_AFTER_HEAP: u32 = ",
+        "const FAST_LIMIT_AFTER_HEAP: u32 = ",
+        "const PARALLELISM_AFTER_HEAP: u32 = ",
+        "const LANE_AFTER_HEAP: u32 = ",
+        "pub fn lane_global(",
+        "pub fn fast_limit_global(",
+    ]),
+    (_CHECK_UTIL, ["pub fn inc(", "pub fn add(", "pub fn w(", "pub fn n32("]),
+    (_WS_X86, ["pub const BYTE_BITS: u64 = ", "pub const QWORD_BITS: u64 = "]),
+    (_WS_SCALAR, [
+        "pub const CONSTANT: u64 = ",
+        "pub const ADD: u64 = ",
+        "pub const SUB: u64 = ",
+        "pub const MUL: u64 = ",
+        "pub const AND: u64 = ",
+        "pub const COMPARE: u64 = ",
+        "pub const SELECT: u64 = ",
+        "pub const LOAD: u64 = ",
+        "pub const STORE_QWORD: u64 = ",
+        "pub const STACK_ADDRESS: u64 = ",
+        "pub const NOT_EQUAL: u64 = ",
+        "pub const UNSIGNED_LESS: u64 = ",
+        "pub const UNSIGNED_LESS_EQUAL: u64 = ",
+        "pub const HEADER_WORDS: u64 = ",
+        "pub const RECORD_WORDS: u64 = ",
+        "pub const NO_VALUE: u64 = ",
+    ]),
+    (_WS_SEQUENCE, ["pub copy struct StaticRange {"]),
+    (_WS_SEQUENCE_LOANS, ["copy struct CallLoan {", "fn separate("]),
+    (_WS_ABI, ["pub const WORKER_FIELDS: u64 = "]),
+    (_WS_NATIVE, ["pub const HOME_BYTES: u64 = "]),
+    (_WS_ATOMICS, ["copy struct Cell {", "pub struct AtomicFrame {"]),
+    (_WS_WORKER_SEQ, ["const WORD_BYTES: u64 = ", "pub copy struct WorkerSequencePlan {"]),
+    (_WS_WORKER_JOB, [
+        "pub const WORKER_RECORD_BYTES: u64 = ",
+        "pub copy struct WorkerBinding {",
+        "pub enum WorkerRole: _ {",
+        "pub fn worker_role(",
+        "pub fn worker_parameter_type(",
+        "fn has_value(",
+    ]),
+    (_WS_WORKERS, [
+        "const WORKER_ARGUMENTS: u64 = ",
+        "const WORKER_BODY_ARGUMENT: u64 = ",
+        "const WORKER_PARAMETERS: u64 = ",
+    ]),
+    (_WS_CLIF_FORK, [
+        "pub const FORK_BEGIN_MARK: u32 = ",
+        "pub const FORK_MID_MARK: u32 = ",
+        "pub const FORK_END_MARK: u32 = ",
+        "pub const FORK_SERIAL_MARK: u32 = ",
+        "pub const FORK_LOCAL_MARK: u32 = ",
+        "const CTX_ENTRY_BYTES: u64 = ",
+        "pub const SCOPE_TICKET_AT: i32 = ",
+        "pub const SCOPE_BODY_AT: i32 = ",
+        "fn context_at(",
+        "const CTX_ALIGN_SHIFT: u32 = ",
+        "const TOUCH_ADDRESS: u32 = ",
+        "const TOUCH_LOAD: u32 = ",
+        "const TOUCH_STORE: u32 = ",
+        "const TOUCH_WORDS: u64 = ",
+        "fn slots_apart(",
+        "const LEAF_STACK_BYTES: u64 = ",
+        "pub const SCOPE_THREAD_STACK_BYTES: u64 = ",
+    ]),
+]
+
+_WS_CALLS = [
+    (_WS_WASM_THREADS, "worker_slab_bytes(self.ctx.facts.max_pages, self.ctx.facts.threads)"),
+    (_WS_WASM_THREADS, "code.u64_const(WORKER_CELL_BYTES)"),
+    (_WS_WASM_THREADS, "self.worker_window(inout code)"),
+    (_WS_WASM_THREADS, "code.addr_const(wrapping_u64(CTL_NEXT_IDX))"),
+    (_WS_WASM_THREADS, "code.atomic(AT_I64_RMW_ADD, ALIGN_64, 0)"),
+    (_WS_WASM_THREADS, "code.store(SEQUENCE_HEADER_BYTES)"),
+    (_WS_WASM_THREADS, "code.addr_const(wrapping_u64(CTL_ACTIVE_WORKERS))"),
+    (_WS_WASM_THREADS, "code.atomic(AT_I32_RMW_SUB, ALIGN_32, 0)"),
+    (_WS_WASM_THREADS, "self.sequential_for(body, data, count, dest)"),
+    (_WS_WASM_THREADS, "self.cur_fn.code.call(self.pool_fn())"),
+    (_WS_BORROWED_ACCESS, "let result = read_byte(inout self.words, arguments, address, index, fallback, kind);"),
+    (_WS_WORKER_JOB, "worker_body_valid(in low, f, row, bound.plan, inout values)"),
+    (_WS_WORKER_JOB, "resource_uses(in low, inst, root, in values, plan)"),
+    (_WS_WORKER_JOB, "let plan = plan_worker_sequence(in low, f, row)?;"),
+    (_WS_NATIVE, "if count == NO_VALUE || !supported_worker_call(in low, caller, row, inst, count, in m) {"),
+    (_WS_NATIVE, "frame_bytes = reserve_worker_storage(frame_bytes, inout m);"),
+    (_WS_NATIVE, "if self.denorm {"),
+    (_WS_NATIVE, "if self.canonical_nans {"),
+    (_WS_NATIVE, "if op == EARLY_RETURN {"),
+    (_WS_SEQUENCE_LOANS, "if !separate(loan, other) {"),
+    (_WS_CLIF_FORK, "let touches_a = slot_touches(in f, in a);"),
+    (_WS_CLIF_FORK, "let touches_b = slot_touches(in f, in b);"),
+    (_WS_CLIF_FORK, "if !slots_apart(in touches_a.as_slice(), in touches_b.as_slice()) {"),
+    (_WS_CLIF_FORK, "let bytes = context_at(entries);"),
+    (_WS_CLIF_FORK, "let outs_at = context_at(site.live_ins.len() +% site.slots.len());"),
+    (_WS_CODEGEN_BODY, "names.is_instance(sym, in PARALLEL_FOR)"),
+    (_WS_PRELUDE, "for i in 0..n {\n        body(in data, i);\n    }"),
+]
+
+_WS_FUNCTION_PROJECTION = """pub struct Function {
+    words: ChunkSeq[u64],
+    gp_arguments: u64,
+    atomic_frame: AtomicFrame,
+    atomic_home: u64,
+    worker_role: u8,
+    job_home: u64,
+}"""
+
+def _worker_schedule_input(ctx, root, artifacts, source):
+    read = lambda path: ctx.std.fs.read_to_string(root + "/" + path)
+    for path, call in _WS_CALLS:
+        _require(call in read(path), "Changed worker-schedule call in " + path + ": " + call)
+    borrowed = read(source)
+    _require(borrowed.startswith(_WS_BORROWED_IMPORTS), "Unexpected borrowed_bytes imports")
+    parts = []
+    for path, heads in _WS_DECLARATIONS:
+        text = read(path)
+        parts.extend([_declaration_piece(text, head) for head in heads])
+    parts.append(borrowed[len(_WS_BORROWED_IMPORTS):].strip())
+    native = read(_WS_NATIVE)
+    raw = _checker_piece(native, "    pub fn record_raw(", "    fn definition(")
+    parts.append(_WS_FUNCTION_PROJECTION)
+    parts.append(
+        "impl Function {\n" + raw + "\n\n" +
+        "    pub fn record(inout self, op: u64, lhs: u64, rhs: u64, extra: u64) -> u64 {\n" +
+        "        self.record_raw(op, lhs, rhs, extra)\n" +
+        "    }\n}"
+    )
+    wseq = read(_WS_WORKER_SEQ)
+    parts.append(_declaration_piece(wseq, "fn hosted_element_address("))
+    parts.append(_declaration_piece(wseq, "pub fn checked_word("))
+    wjob = read(_WS_WORKER_JOB)
+    parts.append(_checker_piece(wjob, "pub fn reserve_worker_storage(", "pub fn bind_worker("))
+    unit = "WorkerSchedule.ves"
+    ctx.std.fs.write(artifacts + "/" + unit, "\n\n".join(parts) + "\n")
+    return unit
+
+_WS_FUEL_FUNCTIONS = [
+    "append_record", "has_value", "init_fallback", "read_byte",
+    "slots_apart", "view_length", "worker_slab_bytes",
+]
+
+_WS_LOOPS = sorted(
+    ["$block_append_record_" + str(i) for i in range(5)] +
+    ["$block_has_value_" + str(i) for i in range(15)] +
+    ["$block_init_fallback_0"] +
+    ["$block_read_byte_" + str(i) for i in range(4)] +
+    ["$block_slots_apart_" + str(i) for i in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27]] +
+    ["$block_view_length_" + str(i) for i in range(4)] +
+    ["$block_worker_slab_bytes_" + str(i) for i in [0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12]] +
+    _WS_FUEL_FUNCTIONS
+)
+
+_WS_TOTALITY = [name + ": fuel" for name in _WS_FUEL_FUNCTIONS]
+
+def _worker_schedule_proof_report(report, executable):
+    return _proof_report(report, executable, _WS_LOOPS, _WS_TOTALITY)
+
 def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.source == FISSION_SOURCE:
         return fission_exports(ctx, root, vesper, artifacts, wasmtime)
@@ -13333,6 +13573,9 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     elif spec.module == _ELEMENT_MODULE:
         source = _element_input(ctx, root, artifacts, source)
         directory = artifacts
+    elif spec.module == _WORKER_SCHEDULE_MODULE:
+        source = _worker_schedule_input(ctx, root, artifacts, source)
+        directory = artifacts
     elif source == _ARENA_SOURCE:
         source = _arena_input(ctx, root, artifacts)
         directory = artifacts
@@ -13354,7 +13597,7 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
     if spec.module in [
         _DECISION_MODULE, _EXCHANGE_MODULE, _LOAN_MODULE, _ELEMENT_MODULE, _FORGE_MODULE,
         _BRACKET_MODULE, _EXPORT_MODULE, _LOOM_MODULE, _MODAL_MODULE, _QUEUE_MODULE,
-        _READER_EXTRACTION,
+        _READER_EXTRACTION, _WORKER_SCHEDULE_MODULE,
     ]:
         original = _emit(ctx, tool, argv + ["--no-opt"], directory)
         _require(original == generated, "Extraction changed after optimization for " + source)
@@ -13362,6 +13605,10 @@ def _extraction(ctx, root, vesper, wasmtime, artifacts, spec):
         report = _emit(ctx, tool, report_args, directory)
         unoptimized = _emit(ctx, tool, report_args + ["--no-opt"], directory)
         _require(report == unoptimized, "Reports differ after optimization for " + source)
+        if spec.module == _WORKER_SCHEDULE_MODULE:
+            proof = _worker_schedule_proof_report(report, generated)
+            ctx.std.fs.write(artifacts + "/" + _WORKER_SCHEDULE_REPORT, report)
+            return proof
         if spec.module == _READER_EXTRACTION:
             proof = _reader_proof_report(report, generated)
             ctx.std.fs.write(artifacts + "/" + _READER_REPORT, report)
@@ -14190,6 +14437,7 @@ def _report_controls():
     _report_checks(_CHECK_LOOPS, _CHECK_TOTALITY, _checker_proof_report, [_BOUNDS_REVERSED, _BOUNDS_UNDERFLOW])
     _report_checks(_LOAN_LOOPS, _LOAN_TOTALITY, _loan_proof_report)
     _report_checks(_ELEMENT_LOOPS, _ELEMENT_TOTALITY, _write_proof_report, [_SLOT_EMPTY], fused = _ELEMENT_FUSED)
+    _report_checks(_WS_LOOPS, _WS_TOTALITY, _worker_schedule_proof_report)
 
 # What `resume_task` does with a queued event before it calls into the fiber.
 _RESUME_PREFIX = """    let point = match resume_point(created, event.kind, op) {
@@ -14360,7 +14608,7 @@ def _test(ctx):
     error, _ = catch(validate_report, [theorem], mismatched, required)
     _require(error != None and "Expected kernel replay" in str(error), "Accepted a different audit schema")
     original_hashes = {"core": "a", "proof": "b"}
-    for file in [_ARENA_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _QUEUE_REPORT]:
+    for file in [_ARENA_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _QUEUE_REPORT, _WORKER_SCHEDULE_REPORT]:
         _require(file in _EXTRACTION_FILES, "Missing bootstrap evidence " + file)
         with_file = original_hashes | {file: "c"}
         for observed in [original_hashes, original_hashes | {file: "d"}]:
@@ -14511,6 +14759,7 @@ _WORKER = "Vesper.FiberLease.Worker."
 _FISSION = "VesperProofs.Fission."
 _UPDATE = "Vesper.UpdateCorrespondence."
 _ELEMENT = "Vesper.ElementCorrespondence."
+_WORKER_SCHEDULE = "Vesper.WorkerScheduleCorrespondence."
 _VIEW = "Vesper.ViewCorrespondence."
 _GHOST = "Vesper.GhostCorrespondence."
 _CUT = "Vesper.CutCorrespondence."
@@ -24324,6 +24573,95 @@ _DEPENDENCIES = {
             "Vesper.ScopedMemory.Workers.schedule_independent",
         ],
     },
+    _WORKER_SCHEDULE_PROOF: {
+        _WORKER_SCHEDULE + "Wasm.slab_fuel": [
+            "Vesper.worker_slab_bytes$fuel", "Vesper.wrapping_shl_u64", "Vesper.wrapping_shr_u64",
+        ],
+        _WORKER_SCHEDULE + "Wasm.slab_bounds": [
+            "Vesper.worker_slab_bytes$fuel", "Vesper.wrapping_shl_u64", "Vesper.wrapping_shr_u64",
+        ],
+        _WORKER_SCHEDULE + "Wasm.wide_heap_iff": ["Vesper.wide_heap"],
+        _WORKER_SCHEDULE + "Wasm.lane_globals": ["Vesper.fast_limit_global", "Vesper.lane_global"],
+        _WORKER_SCHEDULE + "Wasm.regions_separate": [
+            _WORKER_SCHEDULE + "Wasm.PoolLayout", "Vesper.ScopedMemory.Separate",
+        ],
+        _WORKER_SCHEDULE + "Wasm.drain_claims_nodup": [_WORKER_SCHEDULE + "Wasm.PoolRun"],
+        _WORKER_SCHEDULE + "Wasm.barrier_perm_range": [_WORKER_SCHEDULE + "Wasm.PoolRun"],
+        _WORKER_SCHEDULE + "Wasm.schedule_equivalent": [
+            _WORKER_SCHEDULE + "Wasm.barrier_perm_range",
+            "Vesper.ScopedMemory.separate_bytes",
+            "Vesper.ScopedMemory.Workers.reschedule_access",
+            "Vesper.ScopedMemory.Workers.schedule_independent",
+        ],
+        _WORKER_SCHEDULE + "Native.append_record_exact": [
+            "Vesper.append_record$fuel", _WORKER_SCHEDULE + "Native.pushRecord",
+            _WORKER_SCHEDULE + "Native.nextRecordId",
+        ],
+        _WORKER_SCHEDULE + "Native.record_matches_append": [
+            "Vesper.Function::record", "Vesper.Function::record_raw",
+            "Vesper.add", "Vesper.append_record$fuel",
+            _WORKER_SCHEDULE + "Native.append_record_exact",
+        ],
+        _WORKER_SCHEDULE + "Native.init_fallback_exact": [
+            "Vesper.init_fallback$fuel", "Vesper.append_record$fuel",
+            _WORKER_SCHEDULE + "Native.append_record_exact",
+        ],
+        _WORKER_SCHEDULE + "Native.view_length_exact": [
+            "Vesper.view_length$fuel", "Vesper.append_record$fuel",
+            _WORKER_SCHEDULE + "Native.append_record_exact",
+        ],
+        _WORKER_SCHEDULE + "Native.read_byte_text_exact": [
+            "Vesper.read_byte$fuel", "Vesper.view_length$fuel", "Vesper.append_record$fuel",
+        ],
+        _WORKER_SCHEDULE + "Native.read_byte_slice_exact": [
+            "Vesper.read_byte$fuel", "Vesper.view_length$fuel", "Vesper.append_record$fuel",
+        ],
+        _WORKER_SCHEDULE + "Native.read_byte_witness": [
+            "Vesper.ScopedMemory.InSlice", "Vesper.ScopedMemory.address",
+        ],
+        _WORKER_SCHEDULE + "Native.checked_word_witness": [
+            "Vesper.checked_word", "Vesper.hosted_element_address",
+            "Vesper.Function::record", "Vesper.Function::record_raw", "Vesper.add",
+            "Vesper.ScopedMemory.InSlice", "Vesper.ScopedMemory.address",
+        ],
+        _WORKER_SCHEDULE + "Native.separate_sound": [
+            "Vesper.separate", _WORKER_SCHEDULE + "Native.loanOf",
+            "Vesper.ScopedMemory.separate_bytes", "Vesper.ScopedMemory.Allows",
+            "Vesper.ScopedMemory.Independent",
+        ],
+        _WORKER_SCHEDULE + "Native.worker_roles": [
+            "Vesper.worker_role", "Vesper.worker_parameter_type",
+        ],
+        _WORKER_SCHEDULE + "Native.has_value_iff": [
+            "Vesper.has_value$fuel", "Vesper.inc", _WORKER_SCHEDULE + "Native.PairPresent",
+        ],
+        _WORKER_SCHEDULE + "Native.reserve_storage_layout": [
+            "Vesper.reserve_worker_storage", "Vesper.add",
+        ],
+        _WORKER_SCHEDULE + "Native.schedule_equivalent": [
+            "Vesper.separate", _WORKER_SCHEDULE + "Native.separate_sound",
+            "Vesper.ScopedMemory.Workers.reschedule_access",
+            "Vesper.ScopedMemory.Workers.schedule_independent",
+        ],
+        _WORKER_SCHEDULE + "ScopeFork.context_disjoint": [
+            "Vesper.context_at", "Vesper.ScopedMemory.Separate",
+        ],
+        _WORKER_SCHEDULE + "ScopeFork.slots_apart_iff": [
+            "Vesper.slots_apart$fuel", "Vesper.Option::unwrap_or", "Vesper.w",
+            _WORKER_SCHEDULE + "ScopeFork.NoTouchConflictFrom",
+            _WORKER_SCHEDULE + "ScopeFork.slotsApartFuel",
+        ],
+        _WORKER_SCHEDULE + "ScopeFork.slots_apart_separate": [
+            "Vesper.w", _WORKER_SCHEDULE + "ScopeFork.NoTouchConflictFrom",
+            "Vesper.ScopedMemory.Separate",
+        ],
+        _WORKER_SCHEDULE + "ScopeFork.fork_serializable": [
+            "Vesper.slots_apart$fuel", "Vesper.Option::unwrap_or", "Vesper.w",
+            _WORKER_SCHEDULE + "ScopeFork.slots_apart_iff",
+            _WORKER_SCHEDULE + "ScopeFork.slots_apart_separate",
+            "Vesper.ScopedMemory.separate_bytes", "Vesper.ScopedMemory.serializable",
+        ],
+    },
     "GhostCorrespondence": {
         _GHOST + "emitted_target": ["Vesper.proof_target"],
         _GHOST + "shadowed_call": [_GHOST + "emitted_target"],
@@ -26637,7 +26975,7 @@ _CHAPTER_USAGE = "aspect manuscript chapter-one -- " + " ".join(_CHAPTER_INPUTS)
 
 _EXTRACTION_FILES = [
     _READER_REPORT, _QUEUE_REPORT,
-    _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT,
+    _ARENA_REPORT, ARENA_CLIF_REPORT, _LOAN_REPORT, _MODAL_REPORT, _CHECK_REPORT, _ELEMENT_REPORT, _WORKER_SCHEDULE_REPORT,
     _DECISION_REPORT,
     _LOOKUP_REPORT, _LOOKUP_LEAN, _RESUME_LEAN, _RESUME_REPORT, _FRAME_REPORT, _FORGE_REPORT, _EXPORT_REPORT, _LOOM_REPORT,
 ] + LOOP_REPORTS
@@ -26941,6 +27279,8 @@ def _bootstrap_sources(ctx, root):
             sources = sources + [_PLACE_AST, _PLACE_CODES, "packages/vesper-stage2/src/linear.ves"]
         if spec.module == _ELEMENT_MODULE:
             sources = sources + [_CHECK_UTIL, _WASM_LOWER, _WASM_ENC, _WASM_PLAN, _PLACE_CODES, _CHECK_TYPES_SOURCE]
+        if spec.module == _WORKER_SCHEDULE_MODULE:
+            sources += ["lean/ScopedMemory.lean"] + [path for path, _ in _WS_DECLARATIONS + _WS_CALLS]
         if spec.module == _FORGE_MODULE:
             # The host checks resource limits through its Vesper sandbox dependency.
             sources += [_SANDBOX_POLICY, _SANDBOX + "Loom.toml", _LOOM_HOST + "Loom.toml",
