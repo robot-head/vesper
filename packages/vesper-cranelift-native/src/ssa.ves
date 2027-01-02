@@ -3,6 +3,15 @@
 // for step so it makes the same block parameters, aliases and zeros in the
 // same order, and so the same entity numbers.
 
+use @vesper/check-data::row_slots::{
+    RowSlots,
+    copy_slots,
+    empty_slots,
+    resize_slots,
+    set_slot,
+    slot_count,
+    slot_row,
+};
 use @vesper/check-data::util::{
     copy_seq,
     return_vector,
@@ -14,7 +23,6 @@ use self::builder::single;
 use self::func::{Cat, Func, InstData, NONE, n32, u32_at, w};
 use self::types::{TY_F32, TY_F64, TY_I128, TY_I64, VECTOR_BYTES, is_int_lane, is_vector, lane};
 
-const EMPTY_KEY: u64 = 18446744073709551615;
 const FIRST_TABLE: u64 = 64;
 // Grow the table past this load, in percent.
 const MAX_LOAD_PERCENT: u64 = 50;
@@ -33,7 +41,7 @@ pub copy struct List {
 }
 
 pub struct Ssa {
-    keys: ChunkSeq[u64],
+    keys: RowSlots,
     defs: ChunkSeq[u32],
     used: u64,
     preds: ChunkSeq[List],
@@ -53,10 +61,9 @@ pub struct Ssa {
 }
 
 pub fn new_ssa() -> Ssa {
-    let mut keys = ChunkSeq::with_capacity[u64](FIRST_TABLE);
+    let keys = empty_slots(FIRST_TABLE);
     let mut defs = ChunkSeq::with_capacity[u32](FIRST_TABLE);
     for k in 0..FIRST_TABLE {
-        keys.push(EMPTY_KEY);
         defs.push(NONE);
     }
     Ssa {
@@ -138,7 +145,7 @@ impl Ssa {
     // The same state in tables of its own.
     pub fn copied(in self) -> Ssa {
         Ssa {
-            keys: copy_seq[u64](in self.keys),
+            keys: copy_slots(in self.keys),
             defs: copy_seq[u32](in self.defs),
             used: self.used,
             preds: copy_seq[List](in self.preds),
@@ -161,13 +168,12 @@ impl Ssa {
 
     pub fn get_def(in self, var: u32, block: u32) -> u32 {
         let k = key(var, block);
-        let size = self.keys.len();
+        let size = slot_count(in self.keys);
         let mut s = slot_of(k, size);
         for _ in 0..size {
-            let at = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
-            if at == EMPTY_KEY {
+            let Option::Some(at) = slot_row(in self.keys, s) else {
                 return NONE;
-            }
+            };
             if at == k {
                 return self.defs.try_get(s).unwrap_or(NONE);
             }
@@ -177,25 +183,26 @@ impl Ssa {
     }
 
     fn grow(inout self.{defs, keys}) {
-        let size = self.keys.len() *% 2;
-        let mut keys = ChunkSeq::with_capacity[u64](size);
+        let size = slot_count(in self.keys) *% 2;
+        let mut keys = empty_slots(size);
         let mut defs = ChunkSeq::with_capacity[u32](size);
         for k in 0..size {
-            keys.push(EMPTY_KEY);
             defs.push(NONE);
         }
-        for s in 0..self.keys.len() {
-            let k = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
-            if k != EMPTY_KEY {
-                let mut t = slot_of(k, size);
-                loop {
-                    if keys.try_get(t).unwrap_or(EMPTY_KEY) == EMPTY_KEY {
-                        break;
+        for s in 0..slot_count(in self.keys) {
+            match slot_row(in self.keys, s) {
+                Option::Some(k) => {
+                    let mut t = slot_of(k, size);
+                    loop {
+                        if slot_row(in keys, t).is_none() {
+                            break;
+                        }
+                        t = (t +% 1) & (size -% 1);
                     }
-                    t = (t +% 1) & (size -% 1);
-                }
-                let ok = keys.try_set(t, k);
-                let ok2 = defs.try_set(t, self.defs.try_get(s).unwrap_or(NONE));
+                    set_slot(inout keys, t, k);
+                    let ok = defs.try_set(t, self.defs.try_get(s).unwrap_or(NONE));
+                },
+                Option::None => {},
             }
         }
         self.keys = keys;
@@ -203,23 +210,26 @@ impl Ssa {
     }
 
     pub fn def_var(inout self.{defs, keys, used}, var: u32, val: u32, block: u32) {
-        if ((self.used +% 1) *% PERCENT) > (self.keys.len() *% MAX_LOAD_PERCENT) {
+        if ((self.used +% 1) *% PERCENT) > (slot_count(in self.keys) *% MAX_LOAD_PERCENT) {
             self.grow();
         }
         let k = key(var, block);
-        let size = self.keys.len();
+        let size = slot_count(in self.keys);
         let mut s = slot_of(k, size);
         loop {
-            let at = self.keys.try_get(s).unwrap_or(EMPTY_KEY);
-            if at == k {
-                let ok = self.defs.try_set(s, val);
-                return;
-            }
-            if at == EMPTY_KEY {
-                let ok = self.keys.try_set(s, k);
-                let ok2 = self.defs.try_set(s, val);
-                self.used = self.used +% 1;
-                return;
+            match slot_row(in self.keys, s) {
+                Option::Some(at) => {
+                    if at == k {
+                        let ok = self.defs.try_set(s, val);
+                        return;
+                    }
+                },
+                Option::None => {
+                    set_slot(inout self.keys, s, k);
+                    let ok = self.defs.try_set(s, val);
+                    self.used = self.used +% 1;
+                    return;
+                },
             }
             s = (s +% 1) & (size -% 1);
         }
@@ -488,8 +498,8 @@ impl Ssa {
             while (defs_hint *% PERCENT) > (target *% MAX_LOAD_PERCENT) {
                 target = target *% 2;
             }
-            if target > self.keys.len() {
-                self.keys.resize(target, EMPTY_KEY);
+            if target > slot_count(in self.keys) {
+                resize_slots(inout self.keys, target);
                 self.defs.resize(target, NONE);
             }
         }
@@ -581,7 +591,7 @@ fn place(inout f: Func, block: u32, before: u32, data: InstData, ty: u32) -> u32
 
 pub fn empty_ssa() -> Ssa {
     Ssa {
-        keys: ChunkSeq::new[u64](),
+        keys: empty_slots(0),
         defs: ChunkSeq::new[u32](),
         used: 0,
         preds: ChunkSeq::new[List](),

@@ -359,8 +359,8 @@ theorem delivered_read (p : Publication) (body : Body) (b : SessionBuilder)
 -- The two operand temporaries and destination may all require fresh
 -- entries. Each definition may double the backing table before inserting.
 structure Destination (b : SessionBuilder) (reg : Var) : Prop where
-  range : ∃ bits, bits < 61 ∧ b.raw.ssa.keys.size = 2^bits
-  spare : 3 ≤ b.raw.ssa.keys.count vacant
+  range : ∃ bits, bits < 61 ∧ b.raw.ssa.keys.«packed_rows».size = 2^bits
+  spare : 3 ≤ b.raw.ssa.keys.«packed_rows».count none
   declared : b.raw.var_types[(w reg.id).toNat]? = some scalar64
 
 theorem two_remaining (b : SessionBuilder) (reg : Var) (room : Destination b reg)
@@ -370,8 +370,8 @@ theorem two_remaining (b : SessionBuilder) (reg : Var) (room : Destination b reg
   obtain ⟨old,p,pre,_,valid,rfl⟩ := saved.placed
   obtain ⟨bits,less,power⟩ := room.range
   have size := room.spare
-  have capacity : 3 ≤ b.raw.ssa.keys.size := Nat.le_trans size Array.count_le_size
-  have bound : 3 ≤ old.keys.count vacant := by
+  have capacity : 3 ≤ b.raw.ssa.keys.«packed_rows».size := Nat.le_trans size Array.count_le_size
+  have bound : 3 ≤ old.keys.«packed_rows».count none := by
     rcases pre.route with ⟨_,rfl⟩ | ⟨_,fresh⟩
     · exact size
     · have enough := fresh.full.vacancies
@@ -383,11 +383,7 @@ theorem two_remaining (b : SessionBuilder) (reg : Var) (room : Destination b reg
     rcases pre.route with ⟨_,rfl⟩ | ⟨_,fresh⟩
     · exact ⟨bits,by omega,power⟩
     · exact ⟨bits+1,by omega,by rw [fresh.full.size,power,Nat.pow_succ]⟩
-  · unfold install
-    split
-    · exact Nat.le_trans (by decide : 2 ≤ 3) bound
-    · simp only [Array.setIfInBounds,valid,dite_true,Array.count_set]
-      split <;> split <;> omega
+  · rcases install_counts old (key x y) p v valid with ⟨_,same⟩ | ⟨_,less⟩ <;> omega
 
 theorem walk_destination (src : UInt64 → UInt64) (val : UInt64 → Value)
     (n : Nat) (i : UInt64) (body : Body) (b : SessionBuilder) (reg : Var)
@@ -401,10 +397,10 @@ theorem walk_destination (src : UInt64 → UInt64) (val : UInt64 → Value)
     have ssa := (ensure_ready b.raw ok ready).2.2.1
     have names := (ensured_types b.raw).1
     constructor
-    · change ∃ bits, bits < 61 ∧ (ensure b.raw).ssa.keys.size = 2^bits
+    · change ∃ bits, bits < 61 ∧ (ensure b.raw).ssa.keys.«packed_rows».size = 2^bits
       rw [ssa]
       exact dest.range
-    · change 3 ≤ (ensure b.raw).ssa.keys.count vacant
+    · change 3 ≤ (ensure b.raw).ssa.keys.«packed_rows».count none
       rw [ssa]
       exact dest.spare
     · change (ensure b.raw).var_types[_]? = _
@@ -444,10 +440,11 @@ theorem after_read (b : SessionBuilder) (reg : Var) (good : Remaining b.raw reg)
     rw [ssa]
     have shape := good.table.shape
     refine ⟨⟨shape.aligned,shape.power,shape.spare⟩,?_,good.table.growth⟩
-    intro p valid live
-    have found : find (cleared b.raw.ssa) (slotKey b.raw.ssa p) = find b.raw.ssa (slotKey b.raw.ssa p) :=
+    intro p k valid live
+    have found : find (cleared b.raw.ssa) k = find b.raw.ssa k :=
       seek_keys (s := cleared b.raw.ssa) (t := b.raw.ssa) rfl _ _ _ _
-    exact found.trans (good.table.indexed p valid live)
+    have prior := good.table.indexed p k valid live
+    exact ⟨prior.1,found.trans prior.2⟩
   · change (ensure b.raw).ssa.call_kind.size = 0
     rw [ssa,good.idle]
   · change (ensure b.raw).ssa.results.size < 2^64
