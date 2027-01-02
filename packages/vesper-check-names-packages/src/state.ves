@@ -20,6 +20,24 @@ pub copy struct Binding {
     kind: u8,
 }
 
+// One observed successful resolver lookup. A key is graph-local: its
+// high word is the canonical module and its low word the interned name.
+// The query namespace is kept even when two domains share a spelling.
+pub const REFERENCE_BOUND: u8 = 1;
+pub const REFERENCE_NAMED_IMPORT: u8 = 2;
+pub const REFERENCE_REST: u8 = 3;
+pub const REFERENCE_REST_MEMBER: u8 = 4;
+const MAX_REFERENCE_ROWS: u64 = 4096;
+
+pub copy struct ReferenceRow {
+    pub start: u32,
+    pub end: u32,
+    pub spelling: u32,
+    pub definition: u64,
+    pub namespace: u8,
+    pub origin: u8,
+}
+
 // Public rest uses a per-spelling chain, rather than the single legacy
 // named-reexport slot. Distinct non-overlapping domains may coexist.
 pub copy struct PublicClaim {
@@ -397,6 +415,12 @@ pub struct St {
     // The items of `public_out` that the root package declares or that its
     // root module re-exports: the package's own interface.
     root_public: ChunkSeq[u32],
+    // Optional, bounded observations from just one actual source module.
+    // Ordinary assembly leaves this disabled and allocates no row payload.
+    reference_module: u32,
+    reference_source: ChunkSeq[u8],
+    reference_rows: ChunkSeq[ReferenceRow],
+    reference_truncated: bool,
     // The module being renamed (`Renamer`): its bound names and the set
     // of definitions they refer to, the value and type
     // scopes, and its symbol maps between the AST's interner and `interner`.
@@ -632,6 +656,10 @@ pub fn st_new() -> St {
         qualified: flat_table_new[u32, u32](),
         public_out: ChunkSeq::new[u32](),
         root_public: ChunkSeq::new[u32](),
+        reference_module: none(),
+        reference_source: ChunkSeq::new[u8](),
+        reference_rows: ChunkSeq::new[ReferenceRow](),
+        reference_truncated: false,
         names: flat_table_new[u32, Binding](),
         enum_names: flat_table_new[u32, Binding](),
         domain_names: flat_table_new[u64, Binding](),
@@ -699,6 +727,69 @@ pub fn sym_byte(in loader: St, sym: u32, i: u64) -> u8 {
         Option::Some(byte) => byte,
         Option::None => 0,
     }
+}
+
+// Only accept the exact original source span. Parent AST spans, synthetic
+// spellings, or generated/template coordinates are not reference evidence.
+// The caller of this optional observation API still cannot infer completeness.
+pub fn record_reference(
+    inout loader: St,
+    scope: u32,
+    spelling: u32,
+    definition: u64,
+    namespace: u8,
+    origin: u8,
+    start: u32,
+    end: u32,
+) {
+    if loader.reference_module == none()
+        || scope != loader.reference_module
+        || loader.cur_module != scope
+        || namespace == kind_sugar()
+        || start >= end
+        || w(end) > loader.reference_source.len()
+        || (w(end) -% w(start)) != sym_len(in loader, spelling)
+    {
+        return;
+    }
+    for i in 0..(w(end) -% w(start)) {
+        if loader.reference_source.try_get(w(start) +% i)
+            != Option::Some(sym_byte(in loader, spelling, i))
+        {
+            return;
+        }
+    }
+    if loader.reference_rows.len() >= MAX_REFERENCE_ROWS {
+        loader.reference_truncated = true;
+        return;
+    }
+    loader.reference_rows
+        .push(ReferenceRow { start, end, spelling, definition, namespace, origin });
+}
+
+// The ordinary binder inserts own declarations under their own item key;
+// explicit named imports (including enum members) use the target key.
+// Account for own constant names that have a private internal prefix.
+pub fn record_bound_reference(
+    inout loader: St,
+    scope: u32,
+    spelling: u32,
+    definition: u64,
+    namespace: u8,
+    start: u32,
+    end: u32,
+) {
+    if loader.reference_module == none() || scope != loader.reference_module {
+        return;
+    }
+    let own = pair(scope, spelling);
+    let constant = pair(scope, loader.constant_items.get(own).unwrap_or(spelling));
+    let origin = if definition == own || definition == constant {
+        REFERENCE_BOUND
+    } else {
+        REFERENCE_NAMED_IMPORT
+    };
+    record_reference(inout loader, scope, spelling, definition, namespace, origin, start, end);
 }
 
 // Appends the text of `sym` to `out`.
