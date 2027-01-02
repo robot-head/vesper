@@ -278,13 +278,55 @@ raw metadata table tree then induces `OrdinaryDomain` without assumed
 child query results or a returned descriptor.
 
 These 24 named audits concern the actual emitted producer and its
-explicit read-only metadata interface. The production collector, source
-alias/type-shape/enum/sequence classification to those common adapter
-rows, and the formal link from the actual verify_pass literal to the
-common initial projection, remain separate. No arbitrary special or
+explicit read-only metadata interface. The general production collector, source alias/type-shape/enum/sequence
+classification to those common adapter rows, and arbitrary source
+initialization linkage remain separate; the finite observed instances
+are described below. No arbitrary special or
 nominal metadata correctness, AIG valuation, linked SMT solver truth,
 concrete source/runtime equivalence or complete item 7 is asserted.
 The prior native fixture and controls are unchanged.
+
+## Finite observed production metadata and initial arena projection
+
+[ProductionOrdinaryReplay.md](ProductionOrdinaryReplay.md) defines the
+scratch native source observer and the exact source and support locks.
+[ProductionOrdinaryCapture.md](ProductionOrdinaryCapture.md) gives its
+finite captured binary and decoded reference data. The production
+source functions remain original; five reversible instrumentation
+edits add read-only records at the actual original verify_pass initial
+literal and actual returned ordinary parameter producer. The direct
+selected function verification is a separately labeled invocation, not
+an assertion of a complete module traversal.
+
+The ObservedOrdinaryMetadata modules contain explicit Common adapter
+tables derived from the captured actual source type rows, original
+list/pool rows and actual source query responses, including original
+resolve/base IDs, shape, ordinary argument-list evidence, enum/sequence
+exclusion and actual ordered child type/label rows. The adapter-only
+child and label lists are formed from the observed production element
+queries, and the source original list/field order is checked. The
+finite OrdinaryRawTableTree and OrdinaryDomain proofs use those
+concrete data, not guessed source shapes. The source parameter and
+typed let written type IDs retain their separate source row origins.
+Six positive ordinary metadata fixtures cover unsigned scalar, alias,
+named sibling, mixed nested named product and nested tuple. Case22 has
+actual healthy Option, Bool and signed returned descriptors; its
+concrete negative theorems exclude these types from the ordinary
+domain, not from Vesper.
+
+The fourteen genuine initial literal observations show empty selected
+wire/kid/label/pending arrays. The concrete selected initial projection
+room theorems retain arbitrary other Common state and distinguish finite
+Lean evaluator fuel from the actual checker work fuel. The captured
+actual parameter return rows provide finite native physical descriptor
+and retained arena evidence (including the nested mixed 56-wire,
+4-child-row cases). These observations and the 60 named concrete kernel
+audits establish the finite production-source metadata to Common
+adapter link and initial selected field projection. They do not prove
+a full kernel replay of every observed production parameter return,
+arbitrary metadata collection, global nominal/special semantics, AIG
+valuation, linked SMT solver truth, concrete runtime equivalence or
+complete item 7.
 
 ## Source locks
 
@@ -551,6 +593,14 @@ The module `#print axioms` reports expose dependencies of each named proof.
 - `OrdinaryPlainQueries.lean`
 - `OrdinaryTableDomain.lean`
 - `OrdinaryRawTableDomain.lean`
+- `ObservedOrdinaryMetadata2.lean`
+- `ObservedOrdinaryMetadata3.lean`
+- `ObservedOrdinaryMetadata10.lean`
+- `ObservedOrdinaryMetadata11.lean`
+- `ObservedOrdinaryMetadata20.lean`
+- `ObservedOrdinaryMetadata21.lean`
+- `ObservedOrdinaryMetadata22.lean`
+- `ObservedOrdinaryMetadata22Negative.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
