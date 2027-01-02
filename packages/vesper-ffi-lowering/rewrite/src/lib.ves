@@ -87,7 +87,6 @@ use self::callbacks::{callbacks_supported, scalar_call};
 use self::generated::{append_generated, buffer_names};
 
 const NONE: u32 = 4294967295;
-const NONE64: u64 = 18446744073709551615;
 
 const K_MALFORMED: u8 = 10;
 const K_UNKNOWN_LIBRARY: u8 = 11;
@@ -181,7 +180,7 @@ copy struct Handed {
     plain: u32,
     closure: u32,
     caller: u32,
-    own: u64,
+    own: Option[u64],
     start: u32,
     end: u32,
 }
@@ -359,59 +358,72 @@ fn is_handle(inout r.{ast.names, bytes, handle_of, r#state}: R, sym: u32) -> boo
 
 const BUILTIN_ATOMIC_NEW: Str = "Atomic::new";
 
+// A name written `lib::symbol` whose `lib` is an imported library: the library
+// row and the byte offset in the name that `at` marks.
+copy struct ForeignPath {
+    lib: u64,
+    at: u64,
+}
+
 // `Rewriter::foreign_path`: the library row and the byte offset of the
-// symbol after the first `::` of name `name`, or NONE64 when the part before
+// symbol after the first `::` of name `name`, or nothing when the part before
 // it is not an imported library.
-fn foreign_path(inout r.{ast.names, bytes, path_of, r#state}: R, name: u32) -> (u64, u64) {
+fn foreign_path(
+    inout r.{ast.names, bytes, path_of, r#state}: R,
+    name: u32,
+) -> Option[ForeignPath] {
     if name == NONE {
-        return (NONE64, 0);
+        return Option::None;
     }
     let index = w(name);
     if index < r.path_of.len() {
         let cached = u64_at(in r.path_of.as_slice(), index);
         if cached == 1 {
-            return (NONE64, 0);
+            return Option::None;
         }
         if cached != 0 {
-            return ((cached & 4294967295) -% 2, cached >> 32);
+            let path = ForeignPath { lib: (cached & 4294967295) -% 2, at: cached >> 32 };
+            return Option::Some(path);
         }
     } else {
         r.path_of.resize(index +% 1, 0);
     }
     load_bytes(inout r, name);
     let n = r.bytes.len();
-    let mut at = NONE64;
+    let mut separator: Option[u64] = Option::None;
     for i in 1..n {
-        if at == NONE64
+        if separator.is_none()
             && u8_at(in r.bytes.as_slice(), i -% 1) == 58
             && u8_at(in r.bytes.as_slice(), i) == 58
         {
-            at = i -% 1;
+            separator = Option::Some(i -% 1);
         }
     }
-    let mut lib = NONE64;
-    if at != NONE64 {
+    let mut found: Option[ForeignPath] = Option::None;
+    if let Option::Some(at) = separator {
         for li in 0..r.state.libs.len() {
-            if lib == NONE64 && r.state.spells(r.state.lib(li).name, in r.bytes[0..at]) {
-                lib = li;
+            if found.is_none() && r.state.spells(r.state.lib(li).name, in r.bytes[0..at]) {
+                found = Option::Some(ForeignPath { lib: li, at });
             }
         }
     }
     // The builtin `Atomic::new` stays itself beside a library named `Atomic`
     // that declares no `new`.
-    if lib != NONE64
-        && r.bytes.as_slice().eq(in BUILTIN_ATOMIC_NEW.as_bytes())
-        && function_named(in r.state, lib, in r.bytes[(at +% 2)..r.bytes.len()]) == NONE64
-    {
-        lib = NONE64;
+    if let Option::Some(path) = found {
+        if r.bytes.as_slice().eq(in BUILTIN_ATOMIC_NEW.as_bytes())
+            && function_named(in r.state, path.lib, in r.bytes[(path.at +% 2)..r.bytes.len()])
+                .is_none()
+        {
+            found = Option::None;
+        }
     }
-    if lib == NONE64 {
+    let Option::Some(path) = found else {
         let ok = r.path_of.try_set(index, 1);
-        return (NONE64, 0);
-    }
-    let sym = at +% 2;
-    let ok = r.path_of.try_set(index, (lib +% 2) | (sym << 32));
-    (lib, sym)
+        return Option::None;
+    };
+    let sym = path.at +% 2;
+    let ok = r.path_of.try_set(index, (path.lib +% 2) | (sym << 32));
+    Option::Some(ForeignPath { lib: path.lib, at: sym })
 }
 
 // Whether AST symbol `sym` names an imported library.
@@ -592,8 +604,7 @@ fn function(inout r: R, fi: u32, top: bool) {
             continue;
         }
         if arg.kind == E_NAME && forwarder {
-            let own = forwardable_param(in r, func, arg.a);
-            if own != NONE64 {
+            if let Option::Some(own) = forwardable_param(in r, func, arg.a) {
                 r.forwards.push(Forward {
                     function: func.name,
                     index: own,
@@ -670,8 +681,8 @@ fn is_local(in r: R, name: u32) -> bool {
 }
 
 // The index of the parameter of `func` that `name` still names: one the body
-// neither rebinds nor takes `inout`. NONE64 otherwise.
-fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
+// neither rebinds nor takes `inout`.
+fn forwardable_param(in r: R, func: FnNode, name: u32) -> Option[u64] {
     let mut bindings: u64 = 0;
     for i in 0..r.locals.len() {
         if r.locals.try_get(i).unwrap_or(NONE) == name {
@@ -679,7 +690,7 @@ fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
         }
     }
     if bindings != 1 {
-        return NONE64;
+        return Option::None;
     }
     for j in 0..list_len(in r.ast, func.params) {
         if let Option::Some(param) = r.ast.params
@@ -693,13 +704,13 @@ fn forwardable_param(in r: R, func: FnNode, name: u32) -> u64 {
                     || param.pass == EXPLICIT_PASS_BASE +% PASS_IN
                     || param.pass == EXPLICIT_PASS_BASE +% PASS_SINK;
                 if by_value {
-                    return j;
+                    return Option::Some(j);
                 }
-                return NONE64;
+                return Option::None;
             }
         }
     }
-    NONE64
+    Option::None
 }
 
 // Whether row `row_id`, rewritten by `effects`, is closed and holds only
@@ -756,7 +767,7 @@ fn record_uses(inout r: R, func: FnNode, forwarder: bool) {
             let value = expr_at(in r.ast, arg.expr);
             let mut plain = NONE;
             let mut closure = NONE;
-            let mut own = NONE64;
+            let mut own: Option[u64] = Option::None;
             if value.kind == E_CLOSURE {
                 closure = value.e;
             } else if value.kind == E_NAME {
@@ -897,12 +908,12 @@ fn settle_forwards(
                     r.closure_spans.push(packed_span(site.start, site.end));
                     r.callback_closures.push(site.closure);
                 }
-            } else if site.own != NONE64 {
+            } else if let Option::Some(own) = site.own {
                 add_forward(
                     inout r.forwards,
                     Forward {
                         function: site.caller,
-                        index: site.own,
+                        index: own,
                         retained: forward.retained,
                         context: forward.context,
                     },
@@ -1197,10 +1208,11 @@ const PATH_SEPARATOR_WIDTH: u64 = 2;
 // A library's resource type written `lib::Name`, without a `use`, is the
 // mounted handle `Name__module`.
 fn unqualify_resource(inout r: R, type_id: u32, node: TypeNode) {
-    let (lib, at) = foreign_path(inout r, node.a);
-    if lib == NONE64 {
+    let Option::Some(path) = foreign_path(inout r, node.a) else {
         return;
-    }
+    };
+    let lib = path.lib;
+    let at = path.at;
     load_bytes(inout r, node.a);
     let mut mounted = ChunkSeq::new[u8]();
     mounted.extend(in r.bytes[at..r.bytes.len()]);
@@ -1228,10 +1240,9 @@ fn expr(inout r: R, expr_id: u32) {
     let node = expr_at(in r.ast, expr_id);
     let expr_kind = node.kind;
     if expr_kind == E_NAME {
-        let (lib, at) = foreign_path(inout r, node.a);
-        if lib != NONE64 {
-            let const_index = const_row(inout r, lib, at, node.a);
-            if const_index != NONE64 {
+        if let Option::Some(path) = foreign_path(inout r, node.a) {
+            let lib = path.lib;
+            if let Option::Some(const_index) = const_row(inout r, lib, path.at, node.a) {
                 let cname = r.state.const_row(const_index).name;
                 let fn_name = const_fn_sym(inout r, lib, cname);
                 let callee_idx = r.ast.exprs.alloc(ExprNode {
@@ -1281,18 +1292,26 @@ fn expr(inout r: R, expr_id: u32) {
             }
         }
         let callee = expr_at(in r.ast, node.a);
-        let mut lib = NONE64;
-        let mut at: u64 = 0;
+        let mut target: Option[ForeignPath] = Option::None;
         if callee.kind == E_NAME {
-            let (lib_row, sym_at) = foreign_path(inout r, callee.a);
-            if lib_row != NONE64 && const_row(inout r, lib_row, sym_at, callee.a) == NONE64 {
-                lib = lib_row;
-                at = sym_at;
+            if let Option::Some(path) = foreign_path(inout r, callee.a) {
+                if const_row(inout r, path.lib, path.at, callee.a).is_none() {
+                    target = Option::Some(path);
+                }
             }
         }
-        if lib != NONE64 {
-            let name = call(inout r, lib, callee.a, at, node.c, node.start, node.end, expr_id);
-            if name != NONE {
+        if let Option::Some(path) = target {
+            let resolved = call(
+                inout r,
+                path.lib,
+                callee.a,
+                path.at,
+                node.c,
+                node.start,
+                node.end,
+                expr_id,
+            );
+            if let Option::Some(name) = resolved {
                 let ok = r.ast.exprs.set(
                     idx_from_raw[ExprNode](node.a),
                     ExprNode {
@@ -1422,10 +1441,8 @@ fn pattern(inout r: R, pat_id: u32) {
         r.locals.push(node.a);
     } else if node.kind == P_CONSTRUCTOR {
         if list_len(in r.ast, node.b) == 0 {
-            let (lib, at) = foreign_path(inout r, node.a);
-            if lib != NONE64 {
-                let ci = const_row(inout r, lib, at, node.a);
-                if ci != NONE64 {
+            if let Option::Some(path) = foreign_path(inout r, node.a) {
+                if let Option::Some(ci) = const_row(inout r, path.lib, path.at, node.a) {
                     let const_def = r.state.const_row(ci);
                     let lit = r.ast.lits
                         .alloc(Lit { kind: 1, neg: const_def.neg, bits: const_def.value, hi: 0 });
@@ -1463,18 +1480,18 @@ fn pattern(inout r: R, pat_id: u32) {
 // ---------------------------------------------------------------- calls
 
 // The constant row of library `lib` whose symbol is `sym`'s bytes from `at`,
-// or NONE64.
-fn const_row(inout r.{ast.names, bytes, r#state}: R, lib: u64, at: u64, sym: u32) -> u64 {
+// if there is one.
+fn const_row(inout r.{ast.names, bytes, r#state}: R, lib: u64, at: u64, sym: u32) -> Option[u64] {
     load_bytes(inout r, sym);
     let lib_row = r.state.lib(lib);
     let n = r.bytes.len();
     for i in 0..lib_row.const_count {
         let ci = lib_row.const_start +% i;
         if r.state.spells(r.state.const_row(ci).name, in r.bytes[at..n]) {
-            return ci;
+            return Option::Some(ci);
         }
     }
-    NONE64
+    Option::None
 }
 
 fn const_fn_sym(inout r.{ast.names, buf, r#state}: R, lib: u64, cname: u32) -> u32 {
@@ -1486,27 +1503,26 @@ fn const_fn_sym(inout r.{ast.names, buf, r#state}: R, lib: u64, cname: u32) -> u
     intern_buf(inout r)
 }
 
-// The function row of library `lib` whose symbol is `r.bytes[at..]`, or
-// NONE64 (`LibraryDescriptor::function`).
-fn function_row(in r: R, lib: u64, at: u64) -> u64 {
+// The function row of library `lib` whose symbol is `r.bytes[at..]`, if there
+// is one (`LibraryDescriptor::function`).
+fn function_row(in r: R, lib: u64, at: u64) -> Option[u64] {
     function_named(in r.state, lib, in r.bytes[at..r.bytes.len()])
 }
 
-// The row of the function `name` of library `lib`, or NONE64.
-fn function_named(in state: S, lib: u64, in name: Slice[u8]) -> u64 {
+// The row of the function `name` of library `lib`, if there is one.
+fn function_named(in state: S, lib: u64, in name: Slice[u8]) -> Option[u64] {
     let lib_row = state.lib(lib);
     for i in 0..lib_row.fun_count {
         let fi = lib_row.fun_start +% i;
         if state.spells(state.fun(fi).sym, in name) {
-            return fi;
+            return Option::Some(fi);
         }
     }
-    NONE64
+    Option::None
 }
 
-// The pass 2 lengths row of the call at `start..end`, or NONE64.
 // `Rewriter::call`: the AST symbol of the operation `Lib::f` (name `sym`,
-// symbol at byte `at`) resolves to, or NONE after raising its error.
+// symbol at byte `at`) resolves to, or nothing after raising its error.
 fn call(
     inout r: R,
     lib: u64,
@@ -1516,11 +1532,11 @@ fn call(
     start: u32,
     end: u32,
     expr_id: u32,
-) -> u32 {
+) -> Option[u32] {
     load_bytes(inout r, sym);
-    let fi = function_row(in r, lib, at);
+    let found = function_row(in r, lib, at);
     let lib_row = r.state.lib(lib);
-    if fi == NONE64 {
+    let Option::Some(fi) = found else {
         let mark = r.state.r#out.len();
         r.state.put(in "library '");
         r.state.put_name(lib_row.name);
@@ -1531,8 +1547,8 @@ fn call(
         r.state.put(in "'");
         let msg = message(inout r, mark);
         raise(inout r, K_UNKNOWN_FUNCTION, msg, start, end);
-        return NONE;
-    }
+        return Option::None;
+    };
     let func = r.state.fun(fi);
     let shape = r.state.sh(fi);
     if !shape.ok {
@@ -1544,7 +1560,7 @@ fn call(
         r.state.put_name(shape.err);
         let msg = message(inout r, mark);
         raise(inout r, K_UNSUPPORTED, msg, start, end);
-        return NONE;
+        return Option::None;
     }
     if r.prove_callbacks && scalar_call(in r.state, fi) {
         r.direct_calls.push(expr_id);
@@ -1568,7 +1584,7 @@ fn call(
     r.buf.push_str(in "::");
     r.used.try_set(fi, true);
     buf_name(inout r, func.sym);
-    intern_buf(inout r)
+    Option::Some(intern_buf(inout r))
 }
 
 // ---------------------------------------------------------------- entries
