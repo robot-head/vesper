@@ -1,0 +1,713 @@
+"""Extract DWARF emission/decoding, platform unwind decoders, and handle lifetime.
+
+Keep extracted source bodies verbatim wherever the single-file Lean extractor
+supports them directly. Every small projection checks the exact source text it
+depends on so any drift in the compiler or unwinder stops extraction.
+"""
+
+_UNWIND_DIR = "packages/vesper-fiber-unwind/src/"
+_ABI = _UNWIND_DIR + "abi.ves"
+_STACK = _UNWIND_DIR + "stack.ves"
+_ERROR = _UNWIND_DIR + "error.ves"
+_READ = _UNWIND_DIR + "read.ves"
+_REGS = _UNWIND_DIR + "regs.ves"
+_CURSOR = _UNWIND_DIR + "cursor.ves"
+_CFI = _UNWIND_DIR + "cfi.ves"
+_COMPACT = _UNWIND_DIR + "compact.ves"
+_PE = _UNWIND_DIR + "pe.ves"
+_TABLE = _UNWIND_DIR + "table.ves"
+_HOST = _UNWIND_DIR + "host.ves"
+_WALK = _UNWIND_DIR + "walk.ves"
+_DWARF_EMIT = "packages/vesper-native-backend/src/dwarf.ves"
+_X86_64 = "packages/vesper-native-backend/src/x86_64.ves"
+_UTIL = "packages/vesper-codegen-freestanding/src/util.ves"
+_VASM_UNWIND = "packages/vesper-vasm/src/unwind.ves"
+_FIBERS = "packages/vesper-fiber-abi/src/fibers.ves"
+_CONTINUATIONS = "packages/vesper-fiber-abi/src/continuations.ves"
+_SELF = ".aspect/lib/unwind-decoders.axl"
+
+DWARF_DECODER_INPUTS = [
+    _ABI,
+    _READ,
+    _CFI,
+    _TABLE,
+    _DWARF_EMIT,
+    _X86_64,
+    _UTIL,
+    _SELF,
+]
+
+PLATFORM_DECODER_INPUTS = [
+    _ABI,
+    _STACK,
+    _ERROR,
+    _READ,
+    _REGS,
+    _CURSOR,
+    _CFI,
+    _COMPACT,
+    _PE,
+    _TABLE,
+    _HOST,
+    _WALK,
+    _VASM_UNWIND,
+    _FIBERS,
+    _CONTINUATIONS,
+    _SELF,
+]
+
+_ALLOW_PREFIX = "@allow("
+
+_PUSH64_SOURCE = """pub fn push64(inout r#out: ChunkSeq[u8], value: u64) {
+    let at = grow(inout r#out, 8);
+    let ok = r#out.try_write_u64_le(at, value);
+}"""
+
+_PUSH64_PROJECTED = """pub fn push64(inout r#out: ChunkSeq[u8], value: u64) {
+    push32(inout r#out, wrapping_u32(value));
+    push32(inout r#out, wrapping_u32(wrapping_shr_u64(value, 32)));
+}"""
+
+_DWARF_SAVED_LOOP = "            for register in events.saved.as_slice() {"
+_DWARF_SAVED_PROJECTED = """            for saved_index in 0..events.saved.len() {
+                let register = events.saved.try_get(saved_index).unwrap_or(0);"""
+
+_DWARF_CIE_DECL = "const CIE_IDENTIFIER: u32 = 0;"
+_DWARF_CIE_RENAMED = "const DWARF_CIE_ID: u32 = 0;"
+_DWARF_CIE_USE = "push32(inout buf, CIE_IDENTIFIER);"
+_DWARF_CIE_USE_RENAMED = "push32(inout buf, DWARF_CIE_ID);"
+
+_FIRST_REGISTER_SOURCE = """fn first_register(available: u32) -> u8 {
+    if available == 0 {
+        UNASSIGNED
+    } else {
+        wrapping_u8(trailing_zeros_u64(widen_u64(available)))
+    }
+}"""
+
+_FIRST_REGISTER_PROJECTED = """fn first_register(available: u32) -> u8 {
+    if available == 0 {
+        return UNASSIGNED;
+    }
+    let mut rest = widen_u64(available);
+    let mut index: u8 = 0;
+    while (rest & 1) == 0 {
+        rest = wrapping_shr_u64(rest, 1);
+        index = index +% 1;
+    }
+    index
+}"""
+
+_TABLE_NEW_ANCHOR = "    Result::Ok(Table { generated, entries, functions: kept, host: no_host(), fiber_main: 0 })"
+_TABLE_NEW_PROJECTED = "    Result::Ok(GeneratedTable { generated, entries, functions: kept })"
+
+_VASM_RENAMES = [
+    ("VERSION", "VASM_VERSION"),
+    ("PROLOG_BYTES", "VASM_PROLOG_BYTES"),
+    ("NO_FRAME_REGISTER", "VASM_NO_FRAME_REGISTER"),
+    ("ALLOC_LARGE", "VASM_ALLOC_LARGE"),
+    ("ALLOC_SMALL", "VASM_ALLOC_SMALL"),
+    ("SAVE_NONVOL", "VASM_SAVE_NONVOL"),
+    ("SAVE_XMM128", "VASM_SAVE_XMM128"),
+    ("INFO_SCALE", "VASM_INFO_SCALE"),
+    ("CODE_OFFSET", "VASM_CODE_OFFSET"),
+    ("WORD_BYTES", "VASM_WORD_BYTES"),
+    ("XMM_BYTES", "VASM_XMM_BYTES"),
+    ("SMALL_ALLOCATION", "VASM_SMALL_ALLOCATION"),
+    ("NEAR_UNITS", "VASM_NEAR_UNITS"),
+    ("CODE_BYTES", "VASM_CODE_BYTES"),
+    ("RECORD_ALIGN", "VASM_RECORD_ALIGN"),
+    ("BYTE_VALUES", "VASM_BYTE_VALUES"),
+]
+
+_SHARED_READ_DUPLICATES = [
+    "const HALF_BYTES: u64 = 2;",
+    "const WORD32_BYTES: u64 = 4;",
+    "const BYTE_SHIFT: u32 = 8;",
+    "const WORD_BITS: u64 = 64;",
+    "const ALL_ONES: u64 = 18446744073709551615;",
+]
+
+def _require(condition, message):
+    if not condition:
+        fail(message)
+
+def _strip_comments(line):
+    text, _, _ = line.partition("//")
+    return text
+
+def _strip_allow_lines(text):
+    out = []
+    skipping = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if skipping:
+            if stripped.endswith(")"):
+                skipping = False
+            continue
+        if stripped.startswith(_ALLOW_PREFIX):
+            if not stripped.endswith(")"):
+                skipping = True
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+def _strip_imports_and_docs(text):
+    out = []
+    skipping_use = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if skipping_use:
+            if stripped.endswith(";"):
+                skipping_use = False
+            continue
+        if stripped.startswith("//!"):
+            continue
+        if stripped.startswith("use "):
+            if not stripped.endswith(";"):
+                skipping_use = True
+            continue
+        out.append(line)
+    return _strip_allow_lines("\n".join(out))
+
+def _decl(text, head):
+    """Extract a top-level declaration starting with `head`, including multi-line items."""
+    lines = text.splitlines()
+    start = -1
+    for i, line in enumerate(lines):
+        if line.startswith(head):
+            _require(start == -1, "Duplicate declaration " + head)
+            start = i
+    _require(start != -1, "Missing declaration " + head)
+    first = lines[start]
+    if first.rstrip().endswith(";"):
+        return first
+    depth = 0
+    seen_open = False
+    out = []
+    for line in lines[start:]:
+        out.append(line)
+        code = _strip_comments(line)
+        for ch in code.elems():
+            if ch == "{":
+                depth += 1
+                seen_open = True
+            elif ch == "}":
+                depth -= 1
+        if seen_open and depth == 0:
+            return "\n".join(out)
+    fail("Unterminated declaration " + head)
+
+def _drop_exact_lines(text, dropped):
+    out = []
+    for line in text.splitlines():
+        if line in dropped:
+            continue
+        out.append(line)
+    return "\n".join(out)
+
+def _replace_word(text, old, new):
+    """Replace whole-identifier occurrences of `old` with `new`."""
+    ident = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_"
+    pieces = text.split(old)
+    if len(pieces) == 1:
+        return text
+    out = [pieces[0]]
+    for i in range(1, len(pieces)):
+        prev = pieces[i - 1]
+        curr = pieces[i]
+        left_ok = not prev or prev[-1] not in ident
+        right_ok = not curr or curr[0] not in ident
+        out.append(new if (left_ok and right_ok) else old)
+        out.append(curr)
+    return "".join(out)
+
+def _rename_all(text, pairs):
+    out = text
+    for old, new in pairs:
+        out = _replace_word(out, old, new)
+    return out
+
+def _cfi_body_for_dwarf(cfi):
+    cleaned = _strip_imports_and_docs(cfi)
+    # Remove constants duplicated identically in read.ves.
+    for dup in ["const HALF_BYTES: u64 = 2;", "const WORD32_BYTES: u64 = 4;"]:
+        _require(cleaned.count(dup) == 1, "Expected duplicate constant in cfi.ves: " + dup)
+    cleaned = _drop_exact_lines(cleaned, ["const HALF_BYTES: u64 = 2;", "const WORD32_BYTES: u64 = 4;"])
+    return cleaned
+
+def _table_projection_for_dwarf(table):
+    cleaned = _strip_imports_and_docs(table)
+    _require(cleaned.count(_TABLE_NEW_ANCHOR) == 1, "Unexpected table_new return in table.ves")
+    bad_range = _decl(cleaned, "pub const TABLE_BAD_RANGE:")
+    bad_frame = _decl(cleaned, "pub const TABLE_BAD_FRAME:")
+    fn_struct = _decl(cleaned, "pub copy struct Function {")
+    fn_ctor = _decl(cleaned, "pub fn function(")
+    t_new = _decl(cleaned, "pub fn table_new(")
+    t_new = t_new.replace("-> Result[Table, u64]", "-> Result[GeneratedTable, u64]")
+    t_new = t_new.replace(_TABLE_NEW_ANCHOR, _TABLE_NEW_PROJECTED)
+    fn_at = _decl(cleaned, "pub fn function_at(").replace("in table: Table", "in table: GeneratedTable")
+    gen_struct = """pub struct GeneratedTable {
+    generated: Section,
+    entries: ChunkSeq[Fde],
+    functions: ChunkSeq[Function],
+}"""
+    return "\n\n".join([bad_range, bad_frame, fn_struct, fn_ctor, gen_struct, t_new, fn_at])
+
+def _x86_projection_for_dwarf(x86):
+    cleaned = _strip_allow_lines(x86)
+    pieces = [
+        _decl(cleaned, "const RBX: u8 ="),
+        _decl(cleaned, "const R12: u8 ="),
+        _decl(cleaned, "const R13: u8 ="),
+        _decl(cleaned, "const R14: u8 ="),
+        _decl(cleaned, "const R15: u8 ="),
+        _decl(cleaned, "pub const XMM0: u8 ="),
+        _decl(cleaned, "pub const UNASSIGNED: u8 ="),
+        _decl(cleaned, "pub fn register_bit("),
+        _decl(cleaned, "pub fn callee_saved_registers("),
+    ]
+    first_reg = _decl(cleaned, "fn first_register(")
+    _require(first_reg == _FIRST_REGISTER_SOURCE, "Changed first_register in x86_64.ves")
+    pieces.append(_FIRST_REGISTER_PROJECTED)
+    pieces.append(_decl(cleaned, "pub fn find_callee_saved_register("))
+    return "\n\n".join(pieces)
+
+def _util_projection_for_dwarf(util):
+    grow = _decl(util, "pub fn grow(")
+    push32 = _decl(util, "pub fn push32(")
+    push64 = _decl(util, "pub fn push64(")
+    put32 = _decl(util, "pub fn put32(")
+    _require(push64 == _PUSH64_SOURCE, "Changed push64 in util.ves")
+    return "\n\n".join([grow, push32, _PUSH64_PROJECTED, put32])
+
+def _dwarf_emit_projection(dwarf):
+    cleaned = _strip_imports_and_docs(dwarf)
+    _require(cleaned.count("const BYTE_SHIFT: u32 = 8;") == 1, "Expected BYTE_SHIFT in dwarf.ves")
+    _require(cleaned.count(_DWARF_CIE_DECL) == 1, "Expected CIE_IDENTIFIER in dwarf.ves")
+    _require(cleaned.count(_DWARF_CIE_USE) == 1, "Expected CIE_IDENTIFIER use in dwarf.ves")
+    _require(cleaned.count(_DWARF_SAVED_LOOP) == 1, "Expected saved register loop in dwarf.ves")
+    cleaned = _drop_exact_lines(cleaned, ["const BYTE_SHIFT: u32 = 8;"])
+    cleaned = cleaned.replace(_DWARF_CIE_DECL, _DWARF_CIE_RENAMED)
+    cleaned = cleaned.replace(_DWARF_CIE_USE, _DWARF_CIE_USE_RENAMED)
+    cleaned = cleaned.replace(_DWARF_SAVED_LOOP, _DWARF_SAVED_PROJECTED)
+    # Remove functions already present in unwind/cfi or unused by the DWARF emission proof.
+    _require("pub fn frame_size(" in cleaned, "Expected frame_size in dwarf.ves")
+    _require("pub fn system_v_program(" in cleaned, "Expected system_v_program in dwarf.ves")
+    _require("pub fn absolute_frame(" in cleaned, "Expected absolute_frame in dwarf.ves")
+    return cleaned
+
+def dwarf_decoder_unit(read, expand_guards):
+    abi = _strip_imports_and_docs(read(_ABI))
+    reader = _strip_imports_and_docs(read(_READ))
+    cfi = _cfi_body_for_dwarf(read(_CFI))
+    table = _table_projection_for_dwarf(read(_TABLE))
+    x86 = _x86_projection_for_dwarf(read(_X86_64))
+    util = _util_projection_for_dwarf(read(_UTIL))
+    dwarf = _dwarf_emit_projection(read(_DWARF_EMIT))
+    unit = "\n\n".join([abi, reader, cfi, table, x86, util, dwarf]) + "\n"
+    return expand_guards(unit)
+
+_PE_SAVE_BASE_GUARD = """                let from = match save_base {
+                    Option::Some(value) if op != PUSH_NONVOL => value,
+                    _ => sp,
+                };"""
+
+_PE_SAVE_BASE_PROJECTED = """                let from = match save_base {
+                    Option::Some(value) => if op != PUSH_NONVOL {
+                        value
+                    } else {
+                        sp
+                    },
+                    Option::None => sp,
+                };"""
+
+def _pe_projection(pe):
+    cleaned = _strip_imports_and_docs(pe)
+    _require("pub fn pe_step(" in cleaned, "Expected pe_step in pe.ves")
+    _require("fn record_of(" in cleaned, "Expected record_of in pe.ves")
+    _require("fn nonvolatile(" in cleaned, "Expected nonvolatile in pe.ves")
+    _require("fn frame_register_base(" in cleaned, "Expected frame_register_base in pe.ves")
+    _require(cleaned.count(_PE_SAVE_BASE_GUARD) == 1, "Changed save_base guard in pe.ves")
+    return cleaned.replace(_PE_SAVE_BASE_GUARD, _PE_SAVE_BASE_PROJECTED)
+
+def _compact_projection(compact):
+    cleaned = _strip_imports_and_docs(compact)
+    _require("pub fn compact_encoding(" in cleaned, "Expected compact_encoding in compact.ves")
+    _require("pub fn compact_step(" in cleaned, "Expected compact_step in compact.ves")
+    return cleaned
+
+def _vasm_unwind_projection(vasm):
+    cleaned = _strip_imports_and_docs(vasm)
+    _require("pub fn unwind_info(" in cleaned, "Expected unwind_info in vasm/src/unwind.ves")
+    _require("const VERSION: u8 = 1;" in cleaned, "Expected VERSION in vasm/src/unwind.ves")
+    _require("const WORD_BYTES: u64 = 8;" in cleaned, "Expected WORD_BYTES in vasm/src/unwind.ves")
+    _require("const XMM_BYTES: u64 = 16;" in cleaned, "Expected XMM_BYTES in vasm/src/unwind.ves")
+    _require("const CODE_BYTES: u64 = 2;" in cleaned, "Expected CODE_BYTES in vasm/src/unwind.ves")
+    return _rename_all(cleaned, _VASM_RENAMES)
+
+def _minimal_cfi_types(cfi):
+    cleaned = _strip_imports_and_docs(cfi)
+    return "\n\n".join([
+        _decl(cleaned, "pub struct Section {"),
+        _decl(cleaned, "pub fn section_new("),
+    ])
+
+def _minimal_reader_for_platform(reader):
+    cleaned = _strip_imports_and_docs(reader)
+    return "\n\n".join([
+        _decl(cleaned, "const HALF_BYTES: u64 ="),
+        _decl(cleaned, "const WORD32_BYTES: u64 ="),
+        _decl(cleaned, "const WORD64_BYTES: u64 ="),
+        _decl(cleaned, "const WORD_BITS: u64 ="),
+        _decl(cleaned, "pub copy struct Reader {"),
+        _decl(cleaned, "pub fn reader("),
+        _decl(cleaned, "pub fn reader_ok("),
+        _decl(cleaned, "fn fail("),
+        _decl(cleaned, "pub fn read_u8("),
+        _decl(cleaned, "fn shifted_left("),
+        _decl(cleaned, "fn narrow_u32("),
+        _decl(cleaned, "pub fn read_fixed("),
+        _decl(cleaned, "pub fn read_u16("),
+        _decl(cleaned, "pub fn read_u32("),
+    ])
+
+def _routing_projection(host, table, walk):
+    h_clean = _strip_imports_and_docs(host)
+    t_clean = _strip_imports_and_docs(table)
+    w_clean = _strip_imports_and_docs(walk)
+    caller_of = _decl(w_clean, "fn caller_of(")
+    host_step = _decl(w_clean, "fn host_step(")
+    # Verify exact dispatch precedence in walk.ves before projecting away FDE execution.
+    for anchor in [
+        "if function_at(in table, address).is_none() {",
+        "return host_step(in table, in cursor, in stack);",
+        "if address < table.host.text_low || address >= table.host.text_high {",
+        "if format == FORMAT_PE {",
+        "if format == FORMAT_MACH_O {",
+        "if caller.found {",
+        "return Result::Ok(caller);",
+        "match find_fde(in table.host.eh_entries, address) {",
+        "match find_fde(in table.entries, address) {",
+    ]:
+        _require(anchor in caller_of or anchor in host_step, "Changed dispatch logic in walk.ves: " + anchor)
+    fmt_elf = _decl(h_clean, "pub const FORMAT_ELF:")
+    fmt_macho = _decl(h_clean, "pub const FORMAT_MACH_O:")
+    fmt_pe = _decl(h_clean, "pub const FORMAT_PE:")
+    fn_struct = _decl(t_clean, "pub copy struct Function {")
+    fn_at = _decl(t_clean, "pub fn function_at(").replace("in table: Table", "in functions: ChunkSeq[Function]").replace("table.functions", "functions")
+    route_code = """pub struct RouteHost {
+    format: Option[u64],
+    text_low: u64,
+    text_high: u64,
+    base: u64,
+    compact: Section,
+    pe_functions: Section,
+    pe_data: Section,
+}
+
+pub enum RouteResult {
+    Stepped(Caller),
+    GeneratedEh(u64),
+    HostEh(u64),
+    NoCaller,
+    Failed(UnwindError),
+}
+
+pub fn route_host_step(
+    in host: RouteHost,
+    in cursor: Cursor,
+    in stack: Stack,
+    has_eh_fde: bool,
+) -> RouteResult {
+    let address = cursor.pc -% 1;
+    let Option::Some(format) = host.format else {
+        return RouteResult::NoCaller;
+    };
+    if address < host.text_low || address >= host.text_high {
+        return RouteResult::NoCaller;
+    }
+    if format == FORMAT_PE {
+        return match pe_step(
+            host.base,
+            in host.pe_functions,
+            in host.pe_data,
+            address,
+            in cursor,
+            in stack,
+        ) {
+            Result::Ok(caller) => if caller.found {
+                RouteResult::Stepped(caller)
+            } else {
+                RouteResult::NoCaller
+            },
+            Result::Err(error) => RouteResult::Failed(error),
+        };
+    }
+    if format == FORMAT_MACH_O {
+        match compact_step(
+            in host.compact.bytes.as_slice(),
+            address -% host.base,
+            in cursor,
+            in stack,
+        ) {
+            Result::Ok(caller) => {
+                if caller.found {
+                    return RouteResult::Stepped(caller);
+                }
+            },
+            Result::Err(error) => return RouteResult::Failed(error),
+        }
+    }
+    if has_eh_fde {
+        RouteResult::HostEh(address)
+    } else {
+        RouteResult::NoCaller
+    }
+}
+
+pub fn route_caller_of(
+    in functions: ChunkSeq[Function],
+    in host: RouteHost,
+    in cursor: Cursor,
+    in stack: Stack,
+    has_generated_fde: bool,
+    has_host_eh_fde: bool,
+) -> RouteResult {
+    let address = cursor.pc -% 1;
+    if function_at(in functions, address).is_none() {
+        return route_host_step(in host, in cursor, in stack, has_host_eh_fde);
+    }
+    if has_generated_fde {
+        RouteResult::GeneratedEh(address)
+    } else {
+        RouteResult::Failed(unwind_error(ERROR_CFI, cursor.index, address))
+    }
+}"""
+    return "\n\n".join([fmt_elf, fmt_macho, fmt_pe, fn_struct, fn_at, route_code])
+
+def _lifetime_projection(fibers, continuations):
+    f_clean = _strip_imports_and_docs(fibers)
+    c_clean = _strip_imports_and_docs(continuations)
+    # Check fibers.ves structural invariants for handle encoding, phase gating, and reuse.
+    for anchor in [
+        "    let record = record_of(in fibers, handle);\n    if record.phase != PHASE_PARKED {\n        return (0, 0);\n    }\n    captured_extent(record.ctx)",
+        "    let record = record_of(in fibers, handle);\n    if record.phase != PHASE_PARKED {\n        return 0;\n    }\n    captured_word(record.ctx, offset)",
+        "    let record = record_of(in fibers, handle);\n    if record.phase != PHASE_PARKED {\n        return 0;\n    }\n    let base = read_word(record.ctx +% AT_LIVE_MAP);",
+        "    let record = record_of(in fibers, handle);\n    if record.phase != PHASE_PARKED {\n        return (0, 0);\n    }\n    saved_extent(record.stack_base, record.stack_len, read_word(record.ctx +% AT_SAVED_SP))",
+        "    let handle = serial *% HALF_RANGE +% index;",
+        "    let _ = fibers.records.try_set(index, free_record());\n    fibers.free.push(index);",
+        "        Option::Some(found) => if found.handle == handle && handle != 0 {",
+    ]:
+        _require(anchor in f_clean, "Changed parked-handle invariant in fibers.ves: " + anchor)
+    consts = "\n".join([
+        _decl(f_clean, "pub const KIND_PARKED:"),
+        _decl(f_clean, "pub const KIND_EXITED:"),
+        _decl(f_clean, "pub const KIND_FAULT:"),
+        _decl(f_clean, "pub const WORD_STATE:"),
+        _decl(f_clean, "pub const WORD_FIBER_ID:"),
+        _decl(f_clean, "pub const WORD_GENERATION:"),
+        _decl(f_clean, "pub const STATE_CREATED:"),
+        _decl(f_clean, "pub const STATE_RUNNING:"),
+        _decl(f_clean, "pub const STATE_PARKED:"),
+        _decl(f_clean, "pub const STATE_EXITED:"),
+        _decl(f_clean, "pub const NONE:"),
+        _decl(f_clean, "pub const OK:"),
+        _decl(f_clean, "pub const EINVAL:"),
+        _decl(f_clean, "const HALF_RANGE:"),
+        _decl(f_clean, "const HALF_MASK:"),
+        _decl(f_clean, "const PHASE_FREE:"),
+        _decl(f_clean, "const PHASE_CREATED:"),
+        _decl(f_clean, "const PHASE_PARKED:"),
+        _decl(f_clean, "const PHASE_EXITED:"),
+    ])
+    record = _decl(f_clean, "copy struct Record {")
+    free_rec = _decl(f_clean, "fn free_record(")
+    idx_of = _decl(f_clean, "fn index_of(")
+    rec_of = _decl(f_clean, "fn record_of(").replace("fn record_of(", "fn fiber_record_of(").replace("in fibers: Fibers", "in fibers: FiberRecords")
+    next_ser = _decl(f_clean, "fn next_serial(").replace("inout fibers.{serial}: Fibers", "inout fibers: FiberRecords")
+    saved_ext = _decl(f_clean, "fn saved_extent(")
+    model_helpers = """pub struct FiberRecords {
+    records: ChunkSeq[Record],
+    generations: ChunkSeq[u64],
+    free: ChunkSeq[u64],
+    serial: u64,
+}
+
+pub fn fiber_phase_is_parked(in fibers: FiberRecords, handle: u64) -> bool {
+    let record = fiber_record_of(in fibers, handle);
+    record.phase == PHASE_PARKED
+}
+
+pub fn parked_stack_extent_checked(in fibers: FiberRecords, handle: u64, saved_sp: u64) -> (u64, u64) {
+    let record = fiber_record_of(in fibers, handle);
+    if record.phase != PHASE_PARKED {
+        return (0, 0);
+    }
+    saved_extent(record.stack_base, record.stack_len, saved_sp)
+}
+
+pub fn allocate_record(
+    inout fibers: FiberRecords,
+    ctx: u64,
+    stack_base: u64,
+    stack_len: u64,
+) -> u64 {
+    let serial = next_serial(inout fibers);
+    let mut index = fibers.records.len();
+    let mut reused = false;
+    match fibers.free.pop() {
+        Option::Some(found) => {
+            index = found;
+            reused = true;
+        },
+        Option::None => {},
+    }
+    let handle = serial *% HALF_RANGE +% index;
+    let record = Record {
+        handle,
+        phase: PHASE_CREATED,
+        fiber_id: serial,
+        ctx,
+        map: ctx,
+        map_len: 0,
+        stack_base,
+        stack_len,
+        data: 0,
+        data_len: 0,
+        evidence: 0,
+        parks: 0,
+        status: 0,
+        result: 0,
+        fixed: false,
+        retired: 0,
+    };
+    if reused {
+        let _ = fibers.records.try_set(index, record);
+        let _ = fibers.generations.try_set(index, 0);
+    } else {
+        fibers.records.push(record);
+        fibers.generations.push(0);
+    }
+    handle
+}
+
+pub fn retire_record(inout fibers: FiberRecords, handle: u64) -> u64 {
+    let record = fiber_record_of(in fibers, handle);
+    if record.phase == PHASE_FREE {
+        return EINVAL;
+    }
+    let index = index_of(handle);
+    let _ = fibers.records.try_set(index, free_record());
+    let _ = fibers.generations.try_set(index, 0);
+    fibers.free.push(index);
+    OK
+}
+
+pub fn set_record_phase(inout fibers: FiberRecords, handle: u64, phase: u64, generation: u64) -> bool {
+    let mut record = fiber_record_of(in fibers, handle);
+    if record.phase == PHASE_FREE {
+        return false;
+    }
+    let index = index_of(handle);
+    record.phase = phase;
+    let _ = fibers.records.try_set(index, record);
+    let _ = fibers.generations.try_set(index, generation);
+    true
+}
+
+pub fn model_fiber_word(in fibers: FiberRecords, handle: u64, which: u64) -> u64 {
+    let record = fiber_record_of(in fibers, handle);
+    let phase = record.phase;
+    if phase == PHASE_FREE {
+        return if which == WORD_STATE { NONE } else { 0 };
+    }
+    let parked = phase == PHASE_PARKED;
+    if which == WORD_STATE {
+        if phase == PHASE_CREATED {
+            STATE_CREATED
+        } else if parked {
+            STATE_PARKED
+        } else {
+            STATE_EXITED
+        }
+    } else if which == WORD_FIBER_ID {
+        record.fiber_id
+    } else if parked && which == WORD_GENERATION {
+        fibers.generations.try_get(index_of(handle)).unwrap_or(0)
+    } else {
+        0
+    }
+}"""
+    cont_parts = [
+        _decl(c_clean, "pub const CONTINUATION_OK:"),
+        _decl(c_clean, "pub const CONTINUATION_UNKNOWN:"),
+        _decl(c_clean, "pub const CONTINUATION_STALE:"),
+        _decl(c_clean, "pub const CONTINUATION_REFUSED:"),
+        _decl(c_clean, "pub copy struct Continuation {"),
+        _decl(c_clean, "copy struct Owned {"),
+        _decl(c_clean, "pub struct Continuations {"),
+        _decl(c_clean, "pub fn continuations_new("),
+        _decl(c_clean, "fn entry_of("),
+        _decl(c_clean, "fn position("),
+        _decl(c_clean, "fn remove("),
+        _decl(c_clean, "fn place("),
+        _decl(c_clean, "fn token_of("),
+        _decl(c_clean, "pub fn continuation_insert("),
+        _decl(c_clean, "pub fn continuation_check("),
+        _decl(c_clean, "pub fn continuation_take("),
+    ]
+    cont_code = "\n\n".join(cont_parts)
+    cont_code = cont_code.replace(" eff [Ffi[FiberSys]]", "")
+    cont_code = cont_code.replace("in fibers: Fibers", "in fibers: FiberRecords")
+    cont_code = cont_code.replace("fiber_word(", "model_fiber_word(")
+    return "\n\n".join([consts, record, free_rec, idx_of, rec_of, next_ser, saved_ext, model_helpers, cont_code])
+
+def platform_decoder_unit(read, expand_guards):
+    abi = _strip_imports_and_docs(read(_ABI))
+    stack = _strip_imports_and_docs(read(_STACK))
+    error = _strip_imports_and_docs(read(_ERROR))
+    reader = _minimal_reader_for_platform(read(_READ))
+    regs = _strip_imports_and_docs(read(_REGS))
+    cursor = _strip_imports_and_docs(read(_CURSOR))
+    cfi_types = _minimal_cfi_types(read(_CFI))
+    compact = _compact_projection(read(_COMPACT))
+    pe = _pe_projection(read(_PE))
+    vasm = _vasm_unwind_projection(read(_VASM_UNWIND))
+    routing = _routing_projection(read(_HOST), read(_TABLE), read(_WALK))
+    lifetime = _lifetime_projection(read(_FIBERS), read(_CONTINUATIONS))
+    unit = "\n\n".join([abi, stack, error, reader, regs, cursor, cfi_types, compact, pe, vasm, routing, lifetime]) + "\n"
+    return expand_guards(unit)
+
+def test_unwind_decoders(read, expand_guards, catch):
+    # Verify both production extraction units build cleanly.
+    dwarf_unit = dwarf_decoder_unit(read, expand_guards)
+    platform_unit = platform_decoder_unit(read, expand_guards)
+    _require("pub fn system_v_program(" in dwarf_unit, "Missing system_v_program in dwarf unit")
+    _require("pub fn frame_index(" in dwarf_unit, "Missing frame_index in dwarf unit")
+    _require("pub fn row_at(" in dwarf_unit, "Missing row_at in dwarf unit")
+    _require("pub fn pe_step(" in platform_unit, "Missing pe_step in platform unit")
+    _require("pub fn compact_step(" in platform_unit, "Missing compact_step in platform unit")
+    _require("pub fn unwind_info(" in platform_unit, "Missing unwind_info in platform unit")
+    _require("pub fn continuation_check(" in platform_unit, "Missing continuation_check in platform unit")
+    # Negative controls: mutations to critical guards must break extraction.
+    bad_util = read(_UTIL).replace("try_write_u64_le(at, value)", "try_write_u32_le(at, value)")
+    err, _ = catch(lambda: _util_projection_for_dwarf(bad_util))
+    _require(err != None, "Accepted mutated push64 in util.ves")
+    bad_x86 = read(_X86_64).replace("trailing_zeros_u64(widen_u64(available))", "0")
+    err, _ = catch(lambda: _x86_projection_for_dwarf(bad_x86))
+    _require(err != None, "Accepted mutated first_register in x86_64.ves")
+    bad_walk = read(_WALK).replace("if format == FORMAT_PE {", "if false {")
+    err, _ = catch(lambda: _routing_projection(read(_HOST), read(_TABLE), bad_walk))
+    _require(err != None, "Accepted removed FORMAT_PE branch in walk.ves")
+    bad_fibers = read(_FIBERS).replace("if record.phase != PHASE_PARKED {", "if false {")
+    err, _ = catch(lambda: _lifetime_projection(bad_fibers, read(_CONTINUATIONS)))
+    _require(err != None, "Accepted removed PHASE_PARKED guard in fibers.ves")
+    bad_table = read(_TABLE).replace("host: no_host(), fiber_main: 0", "host: no_host(), fiber_main: 1")
+    err, _ = catch(lambda: _table_projection_for_dwarf(bad_table))
+    _require(err != None, "Accepted mutated table_new in table.ves")
+    # Guard changes that propagate verbatim into extracted code.
+    mutated_pe = _pe_projection(read(_PE).replace("cfa: sp +% WORD_BYTES", "cfa: sp"))
+    _require("cfa: sp," in mutated_pe, "PE cfa mutation did not propagate")
+    mutated_compact = _compact_projection(read(_COMPACT).replace("fp +% FRAME_RECORD", "fp"))
+    _require("let cfa = fp;" in mutated_compact, "Compact cfa mutation did not propagate")

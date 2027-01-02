@@ -12716,7 +12716,7 @@ end Vesper.AuraWeb
 ```
 ]
 
-`@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2 --entry aura_web_init,aura_web_resume_slot,aura_web_alloc_event,aura_web_dispatch_event,aura_web_batch_ptr,aura_web_batch_len,aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
+`@vesper/aura-web` (`packages/vesper-aura-web`) compiles as both a native Vesper library for Prism streaming SSR (`render_resumable_ssr`) and a zero-import WebAssembly guest (`VESPER_WASM_LIBRARY=1 vesper build packages/vesper-aura-web --target wasm32-wasip2` with `--entry` exports `aura_web_init`, `aura_web_resume_slot`, `aura_web_alloc_event`, `aura_web_dispatch_event`, `aura_web_batch_ptr`, `aura_web_batch_len`, and `aura_web_error`), declaring `capability_ceiling = ["Fail", "Alloc"]` in `Loom.toml`.
 
 
 == 41. Vesper Ignis: Tri-Backend 3D Graphics Engine
@@ -14002,7 +14002,23 @@ The first column gives the module in bold, followed by the Lean namespace when i
   [#_matrix-citations("", "UnwindCorrespondence", "VesperProofs.EvidenceUnwind.Reader.CFI", "packed_trace", "parallel", "packed_walk", "locations", chapter: 1)],
   [Following one location backward through packed rows agrees with recovering each caller bank in parallel. The physical locations determine aliasing even when two registers contain the same word.],
   [#_matrix-citations("", "UnwindCorrespondence", "VesperProofs.EvidenceUnwind.Reader.CFI", "arm_rows", "sysv_rows", "win_rows", chapter: 1)],
-  [The switch checks accept exactly the valid, disjoint assignments that recover the selected identities on the parked image. They take a supplied sequence of stack-pointer-based DWARF rows. The Win64 result concerns register layout and leaves PE decoding open.],
+  [The switch checks accept exactly the valid, disjoint assignments that recover the selected identities on the parked image. They take a supplied sequence of stack-pointer-based DWARF rows. The Win64 result in this module checks register layout; PlatformUnwindCorrespondence covers PE decoding.],
+  [#_evidence("DwarfCorrespondence", "reader_u8_exact", "reader_skip_exact", "read_fixed_le", "read_fixed_widths_le", "sign_extend_two_complement", "uleb_roundtrip", "sleb_decode")],
+  [Bounded byte, skip, little-endian fixed-width and sign-extension reads enforce slice and cursor limits. ULEB128 encoding and decoding roundtrip any 64-bit value, and SLEB128 sign-extends single bytes and marks reader failure at shift overflow.],
+  [#_evidence("DwarfCorrespondence", "x86_dwarf_columns", "advance_encoding", "emitted_call_program")],
+  [x86-64 hardware registers map to DWARF columns with callee-saved scanning across `rbx` and `r12`–`r15`. `DW_CFA_advance_loc*` selects the encoding by delta width, and canonical System V and AArch64 call-frame event sequences emit the expected unwind programs.],
+  [#_evidence("DwarfCorrespondence", "table_ranges_disjoint", "function_lookup_unique", "fde_lookup_exact")],
+  [Function-table construction rejects empty, wrapping and overlapping intervals and malformed `.eh_frame` headers. Lookup returns the unique matching function in any disjoint table and exact matching FDE entries in range.],
+  [#_evidence("DwarfCorrespondence", "eh_frame_indexed", "emitted_call_row", "call_walk_locations")],
+  [End-to-end emission, `.eh_frame` indexing, CIE/FDE lookup and CFA execution recover the canonical System V and AArch64 rows and rule updates. DWARF expression-valued locations and lowering arbitrary source calls to `cfi_event` sequences remain outside this module.],
+  [#_evidence("PlatformUnwindCorrespondence", "pe_nonvolatile_columns", "pe_record_selection", "vasm_unwind_encoded", "pe_step_roundtrip")],
+  [Win64 nonvolatile register mappings agree with the ABI columns, `.pdata` lookup rejects out-of-range and malformed records, `vasm` emits the expected `UNWIND_INFO` bytes, and `pe_step` restores saved general, XMM and frame-register state across the modeled prolog codes.],
+  [#_evidence("PlatformUnwindCorrespondence", "compact_header_bounds", "compact_regular_lookup", "compact_compressed_lookup", "compact_dwarf_fallback", "compact_frame_step")],
+  [Darwin arm64 `__unwind_info` decoding checks header and table bounds, resolves regular and compressed second-level pages, falls back on DWARF entries, rejects frameless leaves, and restores frame-pointer-based caller registers.],
+  [#_evidence("PlatformUnwindCorrespondence", "generated_precedence", "macho_fallback_route")],
+  [Generated `.eh_frame` entries precede host unwinders. Addresses outside generated tables dispatch to Win64 PE, Darwin compact unwind with DWARF fallback, or host ELF exception frames, and return no caller when no format or range matches.],
+  [#_evidence("PlatformUnwindCorrespondence", "null_or_unmatched_free", "serial_reuse_stale", "parked_reads_gated", "parked_handle_frame_invariant", "continuation_generation_lifetime")],
+  [Null, out-of-bounds, unmatched and stale reused-slot fiber handles resolve to the free record. Parked-stack and generation reads require the parked phase, slot updates preserve unrelated records, and continuation tokens reject generation mismatch and double removal. Foreign host image discovery and stack-copy FFI in `.vsys` remain boundary premises.],
   [#_evidence("HandlerEvidence", "depth_in_bounds", "lexical_load", "untouched", "spill_round_trip", "unwound_rejected", "checked_slot", "load_bounds")],
   [Entry checks cover mode, depth and effect. The modeled slot displacement fits the ABI and a signed 64-bit immediate. Spills require disjoint writes.],
   [#_evidence("HandlerGrades", "evaluator_matches_cps", "fuse_arena", "unguarded_fusion_changes_result")],
