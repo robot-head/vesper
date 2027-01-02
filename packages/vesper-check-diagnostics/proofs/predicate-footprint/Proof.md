@@ -447,6 +447,52 @@ extraction or general production metadata mapping; solver truth, AIG
 valuation, arbitrary nominal/special semantics, concrete runtime
 ownership and complete item 7 are not established.
 
+## Ordinary structural allocation and selected entry capacity
+
+The independently finite `OrdinaryStaticCost` metadata witness charges
+each ordinary unsigned leaf its actual declared width in wire rows and
+zero kid rows. Each ordinary product charges the ordered recursive
+child costs plus its actual direct child count as kid rows. This is
+a static source metadata tree, independent of returned Prover,
+descriptor, evaluation fuel or actual source success. Every finite
+OrdinaryDomain yields such a cost witness and every such witness
+implies OrdinaryDomain, excluding special forms.
+
+The actual accepted ordinary source producer's exact wire and kid
+array growth is derived by strong finite-fuel induction on the genuine
+source inverse trace and exact original terminal publication
+equations. Its leaf width and actual terminal child count are derived,
+not supplied as a result premise. Label row growth is equal to the
+kid charge under the original aligned, representable input and exact
+actual derived aligned output. These theorems derive physical final
+capacity from the static source cost and actual accepted return.
+
+`EntryRowsCostReady` strengthens the independent selected row metadata
+condition with a per-row static structural cost. Existence of that
+cost function follows from EntryRowsReady independently of execution.
+The actual accepted projected entry inverse derives the same ordered
+actual row/local/schema inventory, source OrdinaryRun witnesses,
+retained reach, final prefix and alignment using the remaining finite
+row cost sum at each step. It also derives exact total wire/kid
+growth. The empty selected initializer corollary requires room for
+the actual static sum instead of the earlier coarse per-parameter
+depth bound: there is no artificial seven-row cap. Finite row
+representability, actual projected guard metadata, healthy accepted
+ordinary producer and representable pending/physical room remain
+explicit. The arithmetic witness for one hundred 8-bit scalar charges
+is 800 wire rows and zero kid rows; it is a capacity example, not a
+claim of executing a hundred-parameter source fixture.
+
+The captured nested named and tuple cases have independently
+constructed source metadata trees of 56 wire rows and four kid rows.
+Both costs imply exact original accepted producer growth using
+the earlier actual captured return replay. The distinct source
+label identity and ordered physical rows remain checked by the
+earlier concrete proofs. These nineteen named audits introduce no
+new native run. Arbitrary production collector/nominal or special-form
+metadata, whole original verify_pass, AIG valuation, linked solver
+truth and concrete source/runtime criterion remain outside this proof.
+
 ## Source locks
 
 The projection uses the selected declarations from these current source files.
@@ -740,6 +786,10 @@ The module `#print axioms` reports expose dependencies of each named proof.
 
 - `EntryGeneralInverse.lean`
 - `EntryGeneralInventory.lean`
+
+- `OrdinaryStructuralCost.lean`
+- `EntryStructuralCost.lean`
+- `OrdinaryStructuralCostControls.lean`
 
 The proof set is standalone, imports no other Chapter 1 proof branch, and
 does not change the manuscript acceptance gate.
