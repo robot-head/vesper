@@ -8,6 +8,7 @@
 // reads and writes by offset. This writes source text; the package loaders add
 // it to the module that declares the struct.
 use @vesper-std/fmt::text::{push_hex_u64, push_u64};
+use @vesper/front::lex::literal_end;
 use self::error::{DtbError, MemRange, error_text, is_text, push_text, text_copy, text_of};
 use self::model::{DeviceModel, FieldAccess, RegisterClass, RegisterModel, SvdError};
 use self::pac::{PacError, pac_ident, pac_type_name, sanitized, str_text};
@@ -70,6 +71,27 @@ fn byte_at(in src: Slice[u8], i: u64) -> u8 {
 
 // The tokens of `src`, without comments. A string is one token with its
 // quotes, and `::` is one.
+// One past the block comment that starts at `from`; comments nest.
+fn comment_end(in src: Slice[u8], from: u64) -> u64 {
+    let n = src.len();
+    let mut depth: u64 = 1;
+    let mut i = from +% 2;
+    while i < n && depth != 0 {
+        let c = byte_at(in src, i);
+        let next = byte_at(in src, i +% 1);
+        if c == b'/' && next == b'*' {
+            depth = depth +% 1;
+            i = i +% 2;
+        } else if c == b'*' && next == b'/' {
+            depth = depth -% 1;
+            i = i +% 2;
+        } else {
+            i = i +% 1;
+        }
+    }
+    i
+}
+
 fn tokens(in src: Slice[u8]) -> ChunkSeq[Token] {
     let mut found: ChunkSeq[Token] = ChunkSeq::new();
     let n = src.len();
@@ -85,26 +107,16 @@ fn tokens(in src: Slice[u8]) -> ChunkSeq[Token] {
             continue;
         }
         if c == b'/' && next == b'*' {
-            i = i +% 2;
-            while i < n && !(byte_at(in src, i) == b'*' && byte_at(in src, i +% 1) == b'/') {
-                i = i +% 1;
-            }
-            i = i +% 2;
+            i = comment_end(in src, i);
             continue;
         }
         if c == b' ' || c == b'\t' || c == b'\r' || c == b'\n' {
             i = i +% 1;
             continue;
         }
-        if c == b'"' || c == b'\'' {
-            i = i +% 1;
-            while i < n && byte_at(in src, i) != c && byte_at(in src, i) != b'\n' {
-                if byte_at(in src, i) == b'\\' {
-                    i = i +% 1;
-                }
-                i = i +% 1;
-            }
-            i = i +% 1;
+        let literal = literal_end(in src, i);
+        if literal != i {
+            i = literal;
         } else if is_word_byte(c) {
             while i < n && is_word_byte(byte_at(in src, i)) {
                 i = i +% 1;
@@ -144,6 +156,27 @@ impl Scan {
             Option::Some(t) => t.end,
             Option::None => 0,
         }
+    }
+
+    // The token after the attribute whose `@` is at `at`.
+    fn after_attribute(in self, in src: Slice[u8], at: u64) -> u64 {
+        let mut i = at +% 2;
+        if !self.is(in src, i, "(") {
+            return i;
+        }
+        let mut depth: u64 = 0;
+        while i < self.tokens.len() {
+            if self.is(in src, i, "(") {
+                depth = depth +% 1;
+            } else if self.is(in src, i, ")") {
+                depth = depth -% 1;
+                if depth == 0 {
+                    return i +% 1;
+                }
+            }
+            i = i +% 1;
+        }
+        i
     }
 
     // Steps over `word`, or refuses with `want`.
@@ -294,13 +327,22 @@ fn sites_of(in src: Slice[u8]) -> ChunkSeq[MappedSite] eff [Fail[String]] {
     let scan = Scan { tokens: tokens(in src) };
     let mut sites: ChunkSeq[MappedSite] = ChunkSeq::new();
     let mut i: u64 = 0;
+    // Whether `pub` stands before the attributes being read.
+    let mut public = false;
     while i < scan.tokens.len() {
-        if !scan.is(in src, i, "@") || !scan.is(in src, i +% 1, ATTRIBUTE) {
+        if !scan.is(in src, i, "@") {
+            public = scan.is(in src, i, "pub");
             i = i +% 1;
+            continue;
+        }
+        if !scan.is(in src, i +% 1, ATTRIBUTE) {
+            i = scan.after_attribute(in src, i);
             continue;
         }
         let mut at = i +% 2;
         let mut site = no_site();
+        site.public = public;
+        public = false;
         scan.expect(in src, inout at, "(", "takes its arguments in parentheses");
         read_arguments(in src, in scan, inout at, inout site);
         read_struct(in src, in scan, inout at, inout site);
@@ -1102,6 +1144,40 @@ test {
             }
         }
         Option::None
+    }
+
+    // Whether each struct of `source` is public, in order.
+    fn publicity(in source: Str) -> Option[ChunkSeq[bool]] {
+        let Result::Ok(sites) = mapped_sites(in source.as_bytes()) else {
+            return Option::None;
+        };
+        let mut found = ChunkSeq::new[bool]();
+        for site in sites.as_slice() {
+            found.push(site.public);
+        }
+        Option::Some(found)
+    }
+
+    fn test_an_attribute_in_a_literal_or_comment_is_text() -> bool {
+        let raw = "r#\"\n@svd_pac\n\"#";
+        let lines = "\"\"\"\n@svd_pac\n\"\"\"";
+        let nested = "/* /* */ @svd_pac */";
+        let none = |source: Str| match publicity(in source) {
+            Option::Some(found) => found.is_empty(),
+            Option::None => false,
+        };
+        none(raw) && none(lines) && none(nested)
+    }
+
+    fn test_pub_may_stand_on_either_side_of_the_attributes() -> bool {
+        let source = "pub @a(b(1)) @svd_pac(\"c\", peripheral = \"P\", mapping = self::sys::m::M)\nlinear struct X {}\n@svd_pac(\"c\", peripheral = \"P\", mapping = self::sys::m::M)\npub linear struct Y {}\n@svd_pac(\"c\", peripheral = \"P\", mapping = self::sys::m::M)\nlinear struct Z {}\n";
+        match publicity(in source) {
+            Option::Some(found) =>
+                found.try_get(0) == Option::Some(true)
+                    && found.try_get(1) == Option::Some(true)
+                    && found.try_get(2) == Option::Some(false),
+            Option::None => false,
+        }
     }
 
     fn test_only_a_plain_register_can_be_modified() -> bool {

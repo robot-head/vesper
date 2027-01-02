@@ -178,7 +178,13 @@ use @vesper/loom-calculus::loader::{
     version_matches,
 };
 use @vesper/loom-calculus::manifest_toml::{empty_ceiling, manifest_from_toml};
-use @vesper/silicon-host::mapped::{MappedItems, mapped_apply, mapped_items, mapped_sites};
+use @vesper/silicon-host::mapped::{
+    MappedItems,
+    MappedSite,
+    mapped_apply,
+    mapped_items,
+    mapped_sites,
+};
 use @vesper/sugar::sugar_expand_linear_words;
 use @vesper/sugar::linear::{EffectNames, add_effect_names, effect_names, imported_linear_effects};
 use @vesper/loom-sources::{Activated, Pinned, activates, root_activations, root_releases};
@@ -1895,6 +1901,7 @@ fn expand_mapped(
     in dir: Slice[u8],
     in module: Slice[u8],
     in text: Slice[u8],
+    capture: bool,
 ) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
     if !contains(in text, in SVD_PAC.as_bytes()) {
         return Option::None;
@@ -1930,7 +1937,174 @@ fn expand_mapped(
             },
         }
     }
-    Option::Some(mapped_apply(in text, in sites, in items))
+    let authored = if l.lint_authored.is_empty() {
+        text.len()
+    } else {
+        l.lint_authored.len()
+    };
+    Option::Some(apply_mapped(
+        in text,
+        in sites,
+        in items,
+        capture,
+        authored,
+        inout l.lint_includes,
+    ))
+}
+
+// `text` with each struct's fields and methods written in. With `capture`,
+// `include_sites` also maps what is written, for lint; `authored` is the
+// length of the module's file.
+fn apply_mapped(
+    in text: Slice[u8],
+    in sites: ChunkSeq[MappedSite],
+    in items: ChunkSeq[MappedItems],
+    capture: bool,
+    authored: u64,
+    inout include_sites: ChunkSeq[u64],
+) -> ChunkSeq[u8] {
+    // Where each struct's `{` ends and how much text follows it there.
+    let mut braces = ChunkSeq::new[(u64, u64)]();
+    let mut at: u64 = 0;
+    for site in sites.as_slice() {
+        match items.try_get(at) {
+            Option::Some(added) => braces.push((site.body, added.body.len())),
+            Option::None => {},
+        }
+        at = at +% 1;
+    }
+    let expanded = mapped_apply(in text, in sites, in items);
+    if capture {
+        map_generated_text(
+            inout include_sites,
+            in braces.as_slice(),
+            text.len(),
+            authored,
+            expanded.len(),
+        );
+    }
+    expanded
+}
+
+// The `@svd_pac` expansion of a module for a lint report on a row the
+// compiler has already checked: `text` is the module after `include_str`,
+// `authored` the length of its file and `include_sites` the include map of
+// `text`, which this extends. `None` when the module has no annotated struct
+// or a description cannot be read.
+pub fn expand_mapped_for_lint(
+    in dir: Slice[u8],
+    in text: Slice[u8],
+    authored: u64,
+    windows: bool,
+    inout include_sites: ChunkSeq[u64],
+) -> Option[ChunkSeq[u8]] eff [Ffi[StdFs]] {
+    if !contains(in text, in SVD_PAC.as_bytes()) {
+        return Option::None;
+    }
+    let Result::Ok(sites) = mapped_sites(in text) else {
+        return Option::None;
+    };
+    if sites.is_empty() {
+        return Option::None;
+    }
+    let mut items: ChunkSeq[MappedItems] = ChunkSeq::new();
+    for site in sites.as_slice() {
+        let path = join(in dir, in site.file.as_bytes(), windows);
+        let read = handle Fail[IoError] in {
+            Option::Some(read_path(in path.as_slice()))
+        } with {
+            return v => v,
+            raise(_e, _k) => Option::None,
+        };
+        let Option::Some(description) = read else {
+            return Option::None;
+        };
+        match mapped_items(in site, in description.as_slice()) {
+            Result::Ok(added) => items.push(sink added),
+            Result::Err(_) => return Option::None,
+        }
+    }
+    Option::Some(apply_mapped(in text, in sites, in items, true, authored, inout include_sites))
+}
+
+// The words of one include site, and where three of them are in it.
+const INCLUDE_SITE_WORDS: u64 = 4;
+const SITE_END: u64 = 1;
+const SITE_FROM: u64 = 2;
+const SITE_TO: u64 = 3;
+
+// Adds `@svd_pac` text to the include map lint reads
+// (`expand_includes_mapped`): each struct's `{` stands for itself and the
+// fields written after it, and the authored file's last byte for itself and
+// the methods at the end. A finding inside either has no authored position
+// and is dropped. A site is its start and end in the checked text, then in
+// the authored file.
+fn map_generated_text(
+    inout sites: ChunkSeq[u64],
+    in braces: Slice[(u64, u64)],
+    included: u64,
+    authored: u64,
+    expanded: u64,
+) {
+    let mut merged = ChunkSeq::new[u64]();
+    let mut next: u64 = 0;
+    // How much longer the text is than the authored file, from `include_str`
+    // before this place and from the fields written so far.
+    let mut grown: u64 = 0;
+    let mut inserted: u64 = 0;
+    for row in braces {
+        let (body, added) = row;
+        let brace = body -% 1;
+        while next < sites.len() && site_word(in sites, next +% SITE_END) <= brace {
+            grown = grown +% push_shifted(inout merged, in sites, next, inserted);
+            next = next +% INCLUDE_SITE_WORDS;
+        }
+        merged.push(brace +% inserted);
+        merged.push(body +% inserted +% added);
+        merged.push(brace -% grown);
+        merged.push(body -% grown);
+        inserted = inserted +% added;
+    }
+    while next < sites.len() {
+        let _ = push_shifted(inout merged, in sites, next, inserted);
+        next = next +% INCLUDE_SITE_WORDS;
+    }
+    let end = included +% inserted;
+    if expanded > end && !merged.is_empty() {
+        let last_end = merged.len() -% INCLUDE_SITE_WORDS +% SITE_END;
+        if site_word(in merged, last_end) == end {
+            let _ = merged.try_set(last_end, expanded);
+        } else {
+            merged.push(end -% 1);
+            merged.push(expanded);
+            merged.push(authored -% 1);
+            merged.push(authored);
+        }
+    }
+    sites = merged;
+}
+
+fn site_word(in sites: ChunkSeq[u64], at: u64) -> u64 {
+    sites.try_get(at).unwrap_or(0)
+}
+
+// Copies the include site at `at`, `inserted` bytes later in the checked text,
+// and gives how much longer its expansion is than its call.
+fn push_shifted(
+    inout merged: ChunkSeq[u64],
+    in sites: ChunkSeq[u64],
+    at: u64,
+    inserted: u64,
+) -> u64 {
+    let start = site_word(in sites, at);
+    let end = site_word(in sites, at +% SITE_END);
+    let from = site_word(in sites, at +% SITE_FROM);
+    let to = site_word(in sites, at +% SITE_TO);
+    merged.push(start +% inserted);
+    merged.push(end +% inserted);
+    merged.push(from);
+    merged.push(to);
+    (end -% start) -% (to -% from)
 }
 
 // What a `sys module` source mounts, or the text of its refusal.
@@ -3213,7 +3387,13 @@ fn package_with_buffers(
                 return Option::None;
             },
         };
-        let mapped = expand_mapped(inout l, in dir, in path_seq.as_slice(), in text.as_slice());
+        let mapped = expand_mapped(
+            inout l,
+            in dir,
+            in path_seq.as_slice(),
+            in text.as_slice(),
+            capture,
+        );
         if l.failed {
             return Option::None;
         }
