@@ -4,12 +4,12 @@ open ResumeEquations Transfer Temporaries
 abbrev initialBits : Nat := 6
 abbrev initialSlots : Nat := 2^initialBits
 
-def blankTable (keys : U) (defs : I) : Ssa :=
+def blankTable (keys : RowSlots) (defs : I) : Ssa :=
   ⟨keys,defs,0,#[],#[],#[],#[],#[],#[],#[],0,#[],#[],#[],#[],#[]⟩
 
-def initialTable := blankTable (Array.replicate initialSlots vacant) (Array.replicate initialSlots invalid)
+def initialTable := blankTable ⟨Array.replicate initialSlots none⟩ (Array.replicate initialSlots invalid)
 
-abbrev TableInit := UInt64 → UInt64 → U → I → Ssa
+abbrev TableInit := UInt64 → UInt64 → RowSlots → I → Ssa
 
 def tableInitSteps (seed : TableInit) : Nat → TableInit
   | 0 => seed
@@ -20,13 +20,13 @@ theorem fill_row {α : Type} (s : Array α) (x : α) (n : Nat) :
   apply Array.toList_inj.mp
   simp [_root_.List.replicate_succ]
 
-theorem init_rows (seed : TableInit) (n : Nat) (i stop : UInt64) (keys : U) (defs : I)
+theorem init_rows (seed : TableInit) (n : Nat) (i stop : UInt64) (keys : RowSlots) (defs : I)
     (span : i.toNat+n = stop.toNat) (depth fuel : Nat)
     (enough : n+1 ≤ depth) (time : 3*n+2 ≤ fuel) :
-    let state := blankTable (keys ++ Array.replicate n vacant) (defs ++ Array.replicate n invalid)
+    let state := blankTable keys (defs ++ Array.replicate n invalid)
     tableInitSteps seed depth i stop keys defs = state ∧
     «$block_new_ssa_1$fuel» fuel i stop keys defs = some state := by
-  induction n generalizing i keys defs depth fuel with
+  induction n generalizing i defs depth fuel with
   | zero =>
     obtain _|k := depth
     · omega
@@ -44,7 +44,7 @@ theorem init_rows (seed : TableInit) (n : Nat) (i stop : UInt64) (keys : U) (def
       rw [UInt64.toNat_add,UInt64.toNat_one,Nat.mod_eq_of_lt (by have := stop.toNat_lt; omega)]
     simp only [tableInitSteps,openNewSsa1,«$block_new_ssa_1$fuel»,«$block_new_ssa_2$fuel»,
       «$block_new_ssa_4$fuel»,decide_eq_true more,ite_true,fill_row]
-    exact ih (i+1) (keys.push vacant) (defs.push invalid) (by omega) k m (by omega) (by omega)
+    exact ih (i+1) (defs.push invalid) (by omega) k m (by omega) (by omega)
 
 theorem table_initial (seed : TableInit) :
     Stable (fun k => openNewSsa (tableInitSteps seed k))
@@ -52,29 +52,35 @@ theorem table_initial (seed : TableInit) :
   refine ⟨3*initialSlots+4,?_⟩
   intro k hk
   obtain ⟨m,rfl⟩ : ∃ m, k = m+2 := ⟨k-2,by omega⟩
-  have scan := init_rows seed initialSlots 0 initialSlots.toUInt64 #[] #[] rfl
-    (m+2) m (by omega) (by omega)
+  have scan := init_rows seed initialSlots 0 initialSlots.toUInt64 («empty_slots» initialSlots.toUInt64)
+    #[] rfl (m+2) m (by omega) (by omega)
   simp only [Array.empty_append] at scan
+  have blank : initialTable =
+      blankTable («empty_slots» initialSlots.toUInt64) (Array.replicate initialSlots invalid) := by
+    rw [initialTable,blank_rows]
+    rfl
+  rw [blank]
   exact scan
 
-theorem ready_empty (s : Ssa) (n : Nat) (keys : s.keys = Array.replicate initialSlots vacant)
+theorem ready_empty (s : Ssa) (n : Nat) (keys : s.keys = ⟨Array.replicate initialSlots none⟩)
     (defs : s.defs = Array.replicate initialSlots invalid) (unused : s.used = 0)
     (width : n < safeUsed) : Reserved s n := by
-  have size : s.keys.size = 2^initialBits := by rw [keys,Array.size_replicate]
-  have hits : s.keys.count vacant = initialSlots := by
+  have size : s.keys.«packed_rows».size = 2^initialBits := by rw [keys]; exact Array.size_replicate
+  have hits : s.keys.«packed_rows».count none = initialSlots := by
     rw [keys]
     simp
   have table : ProbeTable s :=
     ⟨by rw [defs,keys,Array.size_replicate,Array.size_replicate],
       ⟨initialBits,by decide,size⟩,empty_slot s (by rw [hits]; decide)⟩
   have indexed : Indexed s := by
-    intro p valid live
+    intro p k valid live
     have room : p.toNat < initialSlots := by rw [size] at valid; exact valid
-    have read : slotKey s p = vacant := by
-      rw [slotKey,keys,Array.getElem?_eq_getElem (by rw [Array.size_replicate]; exact room),
+    have read : slotKey s p = none := by
+      rw [slot_read,keys,Array.getElem?_eq_getElem (by rw [Array.size_replicate]; exact room),
         Array.getElem_replicate]
       rfl
-    contradiction
+    rw [read] at live
+    cases live
   have ready : ReadyTable s := ⟨table,indexed,fun _ => ⟨initialBits,by decide,size⟩⟩
   exact ⟨ready,⟨initialBits,by decide,size⟩,by rw [size]; decide,
     by rw [unused,UInt64.toNat_zero,Nat.zero_add]; exact width,by rw [hits]; decide,

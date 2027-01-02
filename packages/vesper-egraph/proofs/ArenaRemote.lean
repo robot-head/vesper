@@ -132,8 +132,8 @@ abbrev cacheBitLimit : Nat := 63
 
 structure CacheSpace (s : Ssa) (n : Nat) : Prop where
   ready : ReadyTable s
-  range : ∃ bits, bits + n < cacheBitLimit ∧ s.keys.size = 2^bits
-  spare : n + 1 ≤ s.keys.count vacant
+  range : ∃ bits, bits + n < cacheBitLimit ∧ s.keys.«packed_rows».size = 2^bits
+  spare : n + 1 ≤ s.keys.«packed_rows».count none
 
 theorem cache_room {s t : Ssa} {n : Nat} {v b x : UInt32}
     (slots : CacheSpace s (n+1)) (saved : Defined s t v b x) :
@@ -142,8 +142,8 @@ theorem cache_room {s t : Ssa} {n : Nat} {v b x : UInt32}
   have size := slots.spare
   have ready := defined_again ⟨slots.ready,⟨bits,by unfold cacheBitLimit at less; omega,power⟩,by omega⟩ saved
   obtain ⟨old,p,pre,_,valid,rfl⟩ := saved.placed
-  have capacity : n+1+1 ≤ s.keys.size := Nat.le_trans size Array.count_le_size
-  have bound : n+1+1 ≤ old.keys.count vacant := by
+  have capacity : n+1+1 ≤ s.keys.«packed_rows».size := Nat.le_trans size Array.count_le_size
+  have bound : n+1+1 ≤ old.keys.«packed_rows».count none := by
     rcases pre.route with ⟨_,rfl⟩ | ⟨_,fresh⟩
     · exact size
     · have enough := fresh.full.vacancies
@@ -155,11 +155,7 @@ theorem cache_room {s t : Ssa} {n : Nat} {v b x : UInt32}
     rcases pre.route with ⟨_,rfl⟩ | ⟨_,fresh⟩
     · exact ⟨bits,by omega,power⟩
     · exact ⟨bits+1,by omega,by rw [fresh.full.size,power,Nat.pow_succ]⟩
-  · unfold install
-    split
-    · exact Nat.le_of_succ_le bound
-    · simp only [Array.setIfInBounds,valid,dite_true,Array.count_set]
-      split <;> split <;> omega
+  · rcases install_counts old (key v b) p x valid with ⟨_,same⟩ | ⟨_,less⟩ <;> omega
   · have kept : old.single = s.single ∧ old.added = s.added := by
       rcases pre.route with ⟨_,rfl⟩ | ⟨_,fresh⟩
       · exact ⟨rfl,rfl⟩
@@ -277,12 +273,14 @@ theorem CacheSpace.transfer {s t : Ssa} {n : Nat} (space : CacheSpace s n)
   · rw [defs,keys]; exact space.ready.shape.aligned
   · rw [keys]; exact space.ready.shape.power
   · rw [keys]; exact space.ready.shape.spare
-  · intro p bound present
+  · intro p k bound present
     rw [keys] at bound
-    rw [slot] at present ⊢
+    rw [slot] at present
+    obtain ⟨real,located⟩ := space.ready.indexed p k bound present
+    refine ⟨real,?_⟩
     unfold find
     rw [eq,seek_keys keys]
-    exact space.ready.indexed p bound present
+    exact located
   · unfold needsGrowth
     rw [used,eq,keys]
     exact space.ready.growth

@@ -339,10 +339,11 @@ theorem resolved_dispatch (s : Transport) (i : Index) (p : Place) (a : Request)
 theorem cleared_slots (s : Ssa) (slots : TwoSlots s) : TwoSlots (cleared s) := by
   have shape := slots.ready.shape
   refine ⟨⟨⟨shape.aligned,shape.power,shape.spare⟩,?_,slots.ready.growth⟩,slots.range,slots.spare⟩
-  intro p valid live
-  have found : find (cleared s) (slotKey s p) = find s (slotKey s p) :=
+  intro p k valid live
+  have found : find (cleared s) k = find s k :=
     seek_keys (s := cleared s) (t := s) rfl _ _ _ _
-  exact found.trans (slots.ready.indexed p valid live)
+  have prior := slots.ready.indexed p k valid live
+  exact ⟨prior.1,found.trans prior.2⟩
 
 theorem read_space (b : SessionBuilder) (free : Space b) (ready : Ready b.raw)
     (ok : Writable b.raw) : Space (afterUse b) := by
